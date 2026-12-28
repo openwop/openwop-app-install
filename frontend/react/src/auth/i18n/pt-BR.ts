@@ -78,6 +78,9 @@ export const messages = {
   // SignInButton — account menu
   myProfile: 'Meu perfil',
   team: 'Equipe',
+  signOutUnsentTitle_one: 'Sair e perder {{count}} alteração não enviada?',
+  signOutUnsentTitle_other: 'Sair e perder {{count}} alterações não enviadas?',
+  signOutUnsentBody: 'As alterações feitas off-line estão só neste dispositivo. Ao sair, elas são excluídas.',
   signOut: 'Sair',
   deleteAccount: 'Excluir conta',
   // ADR 1170 — self-serve data export

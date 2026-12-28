@@ -19,6 +19,8 @@ import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { createApp } from '../src/index.js';
 import { getSetCookies } from './headerCookies.js';
+import { registerWorkflow } from '../src/host/workflowsRegistry.js';
+import { getRunArtifact } from '../src/host/runArtifactStore.js';
 import { ensureApprovalPreview } from '../src/executor/gatePreview.js';
 import type { Storage } from '../src/storage/storage.js';
 import type { RunRecord } from '../src/types.js';
@@ -88,6 +90,26 @@ describe('loop row 3, P2 — interrupt.md §Events — an approval interrupt.req
     expect(got.status, `GET ${src.artifactId}`).toBe(200);
     expect(got.body.artifactId).toBe(src.artifactId);
     await api(`/runs/${src.runId}/cancel`, { method: 'POST', body: '{}' });
+  });
+
+  it('1b. issue 5844 — a gate that declares its artifact type gets a typed preview; what does not fit stays untyped', async () => {
+    const typeOf = async (inputs: Json, config: Json = { artifactType: 'interactive.mermaid' }): Promise<{ type?: string; content: string }> => {
+      const workflowId = `test.typed-gate.${Object.keys(config).length}`;
+      registerWorkflow({ workflowId, nodes: [{ nodeId: 'gate', typeId: 'core.approvalGate', config: { prompt: 'Ship it?', ...config } }], edges: [] });
+      const { body: { runId } } = await api<{ runId: string }>('/runs', { method: 'POST', body: JSON.stringify({ workflowId, inputs }) });
+      expect(await waitStatus(runId, (st) => st.startsWith('waiting'))).toBe('waiting-approval');
+      const named = ((await requested(runId))[0]?.['data'] as { artifactId: string }).artifactId;
+      const row = await getRunArtifact(named.replace(/^run-event:/, ''));
+      await api(`/runs/${runId}/cancel`, { method: 'POST', body: '{}' });
+      return { ...(row?.artifactTypeId ? { type: row.artifactTypeId } : {}), content: row?.content ?? '' };
+    };
+    expect(await typeOf({ artifact: 'graph TD; A-->B' })).toEqual({ type: 'interactive.mermaid', content: 'graph TD; A-->B' });
+    // No declaration; a payload the type refuses; a second input the typed card would hide.
+    expect((await typeOf({ artifact: 'graph TD; A-->B' }, {})).type).toBeUndefined();
+    expect((await typeOf({ artifact: { not: 'a string' } })).type).toBeUndefined();
+    const two = await typeOf({ artifact: 'graph TD; A-->B', policy: 'Max 10 days' });
+    expect(two.type).toBeUndefined();
+    expect(two.content).toContain('Max 10 days');
   });
 
   it('2. a replay fork names the INHERITED source preview, and it resolves', async () => {

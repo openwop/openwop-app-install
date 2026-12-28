@@ -61,7 +61,7 @@ const dispatchResults = new DurableCollection<RunnerDispatchResult>(
   (r) => r.key,
 );
 declareCollection('runner-dispatch-result', { // ADR 1169 P2
-  owner: 'host', description: 'The at-most-once result of one self-hosted runner dispatch step, keyed by the owning subject, run and step', tenantKey: 'host-global', pii: ['subject', 'output'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'at-most-once dedup record, never swept; the runner capability is advertised off, so only conformance-seam rows exist' }, references: [{ field: 'key', target: 'run', onDelete: 'keep' }],
+  owner: 'host', description: 'The at-most-once result of one self-hosted runner dispatch step, keyed by the owning subject, run and step', tenantKey: 'host-global', pii: ['subject', 'output'], erasure: 'eraser', eraser: 'eraseSubjectRunnerDispatches', retention: { kind: 'permanent', reason: 'at-most-once dedup record, never swept; the runner capability is advertised off, so only conformance-seam rows exist' }, references: [{ field: 'key', target: 'run', onDelete: 'keep' }],
 });
 
 function dedupeKey(subject: string, runId: string, stepId: string): string {

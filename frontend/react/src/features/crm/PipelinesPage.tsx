@@ -49,6 +49,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '../../ui/Button.js';
 import { PageHeader } from '../../ui/PageHeader.js';
 import { StateCard } from '../../ui/StateCard.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
 import { Skeleton } from '../../ui/Skeleton.js';
 import { Notice } from '../../ui/Notice.js';
 import { confirm } from '../../ui/confirm.js';
@@ -106,7 +107,7 @@ export function PipelinesPage(): JSX.Element {
   const [deals, setDeals] = useState<Deal[] | null>(null);
   const [dealsFailed, setDealsFailed] = useState(false);
   const [newName, setNewName] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
 
   const load = useCallback(() => {
     if (!orgId) return;
@@ -147,15 +148,14 @@ export function PipelinesPage(): JSX.Element {
 
   const add = useCallback(async () => {
     if (!newName.trim()) return;
-    setBusy(true);
     try {
       // `stages: []` is meaningful on the wire: the server seeds its DEFAULT_STAGES,
       // which the editor below then makes editable. It is not "no stages".
       await createPipeline(orgId, { name: newName.trim(), stages: [] });
-      setNewName('');
-      load();
-      toast.success(t('pipelineCreated'));
-    } catch (e) { toast.error(crmActionError(e, 'addFailed')); } finally { setBusy(false); }
+    } catch (e) { throw new Error(crmActionError(e, 'addFailed')); }
+    setNewName('');
+    load();
+    toast.success(t('pipelineCreated'));
   }, [orgId, newName, load, t]);
 
   const remove = useCallback(async (p: Pipeline) => {
@@ -203,13 +203,15 @@ export function PipelinesPage(): JSX.Element {
     );
   }
 
+  const addButton = <Button variant="primary" size="sm" onClick={() => setAddOpen(true)}>{t('pipelineCreate')}</Button>;
+
   return (
     <section className="u-grid u-gap-4" data-walkthrough="crm-pipelines.page">
       <PageHeader
         eyebrow={t('eyebrow')}
         title={t('pipelinesTitle')}
         lede={t('pipelinesLede')}
-        actions={<Link to="/crm?tab=deals" className="btn-ghost">{t('backToCrm')}</Link>}
+        actions={<><Link to="/crm?tab=deals" className="btn-ghost">{t('backToCrm')}</Link>{addButton}</>}
       />
 
       {/* The deals read is a SECONDARY read here: it only decides which removals
@@ -229,14 +231,15 @@ export function PipelinesPage(): JSX.Element {
         <p className="muted u-fs-12 u-m-0">{t('pipelineDealCountsScope')}</p>
       )}
 
-      <form className="surface-card u-p-4 surface-form" onSubmit={(e) => { e.preventDefault(); void add(); }}>
+      {addOpen ? (
+        <CreateDialog title={t('pipelineCreate')} submitLabel={t('pipelineCreate')} canSubmit={!!newName.trim()} onSubmit={add} onClose={() => setAddOpen(false)} errorFallback={t('addFailed')}>
         <label className="u-grid u-gap-1">
           <span className="u-label-sm">{t('pipelineNameLabel')}</span>
           <input value={newName} onChange={(e) => setNewName(e.target.value)} maxLength={PIPELINE_MAX.name} placeholder={t('pipelineNamePlaceholder')} />
         </label>
-        <Button variant="primary" type="submit" disabled={busy || !newName.trim()}>{t('pipelineCreate')}</Button>
-        <p className="muted u-fs-12 u-m-0 u-w-full">{t('pipelineCreateHint')}</p>
-      </form>
+        <p className="muted u-fs-12 u-m-0">{t('pipelineCreateHint')}</p>
+        </CreateDialog>
+      ) : null}
 
       {/* HIGH-1 — the FAILURE branch is checked before the skeleton: on a
           failure `pipelines` is `null`, so a skeleton-first order would hide
@@ -252,7 +255,7 @@ export function PipelinesPage(): JSX.Element {
       ) : pipelines === null ? (
         <Skeleton />
       ) : pipelines.length === 0 ? (
-        <StateCard icon={<ColumnsIcon />} title={t('pipelinesEmptyTitle')} body={t('pipelinesEmptyBody')} />
+        <StateCard icon={<ColumnsIcon />} title={t('pipelinesEmptyTitle')} body={t('pipelinesEmptyBody')} action={addButton} />
       ) : (
         <ul className="u-grid u-gap-4 u-list-none u-p-0 u-m-0">
           {pipelines.map((p) => (

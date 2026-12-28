@@ -561,6 +561,13 @@ export const messages = {
   // Campaign Studio ANL-14 — send a published report to the client, or withdraw it.
   reportsSendToClient: "Enviar al cliente",
   reportsSendAgain: "Enviar de nuevo",
+  reportsDelete: 'Eliminar',
+  reportsDeleteAria: 'Eliminar el informe «{{title}}»',
+  reportsDeleteTitle: '¿Eliminar «{{title}}»?',
+  reportsDeleteBody: 'Se detiene su programación y se eliminan sus borradores. Los informes en revisión, publicados o retirados se conservan, y los enlaces de clientes a los publicados siguen funcionando.',
+  reportsDeleteForbidden: 'No tienes permiso para eliminar este informe.',
+  reportsDeleteFailed: 'No se pudo eliminar el informe. Inténtalo de nuevo.',
+  reportsKeptHeading: 'Informes de definiciones eliminadas',
   reportsWithdraw: "Retirar",
   reportsSendRefused_portal_off: "El portal de clientes está desactivado en este espacio de trabajo, así que el informe no se puede enviar.",
   reportsSendRefused_client_inactive: "Este cliente no está activo, así que el informe no se puede enviar.",

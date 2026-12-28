@@ -58,6 +58,9 @@ export function liveSince(records, ref) {
   for (const r of records) {
     const v = Number(r?.schema?.[ref.family]);
     if (!Number.isFinite(v) || v < ref.version) continue;
+    // ADR 1374: a Postgres step at or below the recorded version may still not
+    // have run (`pgPending`). Such a record says nothing about it.
+    if (ref.family === 'postgres' && Array.isArray(r?.schema?.pgPending) && r.schema.pgPending.map(Number).includes(ref.version)) continue;
     const at = Date.parse(r.at);
     if (!Number.isFinite(at)) continue;
     if (r.healthy === true) { if (since === null) since = at; } else since = null;

@@ -28,7 +28,9 @@ import { declareCollection } from './dataCatalog.js';
 import { HostExtValueSchemaError } from './hostExtSchema.js';
 import { revisionHashOf } from './definitionHash.js';
 import { getOwned } from './workflowOwnership.js';
-import { onWorkflowDeleted } from './workflowsRegistry.js';
+import { getRegisteredWorkflowAsync, onWorkflowDeleted } from './workflowsRegistry.js';
+import { definitionWriterKey } from './workflowWriter.js';
+import { withLifecycle } from './workflowLifecycle.js';
 import { registerSubjectEraser } from './subjectErasure.js';
 import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { ERASED, subjectKeyForms } from './subjectErasureRedaction.js';
@@ -129,7 +131,7 @@ const store = new DurableCollection<WorkflowRevisionRecord>(
   (r) => r.tenantId,
 );
 declareCollection('workflow:revision', { // ADR 1169 P2
-  owner: 'host', description: 'One stored revision of a workflow definition: content hash, the full definition, name, node count, sequence, the revision it superseded and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 50 revisions per workflow are kept, plus every revision ever published, the head and the newest of each day; deleted with the workflow' }, references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
+  owner: 'host', description: 'One stored revision of a workflow definition: content hash, the full definition, name, node count, sequence, the revision it superseded and the creating user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseSubjectWorkflowRevisions', retention: { kind: 'permanent', reason: 'the newest 50 revisions per workflow are kept, plus every revision ever published, the head and the newest of each day; deleted with the workflow' }, references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
   // ADR 1182 P5 (DOC-7) — the row shape, checked on every write (warn outside the
   // test runner). Mirrors `WorkflowRevisionRecord`; `definition` is the wire
   // shape and is validated where it is registered, so only its presence is checked.
@@ -186,11 +188,17 @@ const headHash = new Map<string, string>();
  */
 export async function recordRevision(
   tenantId: string,
-  def: WorkflowDefinition,
+  input: WorkflowDefinition,
   opts: { createdBy?: string; declaredFields?: readonly string[] } = {},
 ): Promise<string | null> {
   try {
-    const hash = revisionHashOf(def);
+    const hash = revisionHashOf(input);
+    // A published launch runs the definition stored HERE, so it must name the same
+    // writer the registered head does (`host/workflowWriter.ts`).
+    const registered = await getRegisteredWorkflowAsync(input.workflowId);
+    const isHead = registered !== null && revisionHashOf(registered) === hash;
+    const writer = definitionWriterKey(isHead ? registered : input);
+    const def = definitionWriterKey(input) === writer ? input : withLifecycle(input, { writtenByKey: writer });
     const key = keyOf(def.workflowId, hash);
     const head = await latestRevision(def.workflowId);
     const existing = await store.get(key);
@@ -208,9 +216,11 @@ export async function recordRevision(
         opts.declaredFields?.length
         && opts.declaredFields.join(',') !== (existing.declaredFields ?? []).join(','),
       );
-      if (reorder || newlyDeclared) {
+      const rewritten = isHead && definitionWriterKey(existing.definition) !== writer;
+      if (reorder || newlyDeclared || rewritten) {
         await store.put({
           ...existing,
+          ...(rewritten ? { definition: withLifecycle(existing.definition, { writtenByKey: writer }) } : {}),
           // Only a real reorder moves `seq`; a stamp-only write must not
           // re-order history, or every autosave echo would churn the ordering.
           ...(reorder && head ? { seq: head.seq + 1, supersedes: head.revisionHash } : {}),
@@ -245,7 +255,7 @@ export async function recordRevision(
     // in the default warn mode the write is stored and nothing throws.
     if (err instanceof HostExtValueSchemaError) throw err;
     log.warn('workflow_revision_record_failed', {
-      workflowId: def.workflowId,
+      workflowId: input.workflowId,
       error: err instanceof Error ? err.message : String(err),
     });
     return null;

@@ -1207,6 +1207,17 @@ export async function readAssetAs(tenantId: string, orgId: string, assetId: stri
   return a && (await assetReadFilter(tenantId, subject)(a)) ? a : null;
 }
 
+/**
+ * ADR 1099 D11 — `readAssetAs` for an outside collaborator, who has no account here: a
+ * file of the org that belongs to the granted resource itself, or one that needs no
+ * person to read. Another private project's file is `null`, like a missing one.
+ */
+export async function readAssetForGrant(tenantId: string, orgId: string, assetId: string, granted: { kind: string; id: string }): Promise<MediaAsset | null> {
+  const a = await getAsset(tenantId, orgId, assetId);
+  if (a?.ownerSubject?.kind === granted.kind && a.ownerSubject.id === granted.id) return a;
+  return readAssetAs(tenantId, orgId, assetId, undefined);
+}
+
 /** What to say when `readAssetAs` answered `null`. A run with no person is told so. That
  *  is decided from the missing person alone, so it never says a private file exists. */
 export function unreadableMessage(message: string, subject: string | undefined): string {
@@ -1711,7 +1722,7 @@ export async function markUsed(tenantId: string, orgId: string, assetId: string)
  *  campaign renders or attaches assets (the `renderConcepts` node feeds it the
  *  generated concepts through the surface `attachAssets` op), and `deleteCampaign`
  *  cascades them via `clearUsageForRef('campaign', …)`. */
-export type MediaUsageRefKind = 'cms-page' | 'campaign' | 'creative-brief' | 'creative-render';
+export type MediaUsageRefKind = 'cms-page' | 'campaign' | 'creative-brief' | 'creative-render' | 'project';
 
 export interface MediaUsageRef {
   /** Deterministic: `musage:${assetId}:${refKind}:${refId}`. */
@@ -1800,10 +1811,11 @@ export async function syncUsageRefs(
 /** Drop every usage row for a deleted referencing document.
  *  DELIBERATELY the authoritative full scan, not the tenant index (DEBT-2):
  *  this sweep DELETES rows, and an index miss would leave a permanent orphan
- *  pointing at a deleted document. Deletes are rare; completeness wins. */
-export async function clearUsageForRef(tenantId: string, orgId: string, refKind: MediaUsageRefKind, refId: string): Promise<void> {
+ *  pointing at a deleted document. Deletes are rare; completeness wins.
+ *  `orgId` null: the document's row is already gone, so its org is not known. */
+export async function clearUsageForRef(tenantId: string, orgId: string | null, refKind: MediaUsageRefKind, refId: string): Promise<void> {
   const mine = (await usageRefs.list()).filter(
-    (u) => u.tenantId === tenantId && u.orgId === orgId && u.refKind === refKind && u.refId === refId,
+    (u) => u.tenantId === tenantId && (orgId === null || u.orgId === orgId) && u.refKind === refKind && u.refId === refId,
   );
   for (const row of mine) await usageRefs.delete(row.usageId);
 }

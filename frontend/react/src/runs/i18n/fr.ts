@@ -530,4 +530,16 @@ export const messages = {
   timelineAutonomy_rejected: "Refusé",
   timelineAutonomyWithRule: "{{label}} · {{ruleId}}",
   timelineAutonomyRule: "Règle de validation {{ruleId}}",
+  // ADR 1381 — where the run came from
+  trailTitle: 'D’où cela vient',
+  trailHint: 'Visible uniquement par les administrateurs. Conservé 30 jours.',
+  trailEmpty: 'Rien n’est enregistré pour cette exécution.',
+  trailFailed: 'Impossible de charger l’origine de cette exécution. Rechargez la page pour réessayer.',
+  trailCopied: 'Workflow copié',
+  trailStarted: 'Exécution démarrée',
+  trailAnswered: 'Approbation ou question traitée',
+  trailByLink: 'Une personne ayant le lien envoyé par e-mail',
+  trailUnknown: 'Une personne absente de cet espace de travail',
+  trailFrom: 'Adresse {{ip}}',
+  trailSession: 'Connexion {{code}}',
 } as const;

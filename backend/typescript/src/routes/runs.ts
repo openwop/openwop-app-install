@@ -11,6 +11,8 @@
  * implementations that make external calls).
  */
 
+import { actorTrailEnabled, actorTrailOfRun, noteActor } from '../host/actorTrail.js';
+import { applyRunLimits, limitsForCopiedRun } from '../host/runLimits.js';
 import { projectLlmCacheKey } from '../providers/llmCacheKey2.js';
 import { takeIdempotencyHold } from '../host/idempotencyHold.js';
 import { assertDispatchFanOutAdmitted } from '../host/workflowDefinitionValidation.js';
@@ -98,7 +100,7 @@ import { assertRunClientReadable, filterClientReadableRuns, runClientReader } fr
 import { storedRunId } from '../host/evals/runIds.js';
 import { resolveRunArtifact } from '../host/runArtifactRead.js';
 import { artifact10 } from '../host/a2aCodec10.js';
-import { callerSubject as actingSubjectOf, personalTenantOf } from '../host/requestSubject.js';
+import { callerSubject as actingSubjectOf, isPersonalTenantId, personalTenantOf } from '../host/requestSubject.js';
 import { RUN_KEY_ISSUER_METADATA_KEY } from '../host/untrustedWriteHold.js';
 import { PLAN_EXEMPT_METADATA_KEY, PLAN_EXEMPT_PERSONAL_TENANT_KEY, planExemptStampOf } from '../host/operatorPlanExemption.js';
 import {
@@ -542,6 +544,7 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
           throw err;
         }
         if (evalKey && heldClaimToken) heldClaimToken = undefined;
+        noteActor(req, { kind: 'run.start', tenantId, target: { runId: created.runId } });
         res.status(201).json(created);
         return;
       }
@@ -969,6 +972,7 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
       // (H56) The ledger was committed INSIDE the run insert above; there is
       // no separate `completeIdempotentResponse` step left to fail or to be
       // skipped by a crash.
+      noteActor(req, { kind: 'run.start', tenantId, target: { runId } });
       res.status(201).json(response);
 
       // Dispatch inline (core seam, shared with the workflow-author draft route).
@@ -1211,6 +1215,20 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
     } catch (err) {
       next(err);
     }
+  });
+
+  // ADR 1381 — where the run and its approval answers came from. Never by stream token:
+  // that link is handed out to watch a run, and this names people and addresses.
+  app.get('/host/openwop-app/runs/:runId/actor-trail', async (req, res, next) => {
+    try {
+      const run = await loadReadableRun(req, storage, req.params.runId, { streamToken: false });
+      const subject = actingSubjectOf(req);
+      const own = personalTenantOf(req) === run.tenantId && isPersonalTenantId(run.tenantId);
+      const entries = await actorTrailOfRun(run, { ...(subject ? { subject } : {}), all: own || req.principal?.tenants?.includes('*') === true });
+      if (!entries) throw new OpenwopError('forbidden_scope', 'Only an administrator can see where a run came from.', 403, { requiredScope: 'host:members:manage' });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ enabled: actorTrailEnabled(), entries });
+    } catch (err) { next(err); }
   });
 
   // ADR 0889 D5 / A5 — RFC 0081 §B `GET /runs/{runId}/eval-summary`. The SAME
@@ -2215,6 +2233,7 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
           // would let user B's fork hold A's implicit-owner authority in A's sandbox.
           const forkingPersonalTenant = personalTenantOf(req);
           if (forkingPersonalTenant) m.personalTenant = forkingPersonalTenant; else delete m.personalTenant;
+          Object.assign(m, limitsForCopiedRun(m)); // the keys' limits stay; the source's person does not
           delete m.orgScopeSubjectStartedRun; // ADR 1211 D5.1 — that person did not start the fork
           // ADR 1108 — the plan exemption is the FORKING caller's too: a fork by a
           // customer of the operator's run must not keep the operator's stamp.
@@ -2275,6 +2294,7 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
         );
       }
       forkedRun.metadata = { ...(forkedRun.metadata ?? {}), definitionResolvedFrom: resolvedFork.resolvedFrom };
+      applyRunLimits(forkedRun, resolvedFork.definition); // the insert below is passed no definition
       // ADR 0772 D3 (`RRWF-6`) — the run-create refusals, applied to the fork's
       // RESOLVED definition (the head may have gained a gated typeId since the
       // source ran) and to the workflow's daily budget (ADR 0482 §5), which a fork
@@ -2389,6 +2409,7 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
         status: 'pending',
         eventsUrl: runWireUrls(requestOrigin(req), newRunId, (req as { tenantId?: string }).tenantId ?? 'default').eventsUrl,
       };
+      noteActor(req, { kind: 'run.start', tenantId: forkedRun.tenantId, target: { runId: newRunId } });
       res.status(201).json(response);
 
       setImmediate(() => {
@@ -2422,6 +2443,7 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
                 sourceRun.runId,
                 newRunId,
                 fromSeq,
+                new Set(wf.definition.nodes.filter((n) => n.typeId === 'core.subWorkflow').map((n) => n.nodeId)),
               );
               if (div.diverged) {
                 log.info('replay diverged', { runId: newRunId, divergencePoint: div.index });

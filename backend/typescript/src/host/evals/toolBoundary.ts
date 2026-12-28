@@ -74,14 +74,14 @@ export interface BoundaryRow {
 
 const settings = new DurableCollection<CaptureSetting>('agent:eval-capture', (r) => r.key, undefined, (r) => r.tenantId);
 declareCollection('agent:eval-capture', { // ADR 1169 P2
-  owner: 'host', description: 'Whether tool-boundary capture is on for one agent of a tenant, and who switched it', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'one switch per agent, kept until changed' },
+  owner: 'host', description: 'Whether tool-boundary capture is on for one agent of a tenant, and who switched it', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseSubjectToolBoundary', retention: { kind: 'permanent', reason: 'one switch per agent, kept until changed' },
 });
 // Review (kvAgeOut warning) — NO tenant index: every read is a `${tenantId}:` prefix
 // scan, and teardown reads the row's own `tenantId`. An index nobody reads only
 // doubled each capture write and stranded markers on the kvAgeOut lane.
 const rows = new DurableCollection<AnyRow>('agent:tool-boundary', (r) => r.key);
 declareCollection('agent:tool-boundary', { // ADR 1169 P2
-  owner: 'host', description: 'One captured agent tool call of a run (tool, sanitized input and truncated result), an as-executed eval-trial call, a fixture frozen from one, or a per-run counter', tenantKey: 'id-prefix', pii: ['input', 'result', 'content', 'entries'], erasure: 'eraser', retention: { kind: 'operational', days: 30 }, references: [{ field: 'runId', target: 'run', onDelete: 'cascade' }],
+  owner: 'host', description: 'One captured agent tool call of a run (tool, sanitized input and truncated result), an as-executed eval-trial call, a fixture frozen from one, or a per-run counter', tenantKey: 'id-prefix', pii: ['input', 'result', 'content', 'entries'], erasure: 'eraser', eraser: 'eraseSubjectToolBoundary', retention: { kind: 'operational', days: 30 }, references: [{ field: 'runId', target: 'run', onDelete: 'cascade' }],
 });
 /**
  * EVD-6 — the per-run call counter, a CAS-incremented row beside the run's calls.
@@ -146,7 +146,7 @@ export type CaptureLane = 'chat' | 'run';
 export const PREVIEW_CHARS = 120;
 const runIndex = new DurableCollection<BoundaryRunIndex>('agent:tool-boundary-run', (r) => r.key);
 declareCollection('agent:tool-boundary-run', { // ADR 1169 P2
-  owner: 'host', description: 'The index row of one captured (agent, run): call count, last time, lane and a short preview of the first call', tenantKey: 'id-prefix', pii: ['inputPreview'], erasure: 'eraser', retention: { kind: 'operational', days: 30 }, references: [{ field: 'runId', target: 'run', onDelete: 'cascade' }],
+  owner: 'host', description: 'The index row of one captured (agent, run): call count, last time, lane and a short preview of the first call', tenantKey: 'id-prefix', pii: ['inputPreview'], erasure: 'eraser', eraser: 'eraseSubjectToolBoundary', retention: { kind: 'operational', days: 30 }, references: [{ field: 'runId', target: 'run', onDelete: 'cascade' }],
 });
 const indexKey = (tenantId: string, agentId: string, runId: string): string => `${tenantId}:${agentStorageId(agentId)}:${runId}`;
 

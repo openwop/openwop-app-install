@@ -24,12 +24,13 @@ import { confirm } from '../../ui/confirm.js';
 import { formatDateTime } from '../../i18n/format.js';
 import {
   listOrgs, getFirewallRules, setFirewallRules, getFirewallDecisions, simulateFirewall,
-  type Org, type FirewallRule, type CapabilityClass, type SafetyTier, type Egress, type UnknownToolPolicy, type FirewallDecision,
+  type Org, type FirewallRule, type CapabilityClass, type SafetyTier, type Egress, type MessageEffect, type UnknownToolPolicy, type FirewallDecision,
   type FirewallMode, type SimulateResult,
 } from './firewallClient.js';
 
 const SAFETY_TIERS: SafetyTier[] = ['pure', 'read', 'write', 'exec'];
 const EGRESSES: Egress[] = ['none', 'safe-fetch', 'host-mediated', 'host-owned'];
+const MESSAGE_EFFECTS: MessageEffect[] = ['draft', 'send'];
 
 /** Which predicate the rule builder is authoring (exactly one kind per rule). */
 type BuilderMode = 'combination' | 'volume' | 'expression';
@@ -40,11 +41,14 @@ const EGRESS_KEY: Record<Egress, string> = {
   none: 'egrNone', 'safe-fetch': 'egrSafeFetch', 'host-mediated': 'egrHostMediated', 'host-owned': 'egrHostOwned',
 };
 
+const EFFECT_KEY: Record<MessageEffect, string> = { draft: 'effectDraft', send: 'effectSend' };
+
 /** Stable identity for a class (the raw wire form). */
 const classKey = (c: CapabilityClass): string =>
   'safetyTier' in c ? `safetyTier:${c.safetyTier}`
     : 'egress' in c ? `egress:${c.egress}`
       : 'kind' in c ? `kind:${c.kind}`
+        : 'effect' in c ? `effect:${c.effect}`
         : `scope:${c.scope}`;
 
 type T = ReturnType<typeof useTranslation>['t'];
@@ -53,6 +57,7 @@ const humanClass = (c: CapabilityClass, t: T): string =>
   'safetyTier' in c ? t(TIER_KEY[c.safetyTier])
     : 'egress' in c ? t(EGRESS_KEY[c.egress])
       : 'kind' in c ? t('kindFanOut', { defaultValue: 'fan out to sub-runs' })
+        : 'effect' in c ? t(EFFECT_KEY[c.effect])
         : t('scopeClass', { scope: c.scope, defaultValue: 'scope: {{scope}}' });
 
 /** The ADR 0135 canonical exfiltration guard: read data, then send it off-host. */
@@ -415,7 +420,7 @@ export function FirewallRulesPage(): JSX.Element {
             {exprError && <Notice variant="error">{exprError}</Notice>}
             <p className="muted u-fs-11 u-mb-0">
               <strong>{t('exprHelpTitle', { defaultValue: 'Available facts' })}:</strong>{' '}
-              {t('exprHelpBody', { defaultValue: 'seen.<class> and next.<class> are true/false; count.<class> is a number. Combine with && || ! and comparisons (>= <= > < == !=). Classes look like read, egress:host-mediated, scope:workspace:write, or kind:fan-out.' })}
+              {t('exprHelpBody', { defaultValue: 'seen.<class> and next.<class> are true/false; count.<class> is a number. Combine with && || ! and comparisons (>= <= > < == !=). Classes look like read, egress:host-mediated, scope:workspace:write, kind:fan-out, or effect:send.' })}
             </p>
           </>
         )}
@@ -679,6 +684,10 @@ function ClassPicker({ legend, hint, selected, onToggle }: { legend: string; hin
         <div className="u-flex u-flex-wrap u-items-center u-gap-1">
           <span className="muted u-fs-11">{t('groupData', { defaultValue: 'with data:' })}</span>
           {EGRESSES.map((g) => chip({ egress: g }, `eg-${g}`))}
+        </div>
+        <div className="u-flex u-flex-wrap u-items-center u-gap-1">
+          <span className="muted u-fs-11">{t('groupMessages')}</span>
+          {MESSAGE_EFFECTS.map((e) => chip({ effect: e }, `ef-${e}`))}
         </div>
       </div>
     </fieldset>

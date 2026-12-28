@@ -171,6 +171,8 @@ export const messages = {
   unscopedKeysChip: 'Clés sans portée',
   speechKeysHeading: 'Clés de voix et de narration',
   speechKeysLede: 'Clés des fournisseurs qui ne font que de la voix, utilisées par les voix des agents et la narration.',
+  featureKeysHeading: 'Clés pour d’autres fonctionnalités',
+  featureKeysLede: 'Clés des fournisseurs que le chat n’utilise pas.',
   speechProvidersFailed: 'Les fournisseurs de voix n’ont pas pu être chargés : les clés uniquement vocales (comme ElevenLabs) peuvent apparaître ci-dessous comme sans portée. C’est une lecture échouée, pas un fournisseur manquant.',
   unscopedKeysNoticeBefore: 'Ces identifiants ne portent pas de préfixe',
   unscopedKeysNoticeAfter: 'Elles fonctionnent toujours, mais le sélecteur par nœud ne peut pas les filtrer par fournisseur. Supprimez-les et rajoutez-les pour leur donner une portée.',

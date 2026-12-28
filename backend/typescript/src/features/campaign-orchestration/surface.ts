@@ -258,6 +258,17 @@ export function buildCampaignStudioSurface(scope: BundleScope): FeatureSurface {
     },
 
     /**
+     * ADR 0167 (addition 2026-12-26) — the ad account THIS run's campaign sends its
+     * approved ads to, or `null` when none is chosen. From the run's tag only, never
+     * an argument, so a run cannot read (or spend through) another campaign's choice.
+     */
+    adTarget: async () => {
+      const r = await taggedCampaign(scope);
+      if (!r.ok) return { found: false, error: { code: r.code, message: r.message } };
+      return { found: true, target: r.campaign.adTarget ?? null };
+    },
+
+    /**
      * ADR 1154 D4 — record what THIS run's channel reached, on the run's own
      * campaign. The campaign and the run id come from the stored run (its
      * host-written tag), never from an argument, so a run can only ever record

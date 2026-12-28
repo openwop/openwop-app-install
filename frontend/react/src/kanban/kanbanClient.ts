@@ -164,7 +164,11 @@ export async function createBoard(input: {
 }
 
 /** ADR 1155 D3 — one page of a board: `limit` turns paging on. */
-export interface BoardPageParams { limit: number; cursor?: string; column?: string }
+export interface BoardPageParams extends BoardDueRange { limit: number; cursor?: string; column?: string }
+
+/** issue 7224: only cards due from `dueFrom` to `dueTo`, both days included (`YYYY-MM-DD`).
+ *  The host applies it on a PAGED read only; an undated card never matches. */
+export interface BoardDueRange { dueFrom?: string; dueTo?: string }
 
 /** A board read. `total` and `nextCursor` are present only on a paged read from a
  *  host that pages; an unpaged read, or an older host, returns every card. */
@@ -182,6 +186,8 @@ export async function getBoard(boardId: string, page?: BoardPageParams): Promise
       limit: String(page.limit),
       ...(page.cursor ? { cursor: page.cursor } : {}),
       ...(page.column ? { column: page.column } : {}),
+      ...(page.dueFrom ? { dueFrom: page.dueFrom } : {}),
+      ...(page.dueTo ? { dueTo: page.dueTo } : {}),
     }).toString()}`
     : '';
   const res = await fetch(`${base}/boards/${encodeURIComponent(boardId)}${query}`, fetchOpts({ headers: authedHeaders() }));

@@ -233,6 +233,7 @@ export default defineConfig(({ mode }) => {
               hostingConfigPath: resolveHostingConfigPath(resolve(__dirname, '..', '..'), env.VITE_SW_HOSTING_CONFIG),
               hostingTarget: env.VITE_SW_HOSTING_TARGET || 'app',
               startUrl: pwaStartUrl,
+              backendSrc: resolve(__dirname, '..', '..', 'backend', 'typescript', 'src'),
             }));
             return { define: { __OPENWOP_SW_OFFLINE__: JSON.stringify(offlineFeatures.length > 0) } };
           },

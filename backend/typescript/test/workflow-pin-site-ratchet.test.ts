@@ -200,6 +200,19 @@ export function argumentAt(src: string, open: number): string {
   return src.slice(open + 1, Math.min(src.length, open + 2000));
 }
 
+/** The first of a call's arguments: a registrar also takes the writer (ADR 0787), which says nothing about origin. */
+export function firstArgument(args: string): string {
+  let depth = 0;
+  for (let i = 0; i < args.length; i += 1) {
+    const c = args[i]!;
+    if (c === '"' || c === "'" || c === '`') { i = skipString(args, i); continue; }
+    if (c === '(' || c === '{' || c === '[') depth += 1;
+    else if (c === ')' || c === '}' || c === ']') depth -= 1;
+    else if (c === ',' && depth === 0) return args.slice(0, i);
+  }
+  return args;
+}
+
 /** Top-level `...spread` expressions of an object-literal expression. */
 export function topLevelSpreads(lit: string): string[] {
   const out: string[] = [];
@@ -492,7 +505,7 @@ function classifyRegistrationSource(src: string): { calls: CallSite[]; inTreeLit
   const calls: CallSite[] = [];
   for (const m of src.matchAll(callRe)) {
     const open = m.index! + m[0].length - 1;
-    const inTreeLiteral = resolvesToInTreeLiteral(src, argumentAt(src, open), open);
+    const inTreeLiteral = resolvesToInTreeLiteral(src, firstArgument(argumentAt(src, open)), open);
     const pairedWithOwnership = /\brecordOwnership\s*\(/.test(enclosingFunctionRegion(src, open));
     calls.push({ name: m[0].slice(0, -1).trim(), inTreeLiteral, pairedWithOwnership });
   }
@@ -838,6 +851,14 @@ describe('WF-KB-2 — registerWorkflow call sites are classified by definition O
     // otherwise a `registerWorkflow` + `recordOwnership` pair straddling an `if`
     // would read as unpaired.
     expect(region.startsWith('{\n    if (x)'), 'walked out past the if-block').toBe(true);
+  });
+
+  // Sabotage: classify the whole argument text again. A second argument then hides every pin.
+  it('a pin is seen when the call also names its writer', () => {
+    const def = "const DEF: WorkflowDefinition = { workflowId: 'x', nodes: [], edges: [] };\n";
+    for (const call of ["registerWorkflow(DEF, 'host');", "registerWorkflow({ workflowId: 'x, y', nodes: [] }, writerOf(req, 'a'));"]) {
+      expect(classifyRegistrationSource(`${def}export function boot(): void { ${call} }`).calls.map((c) => c.inTreeLiteral), call).toEqual([true]);
+    }
   });
 
   it('argumentAt does not count brackets inside string literals', () => {

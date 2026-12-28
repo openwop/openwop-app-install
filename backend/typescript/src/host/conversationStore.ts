@@ -189,7 +189,7 @@ export function subjectConversationId(tenantId: string, subject: Subject): strin
 
 const metas = new DurableCollection<ConversationMeta>('chat:conversation', (m) => `${m.tenantId}:${m.conversationId}`);
 declareCollection('chat:conversation', { // ADR 1169 P2
-  owner: 'host', description: 'Conversation metadata: type, owner, participants, DM key and channel settings', tenantKey: 'id-prefix', pii: ['ownerUserId', 'participants', 'dmKey', 'ownerSubject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the conversation is deleted; an erasure scrubs the person from it' },
+  owner: 'host', description: 'Conversation metadata: type, owner, participants, DM key and channel settings', tenantKey: 'id-prefix', pii: ['ownerUserId', 'participants', 'dmKey', 'ownerSubject'], erasure: 'eraser', eraser: 'eraseSubjectConversations', retention: { kind: 'permanent', reason: 'kept until the conversation is deleted; an erasure scrubs the person from it' },
   rowKey: { kind: 'tenant-id', separator: ':' }, // ADR 1188 grade fix DEL-5: `${tenantId}:${conversationId}`
 });
 

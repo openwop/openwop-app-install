@@ -36,6 +36,7 @@ import { registerKvNamespaceBackfill } from './host/backfill/kvNamespaceBackfill
 import { registerKvExpiryBackfill } from './host/backfill/kvExpiryBackfill.js';
 import { registerRunCostHistoryBackfill } from './host/backfill/runCostHistoryBackfill.js';
 import { registerKvJsonCopyBackfill } from './host/backfill/kvJsonCopyBackfill.js';
+import { registerKvJsonVerifyBackfill } from './host/backfill/kvJsonVerifyBackfill.js';
 import { tryDurableStorage } from './host/durable/durableStore.js';
 import { logWebhookEgressPosture } from './host/webhookEgressGuard.js';
 import { initHostExtPersistence } from './host/hostExtPersistence.js';
@@ -1280,6 +1281,7 @@ async function main(): Promise<void> {
       registerKvNamespaceBackfill(storage); // ADR 1180 P3 — ns / tenant_id stamps on pre-column feature-store rows
       registerKvExpiryBackfill(storage); // ADR 1220 P4 — expires_at stamps on rows written before the P3 writer
       registerRunCostHistoryBackfill(); // ADR 1226 P6 — run.cost outbox rows for runs stamped before the lane (applies only while the outbox is on)
+      registerKvJsonVerifyBackfill(storage); // ADR 1180 D5 / ADR 1220 D3 — clear stale JSONB copies before any indexed read (Postgres only); before the copy job
       registerKvJsonCopyBackfill(storage); // ADR 1180 P7 — JSONB copy of pre-column feature-store values (applies on Postgres only)
       registerOrphanCleanupJob(); // ADR 1222 D5 P7b — applies only while an operator-confirmed cleanup waits
       startBackfills(storage);

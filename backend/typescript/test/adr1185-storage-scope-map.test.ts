@@ -30,6 +30,8 @@ const SRC = join(__dirname, '..', 'src');
 const HOST_SCOPE_SITES: string[] = [
   // ADR 1238 / 1189: the async chat turn outlives its request; it rebinds the run's own tenant (C6 smoke 2026-12-14).
   'host/conversationExchange.ts: withTenantScope(…)',
+  // ADR 1189: a resume outlives the request that decided its gate; it runs under the run's own tenant (prod 2026-12-27).
+  'routes/interrupts.ts: withTenantScope(…)',
   // ADR 1185 D2a (review MEDIUM-6): the demo showcase reads the showcase tenant's runs, rescoped to it.
   // ADR 1185 D2a: the signed trigger ingest (RFC 0230) has no credential; it rescopes to the subscription's tenant to start the run (certify cut 2026-12-19).
   'routes/triggerBridge.ts: withTenantScope(…)',
@@ -150,7 +152,7 @@ describe('ADR 1185 — the cross-tenant statements are a reviewed, named set', (
     // A new reason is a new way to read across tenants: it is added here on purpose.
     expect(storageHostReasons()).toEqual([
       'agent-activity-orphan-sweep', 'analytics-reconcile', 'dispatch-outbox-admin', 'dispatch-outbox-drain', 'dispatch-outbox-stats',
-      'hostext-index-reconciler', 'idempotency-prune', 'kv-expiry-stamp', 'notification-retention', 'orphan-cleanup', 'retention-class-sweep', 'retention-prune', 'run-admission-count', 'run-child-integrity-gauge', 'run-dispatch-recovery', 'run-removal-sweep',
+      'hostext-index-reconciler', 'idempotency-prune', 'kv-expiry-stamp', 'kv-json-verify', 'notification-retention', 'orphan-cleanup', 'retention-class-sweep', 'retention-prune', 'run-admission-count', 'run-child-integrity-gauge', 'run-dispatch-recovery', 'run-removal-sweep',
       'tenant-activity-report', 'tenant-fold', 'tenant-index-agreement', 'tenant-key-conversion', 'tenant-teardown', 'webhook-registrant', 'workflow-in-use-check',
     ]);
   });
@@ -170,6 +172,7 @@ describe('ADR 1185 — the cross-tenant statements are a reviewed, named set', (
       'hostext-index-reconciler': ['buildHostExtIndex', 'dropHostExtIndex', 'listHostExtIndexes'],
       'idempotency-prune': ['pruneIdempotentResponses'],
       'kv-expiry-stamp': ['kvClearExpiryBatch', 'kvCountExpiryUnstamped', 'kvListExpiryUnstamped', 'kvStampExpiryBatch'],
+      'kv-json-verify': ['kvClearStaleJsonCopyBatch'],
       'notification-retention': ['deleteNotificationsForRetention', 'listNotificationRetentionCandidates'],
       'retention-class-sweep': ['kvCountExpired', 'kvExpiredPage'],
       'orphan-cleanup': ['cleanRunChildOrphans'],
@@ -182,7 +185,7 @@ describe('ADR 1185 — the cross-tenant statements are a reviewed, named set', (
       'tenant-fold': ['reassignTenant'],
       'tenant-index-agreement': ['kvTenantCounts'],
       'tenant-key-conversion': ['backfillParentTenant', 'backfillRunChildrenTenant', 'countRowsMissingTenant'],
-      'tenant-teardown': ['deleteAllTenantData'],
+      'tenant-teardown': ['countTenantData', 'deleteAllTenantData'],
       'webhook-registrant': ['listTenantsWithUnknownWebhookCreators', 'setWebhookCreator'],
       'workflow-in-use-check': ['hasRunForWorkflow'],
     });

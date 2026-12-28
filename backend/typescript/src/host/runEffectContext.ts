@@ -177,6 +177,8 @@ export interface RunEffectContext {
    * report that child instead of starting another one.
    */
   readonly childInDoubt?: string;
+  /** The run's `openwop-app.runLimits` stamp (`host/runLimits.ts`), when a key's limits bind it. */
+  readonly runLimits?: { readonly keys: readonly string[]; readonly people: readonly string[] };
 }
 
 /** RFC 0256 §D — the state of one same-attempt recovery (see `RunEffectContext.recovery`). */

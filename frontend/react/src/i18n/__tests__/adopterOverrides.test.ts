@@ -28,7 +28,8 @@ import {
   collectAdopterOverrides,
   type WordingOverrides,
 } from '../adopterOverrides.js';
-import { enResources, loadEnNamespace } from '../resources.js';
+import { enResources, loadEnNamespace, loadLocaleNamespace, loadLocaleResources } from '../resources.js';
+import { SUPPORTED_LOCALES } from '../locales.js';
 
 const PATH = (locale: string): string => `/src/adopter/i18n/overrides/${locale}.ts`;
 
@@ -97,10 +98,52 @@ describe('adopter wording overrides (ADR 1107 D3)', () => {
   });
 });
 
-describe('no overrides means no change (the stock tree)', () => {
-  it('ships no override file, so the collected set is empty', () => {
-    expect(ADOPTER_WORDING_OVERRIDES).toEqual({});
+// #7257 — these cases used to assert that the tree ships NO override, so an
+// adopter that uses the seam failed them and had to skip them. They now read
+// what the tree ships: a stock tree has no override file and collects nothing;
+// an adopter tree's every override is checked against the real catalogs.
+const OVERRIDE_FILES = Object.keys(import.meta.glob('/src/adopter/i18n/overrides/*.ts'));
+
+/** The real catalog for a namespace, from the app's own loaders: the eager
+ *  shell first, then the lazy feature chunk. */
+async function realNamespace(locale: string, ns: string): Promise<Record<string, unknown> | null> {
+  if (locale === 'en') return enResources[ns] ?? await loadEnNamespace(ns);
+  return (await loadLocaleResources(locale))?.[ns] ?? await loadLocaleNamespace(locale, ns);
+}
+
+describe('the override files this tree ships', () => {
+  it('collects only from the files present: none in the stock tree', () => {
+    const fileLocales = OVERRIDE_FILES.map((f) => f.replace(/^.*\/([^/]+)\.ts$/, '$1'));
+    expect(Object.keys(ADOPTER_WORDING_OVERRIDES).filter((l) => !fileLocales.includes(l))).toEqual([]);
+    if (OVERRIDE_FILES.length === 0) expect(ADOPTER_WORDING_OVERRIDES).toEqual({});
   });
+
+  it('every shipped override names a real key and reaches the merged catalog; an en override exists in every locale', async () => {
+    const problems: string[] = [];
+    for (const [locale, byNs] of Object.entries(ADOPTER_WORDING_OVERRIDES)) {
+      for (const [ns, keys] of Object.entries(byNs)) {
+        const real = await realNamespace(locale, ns);
+        // The loaders apply the overrides only in a build that defines
+        // `__ADOPTER_WORDING__`; applying them here is the same merge, and a no-op when already applied.
+        const merged = real ? applyAdopterOverrides(ADOPTER_WORDING_OVERRIDES, locale, ns, real) : null;
+        for (const [key, text] of Object.entries(keys)) {
+          if (!real || !(key in real)) problems.push(`${locale}/${ns}.${key}: no such key in the catalog`);
+          else if (merged?.[key] !== text) problems.push(`${locale}/${ns}.${key}: the merged catalog does not carry the override`);
+          // A string reworded in the source locale must be reworded for every
+          // reader, or the other locales keep the stock wording. (An override in
+          // one other locale alone is fine: it corrects that translation.)
+          if (locale !== 'en') continue;
+          for (const other of SUPPORTED_LOCALES) {
+            if (typeof ADOPTER_WORDING_OVERRIDES[other]?.[ns]?.[key] !== 'string') problems.push(`${other}/${ns}.${key}: overridden in en but not here`);
+          }
+        }
+      }
+    }
+    expect([...new Set(problems)]).toEqual([]);
+  });
+});
+
+describe('no overrides means no change', () => {
 
   it('keeps every stock catalog object as-is', async () => {
     const stock = { ...projectsEn };
@@ -110,13 +153,16 @@ describe('no overrides means no change (the stock tree)', () => {
     expect(applyAdopterOverrides(other, 'en', 'projects', stock)).toBe(stock);
     // The real loader: the eager `common` bundle and a lazy feature namespace are
     // the stock catalogs themselves, so every string is unchanged.
-    expect(enResources.common).toBe(commonEn);
-    expect(await loadEnNamespace('projects')).toBe(projectsEn);
+    // (An adopter tree that rewords one of these two namespaces gets a copy.)
+    if (!ADOPTER_WORDING_OVERRIDES.en?.common) expect(enResources.common).toBe(commonEn);
+    if (!ADOPTER_WORDING_OVERRIDES.en?.projects) expect(await loadEnNamespace('projects')).toBe(projectsEn);
   });
 
   it('renders the stock copy through t()', async () => {
     const t = await tFor(ADOPTER_WORDING_OVERRIDES, { en: { projects: { ...projectsEn }, settings: { ...settingsEn } } });
-    expect(t('projects:listLede')).toBe('Work containers — each project owns a board, memory, and assigned workflows.');
-    expect(t('settings:adminLede')).toBe('Operate, govern, and configure this workspace and its deployment.');
+    // The stock sentence, unless THIS tree rewords that very key.
+    const own = ADOPTER_WORDING_OVERRIDES.en;
+    expect(t('projects:listLede')).toBe(own?.projects?.listLede ?? 'Work containers — each project owns a board, memory, and assigned workflows.');
+    expect(t('settings:adminLede')).toBe(own?.settings?.adminLede ?? 'Operate, govern, and configure this workspace and its deployment.');
   });
 });

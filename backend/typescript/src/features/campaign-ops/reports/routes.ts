@@ -16,12 +16,12 @@ import { OpenwopError } from '../../../types.js';
 import type { RouteDeps } from '../../../routes/registerAllRoutes.js';
 import { launchSubjectOf, publicBaseUrl, requireFeatureEnabled } from '../../featureRoute.js';
 import { authorizeClient } from '../routes.js';
-import { setReportSchedulePaused, syncReportSchedule } from './schedule.js';
+import { dropReportSchedule, setReportSchedulePaused, syncReportSchedule } from './schedule.js';
 import { startClientReportRun } from '../runLauncher.js';
 import { personalTenantOf } from '../../../host/requestSubject.js';
 import { planExemptStampOf } from '../../../host/operatorPlanExemption.js';
 import {
-  createDefinition, createReport, getDefinition, getReport, listDefinitions, listReports, parseDefinition, resolvePeriod, updateDefinition, withdrawReport,
+  createDefinition, createReport, deleteDefinition, getDefinition, getReport, listDefinitions, listReports, parseDefinition, resolvePeriod, updateDefinition, withdrawReport,
 } from './reportService.js';
 import { dropReportLinks, sendReportLinks } from './portalLinks.js';
 
@@ -76,6 +76,17 @@ export function registerClientReportRoutes(deps: RouteDeps): void {
       const next = await updateDefinition(def, input, expected, userId);
       await syncReportSchedule(next, userId); // re-arm: the job pins the new version
       res.json({ definition: next });
+    } catch (err) { next(err); }
+  });
+
+  // Issue 6235 — delete a definition: its schedule and unissued drafts go, issued reports stay.
+  app.delete(`${BASE}/report-definitions/:definitionId`, async (req, res, next) => {
+    try {
+      const { tenantId, orgId, userId } = await gate(req, 'workspace:write');
+      const def = await getDefinition(tenantId, orgId, req.params.definitionId);
+      if (!def) throw notFound('Report definition', req.params.definitionId);
+      await dropReportSchedule(def);
+      res.json(await deleteDefinition(def, userId));
     } catch (err) { next(err); }
   });
 

@@ -41,6 +41,7 @@ vi.mock('../capabilityScopeClient.js', async (orig) => ({
 }));
 
 import ConversationToolsControl from '../ConversationToolsControl.js';
+import HeldCallCard from '../HeldCallCard.js';
 import type { CapabilityScopeView, ToolApproval } from '../capabilityScopeClient.js';
 
 type Viewer = NonNullable<CapabilityScopeView['viewer']>;
@@ -179,6 +180,28 @@ describe('conversation tools control (ADR 0834 D6)', () => {
     getCapabilityScope.mockResolvedValue(view([PENDING]));
     rerender(<ConversationToolsControl sessionId="s1" refreshKey={2} />);
     expect(await screen.findByText('pendingChip:1')).toBeTruthy();
+  });
+
+  it('#7727: Decline on a held-call card clears the chip at once, though no turn follows', async () => {
+    const HELD_ROW: ToolApproval = { ...PENDING, askId: 'turn-1' };
+    getCapabilityScope.mockResolvedValue(view([HELD_ROW]));
+    resolveToolApproval.mockImplementation(async () => {
+      // From the moment the decision is recorded the ledger reads "denied".
+      getCapabilityScope.mockResolvedValue(view([{ ...HELD_ROW, status: 'denied', grain: 'call' }]));
+      return { ...HELD_ROW, status: 'denied', grain: 'call' };
+    });
+    const onContinue = vi.fn();
+    // refreshKey never changes below: that is the bug's condition.
+    render(
+      <>
+        <ConversationToolsControl sessionId="s1" refreshKey={3} />
+        <HeldCallCard sessionId="s1" held={{ askId: 'turn-1', toolName: HELD_ROW.toolName, requestedAt: HELD_ROW.requestedAt }} refreshKey={3} onContinue={onContinue} />
+      </>,
+    );
+    expect(await screen.findByText('pendingChip:1')).toBeTruthy();
+    fireEvent.click(await screen.findByRole('button', { name: 'cardDeclineAria' }));
+    await waitFor(() => expect(screen.queryByText('pendingChip:1')).toBeNull());
+    expect(onContinue).not.toHaveBeenCalled(); // Decline starts no turn
   });
 
   it('a viewer who may not edit the scope sees it read-only, with no Save — FW2-UX-2', async () => {

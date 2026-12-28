@@ -261,6 +261,7 @@ function mentionsSubject(c: { description?: string; source?: { url?: string } },
 
 function personMatches(person: PersonRef | undefined, subjectKey: string): boolean {
   if (!person) return false;
+  if (person.kind === 'member') return subjectKeyForms(subjectKey).forms.has(person.subject);
   if (person.kind === 'crm-contact') return person.contactId === subjectKey;
   if (person.kind === 'email') return person.address !== ERASED_VALUE && fold(person.address) === fold(subjectKey);
   return false;
@@ -356,7 +357,8 @@ export async function eraseAssistantSubject(tenantId: string, subjectKey: string
       // ITS back-ref: a spread of the leg-0 read would drop a `kanbanCardId` set since, and
       // the card it names would keep the subject's text.
       const out = await casUpdateCommitment(tenantId, listed.commitmentId, (c) => ({
-        ...c, owner: ERASED_PERSON, description: ERASED_VALUE, updatedAt: new Date().toISOString(),
+        // A member's own row stays private once it is a tombstone.
+        ...c, owner: c.owner.kind === 'member' ? { kind: 'member', subject: ERASED_VALUE } : ERASED_PERSON, description: ERASED_VALUE, updatedAt: new Date().toISOString(),
       }));
       if (!out) return;
       const c = out.next;

@@ -31,6 +31,7 @@ import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subje
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/subjectActorReattribution.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 
 const log = createLogger('recommendations');
 
@@ -518,3 +519,9 @@ export async function exportRecommendationsSubject(tenantId: string, subjectKey:
   return out.length ? { recoPlacements: out } : {};
 }
 registerSubjectExporter(exportRecommendationsSubject, { mirrors: ['eraseRecommendationsSubject'] });
+
+/** ADR 1227 P5 (ADR 0820 §7) — the workspace's recommendation placements, read only. The
+ *  affinity rows are a derived cache rebuilt from orders, so they are left out. */
+export async function exportRecommendationsData(tenantId: string): Promise<FeatureDataSections> {
+  return { placements: (await placements.listForTenantIndexed(tenantId)).filter((p) => p.tenantId === tenantId) };
+}

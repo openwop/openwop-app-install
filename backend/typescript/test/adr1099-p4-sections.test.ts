@@ -11,7 +11,11 @@
  *  - a reader's typed 4xx passes its sentence; a raw fault is a generic 502;
  *  - reads are bounded per grant (429);
  *  - `enabledFor` off (or faulting) hides a section from the list and 404s a read;
- *  - the grant view says whether the portal chat is available.
+ *  - the grant view says whether the portal chat is available;
+ *  - D11: only a file the section names on this scope, of this org, and not another
+ *    private project's, is served, with the media door's headers and no caching;
+ *  - D12: a button runs its propose tool on checked input inside the same daily
+ *    allowance, holds the result for the firm, and writes nothing itself.
  *
  * Sabotage-witnessed (2026-11-26, one combined run, each sabotage aimed at a
  * different test; exactly these seven went red and the other four stayed green):
@@ -31,7 +35,14 @@ import { getUser } from '../src/features/users/usersService.js';
 import type { CollaboratorGrant } from '../src/host/externalCollaborators.js';
 import { PROJECTS_CLIENT_PORTAL_TOGGLE } from '../src/features/projects/clientPortal.js';
 import type { ClientToolScope } from '../src/host/clientProjectTools.js';
-import { registerGrantViewSection, SECTION_MAX_BYTES } from '../src/host/grantViewSections.js';
+import { registerGrantViewSection, registerGrantViewSectionAction, SECTION_MAX_BYTES } from '../src/host/grantViewSections.js';
+import { registerClientProjectTool } from '../src/host/clientProjectTools.js';
+import { __resetCollabTurnCapsForTests } from '../src/host/collaboratorTurn.js';
+import { listApprovals } from '../src/host/approvalService.js';
+import { listCollaborationAudit } from '../src/host/externalCollaborators.js';
+import { createAsset } from '../src/features/media/mediaService.js';
+import { storeMediaAsset } from '../src/host/inMemorySurfaces.js';
+import { setProjectVisibility } from '../src/features/projects/projectsService.js';
 import { OpenwopError } from '../src/types.js';
 
 let BASE: string;
@@ -39,6 +50,11 @@ let server: http.Server;
 const seen: ClientToolScope[] = [];
 let mode: 'ok' | 'least' | 'big' | 'refuse' | 'fault' = 'ok';
 let extraOn: boolean | 'throw' = true;
+/** The files the `files` section names, whatever the scope. */
+let named: string[] = [];
+const toolSaw: Array<{ scope: ClientToolScope; input: Record<string, unknown> }> = [];
+let applied = 0;
+let toolRefuses = false;
 
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
@@ -67,6 +83,25 @@ beforeAll(async () => {
     enabledFor: () => { if (extraOn === 'throw') throw new Error('toggle store down'); return extraOn; },
     async read() { return { available: true, extra: true }; },
   });
+  registerGrantViewSection({ kind: 'project', id: 'test-adopter.files', featureId: 'test-adopter', order: 40, async read() { return { available: true }; }, async assets() { return named; } });
+  registerClientProjectTool({
+    id: 'openwop:client.project.test-pick', kind: 'project', featureId: 'test-adopter', effect: 'propose', action: 'view',
+    description: 'Pick an option.', inputSchema: { type: 'object', properties: { option: { type: 'string' } } },
+    async run(scope, input) {
+      if (toolRefuses) throw new OpenwopError('conflict', 'This decision is closed.', 409, { code: 'test.closed', secret: 'internal' });
+      toolSaw.push({ scope, input });
+      return { proposals: [{ groupKey: 'pick', idempotencyKey: `pick:${String(input.option)}`, summary: `Option ${String(input.option)}`, payload: { option: input.option } }] };
+    },
+    async apply() { applied += 1; },
+  });
+  registerClientProjectTool({
+    id: 'openwop:client.project.test-decide', kind: 'project', featureId: 'test-adopter', effect: 'propose', action: 'comment',
+    description: 'Needs the comment action.', inputSchema: { type: 'object' }, async run() { return { proposals: [] }; }, async apply() { applied += 1; },
+  });
+  registerClientProjectTool({ id: 'openwop:client.project.test-read', kind: 'project', featureId: 'test-adopter', effect: 'read', action: 'view', description: 'Reads.', inputSchema: { type: 'object' }, async run() { return {}; } });
+  const pick = { type: 'object', properties: { option: { type: 'string', enum: ['a', 'b'] } }, required: ['option'], additionalProperties: false };
+  registerGrantViewSectionAction({ kind: 'project', sectionId: 'test-adopter.files', actionId: 'pick', toolId: 'openwop:client.project.test-pick', inputSchema: pick });
+  registerGrantViewSectionAction({ kind: 'project', sectionId: 'test-adopter.files', actionId: 'decide', toolId: 'openwop:client.project.test-decide', inputSchema: { type: 'object' } });
   registerGrantViewSection({ kind: 'campaign', id: 'test-adopter.campaign-only', featureId: 'test-adopter', order: 1, async read() { return { available: true, leaked: true }; } });
 }, 120_000);
 afterAll(async () => { await new Promise<void>((res) => server.close(() => res())); });
@@ -88,7 +123,8 @@ function client() {
     try { parsed = raw ? JSON.parse(raw) : undefined; } catch { parsed = undefined; }
     return { status: res.status, body: parsed as T, raw };
   };
-  return { get: <T>(p: string) => call<T>('GET', p), post: <T>(p: string, b?: unknown) => call<T>('POST', p, b), del: <T>(p: string) => call<T>('DELETE', p) };
+  const head = async (path: string): Promise<Headers> => (await fetch(`${BASE}${path}`, { headers: { cookie } })).headers;
+  return { head, get: <T>(p: string) => call<T>('GET', p), post: <T>(p: string, b?: unknown) => call<T>('POST', p, b), del: <T>(p: string) => call<T>('DELETE', p) };
 }
 type Client = ReturnType<typeof client>;
 const C = (orgId: string): string => `/host/openwop-app/orgs/${encodeURIComponent(orgId)}/collaborators`;
@@ -123,7 +159,9 @@ describe('ADR 1099 D10 — portal sections', () => {
     const c = await collaborator(f);
     const r = await c.person.get<{ sections: Array<{ id: string; order: number }> }>(LIST(c.grantId));
     expect(r.status, r.raw).toBe(200);
-    expect(r.body.sections).toEqual([{ id: 'test-adopter.dates', order: 10 }, { id: 'test-adopter.due', order: 20 }, { id: 'test-adopter.extra', order: 30 }]);
+    expect(r.body.sections).toEqual([{ id: 'test-adopter.dates', order: 10 }, { id: 'test-adopter.due', order: 20 }, { id: 'test-adopter.extra', order: 30 },
+      // D12 — only the button this grant's actions allow (`decide` needs `comment`).
+      { id: 'test-adopter.files', order: 40, actions: ['pick'] }]);
   });
 
   it('a section switched off for the tenant (or whose check faults) is absent from the list and 404 on a read', async () => {
@@ -133,7 +171,7 @@ describe('ADR 1099 D10 — portal sections', () => {
       for (const off of [false, 'throw'] as const) {
         extraOn = off;
         const r = await c.person.get<{ sections: Array<{ id: string }> }>(LIST(c.grantId));
-        expect(r.body.sections.map((x) => x.id)).toEqual(['test-adopter.dates', 'test-adopter.due']);
+        expect(r.body.sections.map((x) => x.id)).toEqual(['test-adopter.dates', 'test-adopter.due', 'test-adopter.files']);
         expect((await c.person.get(READ(c.grantId, 'test-adopter.extra'))).status).toBe(404);
       }
     } finally { extraOn = true; }
@@ -238,6 +276,122 @@ describe('ADR 1099 D10 — portal sections', () => {
     const c = await collaborator(f);
     const on = await c.person.get<{ chat: boolean }>(G(c.grantId));
     expect(on.body.chat).toBe(true);
+  });
+});
+
+describe('ADR 1099 D11 — a section serves the files it names', () => {
+  const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const FILE = (g: string, assetId: string, section = 'test-adopter.files'): string => `${READ(g, section)}/assets/${encodeURIComponent(assetId)}`;
+  const fileIn = async (tenantId: string, orgId: string, projectId?: string, contentType = 'image/png', contentBase64 = PNG): Promise<string> => {
+    const ownerSubject = projectId ? { kind: 'project' as const, id: projectId } : undefined;
+    const { token } = await storeMediaAsset(tenantId, { contentBase64, contentType, owner: { orgId, ...(ownerSubject ? { ownerSubject } : {}) } });
+    return (await createAsset({ tenantId, orgId, name: 'drawing', contentType, sizeBytes: 70, storageRef: token, serveToken: token, uploadedBy: 'test', ...(ownerSubject ? { ownerSubject } : {}) })).assetId;
+  };
+
+  it('serves a named file, uncached, and records ids only', async () => {
+    const f = await firm();
+    const c = await collaborator(f);
+    await setProjectVisibility(f.tenantId, f.projectId, 'private');
+    const own = await fileIn(f.tenantId, f.orgId, f.projectId);
+    const shared = await fileIn(f.tenantId, f.orgId);
+    named = [own, shared];
+    for (const id of named) expect((await c.person.get(FILE(c.grantId, id))).status).toBe(200);
+    const markup = await fileIn(f.tenantId, f.orgId, undefined, 'image/svg+xml', Buffer.from('<svg onload="x"/>').toString('base64'));
+    named = [own, markup];
+    const png = await c.person.head(FILE(c.grantId, own));
+    expect([png.get('content-type'), png.get('cache-control'), png.get('x-content-type-options')]).toEqual(['image/png', 'no-store', 'nosniff']);
+    const svg = await c.person.head(FILE(c.grantId, markup));
+    expect([svg.get('content-type'), svg.get('content-disposition')]).toEqual(['application/octet-stream', 'attachment']);
+    const { events } = await listCollaborationAudit(f.tenantId, f.orgId);
+    expect(events.filter((e) => e.action === 'collab-asset.read')).toHaveLength(4);
+  });
+
+  it('refuses, all alike, a file it does not name, another org\'s, another private project\'s, and one named by no section', async () => {
+    const f = await firm();
+    const c = await collaborator(f);
+    const other = await firm();
+    const org2 = await f.admin.post<{ orgId: string }>('/host/openwop-app/orgs', { name: 'Another client' });
+    const p2 = await f.admin.post<{ id: string }>('/host/openwop-app/projects', { orgId: f.orgId, name: 'Someone else\'s kitchen' });
+    await setProjectVisibility(f.tenantId, p2.body.id, 'private');
+    const unnamed = await fileIn(f.tenantId, f.orgId);
+    const otherOrg = await fileIn(f.tenantId, org2.body.orgId);
+    const otherFirm = await fileIn(other.tenantId, other.orgId);
+    const otherProject = await fileIn(f.tenantId, f.orgId, p2.body.id);
+    named = [otherOrg, otherFirm, otherProject, 'missing'];
+    for (const [what, id] of Object.entries({ unnamed, otherOrg, otherFirm, otherProject, missing: 'missing' })) {
+      const r = await c.person.get<{ message?: string }>(FILE(c.grantId, id));
+      expect([what, r.status, r.body.message]).toEqual([what, 404, 'Not found.']);
+    }
+    named = [unnamed];
+    expect((await c.person.get(FILE(c.grantId, unnamed, 'test-adopter.due'))).status).toBe(404);
+    expect((await c.person.get(FILE(c.grantId, unnamed))).status).toBe(200);
+    // The grant's end stops the next read.
+    expect((await f.admin.del(`${C(f.orgId)}/${c.collaboratorId}/grants/${c.grantId}`)).status).toBeLessThan(300);
+    expect((await c.person.get(FILE(c.grantId, unnamed))).status).toBe(404);
+  });
+});
+
+describe('ADR 1099 D12 — a section button proposes without the model', () => {
+  const PRESS = (g: string, id = 'pick', section = 'test-adopter.files'): string => `${READ(g, section)}/actions/${id}`;
+  const held = async (tenantId: string) => (await listApprovals(tenantId, 'pending')).filter((a) => a.kind === 'collab-proposal');
+
+  it('holds the answer for the firm on the grant\'s scope, and pressing twice adds nothing', async () => {
+    const f = await firm();
+    const c = await collaborator(f);
+    toolSaw.length = 0; applied = 0;
+    const r = await c.person.post(PRESS(c.grantId), { input: { option: 'a' }, scope: { orgId: 'forged' } });
+    expect([r.status, r.body]).toEqual([200, { status: 'pending_review', held: 1, alreadySent: 0 }]);
+    expect((await c.person.post(PRESS(c.grantId), { input: { option: 'a' } })).body).toEqual({ status: 'pending_review', held: 0, alreadySent: 1 });
+    expect(toolSaw[0]).toEqual({ input: { option: 'a' }, scope: { tenantId: f.tenantId, orgId: f.orgId, resourceKind: 'project', resourceId: f.projectId, grantId: c.grantId, collaboratorId: c.collaboratorId } });
+    const rows = await held(f.tenantId);
+    expect(rows.map((a) => a.collabProposal?.payload)).toEqual([{ option: 'a' }]);
+    expect(applied).toBe(0);
+    // The firm's approval is what applies it.
+    expect((await f.admin.post(`/host/openwop-app/approvals/${encodeURIComponent(rows[0]!.approvalId)}/claim`, {})).status).toBeLessThan(300);
+    expect(applied).toBe(1);
+  });
+
+  it('refuses a wrong input, a button the grant does not allow, an unknown one, and a stranger; the tool never runs', async () => {
+    const f = await firm();
+    const c = await collaborator(f);
+    toolSaw.length = 0; applied = 0;
+    for (const input of [{ option: 'z' }, { option: 'a', projectId: 'p-other' }, [], 'a']) expect((await c.person.post(PRESS(c.grantId), { input })).status).toBe(400);
+    expect((await c.person.post(PRESS(c.grantId, 'decide'), { input: {} })).status).toBe(404);
+    expect((await c.person.post(PRESS(c.grantId, 'nope'), { input: {} })).status).toBe(404);
+    expect((await c.person.post(PRESS(c.grantId, 'pick', 'test-adopter.due'), { input: { option: 'a' } })).status).toBe(404);
+    const stranger = client();
+    await stranger.post('/host/openwop-app/test/login', { email: `stranger-${n++}@outside.test` });
+    expect((await stranger.post(PRESS(c.grantId), { input: { option: 'a' } })).status).toBe(404);
+    expect(toolSaw).toEqual([]);
+    expect(await held(f.tenantId)).toEqual([]);
+  });
+
+  it('shares the grant\'s daily allowance; a press the tool refuses does not spend it', async () => {
+    const f = await firm();
+    const c = await collaborator(f);
+    await __resetCollabTurnCapsForTests();
+    process.env.OPENWOP_COLLAB_PROPOSE_CALLS_PER_GRANT_DAY = '1';
+    try {
+      toolRefuses = true;
+      const refused = await c.person.post(PRESS(c.grantId), { input: { option: 'a' } });
+      expect(refused.status).toBe(409);
+      expect(refused.raw).toContain('This decision is closed.');
+      expect(refused.raw).not.toContain('internal');
+      toolRefuses = false;
+      expect((await c.person.post(PRESS(c.grantId), { input: { option: 'a' } })).status).toBe(200);
+      const capped = await c.person.post(PRESS(c.grantId), { input: { option: 'b' } });
+      expect(capped.status).toBe(429);
+      expect(capped.raw).toContain('collab_proposals_per_day');
+    } finally { toolRefuses = false; delete process.env.OPENWOP_COLLAB_PROPOSE_CALLS_PER_GRANT_DAY; }
+    expect(await held(f.tenantId)).toHaveLength(1);
+  });
+
+  it('registration refuses a tool that is not a propose tool, a missing section, and a scope key', () => {
+    const base = { kind: 'project', sectionId: 'test-adopter.files', actionId: 'x', toolId: 'openwop:client.project.test-pick', inputSchema: { type: 'object' } };
+    expect(() => registerGrantViewSectionAction({ ...base, toolId: 'openwop:client.project.test-read' })).toThrow(/not a propose tool/);
+    expect(() => registerGrantViewSectionAction({ ...base, sectionId: 'test-adopter.nope' })).toThrow(/register the section first/);
+    expect(() => registerGrantViewSectionAction({ ...base, inputSchema: { type: 'object', properties: { project_id: { type: 'string' } } } })).toThrow(/scope keys/);
+    expect(() => registerGrantViewSectionAction({ ...base, actionId: 'pick' })).toThrow(/already registered/);
   });
 });
 

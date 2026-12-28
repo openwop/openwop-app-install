@@ -7,7 +7,9 @@
  * `pg_try_advisory_lock` really excludes a second session, that the lock dies
  * with its connection, and that two real boots apply each step once.
  *
- * The last block is ADR 1169 F6's contract grant on the same real server.
+ * The next block is ADR 1169 F6's contract grant on the same real server, and
+ * the last is ADR 1374: steps after a skipped contract run, a declared dependent
+ * waits, and a fresh install ends at the same schema as an upgraded one.
  *
  * Runs against `OPENWOP_PG_TEST_DSN`, else a `postgres:15-alpine` testcontainer
  * when Docker is reachable (`npm run ci:full`), else skips — as the other
@@ -21,8 +23,10 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execSync } from 'node:child_process';
 import { Client } from 'pg';
 import {
+  applyMigrations,
   applyMigrationsLocked,
   LATEST_SCHEMA_VERSION,
+  MIGRATIONS,
   withAdvisoryLock,
   SCHEMA_MIGRATION_LOCK_ID,
   type Queryable,
@@ -203,22 +207,26 @@ describe.skipIf(!canRun)('ADR 1169 F6 — the contract grant (real Postgres)', (
     if (stop) await stop();
   }, 60_000);
 
-  it('grant 60 boots at 60 and keeps the table; the next boot, granted 61, drops it', async () => {
-    expect(LATEST_SCHEMA_VERSION).toBeGreaterThanOrEqual(61);
+  it('grant 60 skips the DROP, still runs 62+ and keeps the table; the next boot, granted 61, runs ONLY the drop (ADR 1374)', async () => {
+    expect(LATEST_SCHEMA_VERSION).toBeGreaterThanOrEqual(62);
     const c = await session(schemas[0]!);
     const first = await applyMigrationsLocked(c, { contractGrant: 60 });
     expect(first.from).toBe(0);
-    expect(first.to).toBe(60);
+    // pg 66 (MSG-2's CHECK) is a contract too, so grant 60 holds it as well; 65 is the highest step run.
+    expect(first.to).toBe(65);
     expect(first.deferred).toEqual({ version: 61, expands: 60 });
-    expect(await version(c)).toBe(60);
+    expect(first.pending.map((p) => p.version)).toEqual([61, 66, 67]);
+    expect(first.applied).not.toContain(61);
+    expect(first.applied).toContain(65);
+    expect(await version(c)).toBe(65);
     expect(await tableThere(c, schemas[0]!)).toBe(true);
     // The same grant again: nothing runs.
     const again = await applyMigrationsLocked(c, { contractGrant: 60 });
     expect(again.applied).toEqual([]);
     expect(again.deferred).toEqual({ version: 61, expands: 60 });
     const second = await applyMigrationsLocked(c, { contractGrant: LATEST_SCHEMA_VERSION });
-    expect(second.from).toBe(60);
-    expect(second.applied[0]).toBe(61);
+    expect(second.from).toBe(65);
+    expect(second.applied).toEqual([61, 66, 67]);
     expect(second.deferred).toBeNull();
     expect(await version(c)).toBe(LATEST_SCHEMA_VERSION);
     expect(await tableThere(c, schemas[0]!)).toBe(false);
@@ -230,5 +238,132 @@ describe.skipIf(!canRun)('ADR 1169 F6 — the contract grant (real Postgres)', (
     expect(out.to).toBe(LATEST_SCHEMA_VERSION);
     expect(out.deferred).toBeNull();
     expect(await tableThere(c, schemas[1]!)).toBe(false);
+  }, 120_000);
+});
+
+// ── ADR 1374 — expands past a deferred contract, on a real server ─────────────
+/*
+ * ADR 1374 — the runner SKIPS an ungranted contract and runs the steps after it.
+ *
+ * The pg-mem half (`adr1163-migration-lock.test.ts`) proves the bookkeeping. This
+ * is what only a real catalog can show: that the database an upgrade leaves
+ * (grant 60: 1–60, 62+, then 61 on a later boot) is the SAME schema a fresh
+ * install leaves (1..LATEST in order), compared on the real `MIGRATIONS` through
+ * the production entry point; that an older runner's contiguous row is upgraded
+ * in place; and that a declared dependent waits for its contract on a real server.
+ *
+ * Kills: backend/typescript/src/storage/postgres/schema.ts — put back the pre-ADR-1374 `break` at the first ungranted contract and the upgraded schema at grant 60 lacks every index and column of pg 62+ (case 1 reds before the grant), which the pg-mem file shows only on injected steps.
+ */
+describe.skipIf(!canRun)('ADR 1374 — expands past a deferred contract (real Postgres)', () => {
+  let dsn = '';
+  let stop: (() => Promise<void>) | null = null;
+  const stamp = Date.now().toString(36);
+  const schemas = [`adr1374f_${stamp}`, `adr1374u_${stamp}`, `adr1374o_${stamp}`, `adr1374d_${stamp}`];
+  const clients: Client[] = [];
+
+  async function session(schema: string): Promise<Client> {
+    const c = new Client({ connectionString: dsn });
+    await c.connect();
+    await c.query(`SET search_path TO ${schema}`);
+    clients.push(c);
+    return c;
+  }
+  /** Every column, index and constraint in `schema`, with the schema name removed. */
+  async function catalog(c: Client, schema: string): Promise<string[]> {
+    const cols = await c.query<{ x: string }>(
+      `SELECT table_name || '.' || column_name || ' ' || data_type || ' ' || is_nullable || ' ' || coalesce(column_default, '') AS x
+         FROM information_schema.columns WHERE table_schema = $1 AND table_name <> '__schema_version'`, [schema]);
+    const idx = await c.query<{ x: string }>(`SELECT replace(indexdef, $1 || '.', '') AS x FROM pg_indexes WHERE schemaname = $1`, [schema]);
+    const con = await c.query<{ x: string }>(
+      `SELECT rel.relname || ' ' || con.conname || ' ' || replace(pg_get_constraintdef(con.oid), $1 || '.', '') AS x
+         FROM pg_constraint con JOIN pg_class rel ON rel.oid = con.conrelid JOIN pg_namespace n ON n.oid = rel.relnamespace
+        WHERE n.nspname = $1 AND rel.relname <> '__schema_version'`, [schema]);
+    return [...cols.rows, ...idx.rows, ...con.rows].map((r) => r.x).sort();
+  }
+  const row = async (c: Client) =>
+    (await c.query<{ version: number; deferred_versions: string }>(`SELECT version, deferred_versions FROM __schema_version WHERE id = 1`)).rows[0];
+
+  beforeAll(async () => {
+    if (envDsn) {
+      dsn = envDsn;
+    } else {
+      const { PostgreSqlContainer } = await import('@testcontainers/postgresql');
+      const container = await new PostgreSqlContainer('postgres:15-alpine').start();
+      dsn = container.getConnectionUri();
+      stop = async () => { await container.stop(); };
+    }
+    const admin = new Client({ connectionString: dsn });
+    await admin.connect();
+    for (const s of schemas) await admin.query(`CREATE SCHEMA ${s}`);
+    await admin.end();
+  }, 120_000);
+
+  afterAll(async () => {
+    for (const c of clients) await c.end().catch(() => { /* already closed */ });
+    if (dsn) {
+      const admin = new Client({ connectionString: dsn });
+      await admin.connect();
+      for (const s of schemas) await admin.query(`DROP SCHEMA IF EXISTS ${s} CASCADE`);
+      await admin.end();
+    }
+    if (stop) await stop();
+  }, 60_000);
+
+  it('1. upgrade under grant 60 (61 skipped, 62+ run, then 61 granted) ends at the SAME schema as a fresh install', async () => {
+    const fresh = await session(schemas[0]!);
+    await applyMigrationsLocked(fresh);
+    const up = await session(schemas[1]!);
+    const first = await applyMigrationsLocked(up, { contractGrant: 60 });
+    expect(first.pending.map((p) => p.version)).toEqual([61, 66, 67]);
+    expect(await row(up)).toEqual({ version: 65, deferred_versions: '61,66,67' });
+    // The steps after the contract really ran: pg 64's index exists before 61 does.
+    const idx = await up.query(`SELECT 1 FROM pg_indexes WHERE schemaname = $1 AND indexname = 'idx_runs_completed'`, [schemas[1]]);
+    expect(idx.rowCount).toBe(1);
+    const second = await applyMigrationsLocked(up, { contractGrant: 'all' });
+    expect(second.applied).toEqual([61, 66, 67]);
+    expect(await row(up)).toEqual({ version: LATEST_SCHEMA_VERSION, deferred_versions: '' });
+    expect(await row(fresh)).toEqual({ version: LATEST_SCHEMA_VERSION, deferred_versions: '' });
+    const a = await catalog(fresh, schemas[0]!);
+    expect(a.length).toBeGreaterThan(100);
+    expect(await catalog(up, schemas[1]!)).toEqual(a);
+  }, 240_000);
+
+  it('2. a database an older runner left contiguous at 60 (no deferred_versions column) is upgraded in place', async () => {
+    const c = await session(schemas[2]!);
+    // Bring it to 60 the way a pre-ADR-1374 runner did: the real steps, one stamp, no new column.
+    await c.query(`CREATE TABLE __schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, applied_at TIMESTAMPTZ NOT NULL)`);
+    for (let v = 1; v <= 60; v++) await MIGRATIONS[v]!(c as unknown as Queryable);
+    await c.query(`INSERT INTO __schema_version (id, version, applied_at) VALUES (1, 60, NOW())`);
+    const out = await applyMigrationsLocked(c, { contractGrant: 60 });
+    expect(out.from).toBe(60);
+    expect(out.applied).toEqual([62, 63, 64, 65]);
+    expect(await row(c)).toEqual({ version: 65, deferred_versions: '61,66,67' });
+    // An older binary's own stamp still works on the widened row.
+    await c.query(`UPDATE __schema_version SET version = $1, applied_at = NOW() WHERE id = 1`, [65]);
+    expect((await row(c))?.deferred_versions).toBe('61,66,67');
+  }, 240_000);
+
+  it('3. a declared dependent waits for its contract on a real server, then both run in order', async () => {
+    const c = await session(schemas[3]!);
+    const ran: number[] = [];
+    const steps: Record<number, Step> = {
+      1: async (q) => { ran.push(1); await q.query(`CREATE TABLE d1 (id INT, legacy TEXT)`); },
+      2: async (q) => { ran.push(2); await q.query(`ALTER TABLE d1 DROP COLUMN legacy`); },
+      // Reuses the dropped name: only correct AFTER 2.
+      3: async (q) => { ran.push(3); await q.query(`ALTER TABLE d1 ADD COLUMN legacy INTEGER NOT NULL DEFAULT 0`); },
+      4: async (q) => { ran.push(4); await q.query(`CREATE TABLE d4 (id INT)`); },
+    };
+    const opts = { contracts: { 2: { expands: 1 } }, after: { 3: [2] } };
+    const first = await applyMigrations(c as unknown as Queryable, steps, { ...opts, contractGrant: 1 });
+    expect(first.applied).toEqual([1, 4]);
+    expect(first.pending.map((p) => [p.version, p.reason])).toEqual([[2, 'contract-not-granted'], [3, 'after-pending']]);
+    const t = await c.query<{ data_type: string }>(`SELECT data_type FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'd1' AND column_name = 'legacy'`, [schemas[3]]);
+    expect(t.rows[0]?.data_type).toBe('text');
+    const second = await applyMigrations(c as unknown as Queryable, steps, { ...opts, contractGrant: 'all' });
+    expect(second.applied).toEqual([2, 3]);
+    expect(ran).toEqual([1, 4, 2, 3]);
+    const t2 = await c.query<{ data_type: string }>(`SELECT data_type FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'd1' AND column_name = 'legacy'`, [schemas[3]]);
+    expect(t2.rows[0]?.data_type).toBe('integer');
+    expect(await row(c)).toEqual({ version: 4, deferred_versions: '' });
   }, 120_000);
 });

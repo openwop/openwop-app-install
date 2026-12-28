@@ -83,8 +83,9 @@ stay too, because they have no server copy:
 |---|---|
 | `openwop-app.prompts.user` | browser-only; subject-scoped and stamped |
 | `openwop-app.builder.workflows` | browser-only on an in-memory host; subject-scoped and stamped |
-| `openwop-app.chat.draft:`, `owp.draft.`, `owp-form-draft:` | unsent drafts; browser-only |
+| `openwop-app.chat.draft:`, `owp.draft.`, `owp-form-draft:` | unsent drafts; browser-only (`owp.draft.` keys name the person) |
 | `openwop-app.chat.tabdeck:` | open chat tabs; browser-only, subject-stamped |
+| `cms-unsaved:` | unsaved changes to a page; browser-only, keyed by and stamped with the person, offered to nobody else, seven days |
 
 ### Declared prefixes
 
@@ -94,6 +95,7 @@ stay too, because they have no server copy:
 | `openwop-app.chat.tabdeck:` | local | content | `chat/tabDeck` |
 | `owp.draft.` | local | content | `agents/AgentInstructionsPanel.tsx` |
 | `owp-form-draft:` | local | content | `features/forms/render/PublicFormRenderer.tsx` |
+| `cms-unsaved:` | local | content | `features/cms/unsavedCopy.ts` |
 | `claude-code:tab:` | local | ref | `features/claude-code/terminalTabStore.ts` |
 | `openwop:creative-briefs:pending-reel:` | session | ref | `features/creative-briefs/pendingReel.ts` |
 | `openwop-app.builder.workflows.migration.` | local | pref | `builder/persistence/localStore.ts` |

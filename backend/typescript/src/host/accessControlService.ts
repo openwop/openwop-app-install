@@ -39,12 +39,14 @@
  * @see RFCS/0049 (RBAC scopes), RFCS/0087 §B (org position confers no authority)
  */
 
+import { runLimitPeers } from './runLimits.js';
 import { liveOperatorActivation } from './operatorActivationLedger.js';
 import { featureActivationRoleFor, featureAdminScopes, setHostScopeVocabulary } from './featureScopes.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { DurableCollection, countOrgHostExtRows } from './hostExtPersistence.js';
 import { declareCollection } from './dataCatalog.js';
 import { registerTenantIndexAdoption } from './tenantIndexAdoption.js';
+import { deactivatedInOrg, deactivatedKey, deactivatedOf, dropDeactivated, getDeactivated, putDeactivated, type DeactivatedMember } from './deactivatedMembers.js';
 import { createLogger } from '../observability/logger.js';
 import { clearActiveWorkspaceIfPointingAt } from './activeWorkspacePref.js';
 import { invalidateMcpCacheForPrincipal } from './mcpClientCache.js';
@@ -505,7 +507,7 @@ export interface CustomRole {
 // concurrent backfills are harmless because marker writes are idempotent.
 const orgs = new DurableCollection<Organization>('access-orgs', (o) => o.orgId, undefined, (o) => o.tenantId);
 declareCollection('access-orgs', { // ADR 1169 P2
-  owner: 'host', description: 'One organization inside a tenant (workspace): name, slug, description and the principal that created it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'org structure, kept until the org is deleted' },
+  owner: 'host', description: 'One organization inside a tenant (workspace): name, slug, description and the principal that created it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseSubjectAccessControl', retention: { kind: 'permanent', reason: 'org structure, kept until the org is deleted' },
 });
 const teams = new DurableCollection<Team>('access-teams', (t) => t.teamId);
 declareCollection('access-teams', { // ADR 1169 P2
@@ -529,7 +531,7 @@ const members = new DurableCollection<OrgMember>(
 // hourly reconcile has verified it (see `tenantMembers`).
 registerTenantIndexAdoption('access-members', members);
 declareCollection('access-members', { // ADR 1169 P2
-  owner: 'host', description: 'One member of an org: the principal subject it maps to, display name, email, roles and teams', tenantKey: 'indexed', pii: ['subject', 'displayName', 'email'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'membership, kept until the member or its org is deleted; erasure redacts the name and email and keeps the subject and roles as ACL structure' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'cascade' }, { field: 'teamIds', target: 'access-teams', onDelete: 'unlink' }, { field: 'roles', target: 'access-custom-roles', onDelete: 'unlink' }],
+  owner: 'host', description: 'One member of an org: the principal subject it maps to, display name, email, roles and teams', tenantKey: 'indexed', pii: ['subject', 'displayName', 'email'], erasure: 'eraser', eraser: 'eraseSubjectAccessControl', retention: { kind: 'permanent', reason: 'membership, kept until the member or its org is deleted; erasure redacts the name and email and keeps the subject and roles as ACL structure' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'cascade' }, { field: 'teamIds', target: 'access-teams', onDelete: 'unlink' }, { field: 'roles', target: 'access-custom-roles', onDelete: 'unlink' }],
 });
 
 /** Every member row of one tenant, by the full scan. The authoritative read. */
@@ -1064,6 +1066,8 @@ export async function createMember(input: {
   email?: string;
   roles?: string[];
   teamIds?: string[];
+  /** Emergency operator access only (ADR 0815 D7): an org cannot keep it out by deactivating. */
+  evenIfDeactivated?: true;
 }): Promise<OrgMember> {
   const now = nowIso();
   // ADR 0697 D1 — a workspace-root membership is keyed by the RELATIONSHIP, not
@@ -1081,6 +1085,10 @@ export async function createMember(input: {
     const existing = await members.get(derived);
     if (existing) return existing;
   }
+  // ADR 0815 D7 — a deactivated person has one way back: reactivate. Every other lane
+  // (invite, add-existing, a sign-on provider, auto-join) is refused here, or it would
+  // undo the deactivation with whatever role that lane hands out.
+  if (input.subject && !input.evenIfDeactivated) await assertNotDeactivated(input.tenantId, input.orgId, input.subject);
   const member: OrgMember = {
     memberId: derived ?? `mbr-${randomUUID().slice(0, 8)}`,
     orgId: input.orgId,
@@ -1303,6 +1311,9 @@ export interface MemberAuthorityLost {
   /** The relationship's direct roles: what it held when removed, or holds now when demoted. */
   roles: string[];
   reason: 'removed' | 'demoted';
+  /** ADR 0815 D7 — with `reason: 'removed'`: the org kept the membership to bring back.
+   *  The access is gone all the same, so only what NAMES the change looks at this. */
+  deactivated?: true;
   /** Who did it, when the caller knows (the admin route, account deletion). */
   actor?: string;
 }
@@ -1370,6 +1381,11 @@ export function onOrgDeleted(id: string, hook: OrgDeletedHook, opts: OrgDeletedH
     ...(keyed !== undefined && keyed !== false ? { keyedByOrg: keyed === true ? true : [...keyed] } : {}),
   });
 }
+// ADR 0815 D7 — an org's deactivated memberships go with it.
+onOrgDeleted('access.deactivated-members', async ({ tenantId, orgId }) => {
+  for (const d of await deactivatedInOrg(tenantId, orgId)) await dropDeactivated(d.key);
+}, { collections: ['access-deactivated-members'] });
+
 /** ADR 1191 — the registered hooks' ids, declared collections and keyed-by-org
  *  marks (no functions). */
 export function listOrgDeletedHooks(): OrgDeletedHookInfo[] {
@@ -1453,7 +1469,7 @@ export async function __listOrgDeletedRetriesForTests(): Promise<OrgDeletedRetry
  *  removing a workspace's last owner is rejected with `conflict` (409). Bulk
  *  org-deletion deletes member rows via `members.delete()` directly, so it is
  *  not subject to this guard (a whole-workspace teardown, not a member removal). */
-export async function deleteMember(memberId: string, opts: { actor?: string } = {}): Promise<boolean> {
+export async function deleteMember(memberId: string, opts: { actor?: string; deactivated?: true } = {}): Promise<boolean> {
   const member = await members.get(memberId);
   if (!member) return false;
   const existed = await members.delete(memberId);
@@ -1518,14 +1534,160 @@ export async function deleteMember(memberId: string, opts: { actor?: string } = 
   // subject's LAST membership in the tenant: leaving one org of several is not
   // leaving the workspace.
   if (member.subject) await notifyIfLastMembershipGone(member.tenantId, member.subject);
+  // ADR 0815 D7 — a plain removal also forgets a record an interrupted deactivation or
+  // reactivation left beside the row, or the person would turn up later as deactivated.
+  if (!opts.deactivated) await dropDeactivated(deactivatedKey(member));
   if (member.subject) {
     await runMemberAuthorityLostHooks({
       tenantId: member.tenantId, orgId: member.orgId, subject: member.subject,
       memberIds: [...removedIds], roles: [...new Set(removed.flatMap((m) => m.roles))], reason: 'removed',
+      ...(opts.deactivated ? { deactivated: true as const } : {}),
       ...(opts.actor ? { actor: opts.actor } : {}),
     });
   }
   return existed;
+}
+
+// ── Deactivated memberships (ADR 0815 D7, issue 7223) ──────────────────────────
+// `deactivatedMembers.ts` says why these are not member rows with a status.
+
+/** Refuse a way into an org for a person it has deactivated. */
+export async function assertNotDeactivated(tenantId: string, orgId: string, subject: string): Promise<void> {
+  if (!(await getDeactivated(deactivatedKey({ tenantId, orgId, subject, memberId: '' })))) return;
+  throw new OpenwopError('conflict', 'This membership is deactivated. Someone who manages members can reactivate it.', 409, { field: 'subject', reason: 'member_deactivated' });
+}
+
+/** The org's deactivated memberships. A row whose person is a member again (an
+ *  interrupted deactivation, or an operator who seated them) is not one. */
+export async function listDeactivatedMembers(tenantId: string, orgId: string): Promise<DeactivatedMember[]> {
+  const kept = await deactivatedInOrg(tenantId, orgId);
+  if (kept.length === 0) return [];
+  const active = await listMembers(tenantId, orgId);
+  return kept.filter((d) => !active.some((m) => m.memberId === d.memberId || (d.subject !== undefined && m.subject === d.subject)));
+}
+
+/**
+ * End someone's access to one org and keep the membership to bring back. It is a
+ * removal that is remembered: `deleteMember` runs with every cascade it has (keys,
+ * sessions, invites, schedules) and its last-owner refusal.
+ *
+ * The record is written FIRST: a crash between the two leaves an active member and a
+ * record nothing lists, never an ended membership with nothing to restore.
+ */
+export async function deactivateMember(memberId: string, opts: { actor?: string } = {}): Promise<DeactivatedMember | null> {
+  const member = await members.get(memberId);
+  if (!member) return null;
+  const all = [member, ...await twinsOf(member)];
+  const record: DeactivatedMember = {
+    key: deactivatedKey(member),
+    memberId: member.memberId, orgId: member.orgId, tenantId: member.tenantId,
+    ...(member.subject !== undefined ? { subject: member.subject } : {}),
+    displayName: member.displayName,
+    ...(member.email !== undefined ? { email: member.email } : {}),
+    roles: [...new Set(all.flatMap((m) => m.roles))],
+    teamIds: [...new Set(all.flatMap((m) => m.teamIds))],
+    groupIds: (await listGroups(member.tenantId, member.orgId)).filter((g) => all.some((m) => groupCountsFor(g, m))).map((g) => g.groupId),
+    createdAt: member.createdAt, deactivatedAt: nowIso(),
+  };
+  // Read after the groups above: once another call has emptied them, its record is here.
+  const prior = await getDeactivated(record.key);
+  await putDeactivated(record);
+  try {
+    if (!(await deleteMember(memberId, { ...opts, deactivated: true })) && prior) {
+      await putDeactivated(prior); // that other call ended the membership: keep what it saw
+      return prior;
+    }
+  } catch (err) {
+    if (await members.get(memberId)) await dropDeactivated(record.key); // refused (the last owner): nothing changed
+    throw err;
+  }
+  return record;
+}
+
+/** The roles reactivating would give: the stored ones and those its groups carry TODAY.
+ *  The route's owner rule reads this, since a group can have become an owner group. */
+export async function rolesOnReactivation(d: DeactivatedMember): Promise<string[]> {
+  const viaGroups = (await listGroups(d.tenantId, d.orgId)).filter((g) => d.groupIds.includes(g.groupId)).flatMap((g) => g.roles);
+  return [...new Set([...d.roles, ...viaGroups])];
+}
+
+/** Put the membership back as it was, less any role, team or group deleted since. What
+ *  the removal ended (keys, sessions, invites, schedules) stays ended. */
+export async function reactivateMember(d: DeactivatedMember): Promise<OrgMember> {
+  const [custom, orgTeams, orgGroups] = await Promise.all([listCustomRoles(d.tenantId, d.orgId), listTeams(d.tenantId, d.orgId), listGroups(d.tenantId, d.orgId)]);
+  const known = new Set<string>([...BUILT_IN_ROLE_IDS, ...custom.map((r) => r.roleId)]);
+  const member: OrgMember = {
+    memberId: d.subject && d.orgId === d.tenantId ? workspaceRootMemberId(d.tenantId, d.subject) : d.memberId,
+    orgId: d.orgId, tenantId: d.tenantId,
+    ...(d.subject !== undefined ? { subject: d.subject } : {}),
+    displayName: d.displayName,
+    ...(d.email !== undefined ? { email: d.email } : {}),
+    roles: d.roles.filter((r) => known.has(r)),
+    teamIds: d.teamIds.filter((id) => orgTeams.some((t) => t.teamId === id)),
+    createdAt: d.createdAt, updatedAt: nowIso(),
+  };
+  // Never over a live row: a second caller, or someone already back, changes nothing.
+  if (await members.putIfAbsent(member)) {
+    await indexWorkspaceMember(member);
+    for (const g of orgGroups.filter((g) => d.groupIds.includes(g.groupId))) {
+      g.memberIds = [...new Set([...g.memberIds, member.memberId])];
+      g.updatedAt = nowIso();
+      await groups.put(g);
+    }
+    if (member.subject) invalidateMcpCacheForPrincipal(member.tenantId, member.subject);
+  }
+  await dropDeactivated(d.key);
+  return (await members.get(member.memberId)) ?? member;
+}
+
+/** Forget a deactivated membership (the org removes the person from its list). */
+export const removeDeactivatedMember = (d: DeactivatedMember): Promise<boolean> => dropDeactivated(d.key);
+
+/** Account deletion: the person leaves every org's deactivated list too. */
+export async function removeDeactivatedMembershipsOf(subject: string): Promise<number> {
+  let n = 0;
+  for (const d of await deactivatedOf(subjectKeyForms(subject).forms)) if (await dropDeactivated(d.key)) n += 1;
+  return n;
+}
+
+/** Move deactivated memberships with their person (see {@link rekeyMemberSubject}): left
+ *  under the old spelling, the new one could walk back in through any lane. */
+async function rekeyDeactivated(fromSubject: string, toSubject: string, tenantId: string | undefined): Promise<number> {
+  let n = 0;
+  for (const d of await deactivatedOf(new Set([fromSubject]))) {
+    if (tenantId !== undefined && d.tenantId !== tenantId) continue;
+    // Someone who is an active member under either spelling is not deactivated: the record
+    // is a leftover, or the org seated them again under the other one.
+    if ((await listMembers(d.tenantId, d.orgId)).some((m) => m.subject === fromSubject || m.subject === toSubject)) {
+      await dropDeactivated(d.key);
+      continue;
+    }
+    const moved = { ...d, subject: toSubject };
+    const key = deactivatedKey(moved);
+    if (!(await getDeactivated(key))) await putDeactivated({ ...moved, key });
+    await dropDeactivated(d.key);
+    n += 1;
+  }
+  return n;
+}
+
+/**
+ * The org deactivated this person under `toSubject`, and `m` is a live row of theirs under
+ * an older spelling. Moving it would undo the deactivation, so it ends instead. The org's
+ * last owner stays: the row moves and the record goes. True when the row was ended.
+ */
+async function endedByDeactivation(m: OrgMember, toSubject: string): Promise<boolean> {
+  const key = deactivatedKey({ ...m, subject: toSubject });
+  if (!(await getDeactivated(key))) return false;
+  if ((await listMembers(m.tenantId, m.orgId)).some((x) => x.subject === toSubject)) return false;
+  try {
+    await deleteMember(m.memberId);
+    return true;
+  } catch (err) {
+    if (!(err instanceof OpenwopError) || err.details?.reason !== 'last_owner') throw err;
+    await dropDeactivated(key);
+    return false;
+  }
 }
 
 // ── Workspaces (ADR 0015 — workspace-as-tenant) ────────────────────────────────
@@ -2013,6 +2175,7 @@ export async function rekeyMemberSubject(
   scope: { tenantId?: string } = {},
 ): Promise<number> {
   if (fromSubject === toSubject) return 0;
+  let rekeyed = await rekeyDeactivated(fromSubject, toSubject, scope.tenantId); // ADR 0815 D7
   // CE-15 — a principal string is NOT a person across tenants: `scim:jsmith` and
   // `saml:jsmith` come from per-tenant IdPs, so tenant A's and tenant B's can be
   // two humans. A caller that resolved the human INSIDE one tenant passes that
@@ -2021,8 +2184,8 @@ export async function rekeyMemberSubject(
   const mine = (await members.list()).filter(
     (m) => m.subject === fromSubject && (scope.tenantId === undefined || m.tenantId === scope.tenantId),
   );
-  let rekeyed = 0;
   for (const m of mine) {
+    if (await endedByDeactivation(m, toSubject)) continue;
     if (m.memberId === workspaceRootMemberId(m.tenantId, fromSubject)) {
       // Workspace-root membership: its id encodes the subject, so the id is
       // re-derived. PUT-before-DELETE keeps ≥1 owner across a crash.
@@ -2286,6 +2449,35 @@ export async function resolveEffectiveAccess(
   tenantId: string,
   opts: { memberId?: string; subject?: string; orgId?: string } = {},
 ): Promise<EffectiveAccess> {
+  const peers = opts.memberId === undefined ? runLimitPeers(opts.subject) : [];
+  if (peers.length > 0) {
+    const own = await resolveUnlimitedAccess(tenantId, opts);
+    const scopes = await narrowByRunLimits(tenantId, own.scopes, peers, async (subject) => (await resolveUnlimitedAccess(tenantId, { ...opts, subject })).scopes);
+    // Fewer scopes than its roles grant: a role-keyed check must not pass for it.
+    return scopes.length === own.scopes.length ? own : { ...own, roles: [], scopes };
+  }
+  return resolveUnlimitedAccess(tenantId, opts);
+}
+
+/** What a limited run's subject keeps: the scopes every other subject of the run also
+ *  holds (`host/runLimits.ts`). `held` is the asking resolver's own answer for one
+ *  subject. In a personal workspace the person is the owner and needs no membership row,
+ *  and an operator's env key is not a person, so neither narrows. */
+async function narrowByRunLimits(tenantId: string, scopes: readonly Scope[], peers: readonly string[], held: (subject: string) => Promise<readonly Scope[]>): Promise<Scope[]> {
+  let out = [...scopes];
+  for (const peer of peers) {
+    const isKey: boolean = isDelegatedSubject(peer);
+    if (!isKey && (isPersonalTenantId(tenantId) || isSinglePrincipalTenant(tenantId) || peer.startsWith('bearer:') || peer === 'anonymous')) continue;
+    const theirs = new Set<string>(await held(peer));
+    out = out.filter((s) => theirs.has(s));
+  }
+  return out;
+}
+
+async function resolveUnlimitedAccess(
+  tenantId: string,
+  opts: { memberId?: string; subject?: string; orgId?: string },
+): Promise<EffectiveAccess> {
   if (opts.memberId === undefined && isDelegatedSubject(opts.subject)) {
     return viaDelegation<EffectiveAccess>('effective-access', tenantId, opts.subject, {
       direct: (subject) => resolveEffectiveAccessDirect(tenantId, { ...opts, subject }),
@@ -2293,7 +2485,7 @@ export async function resolveEffectiveAccess(
       none: () => ({ roles: [], scopes: [], basis: 'none' }),
       // A delegation holds scopes, not roles: a role-keyed check must not pass for it.
       narrow: (issuer, scopes) => ({ roles: [], scopes, basis: issuer.basis === 'none' ? 'none' : 'member' }),
-    });
+    }, opts.orgId);
   }
   return resolveEffectiveAccessDirect(tenantId, opts);
 }
@@ -2316,6 +2508,7 @@ async function viaDelegation<T extends { scopes: Scope[] }>(
   tenantId: string,
   subject: string,
   r: { direct: (subject: string) => Promise<T>; owner: () => T; none: () => T; narrow: (issuer: T, scopes: Scope[]) => T },
+  orgId?: string,
 ): Promise<T> {
   const mode = keyPolicyMode('OPENWOP_KEY_AUTHORITY');
   if (mode === 'off') return r.direct(subject);
@@ -2323,6 +2516,12 @@ async function viaDelegation<T extends { scopes: Scope[] }>(
   let next: T;
   if (!d || d.tenantId !== tenantId) {
     next = r.none();
+  } else if (d.orgIds !== undefined && (orgId === undefined || !d.orgIds.includes(orgId))) {
+    // A key limited to some orgs holds nothing in another, and nothing workspace-wide
+    // (ADR 0270, issue 7227). `keyVendorGate` refuses most requests before this; an org
+    // named in a body or read off a row is caught here. Not subject to `report`: no key
+    // had a limit before.
+    return r.none();
   } else {
     // `bearer:<id>` is an operator env key's subject: the tenant's own principal
     // while that key is still configured FOR THIS TENANT (or `*`), nobody once it
@@ -2539,6 +2738,15 @@ export async function resolveTenantLevelScopes(
   tenantId: string,
   subject: string,
 ): Promise<{ scopes: Scope[]; basis: 'member' | 'tenant-owner' | 'none' }> {
+  const own = await resolveUnlimitedTenantScopes(tenantId, subject);
+  const peers = runLimitPeers(subject);
+  return peers.length === 0 ? own : { ...own, scopes: await narrowByRunLimits(tenantId, own.scopes, peers, async (s) => (await resolveUnlimitedTenantScopes(tenantId, s)).scopes) };
+}
+
+async function resolveUnlimitedTenantScopes(
+  tenantId: string,
+  subject: string,
+): Promise<{ scopes: Scope[]; basis: 'member' | 'tenant-owner' | 'none' }> {
   type Level = { scopes: Scope[]; basis: 'member' | 'tenant-owner' | 'none' };
   // The single-principal exit below belongs to a PERSON in their own sandbox. A
   // key id handed straight to it would be "nobody's member" and so the owner.
@@ -2638,6 +2846,15 @@ export async function hasDistinctScopeHolder(
 }
 
 export async function resolveSubjectScopesUnion(
+  tenantId: string,
+  subject: string,
+): Promise<{ scopes: Scope[]; basis: 'member' | 'none' }> {
+  const own = await resolveUnlimitedScopesUnion(tenantId, subject);
+  const peers = runLimitPeers(subject);
+  return peers.length === 0 ? own : { ...own, scopes: await narrowByRunLimits(tenantId, own.scopes, peers, async (s) => (await resolveUnlimitedScopesUnion(tenantId, s)).scopes) };
+}
+
+async function resolveUnlimitedScopesUnion(
   tenantId: string,
   subject: string,
 ): Promise<{ scopes: Scope[]; basis: 'member' | 'none' }> {
@@ -2782,6 +2999,10 @@ export async function eraseSubjectAccessControl(tenantId: string, subjectKey: st
     if (next.email !== undefined) next.email = ERASED;
     await members.put(next);
   }
+  // ADR 0815 D7 — the same redaction: the org keeps the row, not the person's details.
+  for (const d of (await deactivatedOf(forms)).filter((d) => d.tenantId === tenantId)) {
+    await putDeactivated({ ...d, displayName: ERASED, ...(d.email !== undefined ? { email: ERASED } : {}) });
+  }
   // `listOrgs(tenantId)` instead of a hand-rolled `orgs.list()` + filter. Same
   // result today, but this is the ERASURE path: a row missed here leaves a
   // subject's identifier behind after they asked for it to be gone. It should
@@ -2805,6 +3026,7 @@ export function registerAccessControlErasure(): void {
  * tenant's orgs by `createdBy`):
  *  - `orgMemberships`: each membership the person holds: the org, the display
  *    name and email on it (what the eraser redacts), their roles and teams.
+ *  - `orgMembershipsDeactivated`: each one an org deactivated and kept (ADR 0815 D7).
  *  - `orgsCreated`: each org they created: id, name and when.
  * Read only.
  */
@@ -2819,11 +3041,16 @@ export async function exportSubjectAccessControl(tenantId: string, subjectKey: s
       ...(m.email !== undefined ? { email: m.email } : {}),
       roles: [...m.roles], teamIds: [...m.teamIds], createdAt: m.createdAt, updatedAt: m.updatedAt,
     }));
+  const deactivated = (await deactivatedOf(forms))
+    .filter((d) => d.tenantId === tenantId)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.key.localeCompare(b.key))
+    .map(({ key: _key, tenantId: _tenantId, ...d }) => d);
   const created = (await listOrgs(tenantId))
     .filter((o) => o.tenantId === tenantId && forms.has(o.createdBy))
     .map((o) => ({ orgId: o.orgId, name: o.name, createdBy: o.createdBy, createdAt: o.createdAt }));
   return {
     ...(memberships.length ? { orgMemberships: memberships } : {}),
+    ...(deactivated.length ? { orgMembershipsDeactivated: deactivated } : {}),
     ...(created.length ? { orgsCreated: created } : {}),
   };
 }

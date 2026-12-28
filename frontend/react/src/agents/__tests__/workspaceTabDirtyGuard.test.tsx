@@ -9,10 +9,12 @@
  * Sabotage-witnessed: drop the `confirmLeaveTab()` await in `setTab` → case 1
  * red; never reset `tabDirty` after a switch → case 2 red; drop `aria-controls`
  * / the tabpanel → case 3 red.
+ *
+ * Drop `here.current` from the check-now or the delete reply → the matching leave case red.
  */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, cleanup, act, fireEvent, waitFor } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { makeFeatureAccess } from '../../featureToggles/__testing__/makeFeatureAccess.js';
 import type { AgentView } from '../agentViewModel.js';
 import type { Profile } from '../../features/profiles/profilesClient.js';
@@ -21,10 +23,12 @@ type ProfilesClient = typeof import('../../features/profiles/profilesClient.js')
 type ViewModel = typeof import('../agentViewModel.js');
 type RosterClient = typeof import('../rosterClient.js');
 type ConfirmModule = typeof import('../../ui/confirm.js');
-const { getMyProfile, loadAgentView, getAgentProfile, confirm } = vi.hoisted(() => ({
+const { getMyProfile, loadAgentView, getAgentProfile, checkAgent, deleteRosterEntry, confirm } = vi.hoisted(() => ({
   getMyProfile: vi.fn<ProfilesClient['getMyProfile']>(),
   loadAgentView: vi.fn<ViewModel['loadAgentView']>(),
   getAgentProfile: vi.fn<RosterClient['getAgentProfile']>(),
+  checkAgent: vi.fn<RosterClient['checkAgent']>(),
+  deleteRosterEntry: vi.fn<RosterClient['deleteRosterEntry']>(),
   confirm: vi.fn<ConfirmModule['confirm']>(),
 }));
 vi.mock('../../features/profiles/profilesClient.js', async (orig) => ({
@@ -37,7 +41,7 @@ vi.mock('../agentViewModel.js', async (orig) => ({
 }));
 vi.mock('../rosterClient.js', async (orig) => ({
   ...(await orig<typeof import('../rosterClient.js')>()),
-  getAgentProfile, checkAgent: vi.fn(), deleteRosterEntry: vi.fn(), updateRosterEntry: vi.fn(),
+  getAgentProfile, checkAgent, deleteRosterEntry, updateRosterEntry: vi.fn(),
 }));
 vi.mock('../../ui/confirm.js', () => ({ confirm }));
 vi.mock('../../featureToggles/FeatureAccessContext.js', async (orig) => ({
@@ -76,7 +80,12 @@ const PROFILE: Profile = {
 const mount = async (): Promise<void> => {
   render(
     <MemoryRouter initialEntries={['/agents/r1?tab=evals']}>
-      <Routes><Route path="/agents/:agentId" element={<AgentWorkspacePage />} /></Routes>
+      <Link to="/elsewhere">leave</Link>
+      <Routes>
+        <Route path="/agents/:agentId" element={<AgentWorkspacePage />} />
+        <Route path="/agents" element={<p>The agent list</p>} />
+        <Route path="/elsewhere" element={<p>Another page</p>} />
+      </Routes>
     </MemoryRouter>,
   );
   await act(async () => {});
@@ -135,5 +144,38 @@ describe('workspace tab host — tab semantics (EVUX-20)', () => {
     for (const tab of screen.getAllByRole('tab')) expect(tab.getAttribute('aria-controls')).toBe(panel.id);
     expect(panel.getAttribute('aria-labelledby')).toBe('ws-tab-evals');
     expect(screen.getByRole('tabpanel', { name: 'Evals' })).toBe(panel);
+  });
+});
+
+describe('a slow reply after the person left the page', () => {
+  it('a check that picked up a task does not bring them back to the board', async () => {
+    let reply!: () => void;
+    checkAgent.mockReturnValueOnce(new Promise((r) => { reply = () => r({ picked: true, cardTitle: 'Task' }); }));
+    await mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Check now' }));
+    await waitFor(() => expect(checkAgent).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('link', { name: 'leave' }));
+    await screen.findByText('Another page');
+    await act(async () => { reply(); });
+    expect(screen.getByText('Another page')).toBeTruthy();
+  });
+
+  it('a delete does not take them to the agent list; staying does', async () => {
+    let reply!: () => void;
+    confirm.mockResolvedValue(true);
+    deleteRosterEntry.mockReturnValueOnce(new Promise((r) => { reply = () => r(); }));
+    await mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(deleteRosterEntry).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('link', { name: 'leave' }));
+    await screen.findByText('Another page');
+    await act(async () => { reply(); });
+    expect(screen.getByText('Another page')).toBeTruthy();
+
+    cleanup();
+    deleteRosterEntry.mockResolvedValueOnce(undefined);
+    await mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    expect(await screen.findByText('The agent list')).toBeTruthy();
   });
 });

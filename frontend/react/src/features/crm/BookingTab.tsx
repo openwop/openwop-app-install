@@ -11,6 +11,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { confirm } from '../../ui/confirm.js';
 import { StateCard } from '../../ui/StateCard.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
 import { Skeleton, SkeletonRows } from '../../ui/Skeleton.js';
 import { DataTable, type DataColumn } from '../../ui/DataTable.js';
 import { toast } from '../../ui/toast.js';
@@ -49,7 +50,6 @@ export function BookingTab({ orgId }: Props): JSX.Element {
   const { t: tc } = useTranslation('common');
   const [links, setLinks] = useState<BookingLink[] | null>(null);
   const [linksFailed, setLinksFailed] = useState(false);
-  const [busy, setBusy] = useState(false);
 
   // Create-form state. R2 CC-SP-11 — the SAME form doubles as the edit form
   // (updateBookingLink accepted every field all along; the only affordance a
@@ -70,7 +70,7 @@ export function BookingTab({ orgId }: Props): JSX.Element {
   const [videoLink, setVideoLink] = useState('');
 
   // The board leads with the booking pages; the availability form opens from
-  // "New booking page" or Edit, and is open from the start when there are none.
+  // "New booking page" or Edit, in a dialog.
   const [formOpen, setFormOpen] = useState(false);
   const resetForm = (): void => {
     setFormOpen(false);
@@ -157,7 +157,6 @@ export function BookingTab({ orgId }: Props): JSX.Element {
 
   const create = async (): Promise<void> => {
     if (!title.trim() || days.size === 0) return;
-    setBusy(true);
     try {
       const weeklyHours: WeeklyHours[] = [...days].map((day) => ({ day, start, end }));
       if (editingId) {
@@ -201,8 +200,7 @@ export function BookingTab({ orgId }: Props): JSX.Element {
         resetForm();
         setLinks((cur) => (cur ? [link, ...cur] : [link]));
       }
-    } catch (e) { toast.error(crmActionError(e, 'actionFailed')); }
-    finally { setBusy(false); }
+    } catch (e) { throw new Error(crmActionError(e, 'actionFailed')); }
   };
 
   const setStatus = async (link: BookingLink, status: BookingLink['status']): Promise<void> => {
@@ -264,18 +262,21 @@ export function BookingTab({ orgId }: Props): JSX.Element {
     ) : <span className="muted">—</span> },
   ];
 
-  const showForm = formOpen || editingId !== '' || (links !== null && !linksFailed && links.length === 0);
+  const addButton = <Button variant="primary" size="sm" onClick={() => setFormOpen(true)}>{t('bookingNewPage')}</Button>;
 
   return (
     <div className="u-grid u-gap-4">
-      {!showForm ? (
-        <div className="action-bar">
-          <Button variant="primary" onClick={() => setFormOpen(true)} aria-expanded={false}>{t('bookingNewPage')}</Button>
-        </div>
-      ) : null}
+      <div className="action-bar">{addButton}</div>
       {/* Availability editor + create */}
-      {showForm ? <form className="surface-card u-p-4 surface-form u-grid u-gap-3" onSubmit={(e) => { e.preventDefault(); void create(); }}>
-        <div className="u-flex u-items-center u-gap-2"><CalendarIcon size={16} /><strong>{editingId ? t('bookingEditTitle', { title }) : t('bookingNewTitle')}</strong></div>
+      {formOpen ? (
+        <CreateDialog
+          title={editingId ? t('bookingEditTitle', { title }) : t('bookingNewTitle')}
+          submitLabel={editingId ? t('common:save') : t('bookingCreate')}
+          canSubmit={!!title.trim() && days.size > 0}
+          onSubmit={create}
+          onClose={resetForm}
+          errorFallback={t('actionFailed')}
+        >
         <label className="u-grid u-gap-1">
           <span className="u-label-sm">{t('bookingFieldTitle')}</span>
           <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder={t('bookingTitlePlaceholder')} required />
@@ -320,11 +321,8 @@ export function BookingTab({ orgId }: Props): JSX.Element {
           <label className="u-grid u-gap-1"><span className="u-label-sm">{t('bookingFieldVideoLink')}</span>
             <input type="url" value={videoLink} onChange={(e) => setVideoLink(e.target.value)} /></label>
         </div>
-        <div className="action-bar">
-          <Button variant="primary" type="submit" disabled={busy || !title.trim() || days.size === 0}>{editingId ? t('common:save') : t('bookingCreate')}</Button>
-          {editingId || (links?.length ?? 0) > 0 ? <Button variant="quiet" type="button" onClick={resetForm}>{t('common:cancel')}</Button> : null}
-        </div>
-      </form> : null}
+        </CreateDialog>
+      ) : null}
 
       {/* Link manager */}
       {links === null ? <Skeleton /> : linksFailed ? (
@@ -336,7 +334,7 @@ export function BookingTab({ orgId }: Props): JSX.Element {
           action={<Button variant="secondary" onClick={() => void load()}>{tc('retry')}</Button>}
         />
       ) : links.length === 0 ? (
-        <StateCard icon={<CalendarIcon />} title={t('bookingEmptyTitle')} body={t('bookingEmptyBody')} />
+        <StateCard icon={<CalendarIcon />} title={t('bookingEmptyTitle')} body={t('bookingEmptyBody')} action={addButton} />
       ) : (
         <ul className="u-grid u-gap-2 u-list-none u-p-0 u-m-0" role="list">
           {links.map((link) => (

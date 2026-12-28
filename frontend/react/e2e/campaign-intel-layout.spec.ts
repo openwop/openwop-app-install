@@ -126,6 +126,10 @@ test.describe('Owned local Campaign Intel containment', () => {
   for (const viewport of [{ width: 1280, height: 720 }, { width: 390, height: 844 }]) {
     for (const theme of ['light', 'dark'] as const) {
       test('Intel containment ' + viewport.width + 'x' + viewport.height + ' ' + theme, async ({ page }, info) => {
+        // Three full page loads. On a busy machine one can pass the 5 s default while
+        // the page still says Loading, so each load gets PAGE_LOAD; no check is relaxed.
+        test.setTimeout(120_000);
+        const PAGE_LOAD = { timeout: 30_000 };
         const origin = localOrigin(info); // BEFORE login or any write.
         const notificationStream = localNotificationStream();
         const unique = viewport.width + '-' + theme + '-' + info.workerIndex + '-' + info.retry + '-' + Date.now();
@@ -234,11 +238,17 @@ test.describe('Owned local Campaign Intel containment', () => {
             // ADR 1154 P6 step 3: the hub's tabs are retired; the brief page is its own page.
             await page.goto('/campaign-brief?view=intel&brief=' + briefId);
             const hub = page.getByTestId('campaign-brief-page');
-            await expect(hub.getByText(LONG_AUDIENCE, { exact: true })).toBeVisible();
+            await expect(hub.getByText(LONG_AUDIENCE, { exact: true })).toBeVisible(PAGE_LOAD);
             // Dismiss the actual first-visit offer before testing unobstructed controls.
             const hint = page.locator('.tutorial-hint');
             await expect(hint).toBeVisible();
-            await hint.getByRole('button', { name: 'Dismiss', exact: true }).click();
+            // This page has three tutorials (ADR 0490): dismissing one offers the next,
+            // and a dismissed one never comes back, so three clicks clear them all.
+            for (let left = 3; left > 0; left--) {
+              const offered = (await hint.textContent()) ?? '';
+              await hint.getByRole('button', { name: 'Dismiss', exact: true }).click();
+              await expect(hint.filter({ hasText: offered })).toHaveCount(0);
+            }
             await expect(hint).toHaveCount(0);
             // Use the actual preference control, not injected classes/storage.
             const themeButtons = page.locator('.theme-toggle:visible').first().getByRole('button');
@@ -247,7 +257,7 @@ test.describe('Owned local Campaign Intel containment', () => {
             await expect(page.locator('html')).toHaveClass(new RegExp('(^|\\s)theme-' + theme + '(\\s|$)'));
             await page.setViewportSize(viewport);
             await page.reload();
-            await expect(hub.getByText(LONG_AUDIENCE, { exact: true })).toBeVisible();
+            await expect(hub.getByText(LONG_AUDIENCE, { exact: true })).toBeVisible(PAGE_LOAD);
             await expect(page.locator('html')).toHaveClass(new RegExp('(^|\\s)theme-' + theme + '(\\s|$)'));
             await page.evaluate(async () => { await document.fonts.ready; window.scrollTo(0, 0); });
             expect(forbidden, 'Fixture admission: no foreign origin or UI writes').toEqual([]);
@@ -301,7 +311,7 @@ test.describe('Owned local Campaign Intel containment', () => {
               .concat(PREFIX + '/hooks?orgId=' + encodeURIComponent(ownedOrgId));
             const counts = reloadedPaths.map(path => calls.filter(call => call === path).length);
             await page.reload();
-            await expect(intel.getByText(LONG_AUDIENCE, { exact: true })).toBeVisible();
+            await expect(intel.getByText(LONG_AUDIENCE, { exact: true })).toBeVisible(PAGE_LOAD);
             await expect(intel.getByText('QA candidate hook', { exact: true })).toBeVisible();
             await expect(intel.getByText(SECOND_AUDIENCE, { exact: true })).toBeVisible();
             await expect(page.locator('html')).toHaveClass(new RegExp('(^|\\s)theme-' + theme + '(\\s|$)'));

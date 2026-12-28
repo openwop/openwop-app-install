@@ -12,7 +12,8 @@ import type { FeatureTier } from '../featureTypes.js';
 import { EMPTY_ADOPTER_MENU, type AdopterHeaderDef, type AdopterItemOverride, type AdopterMenuConfig } from './types.js';
 
 const ITEM_STRING_FIELDS = ['group', 'label', 'labelKey', 'hint', 'hintKey'] as const;
-const ITEM_FIELDS: ReadonlySet<string> = new Set([...ITEM_STRING_FIELDS, 'order', 'hidden']);
+const ITEM_PATH_FIELDS = ['activeFor', 'notUnder'] as const;
+const ITEM_FIELDS: ReadonlySet<string> = new Set([...ITEM_STRING_FIELDS, ...ITEM_PATH_FIELDS, 'order', 'hidden']);
 const HEADER_FIELDS: ReadonlySet<string> = new Set(['id', 'tier', 'label', 'labelKey', 'order', 'custom']);
 const TIERS: readonly FeatureTier[] = ['workspace', 'admin', 'site', 'public'];
 const isTier = (v: unknown): v is FeatureTier => TIERS.some((t) => t === v);
@@ -47,6 +48,14 @@ function readItem(path: string, raw: unknown): AdopterItemOverride {
   if (raw.hidden !== undefined) {
     if (typeof raw.hidden !== 'boolean') fail(`items["${path}"].hidden must be a boolean`);
     out.hidden = raw.hidden;
+  }
+  for (const f of ITEM_PATH_FIELDS) {
+    const v = raw[f];
+    if (v === undefined) continue;
+    if (!Array.isArray(v) || v.length === 0 || !v.every((p): p is string => typeof p === 'string' && /^\/.*[^/]$/.test(p))) {
+      fail(`items["${path}"].${f} must be a non-empty list of paths like "/projects" (no trailing slash)`);
+    }
+    out[f] = [...v];
   }
   return out;
 }

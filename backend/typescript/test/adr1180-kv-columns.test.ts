@@ -16,9 +16,10 @@ import Database from 'better-sqlite3';
 import { openStorage } from '../src/storage/index.js';
 import { applyMigrations, MIGRATIONS } from '../src/storage/sqlite/schema.js';
 import type { Storage } from '../src/storage/storage.js';
-import { DurableCollection, initHostExtPersistence, setNamespaceRetentionWindow } from '../src/host/hostExtPersistence.js';
+import { DurableCollection, initHostExtPersistence, setNamespaceRetentionWindow, __resetIndexGateForTests } from '../src/host/hostExtPersistence.js';
 import { legacyDbAtVersion } from './_legacyDbFixture.js';
 import { hostExtIndexDropDdl, hostExtIndexName, postgresHostExtIndexDdl, sqliteHostExtIndexDdl } from '../src/storage/hostExtIndexDdl.js';
+import { stateKey as backfillStateKey } from '../src/host/backfill/backfillRunner.js';
 import { reconcileHostExtIndexes } from '../src/host/hostExtIndexes.js';
 import { declareCollection, type CollectionDeclaration } from '../src/host/dataCatalog.js';
 import { defineKvColumnsSpec, type RawKvRow } from './_adr1180KvColumnsSpec.js';
@@ -181,7 +182,7 @@ describe('ADR 1220 P5 — SQLite host_ext_kv read-shape plans', () => {
   };
   /** Every `FROM host_ext_kv` in the adapter: the shapes above plus point writes
    *  and deletes by key. A new site: classify it above, then update this count. */
-  const FROM_SITES = 34; // + kvList as two range reads (open-ended and bounded), + kvClearExpiryBatch, + kvTenantCounts (ADR 1220 P10)
+  const FROM_SITES = 35; // + kvList as two range reads (open-ended and bounded), + kvClearExpiryBatch, + kvTenantCounts (ADR 1220 P10), + kvListByIndex (ADR 1220 P8a: a declared hek_i_ index, planned in the P8a block below)
 
   const norm = (s: string) => s.replace(/\s+/g, ' ');
   let dir = '';
@@ -356,5 +357,85 @@ describe('ADR 1220 D3 (P7a) — declared host_ext_kv indexes', () => {
       ['workflow:revision', {}, /never read/],
     ];
     for (const [ns, over, why] of bad) expect(() => declareCollection(ns, idxDecl(over)), ns).toThrow(why);
+  });
+
+  it('P8a: kvListByIndex reads one page through the named index, the same rows a brute-force query finds, and refuses a query that does not fit', async () => {
+    await storage.buildHostExtIndex!(spec);
+    const name = hostExtIndexName(spec);
+    try {
+      const expr = (f: string) => `json_extract(v, '$.${f}')`;
+      const brute = (db.prepare(`SELECT k FROM host_ext_kv WHERE ns = 'idx:deal' AND tenant_id = 't3' AND ${expr('status')} = 'won' AND ${expr('createdAt')} >= ? ORDER BY k`)
+        .all('2001-09-09T01:46:40.300Z') as Array<{ k: string }>).map((r) => r.k);
+      expect(brute.length).toBeGreaterThan(7);
+      const seen: string[] = [];
+      const versions = new Map<string, number>();
+      let afterKey: string | undefined;
+      for (;;) {
+        const page = await storage.kvListByIndex!(spec, { tenantId: 't3', equals: ['won'], range: { gte: '2001-09-09T01:46:40.300Z' }, ...(afterKey ? { afterKey } : {}), limit: 3 }, (k, v) => versions.set(k, v));
+        seen.push(...page.map((r) => r.key));
+        if (page.length < 3) break;
+        afterKey = page[page.length - 1]!.key;
+      }
+      expect(seen).toEqual(brute);
+      expect([...versions.values()].every((v) => v === 1)).toBe(true);
+      const planned = (db.prepare(`EXPLAIN QUERY PLAN SELECT k FROM host_ext_kv INDEXED BY ${name} WHERE ns = 'idx:deal' AND tenant_id = ? AND (CASE WHEN json_valid(v) THEN json_extract(v, '$.status') END) = ? ORDER BY k LIMIT ?`).all('t3', 'won', 3) as Array<{ detail: string }>).map((r) => r.detail).join(' | ');
+      expect(planned).not.toMatch(/SCAN host_ext_kv/);
+      await expect(storage.kvListByIndex!(spec, { tenantId: 't3', equals: [], limit: 3 })).rejects.toThrow(/one string per declared field/);
+      await expect(storage.kvListByIndex!(spec, { tenantId: null, equals: ['won'], limit: 3 })).rejects.toThrow(/a tenant is required/);
+      await expect(storage.kvListByIndex!(spec, { tenantId: 't3', equals: ['won'], limit: 501 })).rejects.toThrow(/limit must be/);
+      await expect(storage.kvListByIndex!({ ...spec, order: undefined }, { tenantId: 't3', equals: ['won'], range: { gte: 'a' }, limit: 3 })).rejects.toThrow(/declared order field/);
+    } finally {
+      await storage.dropHostExtIndex!(name);
+    }
+  });
+
+  it('P8a: listByIndex returns the same pages before the index is ready (the tenant slice) and after (the indexed read), never another tenant\'s row', async () => {
+    const ns = 'p8a:item';
+    const decl = idxDecl({ indexes: [{ name: 'by_kind', fields: ['org', 'kind'] }] });
+    declareCollection(ns, decl);
+    const items = new DurableCollection<{ id: string; tenantId: string; org: string; kind: string }>(ns, (r) => r.id, undefined, (r) => r.tenantId);
+    initHostExtPersistence(storage);
+    let indexedCalls = 0;
+    const real = storage.kvListByIndex!.bind(storage);
+    storage.kvListByIndex = async (...a) => { indexedCalls++; return real(...a); };
+    __resetIndexGateForTests();
+    for (let i = 0; i < 23; i++) {
+      await items.put({ id: `i${String(i).padStart(3, '0')}`, tenantId: i % 2 === 0 ? 'ta' : 'tb', org: 'o1', kind: i % 3 === 0 ? 'x' : 'y' });
+    }
+    const pages = async (): Promise<string[][]> => {
+      const out: string[][] = [];
+      let after: string | undefined;
+      do {
+        const p = await items.listByIndex('by_kind', { tenantId: 'ta', equals: ['o1', 'y'], limit: 2, ...(after ? { after } : {}) });
+        out.push(p.items.map((r) => r.id));
+        after = p.next;
+      } while (after);
+      return out;
+    };
+    const slow = await pages();
+    expect(indexedCalls).toBe(0);
+    expect(slow.flat()).toEqual(['i002', 'i004', 'i008', 'i010', 'i014', 'i016', 'i020', 'i022']);
+    // Ready: the reconciler built it, and the namespace stamp is done.
+    await reconcileHostExtIndexes(storage, { entries: [{ namespace: ns, declaration: decl }], tenantIndexed: () => true, appVersion: '1.0.0' });
+    await storage.setAppMeta(backfillStateKey('kv-namespace-stamp'), JSON.stringify({ status: 'done' }));
+    __resetIndexGateForTests();
+    try {
+      const fast = await pages();
+      expect(indexedCalls).toBeGreaterThan(0);
+      expect(fast).toEqual(slow);
+      // A page of the largest size reads through the index too. It used to ask the
+      // adapter for one row past its cap and throw (forms asks for 500).
+      const before = indexedCalls;
+      const big = await items.listByIndex('by_kind', { tenantId: 'ta', equals: ['o1', 'y'], limit: 500 });
+      expect(indexedCalls).toBe(before + 1);
+      expect(big.items.map((r) => r.id)).toEqual(slow.flat());
+      expect(big.next).toBeUndefined();
+      await expect(items.listByIndex('nope', { tenantId: 'ta', equals: ['o1', 'y'], limit: 2 })).rejects.toThrow(/declares no index/);
+      await expect(items.listByIndex('by_kind', { tenantId: 'ta', equals: ['o1', 'y'], limit: 2, after: Buffer.from('hostext:other:x').toString('base64url') })).rejects.toThrow(/another collection/);
+    } finally {
+      for (const i of await storage.listHostExtIndexes!()) await storage.dropHostExtIndex!(i.name);
+      await storage.setAppMeta(backfillStateKey('kv-namespace-stamp'), JSON.stringify({ status: 'pending' }));
+      __resetIndexGateForTests();
+    }
   });
 });

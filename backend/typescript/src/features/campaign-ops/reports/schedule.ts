@@ -38,11 +38,7 @@ export function reportJobId(tenantId: string, orgId: string, definitionId: strin
  *  leaves the schedule alone keeps a pause; `resume` is what turns it back on. */
 export async function syncReportSchedule(def: ReportDefinition, actor: string, opts: { resume?: boolean } = {}): Promise<void> {
   const jobId = reportJobId(def.tenantId, def.orgId, def.definitionId);
-  if (!def.schedule) {
-    const prior = await getJob(jobId);
-    if (prior && prior.tenantId === def.tenantId) await deleteJob(jobId);
-    return;
-  }
+  if (!def.schedule) return dropReportSchedule(def);
   const res = await registerJob({
     jobId,
     tenantId: def.tenantId,
@@ -58,6 +54,13 @@ export async function syncReportSchedule(def: ReportDefinition, actor: string, o
   if (!res.ok) {
     throw new OpenwopError('validation_error', `The report schedule was refused: ${res.error.message}`, 400, { reason: 'report_schedule_invalid', field: 'schedule.cron' });
   }
+}
+
+/** Issue 6235 — remove the job of a definition that is being deleted. */
+export async function dropReportSchedule(def: ReportDefinition): Promise<void> {
+  const jobId = reportJobId(def.tenantId, def.orgId, def.definitionId);
+  const prior = await getJob(jobId);
+  if (prior && prior.tenantId === def.tenantId) await deleteJob(jobId);
 }
 
 /** Pause or resume a report's schedule. Resuming re-arms the job, so it pins the

@@ -28,6 +28,7 @@
  * The ad-account cases (2026-12-23; `publishAd` and `syncAudience`): each guard has
  * a runner sabotage named `acct-*` that must turn this file red.
  */
+import { RUN_LIMITS_METADATA_KEY, withRunLimits } from '../src/host/runLimits.js';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import type { Storage } from '../src/storage/storage.js';
@@ -385,6 +386,19 @@ describe('ADR 1022 follow-up — the ad account must be the acting client\'s', (
       const r = await (await runAdapter(ws, {}, `apikey:${key.keyId}`)).syncAudience(upload(FREE, 'By key'));
       if (r.outcome !== 'requires_approval') throw new Error(JSON.stringify(r));
       expect((await getApproval(r.approvalId))?.submitters).toEqual(['ws-staff']);
+    });
+
+    it('the person behind a run that acts as a key may not approve its upload either (ADR 0787)', async () => {
+      const deps = { storage, hostSuite };
+      const { key } = await issueApiKey({ scopes: ['workspace:write'], tenantId: ws, name: 'k2', createdBy: 'ws-staff' });
+      const subject = `apikey:${key.keyId}`;
+      const r = await withRunLimits({ [RUN_LIMITS_METADATA_KEY]: { keys: [subject], people: ['ws-owner'] } }, async () =>
+        (await runAdapter(ws, {}, subject)).syncAudience(upload(FREE, 'By key, started by a person')));
+      if (r.outcome !== 'requires_approval') throw new Error(JSON.stringify(r));
+      const claim = (who: string) => claimApproval(deps, { tenantId: ws, decider: actor(who) }, r.approvalId);
+      for (const who of ['ws-owner', 'ws-staff']) await expect(claim(who), who).rejects.toMatchObject({ httpStatus: 403, details: { reason: 'autonomy_self_approval_refused' } });
+      await createMember({ tenantId: ws, orgId: ws, subject: 'ws-unrelated', displayName: 'Unrelated', roles: ['admin'] });
+      await expect(claim('ws-unrelated')).resolves.toMatchObject({ status: 'approved' });
     });
 
     it('the only person who can decide approvals is not locked out', async () => {

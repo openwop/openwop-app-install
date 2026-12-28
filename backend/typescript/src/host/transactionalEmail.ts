@@ -20,16 +20,24 @@
  *     there is no per-tenant editing (transactional copy is product copy, and
  *     tenant-edited security mail is a phishing vector).
  *
+ *  3. The LAYOUT (issue 7228): a deployment may register one that wraps every kind in
+ *     its brand as an HTML part. Without one, mail is plain text.
+ *
  * Core: imports nothing under `features/`.
  */
+import { createLogger } from '../observability/logger.js';
 import { hostDefaultLocale } from './i18n/index.js';
 import { emailHeaderFieldProblem } from './emailHeaderFields.js';
 import { emailAttachmentProblem, type EmailAttachment } from './emailAttachments.js';
+
+const log = createLogger('host.transactionalEmail');
 
 export interface TransactionalEmail {
   to: string;
   subject: string;
   text: string;
+  /** The deployment layout's HTML part, beside `text` (issue 7228). */
+  html?: string;
   /** Resolution context for a brokered transport (gap plan §5B B4): the tenant/org
    *  whose sender-address setting applies, the acting human whose email Connection
    *  the broker resolves, and a deterministic key for the ONE email sent-ledger
@@ -185,15 +193,87 @@ export function renderTransactional<D>(kind: string, data: D, opts: { locale?: s
   return { subject, text: out.text, locale };
 }
 
+// ── the deployment layout (issue 7228) ───────────────────────────────────────
+
+/** The app's own identity (Admin → Appearance), never the request's or a tenant's. A
+ *  field nobody set is absent, so a layout carries its own fallback. */
+export interface TransactionalBrand { name?: string; homeUrl?: string; logoUrl?: string; colors: Readonly<Record<string, string>> }
+export interface TransactionalBody {
+  kind: string;
+  locale: TransactionalLocale;
+  subject: string;
+  text: string;
+  /** `text` as safe HTML paragraphs: everything escaped, and only an address on this
+   *  deployment is made a link, so a URL inside somebody's name is not. */
+  html: string;
+}
+export type TransactionalLayout = (brand: TransactionalBrand, body: TransactionalBody) => { html: string; text?: string };
+
+let layout: TransactionalLayout | null = null;
+
+/** One per deployment, registered at boot by its own code. A second, different one throws. */
+export function registerTransactionalLayout(l: TransactionalLayout): void {
+  if (layout && layout !== l) throw new Error('a transactional email layout is already registered');
+  layout = l;
+}
+export function __resetTransactionalLayout(): void { layout = null; }
+
+/** For a layout's own fills (the subject, the brand name, an address). */
+export const escapeMailHtml = (v: string): string => v.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+const httpsUrl = (v: string | undefined, base?: string): URL | undefined => {
+  try { const u = new URL(v ?? '', base); return v && u.protocol === 'https:' ? u : undefined; } catch { return undefined; }
+};
+
+function bodyHtml(text: string, home: URL | undefined): string {
+  const linked = (line: string): string => line.split(/(https:\/\/[^\s<>"']*[^\s<>"'.,;:!?)])/).map((part) => {
+    const safe = escapeMailHtml(part);
+    return home && httpsUrl(part)?.origin === home.origin ? `<a href="${safe}">${safe}</a>` : safe;
+  }).join('');
+  return text.split(/\n{2,}/).filter((p) => p.trim()).map((p) => `<p>${p.split('\n').map(linked).join('<br>')}</p>`).join('\n');
+}
+
+async function deploymentBrand(home: URL | undefined): Promise<TransactionalBrand> {
+  const { getAppBrand } = await import('./systemBrand.js');
+  const id = await getAppBrand().then((b) => b.identity, () => undefined); // unreadable reads as unset
+  const w = id?.wordmark;
+  const name = id?.productName?.trim() || (w ? `${w.pre}${w.emphasis}`.trim() : '');
+  const logo = httpsUrl(id?.logo?.lockupSrc ?? id?.logo?.markSrc, home?.href);
+  return { ...(name ? { name } : {}), ...(home ? { homeUrl: home.href } : {}), ...(logo ? { logoUrl: logo.href } : {}), colors: { ...(id?.colors ?? {}) } };
+}
+
+/** `renderTransactional`, then the deployment's layout when it registered one. A layout
+ *  that throws or returns no HTML costs the mail its look, never the mail: a sign-in code
+ *  or an approval still goes out as plain text. */
+export async function renderTransactionalMail<D>(kind: string, data: D, opts: { locale?: string } = {}): Promise<{ subject: string; text: string; html?: string; locale: TransactionalLocale }> {
+  const plain = renderTransactional(kind, data, opts);
+  if (!layout) return plain;
+  try {
+    const home = httpsUrl(process.env.OPENWOP_PUBLIC_BASE_URL?.trim());
+    const out = layout(await deploymentBrand(home), { kind, ...plain, html: bodyHtml(plain.text, home) });
+    if (!out.html.trim()) {
+      log.warn('transactional_layout_empty', { kind });
+      return plain;
+    }
+    return { ...plain, html: out.html, ...(out.text?.trim() ? { text: out.text } : {}) };
+  } catch (err) {
+    // The error's class only: its message may quote the mail, which can carry an invite
+    // token, a share code or a decide link.
+    log.warn('transactional_layout_failed', { kind, errorName: err instanceof Error ? err.name : 'unknown' });
+    return plain;
+  }
+}
+
 /** Render a kind and send it through the seam. Never throws for a send failure (the
  *  seam's honest no-op); a render error does throw — it is a code defect, not an outage. */
 export async function sendTransactional<D>(
   kind: string,
   input: { to: string; data: D; locale?: string } & Pick<TransactionalEmail, 'context' | 'fromName' | 'replyTo' | 'listUnsubscribe' | 'attachments'>,
 ): Promise<{ sent: boolean; reason?: TransactionalSendReason }> {
-  const { subject, text } = renderTransactional(kind, input.data, input.locale !== undefined ? { locale: input.locale } : {});
+  const { subject, text, html } = await renderTransactionalMail(kind, input.data, input.locale !== undefined ? { locale: input.locale } : {});
   return sendTransactionalEmail({
     to: input.to, subject, text,
+    ...(html !== undefined ? { html } : {}),
     ...(input.context ? { context: input.context } : {}),
     ...(input.fromName !== undefined ? { fromName: input.fromName } : {}),
     ...(input.replyTo !== undefined ? { replyTo: input.replyTo } : {}),

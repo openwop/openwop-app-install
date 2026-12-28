@@ -23,6 +23,7 @@
  *     worker's tick, so gates with no traffic still resolve on time.
  */
 
+import { subWorkflowChildOf } from '../host/subWorkflowMirrorGuard.js';
 import { openInterruptsForSweep } from './openInterruptSweep.js';
 import type { Storage } from '../storage/storage.js';
 import type { InterruptRecord } from '../types.js';
@@ -51,6 +52,8 @@ function hostDefaultTimeoutSec(): number | null {
  */
 export function approvalGateDeadlineMs(interrupt: InterruptRecord): number | null {
   if (interrupt.kind !== 'approval') return null;
+  // A parent waiting on a sub-workflow has no deadline of its own; the child's gate has one.
+  if (subWorkflowChildOf(interrupt)) return null;
   const createdAt = Date.parse(interrupt.createdAt);
   if (!Number.isFinite(createdAt)) return null;
   const data = (interrupt.data ?? {}) as { timeoutSec?: unknown; timeoutMs?: unknown };

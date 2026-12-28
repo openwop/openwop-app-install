@@ -14,6 +14,7 @@ function mockRes() {
   // Cache-Control, `req` for the locale, then `status(..).json`); the single cast is
   // the honest ceiling (the function takes a full Express Response).
   const partial = {
+    locals: {},
     req: { header: () => undefined } as Partial<import('express').Request> as import('express').Request,
     set: (k: string, v: string) => { r.headers[k] = v; },
     getHeader: (k: string) => r.headers[k],

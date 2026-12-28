@@ -538,6 +538,99 @@ in the fixer's own change.
 | `SCTCD-9` | Low | Run now fires a DISABLED job | **policy, kept**: a paused schedule can still be run by hand, as Temporal's "trigger" on a paused schedule can. An ERASED job is refused (409) |
 | `SCTCD-10` | Low | the fleet readout did not flag two revisions | more than one revision ticking within the hour is a readiness BLOCKER, asserted by name |
 
+## Note 2026-12-26 — a workflow runs with the limits of whoever last changed it
+
+**What was missing.** D3 decides who may change a *schedule* and whom it acts as. It
+says nothing about who changed the *workflow* the schedule runs. A run therefore had
+the rights of the schedule's owner whatever the workflow's last writer was allowed to
+do. Event bindings and every other start had the same gap.
+
+**Decision.**
+
+1. **The definition names its last writer when that is an API key.** The field is
+   `metadata.lifecycle.writtenByKey`. It is inside the stored definition, so one write
+   stores the content and its writer together. The revision hash strips `lifecycle`, so
+   it never makes a new version. Whatever a caller sends in that field is discarded.
+   Every write road passes a writer to `host/workflowsRegistry.ts`: save, restore,
+   publish, template copy, playbook install, the copy of a shared workflow, the AI
+   author, compose, walkthroughs and the live room. A test reads every call in `src/`.
+2. **The run carries the limits** in `run.metadata['openwop-app.runLimits']`, a reserved
+   key written only by `host/runLimits.ts`. It is applied where every run is inserted,
+   and again when a run executes. The run **acts as the key**, so every existing check
+   and lookup that understands a key applies, credentials included. The person the run
+   would have acted for is kept as a second limit: the key's rights are narrowed by
+   theirs, so a starter with fewer rights than the key gains nothing.
+3. **"Run now" by a key** adds that key's limits, on any workflow. So does a host-event
+   binding a key made. A person who presses Run now is attributed, as D5 says, and does
+   not narrow the run.
+4. **Fork, redrive and sub-workflows keep the keys.** A fork drops the source's person
+   and records its own caller instead (the ADR 0024 rule).
+
+5. **The limits hold for everything a run does, not only inside a step** (review of #7883).
+   A conversation's turn is executed by the request that carries it, and credentials are
+   checked before a step opens; both now run under `withRunLimits`. A run a step starts
+   inherits the people as well as the keys. A live room saves against the definition in
+   storage, with compare-and-swap, so another instance's record of a key is not lost.
+6. **A schedule set up by a limited run keeps its limits** (second review of #7883).
+   `ScheduledJob.runLimits` holds the run's keys and people; `registerJob` takes it from the
+   run it executes in, and no caller or client can pass it. Every run the job fires starts
+   with it. A new actor (somebody else choosing the workflow, or taking the job over) ends it;
+   a label or time change does not. The people in it stop the job when they leave, and are
+   covered by erasure and the access export.
+7. **Work a limited run puts on a board keeps them too.** `KanbanWorkItem.runLimits` is
+   filled the same way, and the daemon's run starts with it. Somebody who presses Run on the
+   card is the cause themselves; what the card asks for still comes from the limited run.
+8. **The people behind a limited run cannot approve what it asks for** (third review of
+   #7883). The run acts as the key, so a lane that records who asked would name only the key.
+   `approvalService.ts` therefore adds the people to `submitterCauses` on every new request
+   and every renewed one, so no kind has to remember. Every check that refuses a submitter
+   reads that field too: pages, releases, email, funnels, ads and budgets, warehouse loads,
+   strategies, change sets, promotions, playbooks and undo. A change request keeps them in
+   `createdFor`, because its review is opened later by somebody else. Erasure and the access
+   export cover the field on every kind. The rule for an only approver is unchanged.
+   *Corrected 2026-12-27:* the run's keys count as well as its people. A run acts as its first
+   key, so the issuer of a second one (a key that starts a workflow another key wrote) was
+   not named, and could approve what their own key had asked for.
+
+**Rules worth knowing.**
+
+- A person's save that changes the content ends the limits. A save that changes nothing
+  does not: an autosave echo is not a change.
+- A published version keeps its own writer. A key's unpublished draft does not limit the
+  version a schedule runs. A key that publishes does. A *person* who publishes a key's
+  draft does not end the limits; changing and saving it does.
+- A key let into a live room counts as the writer from the moment it joins. Room edits
+  carry no author, so this cannot be narrower.
+- A key that is revoked or expired holds nothing, so its workflow is refused every
+  scoped action until a person changes and saves it.
+- A notice a step sends to "yourself" still goes to the person. An approval the run
+  asks for still counts that person as the one who asked.
+
+**Old rows.** A definition saved before this shipped names no writer, and it runs as it
+did. We cannot tell a key's old save from the host's own: version history recorded a
+person when there was one and nothing otherwise. Limiting every row without a recorded
+person would have stopped seeded and template workflows. The next save records it.
+
+**Not changed: a person.** A colleague with `workspace:write` who edits a workflow still
+changes what another person's schedule does with that person's rights. That is a product
+decision about trust between members, and it is open.
+
+**Not covered.** A card a limited run moves can fire its board's trigger. As with a host event,
+that run is a new cause: whoever set up the board chose the workflow, and it acts for nobody.
+An email a limited run schedules is one a person already approved; the sweep sends it as the
+key and does not apply the starter's limits again. A child of a run that a key started itself, on workflows only people
+wrote, still acts for nobody with the key as its narrowing subject (ADR 0832 D3). Of two keys
+that edit in one live room, the definition names the one that joined last. An
+agent, prompt or knowledge source that a key edited and a workflow then uses is not
+traced to the key.
+The news that a request was approved or sent back goes to whoever issued the key. The people behind
+the run may not decide it and are not told (ADR 0859 D3: a cause is never notified).
+
+**Erasure.** Erasing a person removes them from the board items they asked for and from the limits
+kept on those items; the item stays, and if it starts later it is bounded by nobody's rights.
+
+**Witness.** `test/adr0787-schedule-door.test.ts`, the block of the same name.
+
 ## Implementation record
 
 | Phase | Commit | Witnesses (each sabotaged red on committed code) |

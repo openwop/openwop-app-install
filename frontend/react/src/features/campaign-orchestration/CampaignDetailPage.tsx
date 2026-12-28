@@ -49,6 +49,7 @@ import { BriefStepLinks, CreateBoard, PreflightChecklist } from './CampaignStepP
 import { LaunchEstimatePanel } from './LaunchEstimatePanel.js';
 import { CampaignGoalSection, GOAL_ANCHOR } from './CampaignGoalSection.js';
 import { CampaignScheduleSection } from './CampaignScheduleSection.js';
+import { CampaignAdTargetSection } from './CampaignAdTargetSection.js';
 import { CampaignOwnerSection } from './CampaignOwnerSection.js';
 import { CAMPAIGN_STEPS, campaignStepPath, getCampaignProgress, isCampaignStep, listCampaignLabelOptions, type CampaignLabelOptions, type CampaignProgress, type CampaignStep } from './progressClient.js';
 
@@ -294,6 +295,8 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
       {on('plan') ? <CampaignGoalSection campaign={campaign} onSaved={(c) => { setCampaign(c); void loadProgress(); }} /> : null}
 
       {on('plan') ? <CampaignScheduleSection campaign={campaign} onSaved={(c) => setCampaign(c)} /> : null}
+
+      {on('plan') && campaign.channels.includes('ad_variants') ? <CampaignAdTargetSection campaign={campaign} onSaved={(c) => { setCampaign(c); void loadProgress(); }} /> : null}
 
       {on('plan') ? <CampaignOwnerSection campaign={campaign} onSaved={(c) => setCampaign(c)} /> : null}
 

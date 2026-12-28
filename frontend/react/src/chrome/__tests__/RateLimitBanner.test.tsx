@@ -11,11 +11,14 @@
  * with no second region or countdown spam; a later deadline/repeated onset speaks.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (k: string, o?: { seconds?: number }) => (o && o.seconds !== undefined ? `${k}:${o.seconds}` : k) }),
 }));
 import { RateLimitBanner } from '../RateLimitBanner.js';
+import { WriteQueueNotice } from '../WriteQueueNotice.js';
+import { sendOrQueue } from '../../sw/writeQueue.js';
+import { recordEntitlementAnswer } from '../../featureToggles/lastKnownEntitlement.js';
 import { _resetRateLimitSignal, noteRateLimited } from '../../client/rateLimitSignal.js';
 import { GlobalLiveRegion, announce, currentAnnouncements } from '../../ui/announce.js';
 
@@ -120,5 +123,40 @@ describe('RateLimitBanner', () => {
     if (!polite) throw new Error('fixture: the polite global host is absent');
     expect(screen.getByTestId('rate-limit-banner').textContent).toBe('rateLimitedBanner:3');
     expect(polite.textContent).toBe('rateLimitedBanner:3');
+  });
+});
+
+/** ADR 0873 D14. Red when: a waiting write is not announced to the person; the refusal hides
+ *  the server's reason; Discard or Try again does nothing; the notice stays when nothing waits. */
+describe('WriteQueueNotice', () => {
+  afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); });
+
+  it('says what waits, sends it when the connection returns, and shows a refusal with its actions', async () => {
+    vi.useRealTimers();
+    localStorage.clear();
+    recordEntitlementAnswer({ userId: 'u1', tenantId: 't1' }, ['dock'], []);
+    let answer: (() => Response) | null = null;
+    vi.stubGlobal('fetch', vi.fn(async () => { if (!answer) throw new TypeError('Failed to fetch'); return answer(); }));
+    render(<WriteQueueNotice />);
+    const save = () => sendOrQueue({ navigations: ['/dock'], queue: [{ method: 'POST', route: '/host/openwop-app/dock/counts' }] }, { method: 'POST', path: '/host/openwop-app/dock/counts', body: {}, label: 'PO 7' });
+    await act(async () => { await save(); });
+    await screen.findByText('queuedWritesWaiting');
+
+    answer = () => new Response(JSON.stringify({ error: 'conflict', message: 'This delivery is closed.' }), { status: 409 });
+    act(() => { window.dispatchEvent(new Event('online')); });
+    await screen.findByText('This delivery is closed.');
+    expect(screen.queryByText('queuedWritesWaiting')).toBeNull();
+    answer = () => new Response('{}', { status: 201 });
+    fireEvent.click(screen.getByRole('button', { name: 'queuedWriteRetry' }));
+    await waitFor(() => expect(screen.queryByText('This delivery is closed.')).toBeNull());
+    await waitFor(() => expect(localStorage.length, 'only the last known identity is left').toBe(1));
+
+    answer = null;
+    await act(async () => { await save(); });
+    answer = () => new Response(JSON.stringify({ error: 'conflict', message: 'Closed again.' }), { status: 409 });
+    act(() => { window.dispatchEvent(new Event('online')); });
+    await screen.findByText('Closed again.');
+    fireEvent.click(screen.getByRole('button', { name: 'queuedWriteDiscard' }));
+    await waitFor(() => expect(screen.queryByText('Closed again.')).toBeNull());
   });
 });

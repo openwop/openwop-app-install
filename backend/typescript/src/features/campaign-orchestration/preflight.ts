@@ -77,11 +77,11 @@ export const CHANNEL_POST_APPROVAL_NODE: Readonly<Record<CampaignChannel, string
  * Optional reads the checklist does not ask about: `campaign-brief` (every
  * channel already has its brief, the `brief` item), and ad variants' Documents,
  * which is only the fallback when there is no ad account (the `ad-account` item
- * already blocks that case).
+ * already covers that case) and Campaign orchestration, which is on for any campaign.
  */
 const NOT_ASKED: Readonly<Record<string, readonly string[]>> = {
   '*': ['campaign-brief'],
-  'feature.campaign-channels.nodes.publish-ad-variants': ['documents'],
+  'feature.campaign-channels.nodes.publish-ad-variants': ['documents', 'campaign-orchestration'],
 };
 
 /** What one enabled channel needs after approval: `required` reads fail the
@@ -124,8 +124,13 @@ export async function runPreflight(tenantId: string, campaign: MarketingCampaign
     // enables ads; a connection that needs reconsent is named, not counted.
     if (own.channels.some((c) => c.enabled && c.type === 'ad_variants')) {
       const ads = await adAccountsForOrg(tenantId, campaign.orgId);
+      // ADR 0167 (addition 2026-12-26) — connected is not chosen: without an account
+      // on the campaign, approved ads become a document. True, and allowed, so it warns.
+      const target = campaign.adTarget;
       items.push(ads.active.length > 0
-        ? { id: 'ad-account', status: 'ok', blocking: true }
+        ? target && ads.active.includes(target.platform)
+          ? { id: 'ad-account', status: 'ok', blocking: true }
+          : { id: 'ad-account', status: 'warn', blocking: false, missing: [target ? `reconnect:${target.platform}` : 'choose_ad_account'] }
         : { id: 'ad-account', status: 'missing', blocking: true, ...(ads.inactive.length ? { missing: ads.inactive.map((p) => `reconnect:${p}`) } : {}) });
     }
     // ISS-060 — each enabled channel's post-approval feature. Without this, a
@@ -160,7 +165,8 @@ export async function runPreflight(tenantId: string, campaign: MarketingCampaign
     }
   }
   items.push(campaign.goal ? { id: 'goal', status: 'ok', blocking: false } : { id: 'goal', status: 'warn', blocking: false });
-  for (const i of items) i.source = ITEM_SOURCE[i.id];
+  // The ad account is chosen on Plan; a missing connection is still the Launch step's.
+  for (const i of items) i.source = i.missing?.includes('choose_ad_account') ? 'plan' : ITEM_SOURCE[i.id];
   // ADR 1246 D5 — the registered advisory checks. Non-blocking by contract, so they
   // never change `ready` (which gates the launch run).
   const checks = await runRegisteredPreflightChecks({ tenantId, orgId: campaign.orgId, campaignId: campaign.id, channels: campaign.channels ?? [] }, isEnabled);

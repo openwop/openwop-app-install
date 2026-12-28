@@ -52,8 +52,9 @@ test.describe('API keys tab (ADR 0800)', () => {
     await loginPersonal(page.request, `api-keys-${Date.now()}@e2e.test`);
     await page.goto('/access?tab=api-keys');
 
-    await page.getByLabel('Name this key').fill('Laptop — CLI');
     await page.getByRole('button', { name: 'Create key' }).click();
+    await page.getByLabel('Name this key').fill('Laptop — CLI');
+    await page.getByRole('dialog').getByRole('button', { name: 'Create key' }).click();
 
     const issued = page.getByRole('region', { name: 'Your new key' });
     await expect(issued).toBeVisible();
@@ -99,10 +100,11 @@ test.describe('API keys tab (ADR 0800)', () => {
   test('the CLI preset reaches the workspace too, expires on the date chosen, and still cannot manage keys', async ({ page, playwright, baseURL }) => {
     await loginPersonal(page.request, `api-keys-cli-${Date.now()}@e2e.test`);
     await page.goto('/access?tab=api-keys');
+    await page.getByRole('button', { name: 'Create key' }).click();
     await page.getByLabel('Name this key').fill('Terminal');
     await page.getByRole('radio', { name: /CLI — act as me/ }).check();
     await page.getByLabel('Expires after').selectOption('30');
-    await page.getByRole('button', { name: 'Create key' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Create key' }).click();
     const issued = page.getByRole('region', { name: 'Your new key' });
     await expect(issued).toBeVisible();
     const token = (await issued.locator('pre').first().innerText()).trim();

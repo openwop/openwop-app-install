@@ -231,6 +231,43 @@ and both descriptions. The agent pack is bumped with its prompt.
 is unchanged. Free text that names a person stays the author's speech (the
 same rule ADR 0879 applied to channels).
 
+### D11 — a feature registers its own commentable type (2026-12-26, issue 7215)
+
+`TARGETS` was closed, so an adopter that wanted a thread on its own record built a second
+message store. `registerCommentTarget('<featureId>.<name>', target)`, called from a
+feature's `registerRoutes`, adds one. `resolveCommentTarget` reads the built-in map, then
+the registry, so D1 to D10 hold for a registered type with no second path:
+
+- `featureId` must be a registered toggle, checked at boot; the toggle and plan are then
+  checked by D2's `ownerEntitled` before `validate` runs.
+- The type must start with its `featureId` and a dot. No built-in has a dot, so none can
+  be shadowed.
+- `validate` is the feature's share of the access rule: the record is in this (tenant,
+  org) and this caller may see it. D3 asks it again for each person before a notification.
+- Export, retention and erasure work on every row whatever its type, so they need nothing.
+  Deleting a record does not: the feature calls `pruneThreadsForDeletedResources`.
+
+### D12 — comments on any canvas type (2026-12-27, issue 5924)
+
+`registerCanvasComments({ resourceType, featureId, canvasTypeId, elementIds, path })` is D11
+for a canvas. The host supplies what every canvas needs: the canvas's own read rule and org
+(ADR 1160 D3, the helper documents and slides now share), and deleting the threads when the
+canvas goes. The feature says which element ids exist and where a notification opens.
+
+- One thread list per canvas. A comment is pinned by its `anchor`: an `element` id, or a
+  `point` in 0–1 of the canvas. Documents and slides keep their `<canvas>#<part>` threads.
+- A pin may name an older version, and the element must exist when the comment is made. A
+  comment outlives its element; the feature's `pinLabel` says the element is gone.
+- Members only. A share-link visitor cannot comment: that needs a public write path with its
+  own identity, abuse and moderation rules, which is a separate decision.
+- A stored row whose feature is not installed answers the uniform `null`.
+- The chat tools' schemas are read from the same set on each turn, not copied at boot.
+- `ResolvedTarget.path` (new, optional) is where a notification opens, an in-app path
+  only. The Comments page cannot show a registered type; the feature renders
+  `CommentsPanel` on its own page.
+
+No wire change: `resourceType` is a host-extension string.
+
 ## Feature evaluation matrix
 
 | # | Dimension | Decision |

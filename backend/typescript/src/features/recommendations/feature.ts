@@ -13,10 +13,13 @@ import { registerRecommendationsRoutes } from './routes.js';
 import { buildRecommendationsSurface } from './surface.js';
 import { registerRecommendationsAgentTools } from './agentTools.js';
 import { startRecoAffinitySweep } from './affinityRebuild.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportRecommendationsData } from './recommendationsService.js';
 
 export const recommendationsFeature: BackendFeature = {
   id: 'recommendations',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('recommendations', exportRecommendationsData); // ADR 1227 P5 — read-only workspace export
     registerRecommendationsRoutes(deps);
     // CFP-1 — the Merchandiser's conversational tools (chat-first port).
     registerRecommendationsAgentTools();

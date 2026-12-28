@@ -25,6 +25,8 @@ import { writeErrorMessage } from '../lib/writeAccess.js';
 import { readErrorDetail } from '../client/errorEnvelope.js';
 import { featureStoreHref } from '../featureToggles/lockedTargets.js';
 import { skipReasonKey } from './skipReasonKey.js';
+import { describeCadence } from './describeCadence.js';
+import { listWorkflowSummaries } from '../workflows/workflowsClient.js';
 
 /** Cadence preset key → schedules-catalog label key. Keeps the localized label
  *  lookup off the persisted CADENCE_PRESETS (whose `label` is the en fallback). */
@@ -50,11 +52,20 @@ export const LOCAL_TZ = (() => {
   try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { return 'UTC'; }
 })();
 
-/** Human cadence for a stored cron expression (localized preset label, else the
- *  raw cron). */
+/** Human cadence for a stored cron expression: the localized preset label, else
+ *  the cron in words ("every Friday at 9:00 AM") for every shape
+ *  `describeCadence` reads (issue 7812 — a seeded or chat-made schedule is rarely a
+ *  preset, and its row showed the raw cron line). Only a cron none of those
+ *  cover is shown verbatim. */
 export function cadenceLabel(cronExpr: string): string {
   const preset = CADENCE_PRESETS.find((p) => p.cronExpr === cronExpr);
-  return preset ? cadenceKeyLabel(preset.key) : cronExpr;
+  if (preset) return cadenceKeyLabel(preset.key);
+  return describeCadence(cronExpr, {
+    hourly: () => i18n.t('schedules:cadenceHourly'),
+    daily: (time) => i18n.t('schedules:cadenceDailyAt', { time }),
+    weekdays: (time) => i18n.t('schedules:cadenceWeekdaysAt', { time }),
+    weekly: (day, time) => i18n.t('schedules:cadenceWeeklyAt', { day, time }),
+  });
 }
 /** The edit select's value for a stored cadence: its preset key, or `KEEP` for
  *  anything the presets cannot express (a one-shot, an 08:00 chat-created cron).
@@ -136,6 +147,19 @@ export function SubjectSchedulesPanel({ client, workflows, copy, readOnly = fals
   // had been asked for — and again if the read failed. Shared by three subjects
   // (projects, profiles, agents), so both defects were shipped three times.
   const [jobs, setJobs] = useState<SubjectScheduleRow[] | null>(null);
+  // issue 7812 — `workflowName` knows only the built-in portfolio, so a tenant's own
+  // workflow (a copy of a chain template, `wf.copy.…`) was listed by its id. The
+  // caller's workflow list carries the names. Best effort: a failed read leaves
+  // the old fallback, it must not take the schedules down with it.
+  const [ownNames, setOwnNames] = useState<ReadonlyMap<string, string>>(new Map());
+  useEffect(() => {
+    let live = true;
+    void listWorkflowSummaries({ includeManaged: true })
+      .then((rows) => { if (live) setOwnNames(new Map(rows.map((r) => [r.workflowId, r.name]))); })
+      .catch(() => { /* names stay on the built-in fallback */ });
+    return () => { live = false; };
+  }, []);
+  const nameOf = (workflowId: string): string => ownNames.get(workflowId) || workflowName(workflowId);
   const [jobsFailed, setJobsFailed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // A notice carries the text to ANNOUNCE separately: it mounts with its text
@@ -235,7 +259,7 @@ export function SubjectSchedulesPanel({ client, workflows, copy, readOnly = fals
   };
 
   const onDelete = async (job: SubjectScheduleRow): Promise<void> => {
-    const label = job.workflowId ? workflowName(job.workflowId) : job.cronExpr;
+    const label = job.workflowId ? nameOf(job.workflowId) : job.cronExpr;
     if (!(await confirm({ title: t('deleteConfirm', { label }), danger: true, confirmLabel: t('common:delete') }))) return;
     await act(`delete:${job.jobId}`, async () => { await client.remove(job.jobId); await refresh(); });
   };
@@ -263,7 +287,7 @@ export function SubjectSchedulesPanel({ client, workflows, copy, readOnly = fals
               <div className="u-flex u-items-center u-gap-2-5 u-wrap">
                 <div className="u-flex-1 u-minw-200">
                   <div className="u-fw-600 u-fs-14 u-flex u-items-center u-gap-1-5">
-                    {job.workflowId ? workflowName(job.workflowId) : t('noWorkflow')}
+                    {job.workflowId ? nameOf(job.workflowId) : t('noWorkflow')}
                     {job.planLapsed
                       ? <span className="chip chip--warning"><AlertIcon size={11} aria-hidden /> {t('statusPlanLapsed')}</span>
                       : <span className={`chip ${job.enabled ? 'chip--success' : 'chip--muted'}`}>{job.enabled ? t('statusActive') : t('statusPaused')}</span>}
@@ -329,7 +353,7 @@ export function SubjectSchedulesPanel({ client, workflows, copy, readOnly = fals
                 <div className="agentsched-edit-row">
                   <select value={editWf} onChange={(e) => setEditWf(e.target.value)} aria-label={t('workflowLabel')} className="agentsched-edit-wf">
                     {noWorkflows ? <option value="">{t('assignWorkflowFirst')}</option> : null}
-                    {workflows.map((w) => <option key={w} value={w}>{workflowName(w)}</option>)}
+                    {workflows.map((w) => <option key={w} value={w}>{nameOf(w)}</option>)}
                   </select>
                   <select value={editCadence} onChange={(e) => setEditCadence(e.target.value)} aria-label={t('cadenceLabel')}>
                     {cadenceKey(job.cronExpr) === KEEP_CADENCE ? <option value={KEEP_CADENCE}>{t('keepCadence', { cadence: cadenceLabel(job.cronExpr) })}</option> : null}
@@ -348,7 +372,7 @@ export function SubjectSchedulesPanel({ client, workflows, copy, readOnly = fals
           <strong className="u-fs-14">{t('createHeading')}</strong>
           <div className="u-flex u-gap-1-5 u-mt-1-5 u-wrap u-items-center">
             <select value={wfId} onChange={(e) => setWfId(e.target.value)} aria-label={t('workflowLabel')} className="u-minw-200">
-              {workflows.map((w) => <option key={w} value={w}>{workflowName(w)}</option>)}
+              {workflows.map((w) => <option key={w} value={w}>{nameOf(w)}</option>)}
             </select>
             <select value={cadence} onChange={(e) => setCadence(e.target.value)} aria-label={t('cadenceLabel')}>
               {CADENCE_PRESETS.map((p) => <option key={p.key} value={p.key}>{cadenceKeyLabel(p.key)}</option>)}

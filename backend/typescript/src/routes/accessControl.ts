@@ -17,6 +17,9 @@
  *   POST   /orgs/:orgId/members           add a member               [host:members:manage]
  *   PATCH  /orgs/:orgId/members/:memberId edit roles/teams/identity  [host:members:manage]
  *   DELETE /orgs/:orgId/members/:memberId remove (≥1-owner guarded)  [host:members:manage]
+ *   GET    /orgs/:orgId/members/deactivated  list the deactivated ones (ADR 0815 D7)
+ *   POST   /orgs/:orgId/members/:memberId/deactivate  end access, keep the record [host:members:manage]
+ *   POST   /orgs/:orgId/members/:memberId/reactivate  bring them back             [host:members:manage]
  *   POST   /orgs/:orgId/members/:memberId/transfer-ownership  grant owner (+stepDown) [host:org:manage]
  *   GET    /orgs/:orgId/groups            list groups
  *   POST   /orgs/:orgId/groups            create a group (roles+members) [host:groups:manage]
@@ -28,6 +31,9 @@
  * (architect finding 2). Nested team/member routes additionally verify the
  * row's orgId matches the path :orgId so a valid-but-foreign id can't be
  * addressed through another org.
+ *
+ * Every GET under /orgs/:orgId also answers 404 for an org that GET /orgs does
+ * not list for the caller (issue 7849, `loadOrgReadable`).
  *
  * Enforcement: `requireScope` gates the management mutations here (always on).
  * The PROTOCOL runs/artifacts paths + the RFC 0049 §C decision seam below are
@@ -65,6 +71,12 @@ import {
   getMember,
   updateMember,
   deleteMember,
+  assertNotDeactivated,
+  deactivateMember,
+  listDeactivatedMembers,
+  reactivateMember,
+  removeDeactivatedMember,
+  rolesOnReactivation,
   createGroup,
   listGroups,
   getGroup,
@@ -95,8 +107,10 @@ import { isSuperadmin, superadminNeedsMfa } from '../host/superadmin.js';
 import { samlSettings } from '../host/auth/samlSso.js';
 import { recordLegacySubjectBind, refuseLastingGrant, type AddExistingGuards } from './orgAddExisting.js';
 import { refuseLastingAccess } from '../host/recentAuth.js';
+import { appendAudit } from '../host/auditChainService.js';
+import { createLogger } from '../observability/logger.js';
 import { actingAccess, actingMemberId, callerOrgAccess, callerTenantAccess, requireOwner } from '../host/actingAccess.js';
-import { memberAdded, memberRolesChanged, registerMemberLifecycleEvents } from '../host/memberLifecycleEvents.js';
+import { memberAdded, memberReactivated, memberRolesChanged, registerMemberLifecycleEvents } from '../host/memberLifecycleEvents.js';
 
 /**
  * Reference-host DEMO SEAM: `x-openwop-act-as: <memberId>` lets the tenant
@@ -315,7 +329,8 @@ function parseMemberIds(value: unknown): string[] | undefined {
   return value as string[];
 }
 
-/** Load an org owned by the caller's tenant, or throw 404 (IDOR guard). */
+/** Load an org owned by the caller's tenant, or throw 404 (IDOR guard). This is the
+ *  TENANT check only: a write adds `requireScope`, a read uses `loadOrgReadable`. */
 async function loadOrgOwned(req: Request, orgId: string) {
   const org = await getOrg(orgId);
   if (!org || org.tenantId !== tenantOf(req)) {
@@ -342,21 +357,40 @@ export async function listCallerOrgs(req: Request): Promise<Organization[]> {
   const tenantId = tenantOf(req);
   const orgs = await listOrgs(tenantId);
   if (orgs.length === 0) return orgs;
-  if (isSuperadmin(req) || req.principal?.tenants?.includes('*') === true || req.principal?.auth?.kind === 'env-key') return orgs;
-  if (isMembershipRootedWorkspace(tenantId) && callerSubject(req)) {
-    const admin = await actingAccess(req, await callerTenantAccess(req));
-    if (admin.scopes.includes('host:members:manage')) return orgs;
-  }
+  if (await seesEveryOrg(req)) return orgs;
   const visible: Organization[] = [];
   for (const org of orgs) { // sequential: each resolve reads the member stores, and the pool is small
-    const access = await actingAccess(req, await callerOrgAccess(req, org.orgId), org.orgId);
-    if (access.scopes.length > 0) visible.push(org);
+    if (await holdsScopeInOrg(req, org.orgId)) visible.push(org);
   }
   return visible;
 }
 
+/** The callers `GET /orgs` lists everything for (see `listCallerOrgs`). */
+async function seesEveryOrg(req: Request): Promise<boolean> {
+  if (isSuperadmin(req) || req.principal?.tenants?.includes('*') === true || req.principal?.auth?.kind === 'env-key') return true;
+  if (!isMembershipRootedWorkspace(tenantOf(req)) || !callerSubject(req)) return false;
+  const admin = await actingAccess(req, await callerTenantAccess(req));
+  return admin.scopes.includes('host:members:manage');
+}
+
+async function holdsScopeInOrg(req: Request, orgId: string): Promise<boolean> {
+  return (await actingAccess(req, await callerOrgAccess(req, orgId), orgId)).scopes.length > 0;
+}
+
+/** Load an org the caller may READ: one `GET /orgs` lists for them. Issue 7849: the
+ *  by-id reads checked the tenant alone, so a member of one client's org who had
+ *  another's id read its people's names and emails. A hidden org answers the same
+ *  404 as a missing one, so the read does not confirm that the id exists. */
+async function loadOrgReadable(req: Request, orgId: string): Promise<Organization> {
+  const org = await loadOrgOwned(req, orgId);
+  if (!(await seesEveryOrg(req)) && !(await holdsScopeInOrg(req, orgId))) {
+    throw new OpenwopError('not_found', 'Organization not found.', 404, { orgId });
+  }
+  return org;
+}
+
 /** Organization and workspace-member counts for the Access hub summary (ADR 0864).
- *  Same authority as `GET /orgs` and `GET /orgs/:orgId/members` (`loadOrgOwned`):
+ *  Same authority as `GET /orgs` and, for the root, `GET /orgs/:orgId/members`:
  *  the session tenant's own rows. Both reads are tenant-indexed. */
 export async function readOrgCounts(req: Request): Promise<{ orgs: number; members: number }> {
   const [orgs, members] = await Promise.all([listCallerOrgs(req), listWorkspaceRootMembers(tenantOf(req))]);
@@ -412,6 +446,30 @@ const subjectsOf = async (memberIds: readonly string[] | undefined): Promise<Arr
 
 /** Does `after` hold something `before` does not? (`undefined` = not being changed.) */
 const gains = (before: readonly string[], after: readonly string[] | undefined): boolean => (after ?? []).some((x) => !before.includes(x));
+
+const log = createLogger('routes.accessControl');
+
+type Deactivated = Awaited<ReturnType<typeof listDeactivatedMembers>>[number];
+
+/** The org's deactivated membership this request names, else 404. */
+async function deactivatedMember(req: Request): Promise<Deactivated> {
+  const kept = (await listDeactivatedMembers(tenantOf(req), req.params.orgId!)).find((d) => d.memberId === req.params.memberId);
+  if (!kept) throw new OpenwopError('not_found', 'Member not found.', 404, { memberId: req.params.memberId });
+  return kept;
+}
+
+/** The same fields a member listing shows, and when it ended. */
+/** `owner`: they would come back as one, by role or through a group (only an owner may do that). */
+const deactivatedView = async (kept: Deactivated): Promise<Omit<Deactivated, 'key' | 'groupIds'> & { owner: boolean }> => {
+  const { key: _key, groupIds: _groupIds, ...d } = kept;
+  return { ...d, owner: namesOwner(await rolesOnReactivation(kept)) };
+};
+
+/** One line in the workspace's audit chain about a deactivated member. */
+async function auditMember(req: Request, kind: string, m: { memberId: string; subject?: string; roles: readonly string[] }): Promise<void> {
+  const actor = callerSubject(req);
+  await appendAudit(tenantOf(req), kind, { orgId: req.params.orgId, memberId: m.memberId, ...(m.subject ? { subject: m.subject } : {}), roles: [...m.roles], ...(actor ? { actor } : {}) });
+}
 
 export function memberCreateHandler(opts: MemberRouteOptions = {}): RequestHandler {
   return async (req, res, next) => {
@@ -500,6 +558,7 @@ export function memberPatchHandler(opts: MemberRouteOptions = {}): RequestHandle
       if (subject && (await listMembers(tenantOf(req), req.params.orgId)).some((m) => m.subject === subject)) {
         throw new OpenwopError('conflict', 'That identity is already a member of this organization.', 409, { field: 'subject', memberId: member.memberId, reason: 'identity_taken' });
       }
+      if (subject) await assertNotDeactivated(tenantOf(req), req.params.orgId, subject); // ADR 0815 D7
     }
     // Binding a placeholder hands its person every role on the row; otherwise only a role they lack counts.
     if (subject && subject !== member.subject) await refuseLastingGrant(req, [subject], 'link this person');
@@ -636,7 +695,7 @@ export function registerAccessControlRoutes(app: Express): void {
 
   app.get('/host/openwop-app/orgs/:orgId', async (req, res, next) => {
     try {
-      res.json(await loadOrgOwned(req, req.params.orgId));
+      res.json(await loadOrgReadable(req, req.params.orgId));
     } catch (err) {
       next(err);
     }
@@ -677,7 +736,7 @@ export function registerAccessControlRoutes(app: Express): void {
   // ── Teams (nested under an org) ──
   app.get('/host/openwop-app/orgs/:orgId/teams', async (req, res, next) => {
     try {
-      await loadOrgOwned(req, req.params.orgId);
+      await loadOrgReadable(req, req.params.orgId);
       res.json({ teams: await listTeams(tenantOf(req), req.params.orgId) });
     } catch (err) {
       next(err);
@@ -740,7 +799,7 @@ export function registerAccessControlRoutes(app: Express): void {
   // ── Members (nested under an org) ──
   app.get('/host/openwop-app/orgs/:orgId/members', async (req, res, next) => {
     try {
-      await loadOrgOwned(req, req.params.orgId);
+      await loadOrgReadable(req, req.params.orgId);
       res.json({ members: await listMembers(tenantOf(req), req.params.orgId) });
     } catch (err) {
       next(err);
@@ -757,7 +816,12 @@ export function registerAccessControlRoutes(app: Express): void {
       const access = await requireScope(req, 'host:members:manage');
       const member = await getMember(req.params.memberId);
       if (!member || member.tenantId !== tenantOf(req) || member.orgId !== req.params.orgId) {
-        throw new OpenwopError('not_found', 'Member not found.', 404, { memberId: req.params.memberId });
+        const kept = await deactivatedMember(req); // ADR 0815 D7 — or 404
+        if (namesOwner(await rolesOnReactivation(kept))) requireOwner(req, access, 'remove an owner');
+        await auditMember(req, 'security.org.deactivated-member-removed', kept);
+        await removeDeactivatedMember(kept);
+        res.status(204).end();
+        return;
       }
       // ≥1-owner invariant is enforced inside `deleteMember` (atomic post-write
       // re-check): removing a workspace's last owner is rejected with `conflict`
@@ -768,6 +832,55 @@ export function registerAccessControlRoutes(app: Express): void {
       const actor = callerSubject(req);
       await deleteMember(req.params.memberId, actor ? { actor } : {});
       res.status(204).end();
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // ── Deactivated members (ADR 0815 D7): no access, kept on the list, can come back ──
+  app.get('/host/openwop-app/orgs/:orgId/members/deactivated', async (req, res, next) => {
+    try {
+      await loadOrgOwned(req, req.params.orgId);
+      res.json({ members: await Promise.all((await listDeactivatedMembers(tenantOf(req), req.params.orgId)).map(deactivatedView)) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/host/openwop-app/orgs/:orgId/members/:memberId/deactivate', async (req, res, next) => {
+    try {
+      await loadOrgOwned(req, req.params.orgId);
+      const access = await requireScope(req, 'host:members:manage');
+      const member = await getMember(req.params.memberId);
+      if (!member || member.tenantId !== tenantOf(req) || member.orgId !== req.params.orgId) {
+        throw new OpenwopError('not_found', 'Member not found.', 404, { memberId: req.params.memberId });
+      }
+      if (await isEffectiveOwner(member.memberId)) requireOwner(req, access, 'deactivate an owner');
+      const actor = callerSubject(req);
+      const kept = await deactivateMember(member.memberId, actor ? { actor } : {});
+      if (!kept) throw new OpenwopError('not_found', 'Member not found.', 404, { memberId: req.params.memberId });
+      // After, unlike the other two: the last-owner rule can still refuse this one, and
+      // the trail must not say it happened. The access is gone; a failed line is logged.
+      await auditMember(req, 'security.org.member-deactivated', kept).catch((err: unknown) => {
+        log.error('member_deactivated_audit_failed', { tenantId: kept.tenantId, orgId: kept.orgId, memberId: kept.memberId, error: err instanceof Error ? err.message : String(err) });
+      });
+      res.json(await deactivatedView(kept));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/host/openwop-app/orgs/:orgId/members/:memberId/reactivate', async (req, res, next) => {
+    try {
+      await loadOrgOwned(req, req.params.orgId);
+      const access = await requireScope(req, 'host:members:manage');
+      const kept = await deactivatedMember(req);
+      if (namesOwner(await rolesOnReactivation(kept))) requireOwner(req, access, 'bring back an owner');
+      await refuseLastingGrant(req, [kept.subject], 'bring this person back');
+      await auditMember(req, 'security.org.member-reactivated', kept);
+      const member = await reactivateMember(kept);
+      memberReactivated(member, callerSubject(req));
+      res.json(member);
     } catch (err) {
       next(err);
     }
@@ -827,7 +940,7 @@ export function registerAccessControlRoutes(app: Express): void {
   // ── Groups (cross-cutting RBAC units carrying roles) ──
   app.get('/host/openwop-app/orgs/:orgId/groups', async (req, res, next) => {
     try {
-      await loadOrgOwned(req, req.params.orgId);
+      await loadOrgReadable(req, req.params.orgId);
       res.json({ groups: await listGroups(tenantOf(req), req.params.orgId) });
     } catch (err) {
       next(err);
@@ -909,7 +1022,7 @@ export function registerAccessControlRoutes(app: Express): void {
   // ── Custom roles (org-defined, beyond the built-in catalog) ──
   app.get('/host/openwop-app/orgs/:orgId/roles', async (req, res, next) => {
     try {
-      await loadOrgOwned(req, req.params.orgId);
+      await loadOrgReadable(req, req.params.orgId);
       res.json({
         roles: BUILT_IN_ROLE_IDS.map((id) => BUILT_IN_ROLES[id]),
         customRoles: await listCustomRoles(tenantOf(req), req.params.orgId),

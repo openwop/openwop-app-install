@@ -78,6 +78,9 @@ export const messages = {
   // SignInButton — account menu
   myProfile: 'Mi perfil',
   team: 'Equipo',
+  signOutUnsentTitle_one: '¿Cerrar sesión y perder {{count}} cambio sin enviar?',
+  signOutUnsentTitle_other: '¿Cerrar sesión y perder {{count}} cambios sin enviar?',
+  signOutUnsentBody: 'Los cambios que hizo sin conexión solo están en este dispositivo. Al cerrar sesión se eliminan.',
   signOut: 'Cerrar sesión',
   deleteAccount: 'Eliminar cuenta',
   // ADR 1170 — self-serve data export

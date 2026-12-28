@@ -278,7 +278,7 @@ async function decideRollout(
   if (outcome === 'approved' && approval.status === 'pending') {
     // Separation of duties: the requester may not approve while another agency admin can.
     const verdict = await selfApprovalVerdict({
-      tenantId, approvalId, decider, submitters: [rollout.requestedBy], logTag: 'playbook_rollout',
+      tenantId, approvalId, decider, submitters: [rollout.requestedBy, ...(approval.submitterCauses ?? [])], logTag: 'playbook_rollout',
       otherApproverExists: (self, exclude) => hasDistinctScopeHolder(tenantId, 'host:members:manage', self, { orgId: tenantId, alsoExclude: exclude }),
     });
     if (verdict !== 'allowed') throw selfApprovalRefusal(verdict, 'You requested this rollout, so another agency admin has to approve it.');

@@ -9,7 +9,8 @@
  *    action, or raise the count here with the reason in the commit;
  *  - a lower count fails too, until the baseline below is lowered to match, so a
  *    moved form cannot quietly come back.
- * Baseline measured 2026-11-14 with /projects moved (PR 1 of issue 5921).
+ * Baseline measured 2026-11-14 with /projects moved (PR 1 of issue 5921); Users, Domains,
+ * Sharing and API keys moved 2026-12-26 (PR 2).
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
@@ -43,23 +44,15 @@ const BASELINE: Record<string, number> = {
   'features/connections/VaultAdminPanel.tsx': 1,
   'features/consent/ConsentPage.tsx': 1,
   'features/creative-video/CreativeVideoPage.tsx': 1,
-  'features/crm/BookingTab.tsx': 1,
-  'features/crm/CompaniesTab.tsx': 1,
   'features/crm/CompanyDetailPage.tsx': 1,
-  'features/crm/ContactFieldsPage.tsx': 1,
-  'features/crm/ContactsTab.tsx': 4,
+  'features/crm/ContactsTab.tsx': 3,
   'features/crm/DealDetailPage.tsx': 2,
-  'features/crm/DealsTab.tsx': 1,
   'features/crm/GmailSyncTab.tsx': 1,
-  'features/crm/PipelinesPage.tsx': 2,
+  'features/crm/PipelinesPage.tsx': 1,
   'features/crm/PublicBookingPage.tsx': 1,
   'features/crm/PublicSignPage.tsx': 1,
-  'features/crm/SignTab.tsx': 1,
-  'features/crm/TasksTab.tsx': 1,
   'features/csm/CsmPage.tsx': 3,
-  'features/custom-domains/DomainsPage.tsx': 1,
   'features/dealers/OutletDetailPage.tsx': 1,
-  'features/developer-keys/ApiKeysPage.tsx': 1,
   'features/docs/DocsPublicPage.tsx': 1,
   'features/email/EmailPage.tsx': 1,
   'features/entities/EntitiesPage.tsx': 2,
@@ -79,11 +72,9 @@ const BASELINE: Record<string, number> = {
   'features/recommendations/RecommendationsPage.tsx': 2,
   'features/settings-shell/SecurityPanel.tsx': 1,
   'features/sharing/SharedVerifyPanel.tsx': 1, // ADR 1141 — a visitor's one-time-code entry on the public share page, not a create action (the PublicSignPage class)
-  'features/sharing/SharingPage.tsx': 2,
   'features/site/BlogPage.tsx': 1,
   'features/strategy/StrategyPage.tsx': 1,
   'features/territories/TerritoriesPage.tsx': 3,
-  'features/users/UsersPage.tsx': 1,
   'features/webinars/WebinarsPage.tsx': 2,
 };
 

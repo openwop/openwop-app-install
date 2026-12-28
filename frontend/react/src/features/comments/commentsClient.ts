@@ -29,6 +29,9 @@ export type ResourceType =
 export const ALL_RESOURCE_TYPES: readonly ResourceType[] = [
   'cms_page', 'kb_collection', 'chat_message', 'canvas_document', 'priority_idea', 'creative_brief', 'canvas_slides', 'media_asset',
 ];
+/** Issue 7215 — a type a feature registered on the backend, `<featureId>.<name>`. A
+ *  `CommentsPanel` on that feature's own page takes one; the Comments page does not. */
+export type CommentableType = ResourceType | `${string}.${string}`;
 export function isResourceType(v: unknown): v is ResourceType {
   return typeof v === 'string' && (ALL_RESOURCE_TYPES as readonly string[]).includes(v);
 }
@@ -42,7 +45,7 @@ export type CommentStatus = 'open' | 'resolved';
 export interface Comment {
   commentId: string;
   orgId: string;
-  resourceType: ResourceType;
+  resourceType: CommentableType;
   resourceId: string;
   parentId?: string;
   body: string;
@@ -162,18 +165,18 @@ const base = (orgId: string): string => `${root}/comments/orgs/${encodeURICompon
  */
 /** The thread plus the caller's capabilities on it (ADR 0881 D7). `viewer` is `null`
  *  against a host that predates it — the panel then claims nothing about ownership. */
-export async function readThread(orgId: string, resourceType: ResourceType, resourceId: string): Promise<{ comments: Comment[]; viewer: ThreadViewer | null }> {
+export async function readThread(orgId: string, resourceType: CommentableType, resourceId: string): Promise<{ comments: Comment[]; viewer: ThreadViewer | null }> {
   const q = new URLSearchParams({ resourceType, resourceId });
   const res = await fetch(`${base(orgId)}?${q.toString()}`, fetchOpts({ headers: authedHeaders() }));
   const out = await asJson<{ comments: Comment[]; viewer?: ThreadViewer }>(res, 'listThread');
   return { comments: out.comments, viewer: out.viewer ?? null };
 }
 
-export async function listThread(orgId: string, resourceType: ResourceType, resourceId: string): Promise<Comment[]> {
+export async function listThread(orgId: string, resourceType: CommentableType, resourceId: string): Promise<Comment[]> {
   return (await readThread(orgId, resourceType, resourceId)).comments;
 }
 
-export async function postComment(orgId: string, input: { resourceType: ResourceType; resourceId: string; body: string; parentId?: string; mentions?: string[]; anchor?: CommentAnchor }): Promise<CommentWrite> {
+export async function postComment(orgId: string, input: { resourceType: CommentableType; resourceId: string; body: string; parentId?: string; mentions?: string[]; anchor?: CommentAnchor }): Promise<CommentWrite> {
   const res = await fetch(base(orgId), fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(input) }));
   return asJson<CommentWrite>(res, 'postComment');
 }

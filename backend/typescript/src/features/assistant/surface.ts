@@ -11,7 +11,6 @@ import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { surfaceStr as str, surfaceOptStr as optStr, type FeatureSurface } from '../../host/featureSurfaces.js';
 import { OpenwopError } from '../../types.js';
 import {
-  listCommitments,
   upsertCommitmentBySource,
   updateCommitment,
   listDecisions,
@@ -34,6 +33,7 @@ import { listPendingActions } from '../../host/actionQueue/store.js';
 import { isPersonalTenantId } from '../../host/requestSubject.js';
 import { prioritize, PRIORITY_PROFILES, type PriorityProfile } from './prioritization.js';
 import { composeBriefing } from './briefing.js';
+import { commitmentViewerOf, getCommitmentFor, listCommitmentsFor, mayEditCommitment, ownerForPerson } from './commitmentAccess.js';
 import { enqueueActionWithApproval } from '../../host/actionQueue/approval.js';
 import { getNotificationEmitter } from '../../notifications/emitter.js';
 import { sanitizeFreeText } from '../../byok/textRedaction.js';
@@ -87,15 +87,28 @@ function num(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }
 
-export function buildAssistantSurface(scope: BundleScope): FeatureSurface {
+/**
+ * `asPerson` is the lane of a person asking in a conversation only they can read: they get
+ * their own commitments, and what they record is theirs. A workflow run never has it, even one started for a
+ * person: its loops feed the whole workspace, and others can open its output.
+ */
+export function buildAssistantSurface(scope: BundleScope, opts: { asPerson?: true } = {}): FeatureSurface {
   const tenantId = scope.tenantId;
+  const person = opts.asPerson ? scope.actingUserId : undefined;
+  const viewer = () => commitmentViewerOf(tenantId, person);
+  /** May this scope put the commitment on a board? Someone else's reads as absent. */
+  const mayEdit = async (commitmentId: string): Promise<boolean> => {
+    const v = await viewer();
+    const c = await getCommitmentFor(tenantId, v, commitmentId);
+    return c !== null && mayEditCommitment(c, v);
+  };
   return {
     // ── reads ──
     listCommitments: async (args) => {
       const filter: { status?: CommitmentStatus; projectId?: string } = {};
       if (optStr(args.status)) filter.status = str(args.status) as CommitmentStatus;
       if (optStr(args.projectId)) filter.projectId = str(args.projectId);
-      return { commitments: (await listCommitments(tenantId, filter)).map(project) };
+      return { commitments: (await listCommitmentsFor(tenantId, await viewer(), filter)).map(project) };
     },
     listDecisions: async (args) => ({ decisions: (await listDecisions(tenantId, optStr(args.projectId))).map(project) }),
     getMeeting: async (args) => ({ meeting: projectOne(await getMeeting(tenantId, str(args.meetingId))) }),
@@ -120,8 +133,9 @@ export function buildAssistantSurface(scope: BundleScope): FeatureSurface {
 
     // ── writes (role:action; idempotent where the service derives the key) ──
     upsertCommitment: async (args) => {
+      const named = personRefOf(args.owner);
       const { commitment, created } = await upsertCommitmentBySource(tenantId, {
-        owner: personRefOf(args.owner),
+        owner: named.kind === 'self' ? ownerForPerson(tenantId, person) : named,
         description: str(args.description),
         source: sourceRefOf(args.source),
         ...(optStr(args.dueAt) ? { dueAt: str(args.dueAt) } : {}),
@@ -134,6 +148,7 @@ export function buildAssistantSurface(scope: BundleScope): FeatureSurface {
       if (!(await getTenantBoardCard(tenantId, str(args.kanbanCardId)))) {
         throw new OpenwopError('not_found', 'Kanban card not found.', 404, { commitmentId: str(args.commitmentId) });
       }
+      if (!(await mayEdit(str(args.commitmentId)))) return { commitment: null };
       const c = await updateCommitment(tenantId, str(args.commitmentId), { kanbanCardId: str(args.kanbanCardId) });
       return { commitment: projectOne(c) };
     },
@@ -209,6 +224,8 @@ export function buildAssistantSurface(scope: BundleScope): FeatureSurface {
     // notification emit.
     composeBriefing: async (args) => {
       const brief = await composeBriefing(tenantId, {
+        // A brief that is announced to the workspace holds nobody's private commitments.
+        viewer: args.notify === true ? null : await viewer(),
         ...(optStr(args.profile) ? { profile: str(args.profile) as PriorityProfile['key'] } : {}),
       });
       if (args.notify === true) {
@@ -239,6 +256,7 @@ export function buildAssistantSurface(scope: BundleScope): FeatureSurface {
 
     // Loop 3 — project a commitment onto the owner's board (idempotent by back-ref).
     projectToBoard: async (args) => {
+      if (!(await mayEdit(str(args.commitmentId)))) return { card: null, created: false };
       const res = await projectCommitmentToBoard(tenantId, str(args.commitmentId), {
         ...(optStr(args.boardId) ? { boardId: str(args.boardId) } : {}),
         ...(optStr(args.ownerUserId) ? { ownerUserId: str(args.ownerUserId) } : {}),

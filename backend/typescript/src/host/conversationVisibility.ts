@@ -8,7 +8,7 @@
  * these. Keep this the only home for the predicate.
  */
 import type { ConversationMeta } from './conversationStore.js';
-import { userRef } from './conversationStore.js';
+import { getConversationMeta, userRef } from './conversationStore.js';
 import { resolveSubjectAccess, levelSatisfies } from './subjectAccess.js';
 
 /** Owner-or-participant visibility (ADR 0043 Phase 6). A conversation is visible
@@ -96,4 +96,22 @@ export function toolAuthorityHolds(callerPrincipal: string | undefined, actingPr
   return typeof callerPrincipal === 'string' && callerPrincipal.length > 0
     && typeof actingPrincipal === 'string' && actingPrincipal.length > 0
     && callerPrincipal === actingPrincipal;
+}
+
+/**
+ * Is this turn between one person and their agents only? True when whoever is asking IS the
+ * person the tools act as, and nobody else can read the conversation. A tool that would
+ * show or record something private to a person needs both: a participant can post into the
+ * owner's conversation, and in a shared room the reply is read by everyone. A conversation
+ * with no record is tenant-visible, so it never counts.
+ */
+export async function isPrivateTurn(o: {
+  tenantId: string; conversationId: string | undefined; callerPrincipal: string | undefined; actingUserId: string | undefined;
+}): Promise<boolean> {
+  if (!o.conversationId || !toolAuthorityHolds(o.callerPrincipal, o.actingUserId)) return false;
+  const meta = await getConversationMeta(o.tenantId, o.conversationId);
+  if (!meta || meta.type === 'channel' || meta.client || meta.ownerUserId !== o.actingUserId) return false;
+  if (meta.ownerSubject && (await resolveSubjectAccess(o.tenantId, meta.ownerSubject, o.actingUserId)) !== null) return false;
+  const me = userRef(o.actingUserId!);
+  return meta.participants.every((p) => p.subjectRef === me || p.subjectRef.startsWith('agent:'));
 }

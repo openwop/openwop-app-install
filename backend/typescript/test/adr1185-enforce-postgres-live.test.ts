@@ -566,6 +566,8 @@ describe.skipIf(!dsn)('ADR 1185 — enforcement on real Postgres', () => {
       .toBe(await count(su, 'idempotent_response', `endpoint_id = 'runs.create' AND tenant_id = '${B}'`));
     // Teardown of one tenant, started with no ambient scope at all (it declares its own).
     expect(await count(su, 'runs', `tenant_id = 'tenant-gone'`)).toBe(5);
+    // Issue 7539 — the count-only preview sees the same rows, and removes none.
+    expect((await s.countTenantData('tenant-gone')).rows.runs).toBe(5);
     const gone = await s.deleteAllTenantData('tenant-gone');
     expect(gone.runs).toBe(5);
     for (const t of ['runs', 'chat_sessions', 'workspace_files']) expect(await count(su, t, `tenant_id = 'tenant-gone'`), t).toBe(0);

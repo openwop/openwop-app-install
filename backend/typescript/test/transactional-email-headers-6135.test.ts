@@ -31,7 +31,9 @@ import { __resetConnectionsStore, createSecretConnection } from '../src/features
 import { createOrg } from '../src/host/accessControlService.js';
 import { setSenderAddress } from '../src/features/email/emailService.js';
 import { sendBrokeredTransactionalEmail } from '../src/features/email/brokeredProvider.js';
-import { requestSignature } from '../src/features/crm/signService.js';
+import { __signerTokenForTest, requestSignature, resendSignerInvite, signRequest } from '../src/features/crm/signService.js';
+import { getSignRequestById, putSignRequest } from '../src/features/crm/entities/signRequests.js';
+import { resolveActiveResource } from '../src/features/sharing/sharingService.js';
 import { SIGN_REQUEST_KIND } from '../src/features/crm/signTemplates.js';
 import { createDocument, addVersion } from '../src/features/documents/documentsService.js';
 
@@ -178,5 +180,58 @@ describe('e-sign invites ride the real lane', () => {
     const none = await requestSignature({ ...input, createdBy: 'no-connection-user', signRequestId: 'sign-request:sr-6135-none' });
     expect(none.invitesEmailed).toBe(false);
     expect(requests).toHaveLength(0);
+  });
+
+  it('issue 7219: sends the waiting signer a fresh link, once a day, and keeps the signatures', async () => {
+    const org = await createOrg({ tenantId: T, createdBy: 'owner', name: 'Hart Resend' });
+    await setSenderAddress(T, org.orgId, 'sign@hart.test', 'owner');
+    const doc = await createDocument({ tenantId: T, orgId: org.orgId, title: 'Agreement', kind: 'doc', provenance: { producedBy: { kind: 'user', id: USER } }, createdBy: USER });
+    await addVersion(T, org.orgId, doc.documentId, { content: '# Agreement', producedBy: { kind: 'user', id: USER } });
+    const id = 'sign-request:sr-7219';
+    await requestSignature({
+      tenantId: T, orgId: org.orgId, target: { kind: 'document', id: doc.documentId }, createdBy: USER, baseUrl: 'https://app.hart.test', signRequestId: id,
+      signers: [{ email: 'ann@client.test', name: 'Ann', order: 0 }, { email: 'bob@client.test', name: 'Bob', order: 1 }],
+    });
+    const works = (token: string) => resolveActiveResource(token, 'sign_request').then(() => true, () => false);
+    const sign = (i: number) => signRequest({ resourceId: `${id}:signer-${i}`, typedName: 'Signed', ip: '1', userAgent: 'u', nowMs: Date.now(), acknowledged: true });
+    const resend = (nowMs: number, over: { orgId?: string } = {}) => resendSignerInvite({ tenantId: T, orgId: org.orgId, signRequestId: id, actor: USER, baseUrl: 'https://app.hart.test', nowMs, ...over });
+    await sign(0);
+    const before = (await getSignRequestById(id))!;
+    const first = __signerTokenForTest(id, 'signer-1')!;
+    const day = 24 * 60 * 60 * 1000;
+    const t0 = Date.now();
+
+    // The provider refuses: said so, the day is not used up, and Bob's present link still works.
+    const base = process.env.OPENWOP_SENDGRID_API_BASE;
+    process.env.OPENWOP_SENDGRID_API_BASE = 'http://127.0.0.1:1';
+    try { await expect(resend(t0)).rejects.toMatchObject({ code: 'upstream_unavailable', details: { reason: 'invite_not_sent' } }); }
+    finally { process.env.OPENWOP_SENDGRID_API_BASE = base; }
+    expect(await works(first)).toBe(true);
+
+    // Two clicks at once: one email, to Bob alone, with a link that replaces the old one.
+    requests = [];
+    const both = await Promise.allSettled([resend(t0 + 1), resend(t0 + 1)]);
+    expect(both.filter((r) => r.status === 'fulfilled').map((r) => r.value)).toEqual([{ status: 'partially_signed', resentTo: ['signer-1'] }]);
+    expect(requests).toHaveLength(1);
+    const second = __signerTokenForTest(id, 'signer-1')!;
+    expect(JSON.stringify(requests)).toContain('bob@client.test');
+    expect(JSON.stringify(requests)).toContain(`https://app.hart.test/sign/${second}`);
+    expect([second === first, await works(first), await works(second)]).toEqual([false, false, true]);
+    const after = (await getSignRequestById(id))!;
+    expect([after.contentHash, after.signers[0]]).toEqual([before.contentHash, before.signers[0]]);
+
+    await expect(resend(t0 + day - 1000)).rejects.toMatchObject({ code: 'rate_limited', details: { reason: 'invite_resend_daily', retryAfterSeconds: 2 } });
+    expect((await resend(t0 + day + 1))?.resentTo).toEqual(['signer-1']);
+    expect(await resend(t0 + 3 * day, { orgId: 'another-org' }), 'another org sees nothing').toBeNull();
+
+    // An erased signer's address is a marker, and a completed request has nobody waiting.
+    const live = (await getSignRequestById(id))!;
+    requests = [];
+    await putSignRequest({ ...live, signers: live.signers.map((s) => (s.signerId === 'signer-1' ? { ...s, email: 'erased:subject' } : s)) });
+    await expect(resend(t0 + 3 * day)).rejects.toMatchObject({ details: { reason: 'no_signer_waiting' } });
+    await putSignRequest(live);
+    await sign(1);
+    await expect(resend(t0 + 3 * day)).rejects.toMatchObject({ details: { reason: 'terminal' } });
+    expect(requests.filter((r) => JSON.stringify(r).includes('/sign/'))).toHaveLength(0);
   });
 });

@@ -63,7 +63,7 @@ vi.mock('../src/host/subjectMemory.js', async (importOriginal) => {
 });
 
 const {
-  createProject, deleteProject, getProject, updateProject, addProjectMember, setProjectVisibility,
+  createProject, deleteProject, getProject, updateProject, registerProjectFields, setProjectFields, addProjectMember, setProjectVisibility,
   resolveProjectAccess, listVisibleProjects, buildProjectContextBlock, eraseSubjectProjects,
 } = await import('../src/features/projects/projectsService.js');
 const { createProjectSchedule } = await import('../src/features/projects/projectScheduleService.js');
@@ -209,6 +209,37 @@ describe('D4 — project writes are compare-and-swap', () => {
       addProjectMember(T, p.id, 'agent:host:b', 'contributor'),
     ]);
     expect((await getProject(T, p.id))?.members?.map((m) => m.ref).sort()).toEqual(['agent:host:a', 'agent:host:b']);
+  });
+});
+
+describe('ADR 1382 — a feature keeps its own fields on a project', () => {
+  it('two features and a rename at once all land, and each clears only its own', async () => {
+    registerProjectFields('intake', ['inquiryId', 'phase', 'signed']);
+    registerProjectFields('boards', ['boardId']);
+    const p = await createProject(T, ORG, { name: 'Fields' });
+    await Promise.all([
+      setProjectFields(T, p.id, 'intake', { inquiryId: 'inq_1', phase: 2, signed: true }),
+      setProjectFields(T, p.id, 'boards', { boardId: 'canvas-9' }),
+      updateProject(T, p.id, { name: 'Renamed' }),
+    ]);
+    const now = await getProject(T, p.id);
+    expect(now?.name).toBe('Renamed');
+    expect(now?.ext).toEqual({ intake: { inquiryId: 'inq_1', phase: 2, signed: true }, boards: { boardId: 'canvas-9' } });
+    expect((await setProjectFields(T, p.id, 'intake', null)).ext).toEqual({ boards: { boardId: 'canvas-9' } });
+    expect(await setProjectFields(T, p.id, 'boards', {})).not.toHaveProperty('ext');
+  });
+
+  it('refuses text, a person, a field nobody registered, and another tenant\'s project', async () => {
+    registerProjectFields('intake', ['inquiryId', 'phase', 'signed']);
+    const p = await createProject(T, ORG, { name: 'Refusals' });
+    const set = (fields: Record<string, unknown>) => setProjectFields(T, p.id, 'intake', fields as Record<string, string>);
+    for (const bad of [{ inquiryId: 'Kim Rivera' }, { inquiryId: 'kim@acme.test' }, { inquiryId: 'user:abc' }, { inquiryId: '' }, { phase: Number.NaN }, { phase: { a: 1 } }, { other: 'x' }]) {
+      await expect(set(bad), JSON.stringify(bad)).rejects.toMatchObject({ code: 'validation_error' });
+    }
+    expect(await getProject(T, p.id)).not.toHaveProperty('ext');
+    await expect(setProjectFields('another-tenant', p.id, 'intake', { phase: 1 })).rejects.toMatchObject({ code: 'not_found' });
+    await expect(setProjectFields(T, p.id, 'nobody', { phase: 1 })).rejects.toThrow(/registered none/);
+    expect(() => registerProjectFields('intake', ['__proto__'])).toThrow(/camelCase/);
   });
 });
 

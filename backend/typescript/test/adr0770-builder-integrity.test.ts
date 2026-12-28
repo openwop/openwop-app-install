@@ -24,13 +24,14 @@
  * Every case seeds its own state, and the WBCD-2 case restores the tutorial child it
  * edits, so the file passes in any order (wave 60 shuffle).
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import type { AddressInfo } from 'node:net';
 import http from 'node:http';
 import { createApp } from '../src/index.js';
 import { createMember, createOrg } from '../src/host/accessControlService.js';
 import { issueApiKey } from '../src/features/developer-keys/apiKeyService.js';
 import { readRegisteredWorkflowFresh, registerWorkflowIfUnchanged } from '../src/host/workflowsRegistry.js';
+import { chainCopyLimits } from '../src/routes/workflows.js';
 import { tryDurableStorage } from '../src/host/durable/durableStore.js';
 
 const TENANT = 'tenant-0770';
@@ -49,7 +50,7 @@ interface WfNode { nodeId: string; name?: string; position?: { x: number; y: num
 /** The workflow, list, head, from-chain and error bodies these cases read. */
 interface WfBody {
   error?: string;
-  details?: { reason?: string; requiredScope?: string };
+  details?: { reason?: string; requiredScope?: string; limit?: number };
   revision?: string;
   workflowId?: string;
   nodes?: WfNode[];
@@ -188,7 +189,7 @@ describe('ADR 0770 D5 — If-Match save precondition', () => {
     const { raw, def: stored } = await readRegisteredWorkflowFresh(id);
     const a = await registerWorkflowIfUnchanged({ ...stored!, metadata: { name: "racer A" } }, raw);
     const b = await registerWorkflowIfUnchanged({ ...stored!, metadata: { name: "racer B" } }, raw);
-    expect([a, b]).toEqual([true, false]);
+    expect([a?.metadata, b]).toEqual([{ name: "racer A" }, null]); // the winner is answered as it was stored
 
     // No header ⇒ today's last-writer-wins (every other lane is unchanged).
     expect((await call('POST', host('/workflows'), { body: def(id, { name: 'Keep mine' }) })).status).toBe(201);
@@ -278,5 +279,54 @@ describe('ADR 0770 D3 — a child edited on ANOTHER instance is reused, not refr
       await tryDurableStorage()!.kvSet(`wfreg:${child}`, pristineRaw);
       await readRegisteredWorkflowFresh(child);
     }
+  });
+});
+
+describe('issue 5893 — ceilings on template copies', () => {
+  const CHAIN = 'tutorial.connect-your-ai';
+  const LIMITS = ['OPENWOP_CHAIN_COPY_CAP', 'OPENWOP_CHAIN_COPY_CAP_PER_HOUR'] as const;
+  afterEach(() => { for (const k of LIMITS) delete process.env[k]; });
+  /** A workspace of its own, so other cases' copies are not counted. */
+  const workspace = async (name: string): Promise<(chainId?: string) => ReturnType<typeof call>> => {
+    const key = (await issueApiKey({ scopes: ['*'], tenantId: `user:${name}-5893`, name, createdBy: `user:${name}-subject-5893` })).token;
+    return (chainId = CHAIN) => call('POST', host('/workflows/from-chain'), { key, body: { chainId } });
+  };
+
+  it('reads only a positive whole number as a ceiling', () => {
+    expect(chainCopyLimits({})).toEqual({ live: 0, perHour: 0 });
+    expect(chainCopyLimits({ OPENWOP_CHAIN_COPY_CAP: ' 3 ', OPENWOP_CHAIN_COPY_CAP_PER_HOUR: '5' })).toEqual({ live: 3, perHour: 5 });
+    for (const bad of ['0', '-1', '1.5', 'many']) expect(chainCopyLimits({ OPENWOP_CHAIN_COPY_CAP: bad }).live, bad).toBe(0);
+  });
+
+  it('live copies: the one past the ceiling is a 409; archiving one makes room', async () => {
+    const key = (await issueApiKey({ scopes: ['*'], tenantId: 'user:live-5893', name: 'live', createdBy: 'user:live-subject-5893' })).token;
+    const copy = () => call('POST', host('/workflows/from-chain'), { key, body: { chainId: CHAIN } });
+    process.env.OPENWOP_CHAIN_COPY_CAP = '1';
+    const first = await copy();
+    expect(first.status, JSON.stringify(first.json)).toBe(201);
+    const refused = await copy();
+    expect(refused.status).toBe(409);
+    expect(refused.json.details).toEqual({ reason: 'copy_limit', chainId: CHAIN, limit: 1 });
+    // ADR 1132 D2 — the copy may be for a client this caller cannot see.
+    expect(JSON.stringify(refused.json), 'the refusal names no workflow').not.toContain(first.json.workflowId);
+    expect((await call('POST', host(`/workflows/${first.json.workflowId}/archive`), { key })).status).toBe(200);
+    expect((await copy()).status, 'an archived copy does not count').toBe(201);
+  });
+
+  it('copies per hour: 429 with a Retry-After, counted per workspace', async () => {
+    const a = await workspace('rate-a');
+    const b = await workspace('rate-b');
+    process.env.OPENWOP_CHAIN_COPY_CAP_PER_HOUR = '1';
+    expect((await a()).status).toBe(201);
+    const refused = await a();
+    expect(refused.status).toBe(429);
+    expect(refused.json.error).toBe('rate_limited');
+    expect(refused.json.details).toMatchObject({ reason: 'copy_rate', limit: 1 });
+    const wait = Number(refused.headers.get('retry-after'));
+    expect(wait).toBeGreaterThan(3500);
+    expect(wait).toBeLessThanOrEqual(3600);
+    expect((await b()).status, 'another workspace has its own count').toBe(201);
+    delete process.env.OPENWOP_CHAIN_COPY_CAP_PER_HOUR;
+    expect((await a()).status, 'no ceiling set, no limit').toBe(201);
   });
 });

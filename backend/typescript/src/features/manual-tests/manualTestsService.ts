@@ -13,6 +13,7 @@
  */
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
@@ -39,7 +40,7 @@ const MAX_NOTE_LEN = 4000;
 
 const runs = new DurableCollection<ManualTestRun>('manual-tests:run', (r) => r.runId, undefined, (r) => r.tenantId);
 declareCollection('manual-tests:run', { // ADR 1169 P2
-  owner: 'manual-tests', description: 'One tester run of one manual-test suite: per case pass, fail, blocked or skip with free-text notes, keyed by the tester', tenantKey: 'indexed', pii: ['subjectRef', 'runId', 'results'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no delete path in code; deleted by subject erasure or tenant teardown' },
+  owner: 'manual-tests', description: 'One tester run of one manual-test suite: per case pass, fail, blocked or skip with free-text notes, keyed by the tester', tenantKey: 'indexed', pii: ['subjectRef', 'runId', 'results'], erasure: 'eraser', eraser: 'eraseManualTestRunsSubject', retention: { kind: 'permanent', reason: 'no delete path in code; deleted by subject erasure or tenant teardown' },
 });
 
 const nowIso = (): string => new Date().toISOString();
@@ -126,4 +127,9 @@ export async function exportManualTestRunsSubject(tenantId: string, subjectKey: 
     .sort((a, b) => a.suiteKey.localeCompare(b.suiteKey))
     .map((r) => ({ subjectRef: r.subjectRef, suiteKey: r.suiteKey, results: r.results, updatedAt: r.updatedAt }));
   return out.length ? { manualTestRuns: out } : {};
+}
+
+/** ADR 1227 P5 (PRV-7) — the workspace's manual test runs, for the business export. */
+export async function exportManualTestsData(tenantId: string): Promise<FeatureDataSections> {
+  return { runs: (await runs.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId) };
 }

@@ -82,7 +82,7 @@ export const messages = {
   notEnabledTitle: 'Custom domains are not enabled',
   notEnabledBody: 'Ask an administrator to turn on the Custom domains feature in Admin → Feature toggles.',
   emptyTitle: 'No domains yet',
-  emptyBody: 'Add a hostname above to start verification.',
+  emptyBody: 'Add a hostname to start verification.',
   loadFailed: 'Could not load domains.',
   addFailed: 'Could not add the domain.',
   verifyFailed: 'Verification request failed.',

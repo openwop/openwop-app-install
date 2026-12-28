@@ -31,6 +31,8 @@ export interface Delegation {
   tenantId: string;
   /** What the key declared. Empty (or `*`) means undeclared: the issuer's own. */
   declaredScopes: readonly string[];
+  /** The only orgs the key works in (ADR 0270, issue 7227). Absent = every org its issuer is in. */
+  orgIds?: readonly string[];
 }
 
 export type DelegationLookup = (id: string) => Promise<Delegation | null>;
@@ -84,10 +86,11 @@ export async function canonicalDecider(tenantId: string, subject: string): Promi
 }
 
 /**
- * ADR 1355 — who issued a key named on a STORED row, for the refuse direction only.
+ * ADR 1355 — who issued a key named on a STORED row: to refuse that person, and to not
+ * count them as somebody else who could approve. Never to give anyone access.
  * Unlike {@link canonicalDecider} it still answers for a revoked or expired key: a
  * key that no longer works did not stop being its issuer's, and a row it submitted
- * must stay decidable by someone else. It grants nothing. `null` when the record is
+ * must stay decidable by someone else. `null` when the record is
  * gone, is another tenant's, or was issued by a key.
  */
 export type KeyIssuerLookup = (id: string) => Promise<{ issuer: string; tenantId: string } | null>;
@@ -95,6 +98,11 @@ let keyIssuerLookup: KeyIssuerLookup | undefined;
 
 export function registerKeyIssuerLookup(fn: KeyIssuerLookup): void {
   keyIssuerLookup = fn;
+}
+
+/** Test-only: what is registered, so a warm worker can put it back (`warmRegistries.ts`). */
+export function __keyIssuerLookupForTests(): KeyIssuerLookup | undefined {
+  return keyIssuerLookup;
 }
 
 export async function issuerOfStoredKey(tenantId: string, subject: string): Promise<string | null> {

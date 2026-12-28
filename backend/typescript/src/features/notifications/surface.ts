@@ -41,6 +41,7 @@
  * unfixed it would have made every `role:` notice a tenant-wide broadcast, which is
  * the inverse of the default-deny guarantee.
  */
+import { currentRunPerson } from '../../host/runLimits.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import type { FeatureSurface } from '../../host/featureSurfaces.js';
 import type { NotificationPriority } from '../../types.js';
@@ -108,7 +109,8 @@ export function buildNotificationsSurface(scope: BundleScope): FeatureSurface {
       if (audience === 'tenant') {
         target = {};
       } else if (audience === 'self') {
-        const userId = scope.actingUserId;
+        // A run bound by a key's limits acts as the key; "yourself" is still its person.
+        const userId = currentRunPerson() ?? scope.actingUserId;
         if (!userId) {
           // The fail-closed case the surface exists to make honest: a scheduled or
           // webhook run has no acting human. Broadcasting to the tenant instead

@@ -17,6 +17,7 @@
  * @see docs/adr/0068-unified-review-projection.md
  */
 
+import { noteActor } from '../host/actorTrail.js';
 import type { Express, Request } from 'express';
 import { OpenwopError } from '../types.js';
 import type { HostAdapterSuite } from '../host/index.js';
@@ -144,6 +145,8 @@ export function registerReviewRoutes(app: Express, deps: Deps): void {
         const result = action === 'approve'
           ? await claimApproval(deps, decideCtx, review.approvalId)
           : await rejectApproval(deps, decideCtx, review.approvalId);
+        const answeredRun = result.runId ?? result.approval?.runId;
+        if (answeredRun) noteActor(req, { kind: 'interrupt.answer', tenantId: ctx.tenantId, target: { runId: answeredRun } });
         res.status(200).json({ reviewId: review.reviewId, status: result.status, ...(result.runId ? { runId: result.runId } : {}), ...(result.policy ? { policy: result.policy } : {}) });
         return;
       }
@@ -174,6 +177,7 @@ export function registerReviewRoutes(app: Express, deps: Deps): void {
       // here and as its user there (two ledger keys, one person), and an anon
       // cookie voted as `session:<sid>` on an open quorum gate.
       await resolveAndResume(storage, hostSuite, interrupt.interruptId, resumeValue, await reviewerOf(req));
+      noteActor(req, { kind: 'interrupt.answer', tenantId: ctx.tenantId, target: { runId: interrupt.runId }, nodeId: interrupt.nodeId });
       res.status(200).json({ reviewId: review.reviewId, status: 'resolved' });
     } catch (err) {
       next(err);

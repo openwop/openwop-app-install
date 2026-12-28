@@ -405,6 +405,27 @@ function cleanChat(v: unknown): Record<string, unknown> | undefined {
 export type PageStatus = 'draft' | 'in_review' | 'published' | 'archived';
 export const PAGE_STATUSES: PageStatus[] = ['draft', 'in_review', 'published', 'archived'];
 
+/** The `expectedStatus` a save may send: the status its writer believes the page has. */
+export function expectedStatusOf(raw: unknown): PageStatus | undefined {
+  if (raw === undefined) return undefined;
+  const status = PAGE_STATUSES.find((s) => s === raw);
+  if (!status) throw new OpenwopError('validation_error', `\`expectedStatus\` must be one of: ${PAGE_STATUSES.join(', ')}.`, 400, { expectedStatus: raw });
+  return status;
+}
+
+/** Publishing, submitting and archiving move a page's status and leave its `version` alone, so
+ *  a version check cannot see them: a draft's autosave went into the page that had just gone
+ *  live. A save that says which status it means is refused when the page has another. */
+export function assertExpectedStatus(page: Page, expected: PageStatus | undefined): void {
+  if (expected === undefined || page.status === expected) return;
+  throw new OpenwopError(
+    'conflict',
+    `The page is now ${page.status}, not ${expected}. Reload it, or save again with its current status.`,
+    409,
+    { reason: 'status_changed', pageId: page.pageId, currentStatus: page.status, expectedStatus: expected, currentVersion: page.version },
+  );
+}
+
 export type SectionType = 'hero' | 'richText' | 'image' | 'cta' | 'columns' | 'productGrid' | 'form' | 'pricing' | 'entityList' | 'entityDetail' | 'comparison' | 'faq' | 'quotes' | 'fields' | 'video' | 'component' | DesignSectionType;
 // ADR 1080 — statusTable, dateCalc, conversation and featureIndex (features/cms/designSections.ts).
 const LIST_LAYOUTS = ['cards', 'rows', 'table'] as const;
@@ -2624,10 +2645,13 @@ export async function updatePage(
   // schedule, so the common (unscheduled) save pays no extra authority read.
   // `confirmSource` (ADR 0861 D6) — re-stamp one overlay's source digest ("still
   // accurate") in the same validated, version-bumping write.
-  opts?: { expectedVersion?: number; authorize?: (current: Page) => Promise<void>; keepSchedule?: boolean | ((current: Page) => Promise<boolean>); confirmSource?: { sectionId: string; locale: string }; agent?: AgentWriter; mayDesign?: MayDesign },
+  // `expectedStatus` is checked before `authorize`, or a writer who may not publish would read
+  // "no permission" where the truth is that the page went live while they were writing.
+  opts?: { expectedVersion?: number; expectedStatus?: PageStatus | undefined; authorize?: (current: Page) => Promise<void>; keepSchedule?: boolean | ((current: Page) => Promise<boolean>); confirmSource?: { sectionId: string; locale: string }; agent?: AgentWriter; mayDesign?: MayDesign },
 ): Promise<Page | null> {
   const p = await getPage(tenantId, orgId, pageId);
   if (!p) return null;
+  assertExpectedStatus(p, opts?.expectedStatus);
   if (opts?.authorize) await opts.authorize(p);
   if (opts?.expectedVersion !== undefined && p.version !== opts.expectedVersion) {
     throw new OpenwopError(

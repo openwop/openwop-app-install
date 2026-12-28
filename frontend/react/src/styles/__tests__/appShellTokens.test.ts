@@ -1629,4 +1629,12 @@ describe('Material 3 small gaps (ADR 1267)', () => {
     expect(computed(size, 'app')).toBe('11px');
     expect(computed(size, 'app', {}, { '--font-scale': '1.5' })).toBe('16.5px');
   });
+
+  // jsdom lays nothing out; the widths were measured in Chromium at 390px (#7640).
+  it('issue 7640: a long name or option cannot widen a phone page', () => {
+    const css = stock.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\s+/g, ' ');
+    expect(css).toContain('@media (max-width: 839px) { :where(.u-grid) > * { min-width: 0; } :where(.action-bar) > * { max-width: 100%; } }');
+    expect(css).toContain(':where(input, select, textarea):where(.u-w-auto) { max-width: 100%; }');
+    expect(css).toContain('@media (max-width: 640px) { .page-header__actions, .page-header__actions > .action-bar { flex-shrink: 1; min-width: 0; } }');
+  });
 });

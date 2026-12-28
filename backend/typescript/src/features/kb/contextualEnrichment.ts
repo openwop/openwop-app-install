@@ -40,7 +40,7 @@ export interface EnrichRow {
  * New prefixes live under the document primary's incarnation and CAS. */
 const enrichCache = new DurableCollection<EnrichRow>('kb:enrichcache', (r) => `${r.tenantId}:${r.collectionId}:${r.documentId}:${r.chunkIndex}`);
 declareCollection('kb:enrichcache', { // ADR 1169 P2
-  owner: 'kb', description: 'A legacy cached model-written context prefix for one document chunk, with the hashes and model it was made from', tenantKey: 'id-prefix', pii: ['documentId', 'prefix'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'legacy rows only; deleted with the document or collection, and an orphan sweep under a confidential-pii retention policy removes the rest' }, references: [{ field: 'documentId', target: 'kb:document', onDelete: 'cascade' }, { field: 'collectionId', target: 'kb:collection', onDelete: 'cascade' }],
+  owner: 'kb', description: 'A legacy cached model-written context prefix for one document chunk, with the hashes and model it was made from', tenantKey: 'id-prefix', pii: ['documentId', 'prefix'], erasure: 'eraser', eraser: 'eraseKbSubject', retention: { kind: 'permanent', reason: 'legacy rows only; deleted with the document or collection, and an orphan sweep under a confidential-pii retention policy removes the rest' }, references: [{ field: 'documentId', target: 'kb:document', onDelete: 'cascade' }, { field: 'collectionId', target: 'kb:collection', onDelete: 'cascade' }],
 });
 // CHAN-F19 follow-up C (ADR 0464 §9) — a subject-keyed document's id and model text derived from it; purged with the document.
 declarePiiFields('kb:enrichcache', ['documentId', 'prefix'], { maskGloballyByFieldName: false });

@@ -52,6 +52,7 @@ vi.mock('../../client/useEffectiveAccess.js', () => ({
   useEffectiveAccess: () => access.state.access,
 }));
 
+import { RunActorTrailPanel } from '../RunActorTrailPanel.js';
 import { RunCompensationPanel } from '../RunCompensationPanel.js';
 import {
   OperationsRequestError,
@@ -334,5 +335,37 @@ describe('the lost-race response', () => {
     expect(currentAnnouncements().polite).toContain(
       'This obligation is approval-gated. A waive request was raised for a second approver.');
     expect(currentAnnouncements().assertive).not.toMatch(/acted on this obligation first/);
+  });
+});
+
+describe('RunActorTrailPanel (ADR 1381) — where the run came from', () => {
+  const reply = (status: number, body: unknown): void => { vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(body), { status }))); };
+  const row = { rowId: 'a', kind: 'run.start', name: 'Kim Rivera', signIn: 'cookie', session: '0123456789abcdef', ip: '203.0.113.7', userAgent: 'TestBrowser/9', at: '2026-12-27T10:00:00.000Z' };
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('names the person, the address and the browser, and says when an emailed link was used', async () => {
+    reply(200, { enabled: true, entries: [row, { ...row, rowId: 'b', kind: 'interrupt.answer', name: undefined, session: undefined, signIn: 'link' }] });
+    render(<RunActorTrailPanel runId="r1" />);
+    const [started, answered] = await screen.findAllByRole('listitem');
+    expect(started!.textContent).toMatch(/Run started · Kim Rivera/);
+    expect(started!.textContent).toMatch(/203\.0\.113\.7 · Sign-in 012345 · TestBrowser\/9/);
+    expect(answered!.textContent).toMatch(/Approval or question answered · Someone with the emailed link/);
+  });
+
+  it('shows nothing to someone who may not read it, or where no trail is kept', async () => {
+    for (const [status, body] of [[403, {}], [200, { enabled: false, entries: [] }]] as const) {
+      reply(status, body);
+      const { container, unmount } = render(<RunActorTrailPanel runId="r1" />);
+      await waitFor(() => expect(fetch).toHaveBeenCalled());
+      await new Promise((r) => setTimeout(r, 0));
+      expect(container.innerHTML).toBe('');
+      unmount();
+    }
+  });
+
+  it('a failed read says so, never that nothing happened', async () => {
+    reply(500, {});
+    render(<RunActorTrailPanel runId="r1" />);
+    expect(await screen.findByText(/Could not load where this run came from/)).toBeTruthy();
   });
 });

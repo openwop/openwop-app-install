@@ -19,6 +19,7 @@ import {
   detectLocale,
   directionFor,
   LOCALE_STORAGE_KEY,
+  OFFERED_LOCALES,
   PREVIEW_ENABLED,
   PREVIEW_LOCALES,
   resolveLocale,
@@ -193,7 +194,8 @@ export const i18nReady: Promise<void> = (() => {
  * pending state (CHV-UX-4).
  */
 export async function setLocale(candidate: string): Promise<void> {
-  const next = specialAllowed(candidate) ? candidate : resolveLocale(candidate);
+  // Only an OFFERED locale can be chosen (ADR 0065): anything else resolves to the default.
+  const next = specialAllowed(candidate) ? candidate : resolveLocale(candidate, OFFERED_LOCALES);
   if (typeof localStorage !== 'undefined') localStorage.setItem(LOCALE_STORAGE_KEY, next);
   await ensureLocaleLoaded(next).catch(() => undefined);
   await i18n.changeLanguage(next);

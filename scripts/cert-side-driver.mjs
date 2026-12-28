@@ -3,7 +3,7 @@
  * ADR 1372 §3 — the bound people for a served-host RFC 0256 cut, through the
  * app's NORMAL sign-in and real routes only. No harness issuer, no test seam.
  *
- *   OPENWOP_CERT_OPERATOR_KEY=<env key> node scripts/cert-side-driver.mjs --base <side service url>
+ *   OPENWOP_CERT_OPERATOR_KEY=<env key> node scripts/cert-side-driver.mjs --base <side service url> --operator-tenant <tenant>
  *     --firebase-api-key <public web key> --emails <approver>,<second> --out <env file>
  *     [--set-passwords <project> --admin-token-cmd "<cmd printing an access token>"]
  *
@@ -15,9 +15,9 @@
  *      Firebase ID token from the issuer prod trusts;
  *   3. one bearer request to the side service; with cookies on, the bearer lane
  *      mints the app's session cookie (ADR 1360). From then on only the cookie;
- *   4. the operator ensures `default`'s root and adds `oidc:<uid>` as a member;
- *   5. the person switches to `default` with their cookie, reads the selection
- *      token, and self-issues an `owk_` key (checked: tenant `default`, issued by
+ *   4. the operator ensures the operator tenant's root and adds `oidc:<uid>` as a member;
+ *   5. the person switches to that tenant with their cookie, reads the selection
+ *      token, and self-issues an `owk_` key (checked: that tenant, issued by
  *      that person).
  * The env file (mode 0600, unlinked first) carries:
  *   OPENWOP_TEST_BOUND_APPROVER_HEADERS     {"Cookie": …, "x-openwop-workspace-selection": …}
@@ -47,10 +47,18 @@ const EMAILS = (arg('--emails') ?? '').split(',').filter(Boolean);
 const OUT = arg('--out');
 const PROJECT = arg('--set-passwords');
 const TOKEN_CMD = arg('--admin-token-cmd');
-if (!BASE || !OP || !WEB_KEY || EMAILS.length !== 2 || !OUT) die('usage: see the header');
+/** The tenant the operator key is bound to (cert-side.sh's OPERATOR_TENANT): the people join it. */
+const TENANT = arg('--operator-tenant');
+if (!BASE || !OP || !WEB_KEY || EMAILS.length !== 2 || !OUT || !TENANT || !/^[A-Za-z0-9._-]+$/.test(TENANT)) die('usage: see the header');
+const T = encodeURIComponent(TENANT);
 const H = `${BASE}/host/openwop-app`;
 /** Identity Toolkit's origin (tests point it at a local stub). */
 const IDT = (process.env.OPENWOP_CERT_IDT_ORIGIN ?? 'https://identitytoolkit.googleapis.com').replace(/\/$/, '');
+// A test hook only: the admin calls carry the deploy account's bearer token, so any
+// origin but Google's own must be loopback.
+if (IDT !== 'https://identitytoolkit.googleapis.com' && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(IDT)) {
+  die(`OPENWOP_CERT_IDT_ORIGIN must be Google's origin or loopback; refusing ${IDT}, which would receive the deploy account's token`);
+}
 /** The SPA origin the browser key allows; sent only on the web-key call. */
 const WEB_KEY_REFERER = 'https://app.openwop.dev/';
 console.log(`  identity toolkit web-key calls carry Referer ${WEB_KEY_REFERER} (browser-key referrer restriction); no side-service request does`);
@@ -104,28 +112,28 @@ async function person(email, label) {
   let cookies = jar(first.setCookie);
   if (Object.keys(cookies).length === 0) die(`${label}: no session cookie was set (are cookies on?)`);
   const personal = first.json.active;
-  // 4. the operator makes them a member of default.
-  const add = await j('POST', `${H}/orgs/default/members`, { headers: { Authorization: `Bearer ${OP}` }, body: { displayName: label, subject, roles: ['owner'] } });
+  // 4. the operator makes them a member of the operator tenant.
+  const add = await j('POST', `${H}/orgs/${T}/members`, { headers: { Authorization: `Bearer ${OP}` }, body: { displayName: label, subject, roles: ['owner'] } });
   if (add.status !== 201 && add.status !== 409) die(`${label}: adding ${subject} answered ${add.status} ${why(add)}`);
   // 5. cookie only from here.
-  const sw = await j('POST', `${H}/workspaces/default/switch`, { headers: { Cookie: cookieHeader(cookies) }, body: {} });
+  const sw = await j('POST', `${H}/workspaces/${T}/switch`, { headers: { Cookie: cookieHeader(cookies) }, body: {} });
   if (sw.status !== 200) die(`${label}: switch answered ${sw.status} ${why(sw)}`);
   cookies = jar(sw.setCookie, cookies);
   const ws = await j('GET', `${H}/me/workspaces`, { headers: { Cookie: cookieHeader(cookies) } });
-  if (ws.status !== 200 || ws.json.active !== 'default') die(`${label}: the session is not in default after the switch (${ws.status}, active ${ws.json.active})`);
+  if (ws.status !== 200 || ws.json.active !== TENANT) die(`${label}: the session is not in ${TENANT} after the switch (${ws.status}, active ${ws.json.active})`);
   cookies = jar(ws.setCookie, cookies);
   const headers = { Cookie: cookieHeader(cookies), ...(typeof ws.json.selectionToken === 'string' ? { 'x-openwop-workspace-selection': ws.json.selectionToken } : {}) };
   const key = await j('POST', `${H}/developer-keys`, { headers, body: { name: `ADR 1372 cert ${label}`, scopes: ['*'] } });
   if (key.status !== 201 || !key.json.token) die(`${label}: self-issuing a key answered ${key.status} ${why(key)}`);
-  if (key.json.key?.tenantId !== 'default') die(`${label}: the key landed in ${key.json.key?.tenantId}, not default`);
+  if (key.json.key?.tenantId !== TENANT) die(`${label}: the key landed in ${key.json.key?.tenantId}, not ${TENANT}`);
   if (key.json.key?.createdBy !== subject) die(`${label}: the key was issued by ${key.json.key?.createdBy}, not ${subject}`);
-  console.log(`✓ ${label}: ${subject} signed in (personal ${personal}), member of default, session in default, key ${key.json.key.keyId} in default`);
+  console.log(`✓ ${label}: ${subject} signed in (personal ${personal}), member of ${TENANT}, session in ${TENANT}, key ${key.json.key.keyId} in ${TENANT}`);
   return { headers, key: key.json.token };
 }
 
-const root = await j('POST', `${H}/workspaces/default/ensure-root`, { headers: { Authorization: `Bearer ${OP}` }, body: { name: 'Default' } });
-if (root.status !== 201 && root.status !== 200) die(`ensure-root on default answered ${root.status} ${why(root)}`);
-console.log(`✓ default has a workspace root (${root.json.created ? 'created' : 'already there'})`);
+const root = await j('POST', `${H}/workspaces/${T}/ensure-root`, { headers: { Authorization: `Bearer ${OP}` }, body: { name: 'Default' } });
+if (root.status !== 201 && root.status !== 200) die(`ensure-root on ${TENANT} answered ${root.status} ${why(root)}`);
+console.log(`✓ ${TENANT} has a workspace root (${root.json.created ? 'created' : 'already there'})`);
 const approver = await person(EMAILS[0], 'bound approver');
 const second = await person(EMAILS[1], 'second principal');
 const expires = new Date(Date.now() + 2 * 3600e3).toISOString();

@@ -30,6 +30,14 @@
  *         --schedule="0 3 * * *" --uri="https://app.openwop.dev/api/v1/host/openwop-app/admin/cleanup" \
  *         --http-method=POST --headers="Authorization=Bearer <ADMIN-TOKEN>"
  *
+ *   GET /host/openwop-app/admin/tenants/:tenantId/removal-preview
+ *     Issue 7539: what removing the tenant would delete, counted per store.
+ *     Reads only.
+ *
+ *   POST /host/openwop-app/admin/tenants/:tenantId/removal
+ *     Removes the tenant: { confirm: <the tenant id>, requestedBy, force? }.
+ *     Answers 202 and goes on in the background; GET the same path for its state.
+ *
  * Authn: requires `Authorization: Bearer <token>` where token matches
  * process.env.OPENWOP_ADMIN_TOKEN. Returns 401 otherwise (NOT 403 —
  * the route is unauthenticated by default).
@@ -37,6 +45,10 @@
 
 import { sendErrorBody } from '../middleware/errorEnvelope.js';
 import type { Express, Request, Response } from 'express';
+import type { Storage } from '../storage/storage.js';
+import { OpenwopError } from '../types.js';
+import { previewTenantRemoval } from '../host/tenantRemovalPreview.js';
+import { startTenantRemoval, tenantRemovalStatus } from '../host/tenantRemoval.js';
 import { readSecretEnv } from '../host/secretEnv.js';
 import { lastRetentionSweep, listRetentionHolds, setRetentionHold, clearRetentionHold } from '../host/runRetentionSweeper.js';
 import { lastProposalSweep } from '../host/workflowComposeTool.js';
@@ -94,7 +106,7 @@ function authAdmin(req: Request, res: Response): boolean {
   return true;
 }
 
-export function registerAdminRoutes(app: Express): void {
+export function registerAdminRoutes(app: Express, deps: { storage?: Storage } = {}): void {
   app.post('/host/openwop-app/admin/cleanup', (req, res) => {
     if (!authAdmin(req, res)) return;
 
@@ -165,6 +177,41 @@ export function registerAdminRoutes(app: Express): void {
       const removed = await clearRetentionHold(req.params.tenantId ?? '');
       res.json({ ok: true, removed });
     })();
+  });
+
+  // Issue 7539 — what removing a tenant would delete, per store. Counts only.
+  app.get('/host/openwop-app/admin/tenants/:tenantId/removal-preview', async (req, res, next) => {
+    if (!authAdmin(req, res)) return;
+    try {
+      if (!deps.storage) throw new OpenwopError('internal_error', 'Storage is not available.', 500, {});
+      const preview = await previewTenantRemoval(deps.storage, req.params.tenantId ?? '');
+      log.info('tenant removal preview', { totalRows: preview.totalRows, blockers: preview.blockers, complete: preview.complete });
+      res.json(preview);
+    } catch (err) { next(err); }
+  });
+
+  app.get('/host/openwop-app/admin/tenants/:tenantId/removal', async (req, res, next) => {
+    if (!authAdmin(req, res)) return;
+    try {
+      if (!deps.storage) throw new OpenwopError('internal_error', 'Storage is not available.', 500, {});
+      res.json(await tenantRemovalStatus(deps.storage, req.params.tenantId ?? ''));
+    } catch (err) { next(err); }
+  });
+
+  // Issue 7539 — the removal. The id is typed twice, because nothing brings a tenant back.
+  app.post('/host/openwop-app/admin/tenants/:tenantId/removal', async (req, res, next) => {
+    if (!authAdmin(req, res)) return;
+    try {
+      if (!deps.storage) throw new OpenwopError('internal_error', 'Storage is not available.', 500, {});
+      const tenantId = req.params.tenantId ?? '';
+      const body = (req.body ?? {}) as { confirm?: unknown; requestedBy?: unknown; force?: unknown };
+      const requestedBy = typeof body.requestedBy === 'string' ? body.requestedBy.trim() : '';
+      if (body.confirm !== tenantId) throw new OpenwopError('validation_error', '`confirm` must repeat the tenant id.', 400, { field: 'confirm' });
+      if (!requestedBy || requestedBy.length > 200) throw new OpenwopError('validation_error', '`requestedBy` must say who is removing the tenant (200 characters at most).', 400, { field: 'requestedBy' });
+      if (body.force !== undefined && typeof body.force !== 'boolean') throw new OpenwopError('validation_error', '`force` must be true or false.', 400, { field: 'force' });
+      const planned = await startTenantRemoval(deps.storage, { tenantId, requestedBy, force: body.force === true });
+      res.status(202).json({ tenantId, state: 'running', rows: planned.totalRows, countedInFull: planned.complete, members: planned.members });
+    } catch (err) { next(err); }
   });
 
   // GET variant for liveness / monitoring — returns current state

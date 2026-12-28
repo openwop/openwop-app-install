@@ -83,3 +83,97 @@ remaining follow-ons were re-affirmed as DELIBERATE deferrals per their
 recorded triggers: CMS-backed tutorials wait for actual user-authoring demand;
 content localization waits for the manual-tests-posture revisit — neither is
 forgotten work.
+
+### Per-page Campaign Studio tutorials and the main menu (2026-12-26)
+
+**Correction to where the entry lives.** Decision 2 put the routes on the
+workspace tier. A product ruling the same day (2026-07-06) moved the nav entry to
+the admin menu ("Learning & support"). Only admins see the admin menu, so most
+learners had no menu entry for tutorials at all. By user direction on 2026-12-26
+the entry is back in the main menu: tier `workspace`, group `Workspace`, order 90
+(just above Settings). Guided walkthroughs stay in the admin menu.
+
+**Sixteen tutorials, one per Campaign Studio page.** Each teaches one page and
+declares that page as its `surfaces`, so the "Teach me this" hint on a page opens
+the tutorial for that page: the home and campaign list, Brand & Guardrails,
+campaign briefs, personas and research, the campaign page with its Plan, Create,
+Review, Launch and Measure steps, the plan editor, Operations (two), Campaign
+Performance, Campaign Intelligence, tagged links and Playbooks. The two existing
+tutorials stay as the overviews. All are narrative only (no `chainId`, no `run`).
+
+- **Most specific surface wins.** `/campaign-studio` is a prefix of a campaign
+  page and of the plan editor. `TutorialHint` now offers the tutorial whose
+  matching surface is longest; registry order breaks a tie, so a page with
+  several tutorials offers the next once one is finished or dismissed.
+- **Labels are pinned.** Every “quoted” label in these tutorials must be a string
+  the page's own i18n table holds (`campaignTutorialLabels.test.ts`, one case per
+  tutorial). They were written from the page code, not from a running app.
+- **They state what is missing.** Where a page cannot do something a reader would
+  expect (no draft editor on Playbooks, no direct publish for a computed report,
+  the launch button not checking every checklist item), the tutorial says so.
+- **No new category.** They stay in `marketing` and share the title prefix
+  "Campaign Studio:", so the index search groups them. A new category would add
+  an option to the kernel-minted `category` enum that workspaces already hold.
+- **Corrections to the existing review-to-results tutorial** (seed 1.0.0 → 1.1.0):
+  the "Campaigns tab" no longer exists, the Review card has no reason field, the
+  label is "Review policy", the status is "Live", and Launch state now shows the
+  platform's last reported state. Its surface is now `/campaign-studio/campaigns`.
+- **A build with Campaign Studio ships them.** A tenant sees every shipped
+  tutorial without a seed run (`listTutorials` fills gaps from `SEED_TUTORIALS`),
+  so the full white-label build needs nothing more. An include-mode distribution
+  leaves `tutorials` out unless it is named, which would ship Campaign Studio
+  with no tutorials. `campaigns` and `campaign-orchestration` now declare
+  `buildRequires: ['tutorials']`: `gen-distribution` refuses such a manifest.
+  Build scope only, so the `tutorials` toggle can still be turned off. An adopter
+  whose own manifest names the marketing bundle must add `tutorials` to it.
+
+### Audit and page mapping (2026-12-26)
+
+Six independent read-only audits checked all nineteen Campaign Studio tutorials
+against the components and the backend rules. They found about 170 defects, 26 of
+them steps a reader could not follow or claims that were false. The label test
+could not catch any: it proves a quoted label exists, not where it is, when it
+shows or what it does. The corrections are in the content. The main classes:
+
+- **Navigation.** With the Campaign Studio menu entry on (the default), each
+  campaign page loses its own menu entry. Every tutorial now gives the route
+  through the Campaign Studio home's Library, then the old entry as a fallback.
+- **Consequences.** What approval creates for ads, what a review level really
+  holds, what preview does to an approved change, what a spend cap and a pause
+  can do on an ad platform, and what launching submits and in what order.
+- **Conditions.** Controls that show only in some states, saves that need a
+  second button, and feature switches named by the label an admin sees.
+
+`D7` surfaces now take two narrowings, so the hint can name a campaign step or a
+tab: `*` stands for one path segment (`/campaign-studio/campaigns/*/launch`), and
+`?key=value` names a tab the page keeps in the URL (`/campaign-brief?tab=personas`).
+More segments beat fewer, a named segment beats `*`, and a matching query beats
+the bare path. Every tutorial declares at least one surface, and a test requires
+each surface to match a route.
+
+Two more ratchets: prerequisites are held to the label rule too, and the feature
+names tutorials quote are a closed list that the backend drift test requires to
+be switch labels in the backend source.
+
+The audits also found product behaviour the tutorials now describe as it is, and
+that the product's own copy describes differently. These are not fixed here:
+
+- Ad variants drafted from the campaign page are never created on the ad
+  platform: no path from that page passes an ad account to the publish step.
+  `noDispatches` and `estimateCreates_ad_variants` say they are.
+- Alert links for a suggested pause or budget move point at
+  `/campaigns?tab=campaign-intelligence`, which the campaign list ignores.
+- `goalIntro` says the Plan step finishes with a goal; it also needs a
+  production plan.
+- A rejected channel is not stored as a state, so "Redo the rejected drafts"
+  never shows and Go live reports the channel as waiting for review.
+- The walkthrough narration still says a confirmed brief becomes a running
+  campaign on a Campaigns tab that was retired.
+
+> **UPDATED 2026-12-26 — all five are fixed, and the tutorials now describe the fixed
+> behaviour.** Ads: the campaign holds an ad account, chosen on the Plan step, and
+> approving the ad copy creates one paused campaign there (ADR 0167 addition). Alert
+> links open Campaign Intelligence (ADR 0952 correction). The goal text and the
+> walkthrough's last step say what happens (ADR 1154 correction). A rejected draft is
+> recorded as rejected (ADR 1154 D4 correction).
+

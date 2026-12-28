@@ -4356,7 +4356,7 @@ async function ensureKbReindexDriver(tenantId: string, orgId: string, collection
     // how the row is reclaimed WITHOUT deleting a definition that recorded runs still
     // replay against (see `teardownKbReindexDriver`).
     const def = withHostLifecycle({ ...expanded, workflowId }, { transient: true, generatedBy: KB_REINDEX_CHAIN_ID });
-    await registerWorkflowDurable(def);
+    await registerWorkflowDurable(def, 'host');
     await recordRevision(tenantId, def);
     // The ownership record is what makes the workflow resolvable; it is also what
     // `teardownKbReindexDriver` archives, because unlike a long-lived sync source this
@@ -4422,7 +4422,7 @@ async function teardownKbReindexDriver(tenantId: string, orgId: string, collecti
     // on its own tick, with the run row settled: that is the ONE deleter.
     const archivedAt = new Date().toISOString();
     const def = await getRegisteredWorkflowAsync(workflowId);
-    if (def) await registerWorkflowDurable(withLifecycle(def, { transient: true, archivedAt }));
+    if (def) await registerWorkflowDurable(withLifecycle(def, { transient: true, archivedAt }), 'unchanged');
     await recordOwnership(tenantId, workflowId, { name: def?.metadata && typeof (def.metadata as { name?: unknown }).name === 'string' ? (def.metadata as { name: string }).name : 'KB reindex', nodeCount: def?.nodes.length ?? 0, transient: true, archivedAt });
     log.info('kb_reindex_driver_archived', { tenantId, collectionId, workflowId });
   } catch (err) {

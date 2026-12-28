@@ -45,6 +45,8 @@ export interface KnownError {
  *  that raw provider JSON through as the card's detail. */
 const PROVIDER_STATUS_RE = /(?:^|[\s:])([a-z][a-z0-9-]+)_(\d{3}):/;
 
+const PROVIDER_FAILURES: ReadonlySet<string> = new Set(['provider_rate_limited', 'provider_unavailable', 'provider_timed_out']);
+
 type ErrorAction = NonNullable<KnownError['action']>;
 const byokAction = (): ErrorAction => ({ kind: 'reconfigure-byok', label: i18n.t('chat:openByokSettings') });
 const retryAction = (): ErrorAction => ({ kind: 'retry', label: i18n.t('common:retry') });
@@ -91,6 +93,11 @@ export function classifyChatError(error: { code: string; message: string; reason
       detail: i18n.t('chat:errFreeTierUnavailableDetail'),
       action: retryAction(),
     };
+  }
+  // Issue 7729 — a failed turn arrives as `internal_error` with the provider's failure
+  // in `reason`; draw that failure's own card.
+  if (error.reason !== undefined && error.reason !== error.code && PROVIDER_FAILURES.has(error.reason)) {
+    return classifyChatError({ code: error.reason, message: error.message });
   }
   switch (error.code) {
     // ADR 0482 (ux-1) — a workflow dispatch rejected by the owner-set daily

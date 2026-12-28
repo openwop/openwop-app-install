@@ -13,7 +13,7 @@
  */
 
 import { createLogger } from '../observability/logger.js';
-import { PROVIDER_TIMEOUT_MS, type ProjectHealthRequest } from './projectHealthProviders.js';
+import { PROVIDER_TIMEOUT_MS, hasProjectReader, type ProjectHealthRequest } from './projectHealthProviders.js';
 
 const log = createLogger('host.projectPhaseProviders');
 
@@ -79,6 +79,7 @@ function clean(r: ProjectPhaseReading): ProjectPhaseReading {
 /** The first provider's reading for this project, and the providers that failed. */
 export async function resolveProjectPhase(req: ProjectPhaseRequest): Promise<{ reading?: ProjectPhaseReading & { providerId: string }; failed: string[] }> {
   const failed: string[] = [];
+  if (!hasProjectReader(req)) return { failed }; // #6091 — no caller, no reading (see projectHealthProviders)
   for (const p of providers) {
     try {
       let timer: ReturnType<typeof setTimeout> | undefined;

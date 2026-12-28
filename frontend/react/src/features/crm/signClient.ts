@@ -75,6 +75,12 @@ export async function voidSignRequest(orgId: string, signRequestId: string): Pro
   return asJson<{ status: SignRequestStatus }>(res, 'voidSignRequest');
 }
 
+/** Email the signer whose turn it is a fresh link. One a day per signer (429 after that). */
+export async function resendSignInvite(orgId: string, signRequestId: string): Promise<{ status: SignRequestStatus; resentTo: string[] }> {
+  const res = await fetch(`${orgBase(orgId)}/${encodeURIComponent(signRequestId)}/resend`, fetchOpts({ method: 'POST', headers: jsonHeaders() }));
+  return asJson<{ status: SignRequestStatus; resentTo: string[] }>(res, 'resendSignInvite');
+}
+
 // ── public signer ────────────────────────────────────────────────────────────
 
 export interface SignPublicView {

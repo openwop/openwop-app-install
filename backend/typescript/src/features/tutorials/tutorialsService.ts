@@ -30,6 +30,8 @@
 
 import { deleteSystemEntity, getSystemEntity, listAllSystemRowsBounded, listSystemEntities, mintSystemType, putSystemEntity } from '../../host/contentKernel/entitiesService.js';
 import { TUTORIAL_DOC_KIND, TUTORIAL_FIELD_KEYS, TUTORIAL_FIELDS, TUTORIAL_TYPE } from './tutorialType.js';
+import { createHash } from 'node:crypto';
+import { featureTutorialLibrary, type TutorialLibraryDeclaration, type TutorialSeedDeclaration } from '../../host/featureContributions.js';
 import { SEED_TUTORIALS, type SeededTutorial } from './seedTutorials.js';
 import { registerFieldKindValidator, getFieldKindValidator } from '../../host/customFields/index.js';
 import { OpenwopError } from '../../types.js';
@@ -92,6 +94,45 @@ if (!getFieldKindValidator(TUTORIAL_DOC_KIND)) {
       return value;
     },
   });
+}
+
+/** Issue 7823 — an adopter's declared tutorial in the seed's shape. Its version is a hash
+ *  of the declaration, so an edit refreshes untouched workspace copies by itself and it
+ *  can never equal a stock tutorial's version. */
+function toSeed(t: TutorialSeedDeclaration): SeededTutorial {
+  return {
+    id: t.id, category: t.category ?? 'getting-started', title: t.title, description: t.description,
+    hero: { title: t.title, subtitle: t.description },
+    ...(t.goal ? { goal: t.goal } : {}),
+    ...(t.surfaces ? { surfaces: [...t.surfaces] } : {}),
+    ...(t.estimatedMinutes ? { estimatedMinutes: t.estimatedMinutes } : {}),
+    ...(t.difficulty ? { difficulty: t.difficulty } : {}),
+    phases: t.phases.map((p, i) => ({
+      number: i + 1, title: p.title, ...(p.goal ? { goal: p.goal } : {}),
+      steps: (p.steps ?? []).map((s) => ({ id: s.id, title: s.title, content: [] })),
+    })),
+    seedVersion: `adopter-${createHash('sha256').update(JSON.stringify(t)).digest('hex').slice(0, 12)}`,
+  };
+}
+
+let adopterSeeds: { from: TutorialLibraryDeclaration; seeds: SeededTutorial[] } | undefined;
+/** The tutorials this build ships: the adopter's when it declared a library, else stock. */
+function shippedTutorials(): readonly SeededTutorial[] {
+  const library = featureTutorialLibrary();
+  if (!library) return SEED_TUTORIALS;
+  if (adopterSeeds?.from !== library) adopterSeeds = { from: library, seeds: library.tutorials.map(toSeed) };
+  return adopterSeeds.seeds;
+}
+
+/** With an adopter library the app offers exactly its tutorials: the reader shows no
+ *  others, so a workspace row under any other id (a copied stock tutorial) is left out. */
+function offered(slug: string): boolean {
+  return !featureTutorialLibrary() || shippedTutorials().some((t) => t.id === slug);
+}
+
+/** The in-app address of a tutorial. */
+export function tutorialPath(id: string): string {
+  return `${featureTutorialLibrary()?.readerPath ?? '/tutorials'}/${encodeURIComponent(id)}`;
 }
 
 /** Where a returned tutorial actually came from — surfaced to the client so the
@@ -186,7 +227,7 @@ function rowToView(values: Record<string, unknown>, ext: Record<string, unknown>
  */
 function isStaleSeedCopy(view: TutorialView): boolean {
   if (view.customized || !view.seedVersion) return false;
-  const seed = SEED_TUTORIALS.find((s) => s.id === view.id);
+  const seed = shippedTutorials().find((s) => s.id === view.id);
   return Boolean(seed && seed.seedVersion !== view.seedVersion);
 }
 
@@ -219,7 +260,7 @@ export async function tutorialIntegrityGauge(perTenantCap: number = INTEGRITY_GA
     if (!view.seedVersion) { tenantAuthored += 1; continue; }
     seedCopies += 1;
     if (isStaleSeedCopy(view)) { staleSeedCopies += 1; stale.add(rec.tenantId); continue; }
-    const seed = SEED_TUTORIALS.find((t) => t.id === view.id);
+    const seed = shippedTutorials().find((t) => t.id === view.id);
     if (view.customized && seed && seed.seedVersion !== view.seedVersion) customizedBehind += 1;
   }
   return { rows, seedCopies, staleSeedCopies, tenantsWithStale: stale.size, customizedBehind, tenantAuthored, truncatedTenants };
@@ -231,13 +272,13 @@ export async function tutorialIntegrityGauge(perTenantCap: number = INTEGRITY_GA
  */
 export async function listTutorials(tenantId: string): Promise<{ tutorials: TutorialView[]; degraded: boolean }> {
   const bySlug = new Map<string, TutorialView>();
-  for (const seed of SEED_TUTORIALS) bySlug.set(seed.id, { ...seed, source: 'seed' });
+  for (const seed of shippedTutorials()) bySlug.set(seed.id, { ...seed, source: 'seed' });
 
   let degraded = false;
   try {
     for (const rec of await listSystemEntities(tenantId, TUTORIAL_TYPE)) {
       const view = rowToView(rec.values ?? {}, rec.ext as Record<string, unknown> | undefined);
-      if (view && keepKernelRow(view, 'list')) bySlug.set(view.id, view);
+      if (view && offered(view.id) && keepKernelRow(view, 'list')) bySlug.set(view.id, view);
     }
   } catch (err) {
     // The kernel is off/unreachable — serve the shipped copy, flagged.
@@ -249,6 +290,7 @@ export async function listTutorials(tenantId: string): Promise<{ tutorials: Tuto
 
 /** One tutorial by slug, kernel-first with the seed floor. */
 export async function getTutorial(tenantId: string, slug: string): Promise<TutorialView | null> {
+  if (!offered(slug)) return null;
   try {
     const rec = await getSystemEntity(tenantId, TUTORIAL_TYPE, slug);
     if (rec) {
@@ -258,7 +300,7 @@ export async function getTutorial(tenantId: string, slug: string): Promise<Tutor
   } catch (err) {
     warnThrottled('get', err);
   }
-  const seed = SEED_TUTORIALS.find((s) => s.id === slug);
+  const seed = shippedTutorials().find((s) => s.id === slug);
   return seed ? { ...seed, source: 'seed' } : null;
 }
 
@@ -290,7 +332,7 @@ export async function seedTutorials(tenantId: string, opts: { force?: boolean } 
   });
 
   let created = 0, updated = 0, skipped = 0;
-  for (const seed of SEED_TUTORIALS) {
+  for (const seed of shippedTutorials()) {
     const existing = await getSystemEntity(tenantId, TUTORIAL_TYPE, seed.id);
     const existingCustomizedAt = (existing?.ext as Record<string, unknown> | undefined)?.customizedAt;
     if (existing) {

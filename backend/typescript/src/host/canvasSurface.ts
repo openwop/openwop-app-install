@@ -13,6 +13,7 @@
  * registry note says so. The other three nodes run for real.
  */
 
+import { limitsForChildRun } from './runLimits.js';
 import { getOrg, listOrgs, resolveEffectiveAccess, runOrgScopeSubject } from './accessControlService.js';
 import { appendAudit, AUDIT_KIND_GOVERNANCE_DECISION } from './auditChainService.js';
 import { resolveSubjectOrg } from './subjectOrgScope.js';
@@ -115,7 +116,7 @@ const canvases = new DurableCollection<Canvas>(
   (c) => ({ canvasId: c.canvasId, canvasTypeId: c.canvasTypeId, ...(c.name ? { name: c.name } : {}), ...(c.projectId ? { projectId: c.projectId } : {}), ownerSubject: c.ownerSubject ?? null, orgId: c.orgId ?? null, version: c.version, updatedAt: c.updatedAt }),
 );
 declareCollection('canvas', { // ADR 1169 P2
-  owner: 'host', description: 'A canvas of any canvas type: type, name, project, owning subject, org, the full canvas state, version and metadata (including the producing user)', tenantKey: 'indexed', pii: ['ownerSubject', 'metadata'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until deleted; app-builder canvases have their own retention purger' }, references: [{ field: 'ownerSubject.id', target: 'projects:project', onDelete: 'cascade', when: { field: 'ownerSubject.kind', in: ['project'] } }, { field: 'ownerSubject.id', target: 'roster', onDelete: 'keep', when: { field: 'ownerSubject.kind', in: ['agent'] } }],
+  owner: 'host', description: 'A canvas of any canvas type: type, name, project, owning subject, org, the full canvas state, version and metadata (including the producing user)', tenantKey: 'indexed', pii: ['ownerSubject', 'metadata'], erasure: 'eraser', eraser: 'eraseSubjectCanvas', retention: { kind: 'permanent', reason: 'kept until deleted; app-builder canvases have their own retention purger' }, references: [{ field: 'ownerSubject.id', target: 'projects:project', onDelete: 'cascade', when: { field: 'ownerSubject.kind', in: ['project'] } }, { field: 'ownerSubject.id', target: 'roster', onDelete: 'keep', when: { field: 'ownerSubject.kind', in: ['agent'] } }],
 });
 
 // ── version history (ADR 0305 Phase E — the CMS ADR 0206 PageVersion pattern) ──
@@ -155,7 +156,7 @@ const canvasVersions = new DurableCollection<CanvasVersion>(
   (v) => ({ versionId: v.versionId, canvasId: v.canvasId, version: v.version, capturedBy: v.capturedBy, capturedAt: v.capturedAt, seq: v.seq }),
 );
 declareCollection('canvas:version', { // ADR 1169 P2
-  owner: 'host', description: 'A snapshot of a canvas state at one version and the user who captured it', tenantKey: 'indexed', pii: ['capturedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 50 per canvas are kept; deleted with the canvas' }, references: [{ field: 'canvasId', target: 'canvas', onDelete: 'cascade' }],
+  owner: 'host', description: 'A snapshot of a canvas state at one version and the user who captured it', tenantKey: 'indexed', pii: ['capturedBy'], erasure: 'eraser', eraser: 'eraseSubjectCanvas', retention: { kind: 'permanent', reason: 'the newest 50 per canvas are kept; deleted with the canvas' }, references: [{ field: 'canvasId', target: 'canvas', onDelete: 'cascade' }],
 });
 const versionRowId = (tenantId: string, canvasId: string, version: number): string =>
   `${tenantId}:${canvasId}:v${String(version).padStart(9, '0')}`;
@@ -1168,7 +1169,7 @@ export function createCanvasSurface(scope: BundleScope): CanvasSurface {
         inputs: (args as Json) ?? {},
         // ADR 0832 D3 — the invoking run's person bounds the child's orgs (it
         // narrows; the child still acts for nobody, as before).
-        metadata: { causationCanvasId: targetCanvasId, ...inherited, ...(runOrgScopeSubject(scope) ? { orgScopeSubject: runOrgScopeSubject(scope) } : {}) },
+        metadata: { causationCanvasId: targetCanvasId, ...inherited, ...limitsForChildRun(parentRow?.metadata as Record<string, unknown> | undefined), ...(runOrgScopeSubject(scope) ? { orgScopeSubject: runOrgScopeSubject(scope) } : {}) },
         configurable: {},
         ...(scope.runId ? { parentRunId: scope.runId } : {}),
         createdAt: now,

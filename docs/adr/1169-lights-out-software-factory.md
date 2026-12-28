@@ -121,6 +121,17 @@ each repo whose main moved deploys automatically under the user's standing night
 > threshold changed. **Known blind spot:** `GET /runs/:id/events` has a JSON mode
 > the log cannot tell from its stream, so a slowdown of only that mode is missed.
 
+> **CORRECTED 2026-12-26 (#6813): readiness probes of a keyless host are not 5xx.**
+> The deploy's own `GET /api/readiness` probes answer 503 on a host with no managed
+> provider key. On a quiet host they rolled back a84fc6ef at 2 of 33 requests. They
+> are now left out of the 5xx and error-log counts, for both revisions, only while
+> the host's readiness body names that one cause for the deployed commit, with config
+> and storage passing. The canary reads it again before every verdict; one bad reading
+> counts every probe for the rest of the window. No threshold changed. **Known blind
+> spots:** a managed key lost in this very release reads the same as one never set,
+> and a failure that starts and ends between two readings is not seen in the probes
+> (other failing requests still count).
+
 > **CORRECTED 2026-12-25 (user decision): p95 needs 100 requests and 5 minutes.**
 > It was judged from 20 requests, where p95 is the slowest one or two. Four deploys
 > were rolled back for p95 that day, on 98, 59, 51 and 28 requests that were not
@@ -248,6 +259,17 @@ so it is the one step that stays with the user.
 >      may need it. The remedy is printed: deploy a commit whose newest migration is below the
 >      contract first.
 >
+>    > **CORRECTED 2026-12-25 (ADR 1374): this refusal, and item 1's "stops BEFORE", are
+>    > retired.** The runner now SKIPS an ungranted contract, runs every later step, and records
+>    > the skipped versions in `__schema_version.deferred_versions` (`version` = the highest step
+>    > run); the boot that is granted the contract runs it once. A later step that depends on the
+>    > contract declares `after=pg:N` on its kind line and is skipped with it. The guard refuses
+>    > instead an undeclared later step that names an SQL object the skipped step names, or whose
+>    > objects it cannot read (fail closed). Why: main added expand-only pg 62–64 after contract
+>    > 61, and KickTodo on 0.26.1 (61 still deferred) could not sync main at all; a side branch
+>    > and a "finish 0.26.1's second deploy first" note in v0.27.0 were the cost, and every
+>    > future contract would have blocked every later release for the contract window.
+>
 >    Backup and rehearsal run only when something will actually run. A deploy where the only
 >    new step is the deferred contract takes neither.
 > 3. **"New" is measured from where the serving revision STOPPED, not from its source.**
@@ -295,6 +317,10 @@ so it is the one step that stays with the user.
 >   a per-step applied set instead of the one version stamp, and every reader of
 >   `__schema_version` (the release manifest, the integrity gate, data health) would have to
 >   follow. Too wide for the gain. Rejected for now; the refusal names the remedy instead.
+>   *(Corrected 2026-12-25: adopted as ADR 1374. Measured, the readers of the table were the
+>   runner, one writer gate, the rehearsal and the scripts' prediction; the release manifest and
+>   the integrity gate read the MIGRATIONS map, not the table. Keeping `version` as the highest
+>   step run plus a skipped-steps column left older readers correct.)*
 >
 > **What changes for openwop-app.** Production is at pg 61, and its serving revision carries no
 > grant, so it reached 61. The next deploy sees no new migration, takes no backup and stamps

@@ -575,7 +575,7 @@ if [ "$DO_BACKEND" -eq 1 ]; then
   echo '{"ran":false}' > "$MIGRATION_STATE"
   RB_MIGRATION_STATE="$MIGRATION_STATE"   # rollback_run prints its restore command (never runs it)
   # ADR 1169 F6 (decision 2026-12-20) — expand now, contract later. The serving
-  # revision's OPENWOP_PG_CONTRACT_GRANT tells the guard where ITS boot stopped (a
+  # revision's OPENWOP_PG_CONTRACT_GRANT tells the guard what ITS boot skipped (a
   # deferred contract is still new to this deploy); the guard's answer is stamped
   # on the new revision below, and the boot runner applies no contract above it.
   # Unset on the serving revision = 'all' (every revision before the decision).
@@ -597,6 +597,8 @@ if [ "$DO_BACKEND" -eq 1 ]; then
     fi
     CONTRACT_GRANT=$(node -e 'try{const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));if(s.contractGrant!==undefined)process.stdout.write(String(s.contractGrant))}catch{}' "$MIGRATION_STATE")
     SCHEMA_BASE=$(node -e 'try{const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));if(s.schemaBase!==undefined)process.stdout.write(String(s.schemaBase))}catch{}' "$MIGRATION_STATE")
+    # ADR 1374: the steps at or below schemaBase the serving revision did NOT run.
+    SCHEMA_BASE_PENDING=$(node -e 'try{const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));if(Array.isArray(s.schemaBasePending))process.stdout.write(s.schemaBasePending.filter(Number.isInteger).join(","))}catch{}' "$MIGRATION_STATE")
     if [ -z "$CONTRACT_GRANT" ] || [ -n "${CONTRACT_GRANT//[0-9]/}" ]; then
       echo "deploy: the migration guard passed but named no contract grant ('$CONTRACT_GRANT') — refusing to guess one. Nothing was deployed." >&2
       exit 1
@@ -605,10 +607,10 @@ if [ "$DO_BACKEND" -eq 1 ]; then
     echo
     echo "▶ migration guard: SKIPPED (--no-migration-guard) — any new migration runs at boot with NO verified backup and NO rehearsal"
     # Skipping the guard means what it always meant: every migration runs, contracts too.
-    CONTRACT_GRANT=all; SCHEMA_BASE=""
+    CONTRACT_GRANT=all; SCHEMA_BASE=""; SCHEMA_BASE_PENDING=""
   fi
   # For the deploy ledger (deploy-canary.mjs): the version this revision reaches.
-  export OPENWOP_DEPLOY_PG_GRANT="$CONTRACT_GRANT" OPENWOP_DEPLOY_PG_BASE="$SCHEMA_BASE"
+  export OPENWOP_DEPLOY_PG_GRANT="$CONTRACT_GRANT" OPENWOP_DEPLOY_PG_BASE="$SCHEMA_BASE" OPENWOP_DEPLOY_PG_BASE_PENDING="${SCHEMA_BASE_PENDING:-}"
   # ── ADR 0802 — do not BOOT near the top of an hour ──────────────────────────
   # The hourly scheduled jobs queue the 4-connection pool for ~10 minutes
   # (MEASURED 2026-10-02 18:00Z: 449 queued callers, 0.5 s reads on one idle

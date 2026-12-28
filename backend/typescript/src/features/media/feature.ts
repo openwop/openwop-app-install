@@ -11,12 +11,16 @@
 
 import { registerAssetOrgResolver } from '../../host/assetAccess.js';
 import { registerMediaImageFacts } from '../../host/mediaImageFacts.js';
+import { registerGrantAssetLookup } from '../../host/grantViewSections.js';
 import { registerSocialImageResolver } from '../../host/socialAdapter.js';
-import { backfillServeTokenIndexStep, getAsset, imageFactsOfServeToken, orgOfServeTokenIndexed, ownerOfServeTokenIndexed } from './mediaService.js';
+import { backfillServeTokenIndexStep, clearUsageForRef, getAsset, imageFactsOfServeToken, orgOfServeTokenIndexed, ownerOfServeTokenIndexed, readAssetForGrant } from './mediaService.js';
 import type { BackendFeature } from '../types.js';
 import { registerMediaRoutes } from './routes.js';
 import { registerImageGenRoutes } from './imageGenRoutes.js';
 import { registerMediaAgentTools } from './agentTools.js';
+import { registerSubjectDependent } from '../../host/subjectDependents.js';
+import { registerAttachmentKeeper } from '../../host/currentUserTurn.js';
+import { keepChatAttachment } from './uploadIntake.js';
 import { registerMediaErasure } from './erasure.js';
 import { buildMediaSurface } from './surface.js';
 
@@ -36,6 +40,20 @@ export const mediaFeature: BackendFeature = {
       return a ? { serveToken: a.serveToken, contentType: a.contentType, sizeBytes: a.sizeBytes } : null;
     });
     registerMediaImageFacts(imageFactsOfServeToken); // ADR 1370 D2
+    // Issue 7217 — "used by this project" rows go with the project. They are bookkeeping,
+    // not files, so the delete confirm counts none.
+    registerSubjectDependent('project', 'media-usage', {
+      count: async () => 0,
+      purge: async (tenantId, subject) => {
+        // Also runs after the project's row is gone, when its org can no longer be read.
+        await clearUsageForRef(tenantId, null, 'project', subject.id);
+        return 0;
+      },
+    });
+    registerAttachmentKeeper(keepChatAttachment); // issue 7221 — a chat message's file into the library
+    // ADR 1099 D11 — a portal section's file: the org's, and either the granted
+    // project's own or one that needs no person to read (never another private project's).
+    registerGrantAssetLookup((scope, assetId) => readAssetForGrant(scope.tenantId, scope.orgId, assetId, { kind: scope.resourceKind, id: scope.resourceId }));
     // MED2-M3 (R3) — DSAR erasure + PII declaration; registered with the routes
     // (the documents feature.ts precedent) so a tenant that used media is erasable.
     registerMediaErasure();

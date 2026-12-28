@@ -61,6 +61,23 @@ function key(e: EventRecord): string {
 }
 
 /**
+ * ADR 0964 D3 — `events` without the waits of `servedWaits` nodes. A sub-workflow step that
+ * waited for its child has a suspension, its request and answer, and a second start. A replay
+ * answers that step from the record at once, so it has none of them, and nothing changed.
+ * Every other node's wait is still compared: a real gate that disappears is a divergence.
+ */
+function withoutServedWaits(events: readonly EventRecord[], servedWaits: ReadonlySet<string>): readonly EventRecord[] {
+  if (servedWaits.size === 0) return events;
+  const suspended = new Set<string>();
+  return events.filter((e) => {
+    if (!e.nodeId || !servedWaits.has(e.nodeId)) return true;
+    if (e.type === 'node.suspended') { suspended.add(e.nodeId); return false; }
+    if (e.type === 'interrupt.requested' || e.type === 'interrupt.resolved') return false;
+    return !(e.type === 'node.started' && suspended.delete(e.nodeId));
+  });
+}
+
+/**
  * Compare the observable (structural) event sequences of a source run and its
  * replay. Returns the first divergence, or `{ diverged: false }`.
  */
@@ -130,6 +147,7 @@ export async function detectAndRecordReplayDivergence(
   sourceRunId: string,
   replayRunId: string,
   fromSeq: number,
+  servedWaits: ReadonlySet<string> = new Set(),
 ): Promise<DivergenceResult> {
   // The comparison covers the events the replay RE-EXECUTES — `sequence >= fromSeq`
   // (`replay.md` §Endpoint) — but the storage cursor is EXCLUSIVE (`sequence >
@@ -158,7 +176,7 @@ export async function detectAndRecordReplayDivergence(
   // off-by-one on the SOURCE side, and the replay side was left as it was. A
   // half-applied fix reads as a considered asymmetry, which is why it survived.
   const replay = await reader.listEvents(replayRunId, { fromSeq: fromSeq - 1 });
-  const result = compareObservableSequences(source, replay);
+  const result = compareObservableSequences(withoutServedWaits(source, servedWaits), withoutServedWaits(replay, servedWaits));
   if (result.diverged) {
     await appender.append({
       runId: replayRunId,

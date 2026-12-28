@@ -160,6 +160,20 @@ describe('ADR 1189 — beginTenantTx', () => {
     expect(counts.untenantedTxSites).toEqual([{ site: 'deleteRun', count: 2 }]);
   });
 
+  it('TXC-N8: a foreign-database transaction is counted apart, never as a main-database gap', async () => {
+    const c = recordingClient();
+    await beginTenantTx(c, 'pgvectorAnnQuery', undefined, { foreignDb: true });
+    await runUnderContract(2, () => beginTenantTx(c, 'pgSqlTransaction', undefined, { foreignDb: true }), () => 'tenant-a');
+    const counts = tenantTxCounts();
+    expect(counts.transactions).toEqual({ tenant: 0, bypass: 0, none: 0 });
+    expect(counts.untenantedTxSites).toEqual([]);
+    expect(counts.foreignTransactions).toEqual({ tenant: 1, bypass: 0, none: 1, afterResponse: 0, unbindable: 0, aborted: 0 });
+    // ... and shown on the Data Health check, not dropped (review of #7804).
+    const check = tenantContextCheck('postgres', {});
+    expect([check.params?.txTenant, check.params?.foreignTxTenant, check.params?.foreignTxNone]).toEqual([0, 1, 1]);
+    expect(check.detail).toContain('counted apart from the totals above: 1 transaction(s) carried a tenant, 0 ran as a host job, 1 carried neither');
+  });
+
   it('off: a bare BEGIN even with a tenant, and nothing counted', async () => {
     process.env[ENV] = 'off';
     const c = recordingClient();

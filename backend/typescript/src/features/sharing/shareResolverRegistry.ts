@@ -20,11 +20,17 @@
  * VERBATIM into the owning modules; nothing about who may mint or read changed.
  * `test/sharing-resolver-registry.test.ts` pins the default-build table.
  */
-import { getCanvasForTenant, getCanvasForCaller, canvasWriteAllowed } from '../../host/canvasSurface.js';
+import { getCanvasForTenant, getCanvasForCaller, canvasWriteAllowed, type CanvasRecordView } from '../../host/canvasSurface.js';
+import { getToggleDefault } from '../../host/featureToggles/registry.js';
 import { OpenwopError } from '../../types.js';
 
-export type ResourceType = 'cms_page' | 'cms_release' | 'kb_collection' | 'document' | 'conversation' | 'prompt' | 'commerce_quote' | 'commerce_order' | 'app_builder_canvas' | 'slides_canvas' | 'creative_brief' | 'booking_manage' | 'sign_request' | 'campaign_approval' | 'client_report' | 'collab_invite';
-export const RESOURCE_TYPES: readonly ResourceType[] = ['cms_page', 'cms_release', 'kb_collection', 'document', 'conversation', 'prompt', 'commerce_quote', 'commerce_order', 'app_builder_canvas', 'slides_canvas', 'creative_brief', 'booking_manage', 'sign_request', 'campaign_approval', 'client_report', 'collab_invite'];
+/** The closed list of the host's own shareable types. */
+export type BuiltinResourceType = 'cms_page' | 'cms_release' | 'kb_collection' | 'document' | 'conversation' | 'prompt' | 'commerce_quote' | 'commerce_order' | 'app_builder_canvas' | 'slides_canvas' | 'creative_brief' | 'booking_manage' | 'sign_request' | 'campaign_approval' | 'client_report' | 'collab_invite';
+/** Issue 5924 (ADR 1380) — a canvas type's own share type IS its canvas type id. It exists
+ *  only once `registerCanvasShare` was called for it. */
+export type CanvasShareType = `canvas.${string}`;
+export type ResourceType = BuiltinResourceType | CanvasShareType;
+export const RESOURCE_TYPES: readonly BuiltinResourceType[] = ['cms_page', 'cms_release', 'kb_collection', 'document', 'conversation', 'prompt', 'commerce_quote', 'commerce_order', 'app_builder_canvas', 'slides_canvas', 'creative_brief', 'booking_manage', 'sign_request', 'campaign_approval', 'client_report', 'collab_invite'];
 
 /** Bound on a social-card description (public, bounded). */
 export const SHARE_DESCR_MAX = 320;
@@ -110,9 +116,16 @@ export function shareResolverFor(type: string): ShareResolver | undefined {
   return registry.get(type as ResourceType);
 }
 
-/** The types that currently have a resolver, in `RESOURCE_TYPES` order. */
+/** The types that currently have a resolver: `RESOURCE_TYPES` order, then canvas types. */
 export function registeredShareResourceTypes(): ResourceType[] {
-  return RESOURCE_TYPES.filter((t) => registry.has(t));
+  return [...RESOURCE_TYPES.filter((t) => registry.has(t)), ...[...registry.keys()].filter(isCanvasShareType)];
+}
+
+const isCanvasShareType = (t: string): t is CanvasShareType => t.startsWith('canvas.');
+
+/** May a link name this type at all? A canvas type counts only once registered. */
+export function isShareResourceType(t: unknown): t is ResourceType {
+  return typeof t === 'string' && ((RESOURCE_TYPES as readonly string[]).includes(t) || (isCanvasShareType(t) && registry.has(t)));
 }
 
 /** Test seam (never routed): drop one type's resolver; returns a restore fn. */
@@ -158,4 +171,62 @@ export async function canvasEntitlement(typeId: string, tenantId: string, orgId:
     return new OpenwopError('forbidden', 'Only the owner of this canvas may share it.', 403, { resourceId });
   }
   return null;
+}
+
+/** What an anonymous link holder gets of one canvas. Nothing else leaves the server. */
+export interface CanvasAudienceView { title: string; description?: string; state: Record<string, unknown> }
+
+export interface CanvasShareDefinition {
+  canvasTypeId: CanvasShareType;
+  /** The owning feature's toggle, checked on every public read and on every mint. */
+  featureId: string;
+  /**
+   * The public view of one canvas. REQUIRED: the stored state is never served as it is, so
+   * a type decides what an outsider may see (prices, notes, images it may not republish).
+   * Asset tokens in the answer become publicly readable while the link is live. Null: there
+   * is nothing to show, and the link reads as deleted content.
+   */
+  audience(canvas: { tenantId: string; orgId: string; canvasId: string; name?: string; state: Record<string, unknown> }): CanvasAudienceView | null | Promise<CanvasAudienceView | null>;
+}
+
+/** The canvas types whose links have a built-in type of their own. */
+export const BUILTIN_CANVAS_SHARE_TYPES: Readonly<Record<string, BuiltinResourceType>> = { 'canvas.app-builder': 'app_builder_canvas', 'canvas.slides': 'slides_canvas' };
+
+/**
+ * Issue 5924 (ADR 1380) — make a canvas type shareable by public link. Call it from the
+ * owning feature's `registerRoutes`. Who may publish is the host's rule for every canvas
+ * (`canvasEntitlement`), so a type cannot loosen it.
+ */
+export function registerCanvasShare(def: CanvasShareDefinition): void {
+  const { canvasTypeId, featureId } = def;
+  if (!/^canvas\.[a-z0-9][a-z0-9-]{0,63}$/.test(canvasTypeId)) throw new Error(`registerCanvasShare: '${canvasTypeId}' is not a canvas type id (canvas.<lower-case name>)`);
+  if (Object.hasOwn(BUILTIN_CANVAS_SHARE_TYPES, canvasTypeId)) throw new Error(`registerCanvasShare: '${canvasTypeId}' already has a share type of its own`);
+  if (!getToggleDefault(featureId)) throw new Error(`registerCanvasShare('${canvasTypeId}'): '${featureId}' is not a registered feature toggle`);
+  // Unfiltered on purpose, as the built-in canvas shares read: the visitor is anonymous, and
+  // `entitlement` has decided for the publisher before `load` or `card` runs.
+  const ofType = async (tenantId: string, canvasId: string): Promise<CanvasRecordView | null> => {
+    const c = await getCanvasForTenant(tenantId, canvasId);
+    return c?.canvasTypeId === canvasTypeId ? c : null;
+  };
+  const view = async (tenantId: string, orgId: string, canvasId: string): Promise<CanvasAudienceView | null> => {
+    const c = await ofType(tenantId, canvasId);
+    if (!c) return null;
+    const state = c.state && typeof c.state === 'object' && !Array.isArray(c.state) ? c.state as Record<string, unknown> : {};
+    return def.audience({ tenantId, orgId: c.orgId ?? orgId, canvasId, ...(c.name ? { name: c.name } : {}), state });
+  };
+  registry.set(canvasTypeId, {
+    toggleId: featureId,
+    async validate(tenantId, _orgId, canvasId) {
+      if (!(await ofType(tenantId, canvasId))) throw shareResourceNotFound(canvasId);
+    },
+    entitlement: (tenantId, orgId, canvasId, subject, mode) => canvasEntitlement(canvasTypeId, tenantId, orgId, canvasId, subject, mode),
+    async load(tenantId, orgId, canvasId) {
+      const v = await view(tenantId, orgId, canvasId);
+      return v && { kind: 'canvas', canvasTypeId, title: v.title, state: v.state };
+    },
+    async card(tenantId, orgId, canvasId) {
+      const v = await view(tenantId, orgId, canvasId);
+      return v && { title: v.title, description: (v.description ?? '').slice(0, SHARE_DESCR_MAX) };
+    },
+  });
 }

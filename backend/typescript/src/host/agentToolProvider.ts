@@ -164,6 +164,15 @@ export interface BuiltinTool {
    */
   safeModeApproval?: true | { reason: string };
   /**
+   * ADR 0135 (issue 7459) — does a call prepare a message to a person outside the
+   * workspace, or make one go out? The firewall matches it as the class
+   * `{ effect: 'draft' | 'send' }`, so a workspace can allow one and hold the other.
+   * `'draft'`: it saves or proposes a message that a person must still send or approve.
+   * `'send'`: the message goes out because of the call, now or at a set time.
+   * Omit it for anything else. A tool that omits it matches neither class.
+   */
+  outboundMessage?: 'draft' | 'send';
+  /**
    * ADR 1156 D3 — the tool's own plain description of a held call, shown on the chat's
    * approval card in place of the raw arguments: one line per change, optionally
    * grouped. Called once, when the call is held; a throw or an empty answer falls back
@@ -904,6 +913,8 @@ export interface AgentToolCallScope {
   /** The conversation the call runs inside (ADR 0309 — the unforgeable
    *  delivery destination for schedule-followup). */
   conversationId?: string | undefined;
+  /** Issue 7364 (see `BundleScope.privateTurn`). */
+  privateTurn?: boolean | undefined;
   /** Turn-scoped sink for workflow runs a tool ignites, so the EXCHANGE (the one
    *  turnIndex allocator, and the owner of the response) materializes the
    *  `workflow_run` bubble rather than the tool racing it out-of-band —
@@ -925,6 +936,16 @@ function withoutUserTurn(scope: BundleScope): BundleScope {
   return rest;
 }
 
+/** Issue 7221 — the turn a tool of this trust and effect may hold (ADR 1195 D2): none for
+ *  a trusted tool, and no `keepAttachment` for one that is not a declared write. */
+function scopeForTool(scope: BundleScope, tool: { contentTrust: string; effect?: string }): BundleScope {
+  if (!scope.userTurn) return scope;
+  if (tool.contentTrust !== 'untrusted') return withoutUserTurn(scope);
+  if (tool.effect === 'write' || !scope.userTurn.keepAttachment) return scope;
+  const { keepAttachment: _omitted, ...readOnly } = scope.userTurn;
+  return { ...scope, userTurn: readOnly };
+}
+
 export function createScopedAgentToolProvider(
   scope: AgentToolCallScope,
 ): { resolveTool: ResolveAgentTool; executeTool: ExecuteAgentTool } {
@@ -937,6 +958,7 @@ export function createScopedAgentToolProvider(
     ...(scope.orgScopeSubject ? { orgScopeSubject: scope.orgScopeSubject } : {}),
     ...(scope.planExempt === true ? { planExempt: true } : {}),
     ...(scope.conversationId ? { conversationId: scope.conversationId } : {}),
+    ...(scope.privateTurn === true ? { privateTurn: true as const } : {}),
     ...(scope.onRunDispatched ? { onRunDispatched: scope.onRunDispatched } : {}),
     ...(scope.onClarificationAsk ? { onClarificationAsk: scope.onClarificationAsk } : {}),
     ...(scope.turnMessageId ? { turnMessageId: scope.turnMessageId } : {}),
@@ -965,7 +987,7 @@ export function createAgentToolProvider(
         // `SyntaxError: Unexpected token 'B', "BEGIN UNTR"`.
         // ADR 1195 D2 — the person's turn and files reach only a tool whose
         // results are fenced as untrusted when the model reads them.
-        return await tool.run(input, tool.contentTrust === 'untrusted' || !scope.userTurn ? scope : withoutUserTurn(scope));
+        return await tool.run(input, scopeForTool(scope, tool));
       } catch (err) {
         // ADR 0764 (grade-code CHATCD-3) — a LOST LEASE is not a tool failure: this
         // instance no longer owns the run, and swallowing it into a tool error let

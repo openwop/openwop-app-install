@@ -19,7 +19,7 @@ vi.mock('../src/host/agentToolProvider.js', () => ({
   registerFeatureAgentTool: (t: BuiltinTool) => { registered.set(t.def.name, t); },
 }));
 
-const service = vi.hoisted(() => ({ listTutorials: vi.fn(), getTutorial: vi.fn() }));
+const service = vi.hoisted(() => ({ listTutorials: vi.fn(), getTutorial: vi.fn(), tutorialPath: (id: string) => `/help/lessons/${id}` }));
 vi.mock('../src/features/tutorials/tutorialsService.js', () => service);
 
 const store = vi.hoisted(() => ({ listTutorialProgress: vi.fn() }));
@@ -113,7 +113,7 @@ describe('access scoping — fail EMPTY without an acting user', () => {
 describe('answers', () => {
   it('the catalog reports real progress against real totals', async () => {
     const out = JSON.parse((await call(TUTORIALS_CATALOG_TOOL_ID, {}, { tenantId: TENANT, actingUserId: ALICE })).content);
-    expect(out.tutorials[0]).toMatchObject({ id: TUT.id, totalSteps: 2, completedSteps: 1, surfaces: ['/keys'] });
+    expect(out.tutorials[0]).toMatchObject({ id: TUT.id, path: `/help/lessons/${TUT.id}`, totalSteps: 2, completedSteps: 1, surfaces: ['/keys'] });
   });
 
   it('a DEGRADED read is disclosed, not passed off as the workspace copy', async () => {

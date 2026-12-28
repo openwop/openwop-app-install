@@ -18,6 +18,7 @@
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import type { Storage } from '../../storage/storage.js';
@@ -294,4 +295,10 @@ export async function exportArenaRaterSubject(tenantId: string, subjectKey: stri
       winner: m.winner, raterSubject: m.raterSubject, createdAt: m.createdAt,
     }));
   return out.length ? { arenaVerdicts: out } : {};
+}
+
+/** ADR 1227 P5 (PRV-7) — the workspace's arena matches, for the business export.
+ *  Each row's tenant is re-checked: the index can hold a stale marker. */
+export async function exportArenaData(tenantId: string): Promise<FeatureDataSections> {
+  return { arenaMatches: (await matches.listForTenantIndexed(tenantId)).filter((m) => m.tenantId === tenantId) };
 }

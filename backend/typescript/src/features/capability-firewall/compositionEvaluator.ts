@@ -23,6 +23,7 @@ export function classKey(c: CapabilityClass): string {
   if ('safetyTier' in c) return `safetyTier:${c.safetyTier}`;
   if ('egress' in c) return `egress:${c.egress}`;
   if ('kind' in c) return `kind:${c.kind}`;
+  if ('effect' in c) return `effect:${c.effect}`;
   return `scope:${c.scope}`;
 }
 
@@ -32,7 +33,16 @@ export function classesOf(d: ToolCapabilityDescriptor): string[] {
   if (d.egress) keys.push(`egress:${d.egress}`);
   for (const s of d.scopes ?? []) keys.push(`scope:${s}`);
   if (d.kind) keys.push(`kind:${d.kind}`);
+  if (d.effect) keys.push(`effect:${d.effect}`);
   return keys;
+}
+
+/** Does a rule name an `effect` class? Under the `skip` policy an unclassified tool is
+ *  judged by these rules only, on the effect it declares (issue 7459). */
+export function namesEffect(rule: CapabilityRule): boolean {
+  const { anyOf, with: withList, countAtLeast, expression } = rule.when;
+  return [...(anyOf ?? []), ...(withList ?? []), ...(countAtLeast ? [countAtLeast.class] : [])].some((c) => 'effect' in c)
+    || (expression !== undefined && /\.effect:/.test(expression));
 }
 
 const matchesAny = (classes: CapabilityClass[] | undefined, keys: Set<string>): boolean =>

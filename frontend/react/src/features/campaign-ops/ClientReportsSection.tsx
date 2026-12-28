@@ -21,7 +21,7 @@ import { formatDateTime } from '../../i18n/format.js';
 import { ReportFiguresTable } from './reportFigures.js';
 import { CampaignOpsError } from './campaignOpsClient.js';
 import {
-  computeReport, createDefinition, listDefinitions, listReports, sendReportForReview, sendReportLinks, withdrawReport,
+  computeReport, createDefinition, deleteDefinition, listDefinitions, listReports, sendReportForReview, sendReportLinks, withdrawReport,
   type ClientReport, type ReportDefinition, type ReportPeriodKind, type SentReportLink,
 } from './reportsClient.js';
 
@@ -174,6 +174,35 @@ function ClientReportsForOrg({ orgId }: { orgId: string }): JSX.Element | null {
     finally { if (mounted.current) setBusy(null); }
   };
 
+  const [deleting, setDeleting] = useState<ReportDefinition | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const remove = async (d: ReportDefinition): Promise<void> => {
+    setBusy(d.definitionId); setDeleteError(null);
+    try {
+      await deleteDefinition(orgId, d.definitionId);
+      if (!mounted.current) return;
+      setDeleting(null); await refresh();
+    } catch (e) {
+      if (mounted.current) setDeleteError(e instanceof CampaignOpsError && e.status === 403 ? t('reportsDeleteForbidden') : t('reportsDeleteFailed'));
+    } finally { if (mounted.current) setBusy(null); }
+  };
+
+  const reportList = (reports: ClientReport[], titled = false): JSX.Element => (
+    <ul className="u-m-0">
+      {reports.map((r) => (
+        <li key={r.reportId} className="u-fs-13">
+          {titled ? <>{r.title} · </> : null}
+          <Button variant="link" aria-expanded={open === r.reportId} onClick={() => setOpen(open === r.reportId ? null : r.reportId)}>
+            {t('reportsComputedAt', { when: formatDateTime(r.generatedAt) })}
+          </Button>
+          {open === r.reportId ? <ReportView report={r} t={t} orgId={orgId} onChanged={refresh} /> : null}
+        </li>
+      ))}
+    </ul>
+  );
+  // Issued reports outlive their definition, so they need a place of their own.
+  const kept = load.kind === 'ready' ? load.reports.filter((r) => !load.definitions.some((d) => d.definitionId === r.definitionId)) : [];
+
   if (load.kind === 'off') return null;
   return (
     <section className="surface-card" aria-labelledby="campaign-ops-reports">
@@ -205,25 +234,33 @@ function ClientReportsForOrg({ orgId }: { orgId: string }): JSX.Element | null {
                     <span className="u-fw-600">{d.title}</span>{' '}
                     <span className="chip chip--muted">{t('reportsVersion', { version: d.version })}</span>{' '}
                     <Button variant="link" disabled={busy !== null} onClick={() => void compute(d.definitionId)}>{t('reportsCompute')}</Button>{' '}
-                    <Button variant="link" disabled={busy !== null} onClick={() => void sendForReview(d.definitionId)}>{t('reportsSendForReview')}</Button>
-                    {reports.length > 0 ? (
-                      <ul className="u-m-0">
-                        {reports.map((r) => (
-                          <li key={r.reportId} className="u-fs-13">
-                            <Button variant="link" aria-expanded={open === r.reportId} onClick={() => setOpen(open === r.reportId ? null : r.reportId)}>
-                              {t('reportsComputedAt', { when: formatDateTime(r.generatedAt) })}
-                            </Button>
-                            {open === r.reportId ? <ReportView report={r} t={t} orgId={orgId} onChanged={refresh} /> : null}
-                          </li>
-                        ))}
-                      </ul>
-                    ) : null}
+                    <Button variant="link" disabled={busy !== null} onClick={() => void sendForReview(d.definitionId)}>{t('reportsSendForReview')}</Button>{' '}
+                    <Button variant="link" disabled={busy !== null} aria-label={t('reportsDeleteAria', { title: d.title })} onClick={() => { setDeleteError(null); setDeleting(d); }}>{t('reportsDelete')}</Button>
+                    {reports.length > 0 ? reportList(reports) : null}
                   </li>
                 );
               })}
             </ul>
           )}
+          {kept.length > 0 ? (
+            <div className="u-mt-3" role="group" aria-labelledby="campaign-ops-reports-kept">
+              <h4 id="campaign-ops-reports-kept" className="u-m-0 u-fs-13">{t('reportsKeptHeading')}</h4>
+              {reportList(kept, true)}
+            </div>
+          ) : null}
         </>
+      ) : null}
+      {deleting ? (
+        <ConfirmDialog
+          title={t('reportsDeleteTitle', { title: deleting.title })}
+          body={t('reportsDeleteBody')}
+          confirmLabel={t('reportsDelete')}
+          danger
+          busy={busy === deleting.definitionId}
+          {...(deleteError ? { error: deleteError } : {})}
+          onConfirm={() => void remove(deleting)}
+          onCancel={() => setDeleting(null)}
+        />
       ) : null}
     </section>
   );

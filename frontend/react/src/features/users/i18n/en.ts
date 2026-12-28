@@ -40,7 +40,7 @@ export const messages = {
   colStatus: 'Status',
 
   // Empty state
-  noUsers: 'No users yet — add one above, or sign in to create your record.',
+  noUsers: 'No users yet — add one, or sign in to create your record.',
 
   // Toasts
   userAdded: 'User added.',

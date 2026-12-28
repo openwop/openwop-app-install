@@ -387,7 +387,7 @@ Mirrors the MyndHyve `HostAdapterSuite` triage. Each slot has a neutral implemen
 |---|---|---|---:|---|
 | `tenantResolver` | Real wraps | inline object | 1 | Sample policy: every non-empty `tenantId` is valid (no `tenants` table exists). |
 | `scopeResolver` | Real wraps | inline object | 1 | Sample policy: every non-empty `scopeId` is valid (no `scopes` table exists). |
-| `workflowCatalog` | Real wraps | inline object | 37 | Pinned infrastructure ids, then chain-backed workflows, then the durable `wfreg:` registry (`getRegisteredWorkflowAsync`), then conformance fixtures. |
+| `workflowCatalog` | Real wraps | inline object | 38 | Pinned infrastructure ids, then chain-backed workflows, then the durable `wfreg:` registry (`getRegisteredWorkflowAsync`), then conformance fixtures. |
 | `principalAuthorizer` | Real wraps | inline object | 1 | Sample: allows when the principal lists the resource's tenant or `*`. |
 | `identityResolver` | Real wraps | inline object | 0 | Stub: any non-empty Bearer resolves to a synthetic principal. **Unused:** Identity is `middleware/auth.ts` (OIDC / Firebase Auth, SAML, SCIM, developer keys). Kept as the RFC-shaped seam. |
 | `observabilitySink` | Real wraps | inline object | 0 | Structured logger (`log.debug`). **Unused:** Traces and metrics go through `observability/tracer.ts` and `metrics.ts`. Kept as the RFC-shaped seam. |
@@ -398,7 +398,7 @@ Mirrors the MyndHyve `HostAdapterSuite` triage. Each slot has a neutral implemen
 | `enterprisePolicyResolver` | Stub or real | `throwOnUse('host.enterprisePolicy')` | 0 | Throws `host_capability_missing`. **Unused:** The `peerDependencies` refusal contract: `host.enterprisePolicy` is not in `HOST_SATISFIED_CAPS` (`bootstrap/agentPackResolver.ts`), so a pack that depends on it is refused at register time. The throw is the backstop. |
 | `environmentResolver` | Stub or real | `throwOnUse('host.environment')` | 0 | Throws `host_capability_missing`. **Unused:** The `peerDependencies` refusal contract, as for `enterprisePolicyResolver` (`host.environment`). |
 | `connectorInvoker` | Stub or real | `createConnectorInvoker()` | 0 | Real (ADR 0037): Connections broker plus brokered egress; fails closed when unconfigured (`host/connectorInvoker.ts`). **Unused:** Nodes reach the same factory through `host/connectorsAdapter.ts` (ADR 0076), which builds its own invoker, so the suite slot is not read. `host.connectors` is advertised because that path is real. |
-| `providerPolicyResolver` | Stub or real | `createEnvVarProviderPolicyResolver()` | 19 | Env-var policy (`OPENWOP_AI_POLICY_<PROVIDER>`), one global policy set. |
+| `providerPolicyResolver` | Stub or real | `createEnvVarProviderPolicyResolver()` | 20 | Env-var policy (`OPENWOP_AI_POLICY_<PROVIDER>`), one global policy set. |
 <!-- END generated: host-slot-table -->
 
 A pack that declares `peerDependencies` on a surface that is still `throw-on-use` (`host.enterprisePolicy`, `host.environment`) is refused at register-time. This is the OpenWOP `host.*` capability contract working as designed (see `spec/v2/core/packs.md`, `peerDependencies`). `host.connectors` resolves since ADR 0037.

@@ -50,6 +50,7 @@ import { registerTenantKeyBackfills } from '../src/host/backfill/tenantKeyBackfi
 import { registerMediaBytesBackfill, registerMediaLegacyRowsBackfill } from '../src/host/backfill/mediaBytesBackfill.js';
 import { registerKvNamespaceBackfill } from '../src/host/backfill/kvNamespaceBackfill.js';
 import { registerKvJsonCopyBackfill } from '../src/host/backfill/kvJsonCopyBackfill.js';
+import { registerKvJsonVerifyBackfill } from '../src/host/backfill/kvJsonVerifyBackfill.js';
 import { registerKvExpiryBackfill } from '../src/host/backfill/kvExpiryBackfill.js';
 import { registerRunCostHistoryBackfill } from '../src/host/backfill/runCostHistoryBackfill.js';
 import { registerSecretEnvelopeBackfill, SECRET_ENVELOPE_FINISH_ON, SECRET_ENVELOPE_JOB_ID } from '../src/byok/secretEnvelopeMigration.js';
@@ -81,6 +82,7 @@ const REGISTRARS: Record<string, (storage: Storage) => unknown> = {
   registerMediaLegacyRowsBackfill: () => registerMediaLegacyRowsBackfill(),
   registerKvNamespaceBackfill: (s) => registerKvNamespaceBackfill(s),
   registerKvJsonCopyBackfill: (s) => registerKvJsonCopyBackfill(s),
+  registerKvJsonVerifyBackfill: (s) => registerKvJsonVerifyBackfill(s),
   registerKvExpiryBackfill: (s) => registerKvExpiryBackfill(s),
   registerRunCostHistoryBackfill: () => registerRunCostHistoryBackfill(),
 };
@@ -90,6 +92,7 @@ const REGISTERING_FILES = [
   'byok/secretEnvelopeMigration.ts',
   'host/backfill/kvExpiryBackfill.ts',
   'host/backfill/kvJsonCopyBackfill.ts',
+  'host/backfill/kvJsonVerifyBackfill.ts',
   'host/backfill/kvNamespaceBackfill.ts',
   'host/backfill/mediaBytesBackfill.ts',
   'host/backfill/runCostHistoryBackfill.ts',

@@ -19,6 +19,7 @@
  * @see src/routes/agentOps.ts — where review-mode proposals are created
  */
 
+import { noteActor } from '../host/actorTrail.js';
 import type { Express, Request } from 'express';
 import { OpenwopError } from '../types.js';
 import type { HostAdapterSuite } from '../host/index.js';
@@ -257,6 +258,7 @@ export function registerApprovalRoutes(app: Express, deps: Deps): void {
         { tenantId: tenantOf(req), decider, ...(noteOf(req) !== undefined ? { note: noteOf(req) } : {}), ...(actedForOf(req) !== undefined ? { actedFor: actedForOf(req) } : {}), ...(expectedHashOf(req) !== undefined ? { expectedDefinitionHash: expectedHashOf(req) } : {}), ...(expectedContentHashOf(req) !== undefined ? { expectedContentHash: expectedContentHashOf(req) } : {}), ...(expectedChangeSetHashOf(req) !== undefined ? { expectedChangeSetHash: expectedChangeSetHashOf(req) } : {}), ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}), ...(planExemptStampOf(req) ? { decidedByPlanExemption: planExemptScopeOfRequest(req, tenantOf(req)) } : {}), ...(req.principal?.tenants?.includes('*') ? { decidedByWildcardOperator: true } : {}), ...(isOwnPersonalWorkspace(req) ? { decidedByPersonalOwner: true } : {}), ...(isHumanSignInSubject(requestSubjectV2(req, tenantOf(req))) ? { decidedByHumanSession: true } : {}) },
         req.params.approvalId,
       );
+      if (result.runId) noteActor(req, { kind: 'interrupt.answer', tenantId: tenantOf(req), target: { runId: result.runId } });
       res.status(200).json({
         approvalId: result.approvalId,
         status: result.status,
@@ -284,6 +286,8 @@ export function registerApprovalRoutes(app: Express, deps: Deps): void {
         { tenantId: tenantOf(req), decider, ...(noteOf(req) !== undefined ? { note: noteOf(req) } : {}), ...(actedForOf(req) !== undefined ? { actedFor: actedForOf(req) } : {}), ...(expectedHashOf(req) !== undefined ? { expectedDefinitionHash: expectedHashOf(req) } : {}), ...(expectedContentHashOf(req) !== undefined ? { expectedContentHash: expectedContentHashOf(req) } : {}), ...(expectedChangeSetHashOf(req) !== undefined ? { expectedChangeSetHash: expectedChangeSetHashOf(req) } : {}), ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}), ...(planExemptStampOf(req) ? { decidedByPlanExemption: planExemptScopeOfRequest(req, tenantOf(req)) } : {}), ...(req.principal?.tenants?.includes('*') ? { decidedByWildcardOperator: true } : {}), ...(isOwnPersonalWorkspace(req) ? { decidedByPersonalOwner: true } : {}), ...(isHumanSignInSubject(requestSubjectV2(req, tenantOf(req))) ? { decidedByHumanSession: true } : {}) },
         req.params.approvalId,
       );
+      const rejectedRun = result.runId ?? result.approval?.runId;
+      if (rejectedRun) noteActor(req, { kind: 'interrupt.answer', tenantId: tenantOf(req), target: { runId: rejectedRun } });
       res.status(200).json({
         approvalId: result.approvalId,
         status: result.status,

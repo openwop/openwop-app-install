@@ -177,6 +177,11 @@ export const messages = {
   laneColumn: '{{column}} in {{lane}}',
   groupByLabel: 'Group by',
   groupByNone: 'No grouping',
+  dueRangeLabel: 'Due date',
+  dueFromLabel: 'Due from',
+  dueToLabel: 'Due to',
+  dueRangeNote: 'Showing only cards due in these dates. Column counts and limits cover these cards only.',
+  dueRangeClear: 'Clear dates',
   // Card sources
   sourceHuman: 'From a human',
   sourceDiscord: 'Simulated Discord',

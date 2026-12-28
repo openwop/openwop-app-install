@@ -79,7 +79,9 @@
  * spec/v1/capabilities.md §3 + a `Retry-After` header.
  */
 
+import { sendBusyPage } from './busyPage.js';
 import { sendErrorBody } from './errorEnvelope.js';
+import { boundSiteOf } from '../host/boundSite.js';
 import { createHash } from 'node:crypto';
 import type { Request, RequestHandler } from 'express';
 import { apiKeysConfigured } from './apiKeyTenants.js';
@@ -96,6 +98,10 @@ interface Limits {
   ipReqsPerMin: number;
   /** ADR 0640 — GET/HEAD/OPTIONS budget, floored at `ipReqsPerMin`. */
   ipReadReqsPerMin: number;
+  /** ADR 0295 — a customer site's own files, and its statistics and consent calls, per IP
+   *  over all sites. At least the guard's per-site shares (600 and 240), or those never bite. */
+  ipSiteFileReqsPerMin: number;
+  ipSiteCallReqsPerMin: number;
   sessionRunsPerMin: number;
   sessionRunsPerDay: number;
   sessionConcurrent: number;
@@ -124,6 +130,8 @@ interface Limits {
 type RateLimitReason =
   | 'ip_request_rate'
   | 'ip_read_rate'
+  | 'ip_site_file_rate'
+  | 'ip_site_call_rate'
   | 'session_runs_per_min'
   | 'session_runs_per_day'
   | 'session_concurrent'
@@ -162,6 +170,8 @@ function loadLimits(): Limits {
     // the single knob covered reads too, so an operator who raised it (KickTodo
     // ran =600 as a workaround) must not find reads LOWER after upgrading.
     ipReadReqsPerMin: forced ? 3 : Math.max(n('OPENWOP_RATELIMIT_IP_READ_REQS_PER_MIN', 600), ipReqsPerMin),
+    ipSiteFileReqsPerMin: n('OPENWOP_RATELIMIT_IP_SITE_FILE_REQS_PER_MIN', 3000),
+    ipSiteCallReqsPerMin: n('OPENWOP_RATELIMIT_IP_SITE_CALL_REQS_PER_MIN', 600),
     sessionRunsPerMin: n('OPENWOP_RATELIMIT_SESSION_RUNS_PER_MIN', 10),
     sessionRunsPerDay: n('OPENWOP_RATELIMIT_SESSION_RUNS_PER_DAY', 50),
     sessionConcurrent: n('OPENWOP_RATELIMIT_SESSION_CONCURRENT', 5),
@@ -198,6 +208,8 @@ function loadLimits(): Limits {
 const RATE_LIMIT_SCOPE: Record<RateLimitReason, 'tenant' | 'route' | 'global' | 'key'> = {
   ip_request_rate: 'key',
   ip_read_rate: 'key',
+  ip_site_file_rate: 'key',
+  ip_site_call_rate: 'key',
   ip_runs_per_day: 'key',
   session_runs_per_min: 'tenant',
   session_runs_per_day: 'tenant',
@@ -224,6 +236,9 @@ const RATE_LIMIT_SCOPE: Record<RateLimitReason, 'tenant' | 'route' | 'global' | 
 const ipReqTimes = new Map<string, number[]>();
 /** ADR 0640 — the READ tier's window, keyed the same way. */
 const ipReadTimes = new Map<string, number[]>();
+/** ADR 0295 — a customer site's files, and its statistics and consent calls. */
+const ipSiteFileTimes = new Map<string, number[]>();
+const ipSiteCallTimes = new Map<string, number[]>();
 /** ADR 0771 — write timestamps per operator-configured key (keyed by token digest). */
 const keyWriteTimes = new Map<string, number[]>();
 /** MCP-1 — sliding-window per-principal `tools/call` timestamps (ms). */
@@ -349,6 +364,10 @@ function rejectRateLimited(
   // only the status, so a 2026-09-29 major-1 429 had to be attributed by
   // elimination. Route and reason only: no principal, no token.
   log.info('rate_limited', { reason, scope: RATE_LIMIT_SCOPE[reason], method: res.req?.method, path: res.req?.path });
+  // A page of a customer's site (the domain guard says so): its reader gets a page.
+  // Not `url !== originalUrl`: the `/api` alias rewrites the address of an API call too.
+  const site = boundSiteOf(res);
+  if (site?.document && sendBusyPage(res.req, res, site.language)) return;
   sendErrorBody(res, 429, {
     error: 'rate_limited',
     message: 'Request denied by rate limit. Try again later.',
@@ -575,6 +594,24 @@ function configuredKeyBucketId(req: Request): string | null {
   return `k:${createHash('sha256').update(p.token).digest('hex').slice(0, 24)}`;
 }
 
+/** One per-IP bucket: this instance's window, and the fleet's when shared limits are on. */
+function chargeIp(req: Request, res: import('express').Response, next: () => void, store: Map<string, number[]>, limit: number, scope: string, reason: RateLimitReason): void {
+  if (limit === 0) { next(); return; }
+  const ip = clientIp(req);
+  const now = Date.now();
+  const times = pruneWindow(store.get(ip) ?? [], 60_000, now);
+  const wait = fleet.refused(scope, ip) ?? (times.length >= limit ? (times[0]! + 60_000 - now) / 1000 : null);
+  if (wait !== null) {
+    log.warn('ip rate limit hit', { ip, tier: scope, recentReqs: times.length, limit });
+    rejectRateLimited(res, reason, wait);
+    return;
+  }
+  times.push(now);
+  store.set(ip, times);
+  fleet.admitted(scope, ip, limit);
+  next();
+}
+
 export function ipRateLimitMiddleware(): RequestHandler {
   return (req, res, next) => {
     if (process.env.OPENWOP_RATELIMIT_DISABLED === 'true') { next(); return; }
@@ -655,6 +692,17 @@ export function ipRateLimitMiddleware(): RequestHandler {
     // many writes, and the IP bucket was measuring our throttle instead of the
     // wire. Reads, and every other caller, are untouched.
     const keyId = !isRead ? configuredKeyBucketId(req) : null;
+    // A customer site's files and its statistics and consent calls (the domain guard names
+    // them) have buckets of their own, one per IP over ALL sites. Counted with the rest,
+    // about ten visitors behind one address spent the write budget and a contact form from
+    // that office was refused. Never uncounted: the guard's own budgets are per site and per
+    // instance, and there is no end to the number of sites.
+    const siteCall = forced ? undefined : boundSiteOf(res)?.siteCall;
+    if (siteCall) {
+      const file = siteCall === 'file';
+      chargeIp(req, res, next, file ? ipSiteFileTimes : ipSiteCallTimes, file ? limits.ipSiteFileReqsPerMin : limits.ipSiteCallReqsPerMin, file ? 'mw.ip-site-file' : 'mw.ip-site-call', file ? 'ip_site_file_rate' : 'ip_site_call_rate');
+      return;
+    }
     const store = keyId ? keyWriteTimes : isRead ? ipReadTimes : ipReqTimes;
     const reason: RateLimitReason = keyId ? 'key_write_rate' : isRead ? 'ip_read_rate' : 'ip_request_rate';
     const effectiveLimit = keyId ? limits.keyWriteReqsPerMin : limit;
@@ -877,6 +925,8 @@ export function refuseRunAdmission(req: Request, res: import('express').Response
 export function _resetRateLimitState(): void {
   ipReqTimes.clear();
   ipReadTimes.clear();
+  ipSiteFileTimes.clear();
+  ipSiteCallTimes.clear();
   keyWriteTimes.clear();
   mcpPrincipalReqTimes.clear();
   a2aPrincipalReqTimes.clear();

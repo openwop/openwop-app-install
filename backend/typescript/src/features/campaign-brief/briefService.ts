@@ -328,6 +328,31 @@ export async function markKernelReview(tenantId: string, briefId: string, runId:
   return false;
 }
 
+/** ADR 1020 D8 — the one test for "a generated core message is waiting for
+ *  approval": the brief's `kernelReview` marker AND its run still at the gate
+ *  (`waiting-approval`, same tenant). The marker is bookkeeping. Nothing clears
+ *  it when the run is rejected, fails or is cancelled (only an approval, through
+ *  `setKernel`, or the next generation does), so a reader that trusts the marker
+ *  alone reports a decision nothing waits on. CORRECTED (prod acceptance walk,
+ *  2026-12-27): campaign progress did exactly that, and the Brief step stayed
+ *  "Needs you" after the message was rejected. A run that cannot be read is no
+ *  claim, as the brief GET route has always treated it. */
+export async function pendingKernelRunOf(brief: CampaignBrief, runs: Pick<ReturnType<typeof hostExtStorage>, 'getRun'> = hostExtStorage()): Promise<string | undefined> {
+  const runId = brief.kernelReview?.runId;
+  if (!runId) return undefined;
+  const run = await runs.getRun(runId).catch(() => null);
+  return run && run.tenantId === brief.tenantId && run.status === 'waiting-approval' ? run.runId : undefined;
+}
+
+/** The brief as a progress reader should see it: `kernelReview` kept only while
+ *  `pendingKernelRunOf` says its run still waits. Never written back. */
+export async function withLiveKernelReview(brief: CampaignBrief, runs?: Pick<ReturnType<typeof hostExtStorage>, 'getRun'>): Promise<CampaignBrief> {
+  if (!brief.kernelReview) return brief;
+  if (await pendingKernelRunOf(brief, runs)) return brief;
+  const { kernelReview: _dead, ...rest } = brief;
+  return rest;
+}
+
 /** ADR 1020 D11 — bounded re-reads on a lost compare-and-swap before a typed 409. */
 const BRIEF_CAS_ATTEMPTS = 5;
 
@@ -420,6 +445,18 @@ export function parseBriefBuyerStage(raw: unknown): BuyerStage | undefined {
 
 const PROTECTED_CONTENT_FIELDS = ['name', 'objective', 'brandId', 'personaIds', 'kbCollectionId', 'groundingPolicy', 'competitors', 'productName', 'productDescription', 'industryVertical', 'buyerStage', 'channels', 'messaging', 'budget', 'offer'] as const;
 
+type BriefConfirmedHandler = (brief: CampaignBrief, actor: string) => Promise<void>;
+const briefConfirmedHandlers = new Map<string, BriefConfirmedHandler>();
+
+/**
+ * ADR 1154 D3 — called each time a brief is saved as confirmed. A registration,
+ * because campaign-orchestration imports this feature and not the reverse. The
+ * caller waits for it and sees its failure: confirming again repeats it safely.
+ */
+export function onBriefConfirmed(name: string, handler: BriefConfirmedHandler): void {
+  briefConfirmedHandlers.set(name, handler);
+}
+
 export async function updateBrief(
   tenantId: string, briefId: string, input: BriefInput, actor = 'system',
   opts: { expectedVersion?: number } = {},
@@ -437,7 +474,9 @@ export async function updateBrief(
       throw new OpenwopError('conflict', 'The brief changed after these proposals were shown. Reload and apply again.', 409, { reason: 'brief_changed', briefId });
     }
     const out = await tryUpdateBrief(existing, input, actor);
-    if (out) return out;
+    if (!out) continue;
+    if (out.status === 'confirmed') for (const handler of briefConfirmedHandlers.values()) await handler(out, actor);
+    return out;
   }
   throw new OpenwopError('conflict', 'The brief was changed by someone else at the same time. Try again.', 409, { reason: 'brief_write_conflict', briefId });
 }

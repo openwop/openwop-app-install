@@ -2138,6 +2138,18 @@ When the deploy adds entries to the postgres `MIGRATIONS` map or `APP_MIGRATIONS
    deferred contract (it would not run, and the code may need it), and an app
    contract that has not aged (the app runner cannot defer). Unset or `all`
    applies every contract, which is what a deploy without the guard does.
+
+   > **CORRECTED 2026-12-25 (ADR 1374):** the boot runner no longer stops at a
+   > deferred contract. It **skips** it, runs every later step, and records the
+   > skipped versions in `__schema_version.deferred_versions` (`version` is the
+   > highest step that ran); the deploy that is granted the contract runs it once.
+   > So a migration after a deferred contract is no longer refused. A later step
+   > that must wait declares it on its kind line
+   > (`// migration-kind: expand after=pg:61`) and is skipped with the contract.
+   > The guard refuses an undeclared later step that names an SQL object the
+   > deferred step names, or whose objects it cannot read: declare `after=` and it
+   > waits instead. The state file adds `schemaBasePending` and `pending`, and
+   > `deploy.sh` exports `OPENWOP_DEPLOY_PG_BASE_PENDING` for the ledger.
 4. **Takes a backup** and verifies it: `OPENWOP_MIGRATION_BACKUP_CMD` (exit 0 and
    print the backup id as its last line), else `gcloud sql backups create
    --instance=$OPENWOP_DEPLOY_SQL_INSTANCE`, then `gcloud sql backups list` polled
@@ -2495,12 +2507,22 @@ change: two backends must never write one certificate map.
 pages, funnels and storefront. Budgets per minute, all fixed-window:
 - **Page share per client IP:** `OPENWOP_CUSTOM_DOMAIN_IP_REQS_PER_MIN`, default 120.
 - **Page ceiling per host:** `OPENWOP_CUSTOM_DOMAIN_REQS_PER_MIN`, default 600.
+- **The site's own style, font and script files (`/_rt/`), per IP and per host:**
+  `OPENWOP_CUSTOM_DOMAIN_FILE_IP_REQS_PER_MIN` (default 600) and
+  `OPENWOP_CUSTOM_DOMAIN_FILE_REQS_PER_MIN` (default 6000). They spend no page budget.
 - **Visitor-runtime lanes (ADR 1015), per IP and per host:**
   `OPENWOP_CUSTOM_DOMAIN_BEACON_IP_REQS_PER_MIN` (default 240) and
   `OPENWOP_CUSTOM_DOMAIN_BEACON_REQS_PER_MIN` (default 1200).
 - **Unserved paths:** a path the host doesn't serve (a scanner's `.env` probes)
   is charged only to that IP's own budget, `OPENWOP_CUSTOM_DOMAIN_MISS_IP_REQS_PER_MIN`
   (default 60). It never touches a page budget.
+
+The app-wide limits per client IP (`OPENWOP_RATELIMIT_IP_READ_REQS_PER_MIN`,
+`OPENWOP_RATELIMIT_IP_REQS_PER_MIN`) also count pages, pictures, the shop and forms.
+The site's own files and its statistics and consent calls have app-wide limits of
+their own, per IP over all sites: `OPENWOP_RATELIMIT_IP_SITE_FILE_REQS_PER_MIN`
+(default 3000) and `OPENWOP_RATELIMIT_IP_SITE_CALL_REQS_PER_MIN` (default 600). Keep
+each at least as high as the per-IP share above, or that share never applies.
 
 The client IP is the trusted-proxy walk (`host/clientIp.ts`), which treats
 `OPENWOP_CUSTOM_DOMAIN_LB_IP` as our own proxy hop. Leave that variable unset

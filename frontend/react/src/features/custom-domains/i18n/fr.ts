@@ -82,7 +82,7 @@ export const messages = {
   notEnabledTitle: 'Les domaines personnalisés ne sont pas activés',
   notEnabledBody: 'Demandez à un administrateur d’activer la fonctionnalité dans Admin → Bascules de fonctionnalités.',
   emptyTitle: 'Aucun domaine pour l’instant',
-  emptyBody: 'Ajoutez un nom d’hôte ci-dessus pour lancer la vérification.',
+  emptyBody: 'Ajoutez un nom d’hôte pour lancer la vérification.',
   loadFailed: 'Impossible de charger les domaines.',
   addFailed: 'Impossible d’ajouter le domaine.',
   verifyFailed: 'Échec de la demande de vérification.',

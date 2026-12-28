@@ -34,6 +34,7 @@ export const messages = {
   launchForbidden: "Necesitas permiso de edición en este cliente para lanzar su campaña.",
   viewOnly: "Puedes ver esta lista; para lanzar necesitas permiso de edición en este cliente.",
   "item_ad-account": "La cuenta publicitaria del cliente está conectada",
+  missing_choose_ad_account: "elige una en el paso Plan",
   missing_reconnect_meta: "volver a conectar Meta",
   missing_reconnect_google: "volver a conectar Google Ads",
   missing_reconnect_tiktok: "volver a conectar TikTok",

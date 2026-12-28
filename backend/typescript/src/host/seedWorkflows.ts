@@ -148,7 +148,7 @@ export async function seedZeroConfigWorkflows(tenantId: string): Promise<{ seede
         // "seeded once, never rewritten", and a fire-and-forget write that loses
         // a race leaves the next cold boot re-expanding — the exact path being
         // closed. `registerWorkflowDurable` is the existing awaited variant.
-        await registerWorkflowDurable(def);
+        await registerWorkflowDurable(def, 'host');
         // §Correction (grade-data RI-1b) — pin a resolvable revision, matching
         // the `from-chain` lane. Runs stamp `metadata.definitionRevision`, but
         // with no revision row `resolveRunDefinition` falls through to HEAD — so
@@ -227,7 +227,7 @@ export async function reseedChainWorkflowsDeferred(): Promise<{ examined: number
         ? existing.metadata.name
         : (typeof expanded.metadata?.name === 'string' && expanded.metadata.name.trim() ? expanded.metadata.name : chain.label);
       const def = { ...expanded, workflowId, metadata: { ...expanded.metadata, name } };
-      await registerWorkflowDurable(def);
+      await registerWorkflowDurable(def, 'host');
       // Record a revision for the NEW shape so a run created after this migration
       // pins something resolvable. The OLD revision rows are content-addressed and
       // are never deleted, so runs that pinned them still resolve their own.
@@ -553,7 +553,7 @@ export async function retargetSeededNotifyNodes(_storage: Storage): Promise<Noti
           };
         }),
       };
-      await registerWorkflowDurable(def);
+      await registerWorkflowDurable(def, 'unchanged');
       // `recordRevision` catches internally and returns null; it rejects only
       // with a schema refusal in enforce mode (ADR 1182 P5), which the catch
       // below counts as `failed`. The old `.catch(() => undefined)` here was

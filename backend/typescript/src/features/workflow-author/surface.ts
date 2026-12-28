@@ -21,6 +21,7 @@ import {
   readAuthoredWorkflow,
   listAuthoredWorkflows,
 } from './workflowAuthorService.js';
+import { writerOfScope } from '../../host/workflowWriter.js';
 
 export function buildWorkflowAuthorSurface(scope: BundleScope): FeatureSurface {
   return {
@@ -82,6 +83,7 @@ export function buildWorkflowAuthorSurface(scope: BundleScope): FeatureSurface {
         ? (args as { baseRevision: string }).baseRevision : undefined;
       const out = await persistAuthoredWorkflow((args ?? {}).definition, {
         tenantId: scope.tenantId,
+        writer: writerOfScope(scope),
         ...(declaredFields ? { declaredFields } : {}),
         ...(baseRevision ? { baseRevision } : {}),
         requireBaseRevision: true,

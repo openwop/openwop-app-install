@@ -61,7 +61,7 @@ interface DigestItem {
 
 const digestItems = new DurableCollection<DigestItem>('autonomy:digest-item', (i) => i.key, undefined, (i) => i.tenantId);
 declareCollection('autonomy:digest-item', { // ADR 1169 P2
-  owner: 'host', description: 'One queued line of a daily campaign autonomy digest: the day, the recipient user, the action class, a summary and the campaign', tenantKey: 'indexed', pii: ['recipientUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'deleted when the daily digest delivers it, the day after it was queued; no age limit if the digest does not run' },
+  owner: 'host', description: 'One queued line of a daily campaign autonomy digest: the day, the recipient user, the action class, a summary and the campaign', tenantKey: 'indexed', pii: ['recipientUserId'], erasure: 'eraser', eraser: 'eraseAutonomyPolicySubject', retention: { kind: 'permanent', reason: 'deleted when the daily digest delivers it, the day after it was queued; no age limit if the digest does not run' },
 });
 
 export async function emitAutonomyNotice(args: {

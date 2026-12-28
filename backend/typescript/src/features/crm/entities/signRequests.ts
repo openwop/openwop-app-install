@@ -26,6 +26,8 @@ export interface Signer {
   order?: number;
   status: SignerStatus;
   signedAt?: string;
+  /** Issue 7219 — when this signer's invite was last sent AGAIN (one a day). */
+  inviteResentAt?: string;
   /** The minted sharing `sign_request` capability token for this signer — the
    *  credential in the emailed link. DEPRECATED (ADR 0448 grade fix #2): never
    *  written since 2026-07-20 — the raw is emailed and dropped; `putSignRequest`

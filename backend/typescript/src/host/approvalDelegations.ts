@@ -60,7 +60,7 @@ const delegations = new DurableCollection<ApprovalDelegation>(
   (d) => `${d.tenantId}:${d.delegationId}`,
 );
 declareCollection('approval:delegation', { // ADR 1169 P2
-  owner: 'host', description: 'An approval delegation window of a tenant: the principal, the delegate, start and end, reason, and the creating and revoking users', tenantKey: 'id-prefix', pii: ['fromSubject', 'toSubject', 'reason', 'createdBy', 'revokedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept after expiry or revocation as a record; an erasure of either party deletes the row' },
+  owner: 'host', description: 'An approval delegation window of a tenant: the principal, the delegate, start and end, reason, and the creating and revoking users', tenantKey: 'id-prefix', pii: ['fromSubject', 'toSubject', 'reason', 'createdBy', 'revokedBy'], erasure: 'eraser', eraser: 'eraseApprovalDelegations', retention: { kind: 'permanent', reason: 'kept after expiry or revocation as a record; an erasure of either party deletes the row' },
 });
 
 const MAX_WINDOW_MS = 366 * 24 * 60 * 60 * 1000; // a year — OOO, not abdication

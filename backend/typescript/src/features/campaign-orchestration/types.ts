@@ -7,6 +7,7 @@
  * @see docs/adr/0158-campaign-studio-orchestration.md
  */
 
+import type { CampaignAdTarget } from './adTarget.js';
 import type { CampaignRunRole } from '../../host/campaignRefs.js';
 import type { BriefBudget, BriefUtm, CampaignChannel, MessagingKernel } from '../campaign-brief/types.js';
 
@@ -82,6 +83,9 @@ export interface MarketingCampaign {
   /** CMP-01 — when the campaign runs. Planning dates a person sets; nothing starts
    *  or stops on them. Absent: no dates set. */
   schedule?: CampaignSchedule;
+  /** ADR 0167 (addition 2026-12-26) — the ad account approved ads are created in,
+   *  paused. Absent: approved ads become a draft ad-copy document. */
+  adTarget?: CampaignAdTarget;
   /** CMP-01 — the person who answers for this campaign: a member of its client
    *  (org), by user id. Absent: no owner. Not an access rule; it grants nothing. */
   ownerUserId?: string;

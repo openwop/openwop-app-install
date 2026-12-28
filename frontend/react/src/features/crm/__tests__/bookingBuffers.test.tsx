@@ -11,6 +11,7 @@
  */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
+import { createSubmit, openCreate } from '../__testing__/createDialog.js';
 import '../../../i18n/index.js';
 import type * as BookingClient from '../bookingClient.js';
 import type { BookingLink } from '../bookingClient.js';
@@ -44,19 +45,20 @@ describe('ENG-01 — booking gaps', () => {
     listBookingLinks.mockResolvedValue([]);
     createBookingLink.mockImplementation(async (_o, body) => link('n1', body.title, { bufferBeforeMin: body.bufferBeforeMin ?? 0, bufferAfterMin: body.bufferAfterMin ?? 0 }));
     render(<BookingTab orgId="org:1" />);
-    fireEvent.change(await screen.findByLabelText('Meeting name'), { target: { value: 'Demo' } });
+    await openCreate('New booking page');
+    fireEvent.change(screen.getByLabelText('Meeting name'), { target: { value: 'Demo' } });
     fireEvent.change(before(), { target: { value: '10' } });
     fireEvent.change(after(), { target: { value: '15' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Create link' }));
+    fireEvent.click(createSubmit('Create link'));
     await waitFor(() => expect(createBookingLink).toHaveBeenCalledTimes(1));
     expect(createBookingLink.mock.calls[0]![1]).toMatchObject({ title: 'Demo', bufferBeforeMin: 10, bufferAfterMin: 15 });
     // The form went back to "None".
-    // The form closes once a link exists; "New booking page" opens it again, reset.
+    // The dialog closes once the link is made; "New booking page" opens it again, reset.
     await waitFor(() => expect(screen.queryByLabelText('Meeting name')).toBeNull());
     fireEvent.click(screen.getByRole('button', { name: 'New booking page' }));
     expect(before().value).toBe('0');
     fireEvent.change(screen.getByLabelText('Meeting name'), { target: { value: 'Plain' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Create link' }));
+    fireEvent.click(createSubmit('Create link'));
     await waitFor(() => expect(createBookingLink).toHaveBeenCalledTimes(2));
     const second = createBookingLink.mock.calls[1]![1];
     expect('bufferBeforeMin' in second).toBe(false);

@@ -51,6 +51,9 @@ export default defineConfig({
     },
     environment: 'jsdom',
     globals: true,
+    // A loaded gate starves the jsdom workers: tests that take 2 s alone passed vitest's 5 s limit
+    // and testing-library's 1 s wait there (src/test/async-wait.ts), a different few each run.
+    testTimeout: 20_000,
     // `scripts/**/__tests__` is included so the BUILD GATES can have tests. They are part of
     // the build contract — a gate that silently stops enforcing is worse than no
     // gate — and until now nothing covered them.
@@ -70,6 +73,7 @@ export default defineConfig({
       'src/test/i18n-setup.ts',
       'src/test/shared-read-seams.ts',
       'src/test/no-live-fetch.ts',
+      'src/test/async-wait.ts',
       // ADR 0880 — after i18n-setup, so only the test's own i18n lookups are recorded.
       ...(process.env.OPENWOP_TRACEGATE_RECORD || process.env.TRACEGATE_RECORD ? ['src/test/tracegate-i18n-recorder.ts'] : []),
       ...(process.env.OPENWOP_CI_CLOCKSHIFT === '1' ? ['src/test/clock-shift.ts'] : []),

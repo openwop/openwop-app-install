@@ -6,7 +6,9 @@ import { authedHeaders, config, fetchOpts } from '../../client/config.js';
 
 export type SafetyTier = 'pure' | 'read' | 'write' | 'exec';
 export type Egress = 'none' | 'safe-fetch' | 'host-mediated' | 'host-owned';
-export type CapabilityClass = { safetyTier: SafetyTier } | { egress: Egress } | { scope: string } | { kind: 'fan-out' };
+/** What a tool does with a message to someone outside the workspace. */
+export type MessageEffect = 'draft' | 'send';
+export type CapabilityClass = { safetyTier: SafetyTier } | { egress: Egress } | { scope: string } | { kind: 'fan-out' } | { effect: MessageEffect };
 
 /** ADR 0135 Phase 5 — a composition-VOLUME predicate. */
 export interface CountAtLeast { class: CapabilityClass; threshold: number; window: 'turn' }

@@ -155,8 +155,8 @@ export async function seedWorkflowAuthorShowcase(tenantId: string): Promise<{ cr
     try {
       const id = s.definition.workflowId;
       const registered = getRegisteredWorkflow(id);
-      if (!registered) registerWorkflow(s.definition);
-      else if (lifecycleOf(registered).archivedAt) registerWorkflow(withLifecycle(registered, { archivedAt: undefined }));
+      if (!registered) registerWorkflow(s.definition, 'host');
+      else if (lifecycleOf(registered).archivedAt) registerWorkflow(withLifecycle(registered, { archivedAt: undefined }), 'unchanged');
       const live = getRegisteredWorkflow(id) ?? s.definition;
       const prior = await getOwned(tenantId, id);
       const wasLive = Boolean(prior) && !prior?.archivedAt;

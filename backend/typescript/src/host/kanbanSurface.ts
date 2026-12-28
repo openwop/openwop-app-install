@@ -341,7 +341,7 @@ export function createKanbanSurface(scope: BundleScope): KanbanSurface {
       const result = await applyBoardCommand({ ...rest, type: 'work-items.materialize', tenantId, ...(requestedBy ? { requestedBy } : {}) });
       // …and not echoed into the run's outputs: it is a person id, recorded for the
       // daemon's delivery, not part of what the node produced (grade `L4`).
-      return { ...result, workItems: result.workItems.map(({ requestedBy: _r, ...item }) => item) };
+      return { ...result, workItems: result.workItems.map(({ requestedBy: _r, runLimits: _l, ...item }) => item) };
     },
 
     async getReadyTasks(boardId) {

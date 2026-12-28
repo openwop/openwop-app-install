@@ -19,7 +19,7 @@
  * one declaration — the WF-SHARE-1 shape). A second, DIFFERENT declaration for
  * the same namespace throws at import, so two owners cannot disagree quietly.
  */
-import { DurableCollection, registeredHostExtNamespaces, hostExtNamespaceIndexed, setNamespaceRetentionWindow, HOSTEXT_VALUE_CAP_EXEMPT } from './hostExtPersistence.js';
+import { DurableCollection, registeredHostExtNamespaces, hostExtNamespaceIndexed, setNamespaceRetentionWindow, setNamespaceIndexes, HOSTEXT_VALUE_CAP_EXEMPT } from './hostExtPersistence.js';
 import { HOSTEXT_INDEX_DECL_NAME_RE, HOSTEXT_INDEX_FIELD_RE } from '../storage/hostExtIndexDdl.js';
 import { kvJsonCopyReadable } from '../storage/kvJsonCopy.js';
 import { registerCollectionSchema, registerReferenceShapes, type CollectionSchema } from './hostExtSchema.js';
@@ -172,6 +172,10 @@ export function declareCollection(namespace: string, decl: CollectionDeclaration
   registerReferenceShapes(namespace, (decl.references ?? []).filter((r) => r.when || r.idBefore !== undefined)
     .map((r) => ({ field: r.field, ...(r.when ? { when: r.when.field, whenIn: r.when.in } : {}), ...(r.idBefore !== undefined ? { idBefore: r.idBefore } : {}), ...(r.valuePrefix !== undefined ? { valuePrefix: r.valuePrefix } : {}) })));
   DECLARATIONS.set(namespace, decl);
+  // ADR 1220 D3 / P8a — `DurableCollection.listByIndex` reads the declared shape.
+  setNamespaceIndexes(namespace, (decl.indexes ?? []).map((i) => ({
+    ns: namespace, name: i.name, fields: [...i.fields], ...(i.order !== undefined ? { order: i.order } : {}), hostGlobal: decl.tenantKey === 'host-global',
+  })));
   // ADR 1220 D4 — a non-permanent class stamps `expires_at` = last write + window.
   setNamespaceRetentionWindow(namespace, r.kind === 'permanent' ? null : r.kind === 'scratch' ? r.hours * 3_600_000 : r.days * 86_400_000);
 }
@@ -272,6 +276,7 @@ function validateIndexDeclarations(namespace: string, decl: CollectionDeclaratio
 export function __undeclareCollectionForTests(namespace: string): void {
   DECLARATIONS.delete(namespace);
   setNamespaceRetentionWindow(namespace, null);
+  setNamespaceIndexes(namespace, []);
 }
 
 export function collectionDeclaration(namespace: string): CollectionDeclaration | undefined {

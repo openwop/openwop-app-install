@@ -36,8 +36,9 @@ const DECIDE_SCOPE = 'workspace:write';
 
 export interface HeldProposals { held: number; duplicates: number; groupKeys: string[] }
 
-/** Run a propose tool and hold what it returns. Writes nothing but the approvals. */
-export async function holdProposals(use: GrantUse, tool: ClientProposeTool, scope: ClientToolScope, input: Record<string, unknown>, runId: string): Promise<HeldProposals> {
+/** Run a propose tool and hold what it returns. Writes nothing but the approvals.
+ *  No `runId`: a section's button made the proposal, not a turn (ADR 1099 D12). */
+export async function holdProposals(use: GrantUse, tool: ClientProposeTool, scope: ClientToolScope, input: Record<string, unknown>, runId?: string): Promise<HeldProposals> {
   const proposals = checkProposals(tool.id, await tool.run(scope, input));
   let held = 0;
   let duplicates = 0;
@@ -54,7 +55,7 @@ export async function holdProposals(use: GrantUse, tool: ClientProposeTool, scop
         idempotencyKey: p.idempotencyKey,
         summary: p.summary,
         payload: p.payload,
-        runId,
+        ...(runId ? { runId } : {}),
         ...(scope.audience ? { audience: scope.audience } : {}),
         ...(use.collaborator.displayName ? { collaboratorLabel: use.collaborator.displayName.slice(0, 120) } : {}),
       },

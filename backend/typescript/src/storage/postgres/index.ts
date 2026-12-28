@@ -78,7 +78,7 @@ import type {
 } from '../../messaging/types.js';
 import { egressExtraJson, applyEgressExtra } from '../../messaging/types.js';
 import { ACTIVE_RUN_GROUPS_CAP, ADMISSION_HOLDING_STATUSES, AdmissionRefusedError, IdempotentCommitRejectedError, PAYLOAD_KEY_RE, RUN_FINAL_STATUSES, kvMetaParams, kvExpiryClear, type KvFencedResult, type KvWriteMeta, type Storage } from '../storage.js';
-import { applyMigrationsLocked, parseContractGrant, withAdvisoryLock, APP_MIGRATION_LOCK_ID, WEBHOOK_CREATOR_VERSION } from './schema.js';
+import { applyMigrationsLocked, parseContractGrant, stepApplied, withAdvisoryLock, APP_MIGRATION_LOCK_ID, WEBHOOK_CREATOR_VERSION } from './schema.js';
 import { decodeRecord, foldConflictError, pageOf, planFoldCollisions, typedTableFoldPolicy, typedTableReferenceError, planCount, planDelete, planGet, planInsert, planDeleteIds, planPurgeSelect, planQuery, planSwap, planUpsert, type WritePlan } from '../typedTable.js';
 import { createLogger } from '../../observability/logger.js';
 import { beginTenantTx, beginTenantTxFolded, callSiteBelow, noteAutocommitStatement, probeTenantTxContext, resolveTxScope } from '../tenantTxContext.js';
@@ -89,7 +89,7 @@ import { isForwardExecutionEvent, RunLogClosedError, TERMINAL_RUN_EVENT_TYPES } 
 import { nextChatMessageCreatedAt } from '../chatMessageOrder.js';
 import { startPoolPressureProbe } from '../../observability/saturationProbe.js';
 import { createRunChildFkReconciler } from './runChildFks.js';
-import { RUN_CHILD_TABLES, RunChildRunMissingError, isRunChildTable, RUN_CHILD_CLEAN_MAX_IDS, readRunChildFkMode, runChildKvKeys, runChildKvPatterns, runChildTableOfFk, runChildTenantKvPatterns, tenantRunKvPatterns, type RunChildTable } from '../runChildren.js';
+import { TENANT_COUNT_CHILDREN, RUN_CHILD_TABLES, RunChildRunMissingError, isRunChildTable, RUN_CHILD_CLEAN_MAX_IDS, readRunChildFkMode, runChildKvKeys, runChildKvPatterns, runChildTableOfFk, runChildTenantKvPatterns, tenantRunKvPatterns, type RunChildTable } from '../runChildren.js';
 import { auditTenantOf, TENANT_BULK_EXEMPT_TABLES, RUN_CHILD_TENANT_TABLES, PARENT_TENANT_TABLES, PARENT_TENANT_SOURCE, isTenantBulkTable } from '../auditTenant.js';
 import { analyticsOutboxEnabled, noteAnalyticsOutboxInsertFailed, runAnalyticsOutboxFault, runEventOutboxRow, runOutboxSubjectRef, admitRunEventOutboxRow, validateAnalyticsOutboxRow, AnalyticsOutboxBudget, ANALYTICS_OUTBOX_LIMITS, ANALYTICS_DEAD_LETTER_FLOOR, type AnalyticsOutboxRow, type StoredAnalyticsOutboxRow, type AppendEventOptions } from '../analyticsOutbox.js';
 
@@ -969,10 +969,16 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       onUnavailable: (reason) => log.warn('pg_migration_lock_unavailable', { reason, note: 'this database has no advisory locks; migrating unlocked' }),
       contractGrant: contractGrant.grant,
     });
-    webhookCreatorColumn = result.to >= WEBHOOK_CREATOR_VERSION;
-    log.info('pg_schema_migration_done', { from: result.from, to: result.to, applied: result.applied.length, ms: Date.now() - migrationStarted });
-    if (result.deferred) {
-      log.info('pg_schema_contract_deferred', { version: result.deferred.version, expands: result.deferred.expands, at: result.to, grant: String(contractGrant.grant), note: 'contract not granted to this revision; booting below it. The next deploy grants it once its expand has been live and healthy for the contract window.' });
+    // ADR 1374: "has the step run", not "is the version past it" — a skipped step
+    // can sit below the recorded version.
+    webhookCreatorColumn = stepApplied(result, WEBHOOK_CREATOR_VERSION);
+    log.info('pg_schema_migration_done', { from: result.from, to: result.to, applied: result.applied.length, pending: result.pending.map((p) => p.version).join(','), ms: Date.now() - migrationStarted });
+    for (const p of result.pending) {
+      if (p.reason === 'contract-not-granted') {
+        log.info('pg_schema_contract_deferred', { version: p.version, expands: p.expands, at: result.to, grant: String(contractGrant.grant), note: 'contract not granted to this revision; skipped, later steps still ran (ADR 1374). The next deploy grants it once its expand has been live and healthy for the contract window.' });
+      } else {
+        log.info('pg_schema_step_deferred', { version: p.version, reason: p.reason, waitsFor: p.waitsFor.join(','), at: result.to, note: p.reason === 'after-pending' ? 'this step declares it runs after a step that has not run; it runs on the boot after that one does (ADR 1374)' : 'recorded as not run, and this binary has no migration for it (an older binary); left recorded' });
+      }
     }
   } finally {
     // A session that carried the host marker is never reused.
@@ -3294,6 +3300,38 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       return { terminalRuns: Number(runs.rows[0]?.n ?? 0), webhookDeliveries: Number(deliveries.rows[0]?.n ?? 0) };
     },
 
+    async countTenantData(tenantId, { budgetMs = 10_000, perCountMs = 3_000 } = {}) {
+      const deadline = Date.now() + budgetMs;
+      const tables = await tenantScopedTablesPg(pool);
+      const out: Record<string, number> = {};
+      const unread: string[] = [];
+      // One short transaction per table: a timed-out count spoils only itself, and no
+      // connection or snapshot is held across the whole walk.
+      const count = async (table: string, sql: string): Promise<void> => {
+        const left = Math.min(deadline - Date.now(), perCountMs);
+        if (left <= 0) { unread.push(table); return; }
+        const client = await pool.connect();
+        try {
+          await beginTenantTx(client, 'countTenantData', { tenantId, hostJob: 'tenant-teardown' });
+          await client.query(`SELECT set_config('statement_timeout', $1, true)`, [String(Math.max(1, Math.floor(left)))]);
+          const { rows } = await client.query<{ n: string }>(sql, [tenantId]);
+          await client.query('COMMIT');
+          const n = Number(rows[0]?.n ?? 0);
+          if (n > 0) out[table] = n;
+        } catch (err) {
+          await client.query('ROLLBACK').catch(() => {});
+          if ((err as { code?: string }).code !== '57014') throw err; // only a timed-out count is "unread"
+          unread.push(table);
+        } finally {
+          client.release();
+        }
+      };
+      // Table names come from information_schema or a constant (trusted), quoted defensively.
+      for (const t of tables) await count(t, `SELECT COUNT(*) AS n FROM "${t.replace(/"/g, '""')}" WHERE tenant_id = $1`);
+      for (const [t, key, parent] of TENANT_COUNT_CHILDREN) await count(t, `SELECT COUNT(*) AS n FROM ${t} WHERE ${key} IN (SELECT ${key} FROM ${parent} WHERE tenant_id = $1)`);
+      return { rows: out, unread };
+    },
+
     async deleteAllTenantData(tenantId) {
       // ADR 0284 — introspection-complete teardown, the delete twin of
       // `reassignTenant` below (same doctrine: every `tenant_id` table is covered
@@ -5109,6 +5147,44 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
         try { n += await fill([one]); } catch (err) { if (!isJsonbRefusal(err)) throw err; }
       }
       return n;
+    },
+    async kvClearStaleJsonCopyBatch({ after, limit }) {
+      // ADR 1180 D5 (review HIGH-4) — the verification sweep the indexed reads
+      // depend on (ADR 1220 D3). The page is keys only: the column is compared
+      // in SQL, never read into this process (the read guard). A clear is not
+      // a write, like the copy: only `v_json` changes.
+      const { rows } = await pool.query<{ k: string }>(
+        `SELECT k FROM host_ext_kv WHERE v_json IS NOT NULL AND k ~>~ $1 ORDER BY k USING ~<~ LIMIT $2`,
+        [after ?? '', Math.max(0, Math.floor(limit))],
+      );
+      const keys = rows.map((r) => r.k);
+      const last = keys[keys.length - 1];
+      const page = { lastKey: keys.length < limit || last === undefined ? null : last, scanned: keys.length };
+      if (keys.length === 0) return { ...page, cleared: 0 };
+      // `v` cast inside the statement, under the row lock: a concurrent writer
+      // sets both columns together, so a copy it just wrote matches and stays.
+      const clearStale = async (batch: readonly string[]): Promise<number> => (await pool.query(
+        `UPDATE host_ext_kv SET v_json = NULL
+          WHERE k = ANY($1::text[]) AND v_json IS NOT NULL AND v_json IS DISTINCT FROM v::jsonb`,
+        [batch],
+      )).rowCount ?? 0;
+      try {
+        return { ...page, cleared: await clearStale(keys) };
+      } catch (err) {
+        if (!isJsonbRefusal(err)) throw err;
+      }
+      // One value no longer casts, so the batch wrote nothing: row by row, and
+      // a row Postgres still refuses holds a stale copy by definition.
+      let cleared = 0;
+      for (const one of keys) {
+        try {
+          cleared += await clearStale([one]);
+        } catch (err) {
+          if (!isJsonbRefusal(err)) throw err;
+          cleared += (await pool.query(`UPDATE host_ext_kv SET v_json = NULL WHERE k = $1 AND v_json IS NOT NULL`, [one])).rowCount ?? 0;
+        }
+      }
+      return { ...page, cleared };
     },
     async kvCountWithoutJsonCopy() {
       // Rows over the size cap never get a copy, so they are not counted (a

@@ -20,6 +20,8 @@ import { openStorage } from '../src/storage/index.js';
 import { createOrg, deleteOrg, listOrgs } from '../src/host/accessControlService.js';
 import { createCompany, deleteCompany } from '../src/features/crm/crmEntitiesService.js';
 import { onCrmRecordDeleted } from '../src/host/crmRecordLifecycle.js';
+import { registerProposalOrgDeletedHook } from '../src/features/cms/proposalRoutes.js';
+import { openProposals, proposals } from '../src/features/cms/proposalStore.js';
 import { createAccount, getAccount, scrubCrmRefsForDeletedCompany } from '../src/features/csm/accountsService.js';
 
 const T = 'org-guard-t1';
@@ -49,6 +51,23 @@ describe('deleteOrg refuse-while-populated (RI-7)', () => {
     expect(ok.org).toBe(true);
     expect(ok.blocked).toBeUndefined();
     expect((await listOrgs(T)).some((o) => o.orgId === org.orgId)).toBe(false);
+  });
+});
+
+describe('what a site keeps beside its pages does not hold its organisation', () => {
+  // Sabotage: take 'cms:proposal' out of `SITE_RECORDS`.
+  it('an open suggestion goes with the organisation', async () => {
+    registerProposalOrgDeletedHook();
+    const org = await createOrg({ tenantId: T, createdBy: 'test', name: 'Suggested Org' });
+    const now = Date.now();
+    await proposals.put({
+      proposalId: 'prop-guard', tenantId: T, orgId: org.orgId, pageId: 'p1', userId: 'u1', summary: 'S',
+      items: [{ id: 'c1', kind: 'move', sectionId: 's1', state: 'open' }],
+      createdAt: new Date(now).toISOString(), expiresAt: new Date(now + 86_400_000).toISOString(),
+    });
+    expect(await openProposals(T, org.orgId, 'p1', 'u1')).toHaveLength(1);
+    expect(await deleteOrg(org.orgId)).toMatchObject({ org: true });
+    expect(await proposals.get('prop-guard')).toBeNull();
   });
 });
 

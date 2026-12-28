@@ -15,6 +15,10 @@
  *                                   `onMemberAuthorityLost` seam, after the removal
  *                                   is durable
  *
+ *   host.orgs.member.deactivated    in place of `removed` when the org kept the
+ *                                   membership to bring back (ADR 0815 D7)
+ *   host.orgs.member.reactivated    …and brought it back
+ *
  * WHY. Adding, re-roling or removing a member left no trace a chain could bind
  * to or an operator could audit: `people-hr.offboarding` reacts to an IdP leaver
  * (`host.users.user.deactivated`) but not to an admin removing someone from ONE
@@ -37,6 +41,8 @@ const log = createLogger('access.members');
 export const MEMBER_ADDED_EVENT = 'host.orgs.member.added';
 export const MEMBER_ROLES_CHANGED_EVENT = 'host.orgs.member.roles-changed';
 export const MEMBER_REMOVED_EVENT = 'host.orgs.member.removed';
+export const MEMBER_DEACTIVATED_EVENT = 'host.orgs.member.deactivated';
+export const MEMBER_REACTIVATED_EVENT = 'host.orgs.member.reactivated';
 
 interface MemberRef { memberId: string; orgId: string; tenantId: string; subject?: string }
 
@@ -63,6 +69,11 @@ export function memberAdded(m: MemberRef & { roles: readonly string[] }, actor: 
   emit(MEMBER_ADDED_EVENT, 'org_member_added', m, { roles: [...m.roles] }, actor);
 }
 
+/** ADR 0815 D7. */
+export function memberReactivated(m: MemberRef & { roles: readonly string[] }, actor: string | undefined): void {
+  emit(MEMBER_REACTIVATED_EVENT, 'org_member_reactivated', m, { roles: [...m.roles] }, actor);
+}
+
 /** No-op when the role SET did not change (a display-name PATCH, or a reordered
  *  list, is not a role change). */
 export function memberRolesChanged(
@@ -82,7 +93,7 @@ export function memberRolesChanged(
 export function registerMemberLifecycleEvents(): void {
   onMemberAuthorityLost('events.member-removed', async (lost) => {
     if (lost.reason !== 'removed') return 0;
-    emit(MEMBER_REMOVED_EVENT, 'org_member_removed', {
+    emit(lost.deactivated ? MEMBER_DEACTIVATED_EVENT : MEMBER_REMOVED_EVENT, lost.deactivated ? 'org_member_deactivated' : 'org_member_removed', {
       memberId: lost.memberIds[0]!, orgId: lost.orgId, tenantId: lost.tenantId, subject: lost.subject,
     }, { roles: [...lost.roles] }, lost.actor);
     return 1;

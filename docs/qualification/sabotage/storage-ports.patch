@@ -1,11 +1,11 @@
 --- a/backend/typescript/src/storage/ports.ts
 +++ b/backend/typescript/src/storage/ports.ts
-@@ -152,7 +152,7 @@
+@@ -156,7 +156,7 @@ export const STORAGE_PORT_METHODS = {
    /** The host-extension key/value store (`host_ext_kv`) and its upkeep. */
    kv: [
      'kvGet', 'kvSet', 'kvList', 'kvListContaining', 'kvScanContaining',
--    'kvListPage', 'kvCount', 'kvCountOlderThan', 'kvNamespaceStats',
-+    'kvListPage', 'kvCountOlderThan', 'kvNamespaceStats',
+-    'kvListPage', 'kvCount', 'kvCountOlderThan', 'kvNamespaceStats', 'kvTenantCounts',
++    'kvListPage', 'kvCountOlderThan', 'kvNamespaceStats', 'kvTenantCounts',
      'kvListUnstamped', 'kvStampBatch', 'kvCountUnstamped',
-     'kvListWithoutJsonCopy', 'kvCountJsonCopyTooLarge', 'kvFillJsonCopyBatch',
+     'kvListWithoutJsonCopy', 'kvCountJsonCopyTooLarge', 'kvFillJsonCopyBatch', 'kvClearStaleJsonCopyBatch',
      'kvCountWithoutJsonCopy', 'kvDelete', 'kvCompareAndDelete',

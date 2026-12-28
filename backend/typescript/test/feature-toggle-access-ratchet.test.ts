@@ -21,7 +21,7 @@ import { declaredPathTable } from './helpers/featureRatchetTables.js';
 
 const SRC = join(__dirname, '..', 'src');
 
-const ALLOWED: Record<string, number> = {
+const HOST_ALLOWED: Record<string, number> = {
   // The definition, plus resolveOne's own toggle half.
   'host/featureToggles/service.ts': 2,
   // Applies the plan itself, with its 403 + the operator's person exemption.
@@ -128,6 +128,8 @@ const ALLOWED: Record<string, number> = {
   // unreadable toggle enforces.
   'features/email/senderAuth.ts': 1,
 };
+/** #6097 — plus each feature package's rows (`ratchetTables.json`, `featureToggleAccess.allowed`). */
+const ALLOWED: Record<string, number> = { ...HOST_ALLOWED, ...declaredPathTable<number>('featureToggleAccess.allowed') };
 
 function walk(dir: string): string[] {
   const out: string[] = [];

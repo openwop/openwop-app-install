@@ -23,7 +23,7 @@ import {
 } from './personaService.js';
 import {
   listBriefs, getBrief, createBrief, updateBrief, deleteBrief, validateBrief, listBriefVersions, duplicateBrief,
-  saveBriefDraft, discardBriefDraft, setKernel,
+  saveBriefDraft, discardBriefDraft, setKernel, pendingKernelRunOf,
 } from './briefService.js';
 import { BUYER_STAGES, CAMPAIGN_CHANNELS, type CampaignBrief, type MessagingKernel, type Persona } from './types.js';
 import { listVocEvidence, deleteVocEvidence, parseVocSubjectFilter, VOC_SENTIMENTS, type VocSentiment } from './vocService.js';
@@ -227,11 +227,8 @@ export function registerCampaignBriefRoutes(deps: RouteDeps): void {
       const brief = await loadBriefScoped(req, 'workspace:read');
       // ADR 1020 D8 — a generated kernel waiting for approval is reported only
       // while its run still waits (a rejected or finished run leaves no claim).
-      let pendingKernelRunId: string | undefined;
-      if (brief.kernelReview?.runId) {
-        const run = await deps.storage.getRun(brief.kernelReview.runId).catch(() => null);
-        if (run && run.tenantId === brief.tenantId && run.status === 'waiting-approval') pendingKernelRunId = run.runId;
-      }
+      // One test, shared with campaign progress (`pendingKernelRunOf`).
+      const pendingKernelRunId = await pendingKernelRunOf(brief, deps.storage);
       res.json({ brief, ...(pendingKernelRunId ? { pendingKernelRunId } : {}) });
     } catch (err) { next(err); }
   });

@@ -46,6 +46,8 @@ export declare function prepareOfflineBuild(args: {
   hostingConfigPath: string;
   hostingTarget?: string;
   startUrl?: string;
+  /** `backend/typescript/src`, read only when a feature declares a `queue` (D14). */
+  backendSrc?: string;
 }): Promise<{ features: OfflineFeature[]; neverCache: NeverCacheRule[] }>;
 export declare function resolveHostingConfigPath(repoRoot: string, configured: string | undefined): string;
 export declare function computePrecache(args: {

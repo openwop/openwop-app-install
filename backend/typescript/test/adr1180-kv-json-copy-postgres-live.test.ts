@@ -26,6 +26,7 @@ import {
   stateKey,
 } from '../src/host/backfill/backfillRunner.js';
 import { KV_JSON_COPY_BACKFILL_ID, kvJsonCopyBackfill, registerKvJsonCopyBackfill } from '../src/host/backfill/kvJsonCopyBackfill.js';
+import { kvJsonVerifyBackfill } from '../src/host/backfill/kvJsonVerifyBackfill.js';
 
 const dsn = process.env.OPENWOP_PG_TEST_DSN;
 let storage: Storage | null = null;
@@ -299,6 +300,45 @@ describe.skipIf(!dsn)('ADR 1180 P7 — postgres live', () => {
     const { rows } = await client!.query<{ k: string }>(`SELECT k FROM host_ext_kv WHERE k LIKE $1`, [`%${L}%`]);
     expect(rows.some((r) => r.k.startsWith('hostextidx:') && r.k.includes(`${L}-dst`))).toBe(true);
     for (const r of rows) await expectCopyOf(r.k);
+  });
+
+  it('ADR 1180 D5: the verification sweep clears a stale copy and an uncastable value\'s copy, keeps a true one, and writes nothing else', async () => {
+    const good = `${L}:vf:a-good`;
+    const stale = `${L}:vf:b-stale`;
+    const broken = `${L}:vf:c-broken`;
+    await S().kvSet(good, '{"a":1}');
+    await S().kvSet(stale, '{"b":2}');
+    await oldBinaryInsert(broken, OVERFLOW);
+    // A copy written before the guard trigger: the column alone, out of step with v.
+    await client!.query(`UPDATE host_ext_kv SET v_json = '{"b":3}'::jsonb WHERE k = $1`, [stale]);
+    await client!.query(`UPDATE host_ext_kv SET v_json = '{"n":1}'::jsonb WHERE k = $1`, [broken]);
+    expect((await raw(stale))!.v_json).toEqual({ b: 3 });
+    expect((await raw(broken))!.v_json).toEqual({ n: 1 });
+    const before = { good: (await raw(good))!, stale: (await raw(stale))!, broken: (await raw(broken))! };
+    // Pages of two, so the sweep crosses a page edge and takes the row-by-row
+    // path for the page holding the value Postgres refuses to cast.
+    let cursor: string | null = `${L}:vf:`;
+    let cleared = 0;
+    let checked = 0;
+    do {
+      const r = await kvJsonVerifyBackfill.runBatch(S(), cursor, { batchSize: 2 });
+      cleared += r.counters?.cleared ?? 0;
+      checked += r.counters?.checked ?? 0;
+      cursor = r.cursor !== null && r.cursor.startsWith(`${L}:vf:`) ? r.cursor : null;
+    } while (cursor !== null);
+    expect(checked).toBeGreaterThanOrEqual(3);
+    expect(cleared).toBeGreaterThanOrEqual(2);
+    expect((await raw(good))!.v_json).toEqual({ a: 1 });
+    expect((await raw(stale))!.v_json).toBeNull();
+    expect((await raw(broken))!.v_json).toBeNull();
+    // A clear is not a write: value, version and write time are as they were.
+    for (const [k, b] of [[good, before.good], [stale, before.stale], [broken, before.broken]] as const) {
+      const now = (await raw(k))!;
+      expect([now.v, now.version, now.updated_at], k).toEqual([b.v, b.version, b.updated_at]);
+    }
+    // A second pass finds nothing left to clear on these rows.
+    const again = await kvJsonVerifyBackfill.runBatch(S(), `${L}:vf:`, { batchSize: 10 });
+    expect(again.counters?.cleared).toBe(0);
   });
 
   describe('the kv-json-copy backfill', () => {

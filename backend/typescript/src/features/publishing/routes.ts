@@ -27,7 +27,7 @@ import { callerSubject } from '../../host/requestSubject.js';
 import { getOrg } from '../../host/accessControlService.js';
 import { consentTokenHeaderOf, visitorConsentContextOf, type VisitorConsentContext } from '../../host/consentSeam.js';
 import { requireCmsScope, requireLiveTier } from '../cms/cmsScope.js';
-import { getPublishedBySlug, isLiveTierPage, pagesHeldByRelease } from '../cms/cmsService.js';
+import { expectedStatusOf, getPublishedBySlug, isLiveTierPage, pagesHeldByRelease } from '../cms/cmsService.js';
 import { publicDocsTenant } from '../../host/publicDocsLane.js';
 import {
   isBotUserAgent,
@@ -142,6 +142,7 @@ export function registerPublishingRoutes(deps: RouteDeps): void {
         subject: callerSubject(req),
         ifMatch: parseIfMatch(req.header('If-Match')),
         createOnly: req.header('If-None-Match')?.trim() === '*',
+        expectedStatus: expectedStatusOf(body.expectedStatus),
       }));
     } catch (err) { next(err); }
   });

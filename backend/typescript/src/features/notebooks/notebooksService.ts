@@ -100,7 +100,7 @@ const sourceSummaries = new DurableCollection<StoredSourceSummary>(
   (r) => `${r.tenantId}:${r.notebookId}:${r.sourceId}`,
 );
 declareCollection('notebook-source-summary', { // ADR 1169 P2
-  owner: 'notebooks', description: 'The model-written summary of one source in a notebook, with the source revision it was written from', tenantKey: 'id-prefix', pii: ['summary'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the source is deleted or revised, or its notebook is deleted' }, references: [{ field: 'notebookId', target: 'projects:project', onDelete: 'cascade' }, { field: 'sourceId', target: 'kb:document', onDelete: 'cascade' }],
+  owner: 'notebooks', description: 'The model-written summary of one source in a notebook, with the source revision it was written from', tenantKey: 'id-prefix', pii: ['summary'], erasure: 'eraser', eraser: 'eraseNotebookSourceStateSubject', retention: { kind: 'permanent', reason: 'kept until the source is deleted or revised, or its notebook is deleted' }, references: [{ field: 'notebookId', target: 'projects:project', onDelete: 'cascade' }, { field: 'sourceId', target: 'kb:document', onDelete: 'cascade' }],
 });
 // CHAN-F19 #8 (ADR 0464 §9) — a summary is model text derived from a source and can
 // quote the people in it. Not masked by field name: `summary` is a common field.

@@ -39,7 +39,7 @@ import { usePointerStroke } from './usePointerStroke.js';
 import { fitQuickShape, type QuickFit } from './quickShape.js';
 import { recallStyle } from '../../canvas/styleMemory.js';
 import { nextGroupId } from '../../canvas/elementOps.js';
-import { copyPngToClipboard, downloadBlob, inlineSvgImageHrefs, svgElementToCleanString, svgStringToPngBlob } from '../../canvas/exportUtils.js';
+import { copyPngToClipboard, downloadBlob, inlineSvgImageHrefs, PAPER_INK, svgElementToCleanString, svgPagesToPdfBlob, svgStringToPngBlob } from '../../canvas/exportUtils.js';
 import { toast } from '../../ui/index.js';
 import { XIcon } from '../../ui/icons/index.js';
 import { buildGapCandidates, buildSnapCandidates, combinedSnapDelta, snapAngle, type GapCandidates, type SnapCandidates, type SnapGuide, type SpaceSpan } from '../../canvas/snapping.js';
@@ -585,7 +585,7 @@ export function InteractiveDrawing({ doc, selectedIndices, onSetSelection, patch
   // ---- export (ADR 0333 Phase 8) — the scene svg is serialized as a
   // stripped CLONE (one render path; classed editor chrome removed).
   const [exporting, setExporting] = useState(false);
-  async function exportScene(kind: 'svg' | 'png' | 'copy'): Promise<void> {
+  async function exportScene(kind: 'svg' | 'png' | 'pdf' | 'copy'): Promise<void> {
     const svg = svgRef.current;
     if (!svg || exporting) return;
     setExporting(true);
@@ -593,7 +593,7 @@ export function InteractiveDrawing({ doc, selectedIndices, onSetSelection, patch
     // ADR 0401 follow-through — placed `image` shapes must inline as data URIs:
     // SVG-as-image rasterization forbids resource loads (a PNG export would
     // silently drop them), and an exported .svg should be self-contained.
-    const { text, unresolved } = await inlineSvgImageHrefs(svgElementToCleanString(svg));
+    const { text, unresolved } = await inlineSvgImageHrefs(svgElementToCleanString(svg, kind === 'pdf' ? PAPER_INK : undefined));
     const name = (typeof doc.title === 'string' && doc.title ? doc.title : 'drawing').replace(/[^\w.-]+/g, '-');
     // DRAW-G3 — an image that could not be inlined is MISSING from the file the
     // user is about to receive (blank in a PNG, a dangling host path in an SVG).
@@ -601,6 +601,12 @@ export function InteractiveDrawing({ doc, selectedIndices, onSetSelection, patch
     if (unresolved) toast.warning(t('exportMissingImages', { count: unresolved }));
     if (kind === 'svg') {
       downloadBlob(new Blob([text], { type: 'image/svg+xml;charset=utf-8' }), `${name}.svg`);
+      return;
+    }
+    if (kind === 'pdf') {
+      const pdf = await svgPagesToPdfBlob([{ svg: text, width: w, height: h }]);
+      if (pdf) downloadBlob(pdf, `${name}.pdf`);
+      else toast.error(t('exportFailed'));
       return;
     }
     const png = await svgStringToPngBlob(text, w, h);
@@ -794,6 +800,7 @@ export function InteractiveDrawing({ doc, selectedIndices, onSetSelection, patch
         <span className="cv-draw-interactive__export">
           <Button variant="quiet" size="sm" disabled={exporting} onClick={() => void exportScene('svg')}>{t('exportSvg')}</Button>
           <Button variant="quiet" size="sm" disabled={exporting} aria-busy={exporting} onClick={() => void exportScene('png')}>{t('exportPng')}</Button>
+          <Button variant="quiet" size="sm" disabled={exporting} aria-busy={exporting} onClick={() => void exportScene('pdf')}>{t('exportPdf')}</Button>
           <Button variant="quiet" size="sm" disabled={exporting} aria-busy={exporting} onClick={() => void exportScene('copy')}>{t('copyPng')}</Button>
         </span>
         <label className="cv-draw-interactive__snap">

@@ -42,7 +42,7 @@ import { PreviewDeviceContext } from './DeviceSettingsField.js';
 import { SectionFields, SectionsEditor, localeLabel } from './SectionsEditor.js';
 import { AllSizes, SIZES, useRoomForAllSizes, type SizeDevice } from './AllSizes.js';
 import { CmsCanvas, FollowingPage } from './CmsCanvas.js';
-import { getField, setField, withoutDesign } from './cmsSectionFields.js';
+import { fieldAt, getField, setField, withoutDesign } from './cmsSectionFields.js';
 import { DesignLock, useDesignPolicy } from './designPolicy.js';
 import { AddToReleaseDialog, PageReleaseNotice, usePageRelease } from './PageRelease.js';
 import { Components, componentsPath, useComponentsOf } from './componentClient.js';
@@ -135,7 +135,9 @@ import { getSiteConfig, putSiteConfig, invalidateFrontPage, type SiteConfig } fr
 import { getSeo, putSeo, type PageSeo } from '../publishing/publishingClient.js';
 import { PageMenuFields } from './PageMenuFields.js';
 import { mergeSeo } from '../publishing/mergeSeo.js';
-import { dropUnsavedCopy, keepUnsavedCopy, readUnsavedCopy, type UnsavedCopy } from './unsavedCopy.js';
+import { copyOwner, dropUnsavedCopy, forgetOldCopies, keepUnsavedCopy, readUnsavedCopy, type UnsavedCopy } from './unsavedCopy.js';
+import { refreshBackendSession, useBackendSession } from '../../auth/backendSession.js';
+import { useStorageSubject } from '../../platform/useStorageSubject.js';
 import { copyToClipboard } from '../../ui/copyToClipboard.js';
 import './cmsEditor.css';
 
@@ -224,6 +226,8 @@ function hasUnsavedEdits(cur: Page | null, base: Page | null): boolean {
 type EditableContent = Pick<Page, (typeof EDITABLE_FIELDS)[number]>;
 /** The server's answer to a save built on an older version of the search settings. */
 const isStaleSeo = (e: unknown): boolean => e instanceof CmsApiError && e.details?.reason === 'stale_write';
+/** The status a refused save found the page in, when that is why it was refused. */
+const movedStatus = (e: unknown): PageStatus | undefined => (e instanceof CmsApiError && e.details?.reason === 'status_changed' ? PAGE_STATUSES.find((s) => s === e.details?.currentStatus) : undefined);
 interface EditSnapshot { content: EditableContent; seo: PageSeo | null }
 function editableContent(p: Page): EditableContent {
   // Optional fields are copied only when present (exactOptionalPropertyTypes).
@@ -358,6 +362,8 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
   // editor. Non-null renders the designed conflict state (reload vs explicit
   // overwrite); local edits are NEVER auto-discarded.
   const [saveConflict, setSaveConflict] = useState<{ currentVersion: number } | null>(null);
+  /** The status the page got (live, in review, archived) while it was being written on here. */
+  const [statusMoved, setStatusMoved] = useState<PageStatus | null>(null);
   // Search and social (the publishing feature's per-page SEO record), edited
   // on the Page tab and saved with the page. `seoFailed`: the read failed, so
   // the fields stay hidden rather than offering blanks that would overwrite it.
@@ -374,6 +380,19 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
   /** The editor's state as last rendered, for a reply that lands after the page was reopened. */
   const latest = useRef({ selected, savedPage, savedSeo });
   latest.current = { selected, savedPage, savedSeo };
+  /** What the server called each section that was new here, by the id it had until its first
+   *  save. Somebody may be typing in one, or choosing its picture, when that save returns. */
+  const givenIds = useRef(new Map<string, string>());
+  const isSection = useCallback((id: string, asked: string): boolean => id === asked || givenIds.current.get(id) === asked || givenIds.current.get(asked) === id, []);
+  const sectionKey = useCallback((id: string): string => { for (const [was, is] of givenIds.current) if (is === id) return was; return id; }, []);
+  const noteIds = useCallback((sent: readonly Section[], saved: readonly Section[]): Map<string, string> => {
+    const ids = new Map<string, string>();
+    if (saved.length === sent.length) sent.forEach((x, i) => { const y = saved[i]; if (y && y.sectionId !== x.sectionId) ids.set(x.sectionId, y.sectionId); });
+    for (const [was, is] of ids) givenIds.current.set(was, is);
+    return ids;
+  }, []);
+  /** Words typed on the page that had no place left to go: kept until copied or dismissed. */
+  const [strayWords, setStrayWords] = useState<{ pageId: string; section: string; words: string }[]>([]);
   // The search settings were saved elsewhere since they were read. Like `saveConflict`,
   // it pauses autosave until the person chooses.
   const [seoConflict, setSeoConflict] = useState(false);
@@ -609,7 +628,7 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     // the page rendered and could undo a tab the person had already chosen.
     setWorkspaceMode('edit'); setEditingSectionId(null);
     setVersions(null); setHistoryOpen(false); // history reloads lazily for the newly opened page
-    setSaveConflict(null); setSeoConflict(false); // a fresh load IS the reload-and-reapply baseline
+    setSaveConflict(null); setSeoConflict(false); setStatusMoved(null); // a fresh load IS the reload-and-reapply baseline
     setReview(null); setReviewLoaded(false); setRejectNote(null);
     const opening: NonNullable<typeof openingRef.current> = { orgId, pageId };
     openingRef.current = opening;
@@ -784,6 +803,15 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     } catch (e) { toast.error(apiErrMsg(e, t('createFailed'))); } finally { setBusy(false); }
   }, [orgId, loadPages, openPage, t, apiErrMsg]);
 
+  /** Shows the status a refused save found the page in, which stops the autosave: from here on
+   *  saving is a choice. A page that went back to being a draft just goes on saving itself. */
+  const adoptStatus = useCallback((pageId: string, status: PageStatus | undefined): boolean => {
+    if (!status) return false;
+    const withStatus = (p: Page | null): Page | null => (p?.pageId === pageId ? { ...p, status } : p);
+    setSelected(withStatus); setSavedPage(withStatus);
+    setStatusMoved(status === 'draft' ? null : status); loadPages(orgId);
+    return true;
+  }, [orgId, loadPages]);
   const save = useCallback(async (opts?: { silent?: boolean }): Promise<boolean> => {
     if (!selected) return false;
     // ADR 0836 D3 — a save by anyone but an admin cancels a pending scheduled
@@ -814,18 +842,15 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
       // nothing else to save (the version check doubles as a refresh).
       if (hasUnsavedEdits(selected, savedPage) || !seoDirty) {
       const saved = await savePage(orgId, selected.pageId, translatorSurface
-        ? { sections: selected.sections, expectedVersion: selected.version }
-        : { title: selected.title, sections: selected.sections, tags: selected.tags ?? [], ...postFacetPatch(selected, savedPage), ...(selected.slug !== savedPage?.slug ? { slug: selected.slug } : {}), expectedVersion: selected.version });
+        ? { sections: selected.sections, expectedVersion: selected.version, expectedStatus: selected.status }
+        : { title: selected.title, sections: selected.sections, tags: selected.tags ?? [], ...postFacetPatch(selected, savedPage), ...(selected.slug !== savedPage?.slug ? { slug: selected.slug } : {}), expectedVersion: selected.version, expectedStatus: selected.status });
       // Keep edits typed while the save was in flight: adopt the server's
       // version and timestamps, and the saved content only if nothing changed.
       // A new section is sent with a `new:` id and the server mints its
       // permanent `sec:` id. Map the sent ids to the saved ones (same order and
       // count) so the selection, and edits typed while this save was in flight,
       // follow the section instead of losing it.
-      const idMap = new Map<string, string>();
-      if (saved.sections.length === selected.sections.length) {
-        selected.sections.forEach((x, i) => { const y = saved.sections[i]; if (y && y.sectionId !== x.sectionId) idMap.set(x.sectionId, y.sectionId); });
-      }
+      const idMap = noteIds(selected.sections, saved.sections);
       const remap = (list: Section[]): Section[] => (idMap.size === 0 ? list : list.map((x) => { const id = idMap.get(x.sectionId); return id ? { ...x, sectionId: id } : x; }));
       // ADR 0836 D3 — the server owns the schedule fields: a save by someone
       // without publish authority cancels a pending scheduled publish, and an
@@ -855,7 +880,7 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
         setSelectedSectionId((id) => (id ? idMap.get(id) ?? id : id));
         setEditingSectionId((id) => (id ? idMap.get(id) ?? id : id));
       }
-      setSavedPage((cur) => (cur?.pageId !== selected.pageId ? cur : saved)); setSaveConflict(null);
+      setSavedPage((cur) => (cur?.pageId !== selected.pageId ? cur : saved)); setSaveConflict(null); setStatusMoved(null);
       }
       loadPages(orgId);
       pageWritten = true;
@@ -867,11 +892,11 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
         const sent = seo;
         let stored: PageSeo;
         try {
-          stored = await putSeo(orgId, selected.pageId, sent, savedSeo?.etag);
+          stored = await putSeo(orgId, selected.pageId, sent, savedSeo?.etag, selected.status);
         } catch (e) {
           if (isStaleSeo(e) && now() === opening) { setSeoConflict(true); return false; }
           // The page content above DID save; say exactly what did not.
-          if (pageWritten) { toast.error(t('seoNotSaved', { reason: apiErrMsg(e, t('saveFailed')) })); return false; }
+          if (pageWritten && !movedStatus(e)) { toast.error(t('seoNotSaved', { reason: apiErrMsg(e, t('saveFailed')) })); return false; }
           throw e;
         }
         const shownNow = now();
@@ -898,19 +923,23 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
         if (now() !== opening) return false;
         const { selected: cur, savedPage: was } = latest.current;
         const merged = theirs && was && cur?.pageId === theirs.pageId ? mergePage(cur, was, theirs) : null;
+        const moved = adoptStatus(selected.pageId, movedStatus(e) && (theirs?.status ?? movedStatus(e)));
         if (merged && merged.both.length === 0) {
-          history.current.pageId = null; // Undo must not take the other person's changes out
+          if (!moved || (!pageWritten && was?.version !== theirs?.version)) {
+            history.current.pageId = null; // Undo must not take the other person's changes out
+            toast.info(t('saveMerged'));
+          }
           setSelected(merged.value); setSavedPage(theirs); loadPages(orgId);
-          toast.info(t('saveMerged'));
           return false;
         }
+        if (moved && e.details.currentVersion === was?.version) return false;
         setSaveConflict({ currentVersion: e.details.currentVersion });
       } else {
         toast.error(apiErrMsg(e, t('saveFailed')));
       }
       return false;
     } finally { setBusy(false); setSaving(false); }
-  }, [orgId, selected, savedPage, seo, savedSeo?.etag, seoDirty, translatorSurface, canAdmin, loadPages, t, apiErrMsg]);
+  }, [orgId, selected, savedPage, seo, savedSeo?.etag, seoDirty, translatorSurface, canAdmin, loadPages, adoptStatus, noteIds, t, apiErrMsg]);
 
   // ADR 1368 D3 — the page as saved after a suggestion was accepted. What was typed while
   // that ran is kept; where both changed one thing, the next save asks which to keep.
@@ -945,11 +974,12 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     try {
       const fresh = await getPage(orgId, selected.pageId);
       const saved = await savePage(orgId, selected.pageId, translatorSurface
-        ? { sections: selected.sections, expectedVersion: fresh.version }
-        : { title: selected.title, sections: selected.sections, tags: selected.tags ?? [], ...postFacetPatch(selected, fresh), ...(selected.slug !== fresh.slug ? { slug: selected.slug } : {}), expectedVersion: fresh.version });
-      setSelected(saved); setSavedPage(saved); setSaveConflict(null); loadPages(orgId); toast.success(t('pageSaved'));
-    } catch (e) { toast.error(apiErrMsg(e, t('saveFailed'))); } finally { setBusy(false); }
-  }, [orgId, selected, translatorSurface, loadPages, t, apiErrMsg]);
+        ? { sections: selected.sections, expectedVersion: fresh.version, expectedStatus: selected.status }
+        : { title: selected.title, sections: selected.sections, tags: selected.tags ?? [], ...postFacetPatch(selected, fresh), ...(selected.slug !== fresh.slug ? { slug: selected.slug } : {}), expectedVersion: fresh.version, expectedStatus: selected.status });
+      noteIds(selected.sections, saved.sections);
+      setSelected(saved); setSavedPage(saved); setSaveConflict(null); setStatusMoved(null); loadPages(orgId); toast.success(t('pageSaved'));
+    } catch (e) { if (!adoptStatus(selected.pageId, movedStatus(e))) toast.error(apiErrMsg(e, t('saveFailed'))); } finally { setBusy(false); }
+  }, [orgId, selected, translatorSurface, loadPages, adoptStatus, noteIds, t, apiErrMsg]);
 
   // The same two choices for the search settings. Both read the newer record; Overwrite puts
   // only the fields changed here on top of it.
@@ -963,14 +993,14 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     try {
       const fresh = await getSeo(orgId, selected.pageId);
       let next: PageSeo = fresh ?? { noindex: false };
-      if (choice === 'overwrite') next = await putSeo(orgId, selected.pageId, mergeSeo(seo, savedSeo, next).value, fresh?.etag);
+      if (choice === 'overwrite') next = await putSeo(orgId, selected.pageId, mergeSeo(seo, savedSeo, next).value, fresh?.etag, selected.status);
       if (openingRef.current !== opening) return;
       history.current.pageId = null; // Undo must not bring back what this replaced
       const settled = next;
       setSeo((cur) => (cur && choice === 'overwrite' ? mergeSeo(cur, seo, settled).value : settled)); setSavedSeo(settled); setSeoConflict(false);
       if (choice === 'overwrite') toast.success(t('pageSaved'));
-    } catch (e) { toast.error(apiErrMsg(e, t('saveFailed'))); } finally { setBusy(false); }
-  }, [orgId, selected, seo, savedSeo, t, apiErrMsg]);
+    } catch (e) { if (!adoptStatus(selected.pageId, movedStatus(e))) toast.error(apiErrMsg(e, t('saveFailed'))); } finally { setBusy(false); }
+  }, [orgId, selected, seo, savedSeo, adoptStatus, t, apiErrMsg]);
 
   // ADR 0593 D4 (CMSAU-5) — the SUBMITTER's feedback loop. A rejected page read
   // `draft`, indistinguishable from never-submitted, with the reviewer's reason
@@ -1291,36 +1321,53 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
   // removed when they are saved or deliberately discarded. Reopening the page offers
   // it; nothing reaches the page until Save. Not on the translator surface (its
   // edits are overlays this copy does not hold).
-  const [recovery, setRecovery] = useState<UnsavedCopy | null>(null);
-  const recoveryFor = useRef<string | null>(null);
+  // Whose copy it is. Fixed when the page is opened: should somebody else sign in while it
+  // is open, what is on screen is not kept as theirs, and nothing of the first is offered.
+  const authSubject = useStorageSubject();
+  const who = copyOwner(useBackendSession(), authSubject);
+  const [offered, setOffered] = useState<{ who: string; copy: UnsavedCopy } | null>(null);
+  const recovery = offered && offered.who === who ? offered.copy : null;
+  const opened = useRef<{ page: string | null; who: string | null }>({ page: null, who: null });
   const hadUnsaved = useRef(false);
   const selectedPageId = selected?.pageId ?? null;
   useEffect(() => {
-    if (recoveryFor.current === selectedPageId) return;
-    recoveryFor.current = selectedPageId;
-    hadUnsaved.current = false;
-    if (!selectedPageId || !selected || translatorSurface) { setRecovery(null); return; }
-    const copy = readUnsavedCopy(orgId, selectedPageId, Date.now());
+    if (opened.current.page !== selectedPageId) {
+      opened.current = { page: selectedPageId, who: null };
+      hadUnsaved.current = false;
+      setOffered(null);
+    }
+    if (!who || opened.current.who !== null) return;
+    opened.current.who = who;
+    if (!selectedPageId || !selected || translatorSurface) return;
+    forgetOldCopies(Date.now());
+    const copy = readUnsavedCopy(who, orgId, selectedPageId, Date.now());
     // A copy that says what the page already says is nothing to offer.
     const differs = copy !== null && (copy.seo !== null || JSON.stringify(copy.content) !== JSON.stringify(editableContent(selected)));
-    if (copy && !differs) dropUnsavedCopy(orgId, selectedPageId);
-    setRecovery(differs ? copy : null);
-  }, [selectedPageId, selected, orgId, translatorSurface]);
+    if (copy && !differs) dropUnsavedCopy(who, orgId, selectedPageId);
+    setOffered(differs ? { who, copy } : null);
+  }, [selectedPageId, selected, orgId, translatorSurface, who]);
+  // Nobody known while a page is open: ask again (a returning person's session is bound after
+  // the first look, and one read may have failed), when the page opens and when editing starts.
+  const nobodyKnown = who === null;
+  const authSettled = authSubject.status !== 'pending';
   useEffect(() => {
-    if (!selected || !savedPage || translatorSurface) return undefined;
+    if (selectedPageId && nobodyKnown && authSettled) void refreshBackendSession();
+  }, [selectedPageId, nobodyKnown, authSettled, dirty]);
+  useEffect(() => {
+    if (!selected || !savedPage || translatorSurface || !who || opened.current.who !== who) return undefined;
     if (!dirty) {
       // Saved, or reloaded: the copy has done its job.
-      if (hadUnsaved.current) { hadUnsaved.current = false; dropUnsavedCopy(orgId, selected.pageId); }
+      if (hadUnsaved.current) { hadUnsaved.current = false; dropUnsavedCopy(who, orgId, selected.pageId); }
       return undefined;
     }
     hadUnsaved.current = true;
     // An unanswered offer is older work: new edits do not overwrite it.
     if (recovery) return undefined;
     const handle = setTimeout(() => {
-      keepUnsavedCopy(orgId, selected.pageId, { baseVersion: savedPage.version, content: editableContent(selected), seo: seoDirty ? seo : null, seoBase: seoDirty ? savedSeo : null }, Date.now());
+      keepUnsavedCopy(who, orgId, selected.pageId, { baseVersion: savedPage.version, content: editableContent(selected), seo: seoDirty ? seo : null, seoBase: seoDirty ? savedSeo : null }, Date.now());
     }, UNSAVED_COPY_MS);
     return () => clearTimeout(handle);
-  }, [dirty, selected, savedPage, seo, savedSeo, seoDirty, orgId, translatorSurface, recovery]);
+  }, [dirty, selected, savedPage, seo, savedSeo, seoDirty, orgId, translatorSurface, recovery, who]);
   const restoreRecovery = useCallback(() => {
     if (!recovery) return;
     setSelected((cur) => {
@@ -1332,7 +1379,7 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     // Only the search fields this person changed: the record may have been saved since.
     const kept = recovery.seo;
     if (kept) setSeo((cur) => (cur ? mergeSeo(kept, recovery.seoBase ?? null, cur).value : cur));
-    setRecovery(null);
+    setOffered(null);
   }, [recovery]);
   /** The kept search changes touch a field that was saved since they were made. */
   const recoverySeoOlder = !!recovery?.seo && savedSeo !== null && recovery.seoBase?.etag !== savedSeo.etag
@@ -1340,16 +1387,19 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
   /** The kept search changes can be put back only once the current record was read. */
   const recoveryWaits = !!recovery?.seo && savedSeo === null;
   const discardRecovery = useCallback(() => {
-    if (selectedPageId) dropUnsavedCopy(orgId, selectedPageId);
-    setRecovery(null);
-  }, [orgId, selectedPageId]);
+    if (selectedPageId) dropUnsavedCopy(who, orgId, selectedPageId);
+    setOffered(null);
+  }, [orgId, selectedPageId, who]);
   /** Leaving with unsaved changes, confirmed: the person chose to lose them, so the
    *  browser's copy goes too. */
   const confirmDiscard = useCallback(async (): Promise<boolean> => {
     const ok = await confirmDiscardAsk();
-    if (ok && dirty && selectedPageId) { hadUnsaved.current = false; dropUnsavedCopy(orgId, selectedPageId); }
+    if (ok && dirty && selectedPageId) {
+      hadUnsaved.current = false;
+      if (opened.current.who === who) dropUnsavedCopy(who, orgId, selectedPageId); // never somebody else's
+    }
     return ok;
-  }, [confirmDiscardAsk, dirty, orgId, selectedPageId]);
+  }, [confirmDiscardAsk, dirty, orgId, selectedPageId, who]);
   const leaveTo = (to: string): void => { void confirmDiscard().then((ok) => { if (ok) navigate(to); }); };
   // The parts of the site beside its pages: buttons in the header, and rows in the ⌘K search.
   const places = [
@@ -1698,31 +1748,42 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
     [resolvedSections, effectivePreviewLocale, baseLocale, withheldLocales],
   );
 
-  // ADR 1364 D3 — a text typed on the page: one undo step, in the language shown.
+  // ADR 1364 D3 — a text typed on the page: one undo step, in the language shown. It looks at
+  // the page as it is NOW, which may have been saved or changed by somebody else since the
+  // text box was opened, and says true only when the text has a place.
+  const pageNow = useRef(previewResolved);
+  pageNow.current = previewResolved;
   const commitField = useCallback<CommitField>((sectionId, path, value, expected) => {
-    const drawn = previewResolved.sections.find((x) => x.sectionId === sectionId);
-    const next = drawn && getField(drawn.data, path) === expected ? setField(drawn.data, path, value) : null;
-    if (!drawn || !next) { toast.error(t('inlineChanged')); return false; }
+    const drawn = pageNow.current.sections.find((x) => isSection(x.sectionId, sectionId));
+    const own = latest.current.selected?.sections.find((x) => isSection(x.sectionId, sectionId));
+    const next = drawn && own && getField(drawn.data, path) === expected ? setField(drawn.data, path, value) : null;
+    const field = drawn && fieldAt(drawn.type, path);
+    const tooLong = typeof value === 'string' && (field?.kind === 'text' || field?.kind === 'rich') && value.length > field.max;
+    if (!drawn || !own || !next || tooLong || (effectivePreviewLocale === baseLocale && !setField(own.data, path, value))) {
+      toast.error(t('inlineChanged'));
+      const page = latest.current.selected;
+      const from = drawn ?? previewResolved.sections.find((x) => isSection(x.sectionId, sectionId));
+      if (typeof value === 'string' && page) setStrayWords((w) => [...w, { pageId: page.pageId, section: from ? sectionLabel(from) || t(`sectionType_${from.type}`, { defaultValue: from.type }) : '', words: value }]);
+      return false;
+    }
     // A translation holds whole top-level fields, so a list item brings its list.
     const top = path.split('/')[0]!;
     history.current.lastAt = 0;
     setSelected((p) => (p ? { ...p, sections: p.sections.map((x) => {
-      if (x.sectionId !== sectionId) return x;
+      if (!isSection(x.sectionId, sectionId)) return x;
       if (effectivePreviewLocale === baseLocale) return withoutStaleMarks(x, { ...x, data: setField(x.data, path, value) ?? x.data });
       const { [top]: _was, ...overlay } = x.localizations?.[effectivePreviewLocale] ?? {};
       return withoutStaleMarks(x, { ...x, localizations: { ...x.localizations, [effectivePreviewLocale]: next[top] === undefined ? overlay : { ...overlay, [top]: next[top] } } });
     }) } : p));
-    setSelectedSectionId(sectionId);
+    setSelectedSectionId(own.sectionId);
     history.current.lastAt = 0;
     return true;
-  }, [previewResolved, effectivePreviewLocale, baseLocale, t]);
+  }, [previewResolved, effectivePreviewLocale, baseLocale, isSection, t]);
   // ADR 1364 D4 — a picture replaced on the page goes through the media library, like one
   // chosen in the form: its scan, its quota and the alt text kept there (ADR 1100 D2).
   // The author may have typed since the picker opened, so the page is read again.
-  const pageNow = useRef(previewResolved);
-  pageNow.current = previewResolved;
   const replaceImage = useCallback<PickImage>((sectionId, path, file) => {
-    const drawn = (): Record<string, unknown> | undefined => pageNow.current.sections.find((x) => x.sectionId === sectionId)?.data;
+    const drawn = (): Record<string, unknown> | undefined => pageNow.current.sections.find((x) => isSection(x.sectionId, sectionId))?.data;
     const before = getField(drawn(), path);
     const picked = file
       ? uploadAsset(orgId, file).then((uploaded) => withSizes(orgId, uploaded, file)).then((asset) => { upsertPickedAsset(asset); return asset.serveToken ?? null; })
@@ -1734,14 +1795,14 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
       if (!placed) { toast.error(t('inlineChanged')); return; }
       const next = fillAltFromLibrary(data, placed, libraryAlt);
       const inside = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
-      setSelected((p) => (p ? { ...p, sections: p.sections.map((x) => (x.sectionId === sectionId ? withoutStaleMarks(x, { ...x, data: next }) : x)) } : p));
-      setSelectedSectionId(sectionId);
+      setSelected((p) => (p ? { ...p, sections: p.sections.map((x) => (isSection(x.sectionId, sectionId) ? withoutStaleMarks(x, { ...x, data: next }) : x)) } : p));
+      setSelectedSectionId(givenIds.current.get(sectionId) ?? sectionId);
       history.current.lastAt = 0;
       const alt = (inside ? getField(next, inside) as Record<string, unknown> : next).alt;
       if (typeof alt === 'string' && alt.trim()) announce(t('inlineImageDone'));
       else toast.info(t('inlineImageNeedsAlt'));
     }).catch((e: unknown) => toast.error(e instanceof Error ? e.message : t('inlineImageFailed')));
-  }, [orgId, pickMedia, upsertPickedAsset, libraryAlt, t]);
+  }, [orgId, pickMedia, upsertPickedAsset, libraryAlt, isSection, t]);
   // The base text is not a translator's to change, and a withheld translation is not
   // what the page shows: both keep the form.
   const typeOnPage = inlineAccess.enabled && !previewingWithheld && !(translatorSurface && effectivePreviewLocale === baseLocale);
@@ -1761,7 +1822,7 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
       locale={effectivePreviewLocale}
       // ADR 1364 D7 — with every size on the screen, only the chosen one takes edits.
       edit={typeOnPage && takesEdits ? {
-        sections: previewResolved.sections, formOnly: sharedIds, nameOf: (s) => sectionLabel(s) || t(`sectionType_${s.type}`, { defaultValue: s.type }), onField: commitField, onDocument: setFrameDoc,
+        sections: previewResolved.sections, formOnly: sharedIds, nameOf: (s) => sectionLabel(s) || t(`sectionType_${s.type}`, { defaultValue: s.type }), keyOf: sectionKey, onField: commitField, onDocument: setFrameDoc,
         ...(effectivePreviewLocale === baseLocale ? { onImage: replaceImage } : {}),
       } : undefined}
     >
@@ -1771,6 +1832,7 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
         ) : takesEdits ? (
           <CmsCanvas
             sections={previewResolved.sections}
+            keyOf={sectionKey}
             editingId={editingSectionId}
             selectedId={selectedSectionId}
             structure={!translatorSurface && !structureLocked}
@@ -2354,6 +2416,32 @@ export function CmsPage({ translatorSurface = false }: { translatorSurface?: boo
                       <div className="u-flex u-gap-2 u-items-center">
                         <Button variant="secondary" size="sm" disabled={busy || recoveryWaits} onClick={restoreRecovery}>{t('unsavedCopyRestore')}</Button>
                         <Button variant="secondary" size="sm" disabled={busy} onClick={discardRecovery}>{t('unsavedCopyDiscard')}</Button>
+                      </div>
+                    </div>
+                  </Notice>
+                ) : null}
+                {strayWords.map((w, i) => (w.pageId !== selected.pageId ? null : (
+                  <Notice key={`${i}:${w.words}`} variant="warning" announce={t('strayWordsTitle')}>
+                    <div className="u-grid u-gap-1" data-testid="stray-words">
+                      <strong>{t('strayWordsTitle')}</strong>
+                      <span>{t('strayWordsBody', { section: w.section })}</span>
+                      <blockquote className="u-m-0">{w.words}</blockquote>
+                      <div className="u-flex u-gap-2 u-items-center">
+                        <Button variant="secondary" size="sm" onClick={() => void copyToClipboard(w.words)}>{t('strayWordsCopy')}</Button>
+                        <Button variant="secondary" size="sm" onClick={() => setStrayWords((all) => all.filter((x) => x !== w))}>{t('strayWordsDismiss')}</Button>
+                      </div>
+                    </div>
+                  </Notice>
+                )))}
+                {statusMoved && statusMoved === selected.status && dirty ? (
+                  <Notice variant="warning" announce={t(`statusMoved_${statusMoved}`)}>
+                    <div className="u-grid u-gap-1" data-testid="status-moved">
+                      <strong>{t(`statusMoved_${statusMoved}`)}</strong>
+                      <span>{t('statusMovedKept')} {knownNotAdmin && (statusMoved !== 'published' || selected.draftOf || translatorSurface) ? t('statusMovedAsk') : statusMoved === 'archived' ? '' : t(`statusMovedBody_${statusMoved}`)}</span>
+                      <div className="u-flex u-wrap u-gap-2 u-items-center">
+                        {statusMoved === 'published' && !selected.draftOf && !translatorSurface ? <Button variant="secondary" size="sm" disabled={busy} onClick={() => void editAsDraft()}>{t('statusMovedToDraft')}</Button> : null}
+                        {knownNotAdmin ? null : <Button variant="secondary" size="sm" disabled={busy} onClick={() => void save()}>{t(statusMoved === 'published' ? 'statusMovedSaveLive' : 'saveAction')}</Button>}
+                        <Button variant="secondary" size="sm" disabled={busy} onClick={() => void conflictReload()}>{t('unsavedCopyDiscard')}</Button>
                       </div>
                     </div>
                   </Notice>

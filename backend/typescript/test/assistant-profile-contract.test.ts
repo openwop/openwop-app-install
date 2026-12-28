@@ -26,6 +26,7 @@ import { __resetAssistantStore, upsertCommitmentBySource } from '../src/features
 import { composeBriefing } from '../src/features/assistant/briefing.js';
 import { PRIORITY_PROFILES } from '../src/features/assistant/prioritization.js';
 import { builtinAgentTool } from '../src/host/agentToolProvider.js';
+import { createMember } from '../src/host/accessControlService.js';
 
 const TENANT = 'org:assistant-profile';
 
@@ -71,6 +72,8 @@ describe('AST2-M1 — the profile the model is offered is the profile that exist
     // The model's path: the tool `run` hands the surface an untyped string.
     const tool = builtinAgentTool('openwop:assistant.compose-briefing');
     expect(tool, 'the compose-briefing tool should be registered').toBeTruthy();
+    // #7214 — the read tools ask the route's access, so the acting user is a (read-only) member.
+    await createMember({ tenantId: TENANT, orgId: TENANT, subject: 'user:profile-test', displayName: 'Reader', roles: ['viewer'] });
     const res = await tool!.run({ profile: 'deadline' }, { tenantId: TENANT, actingUserId: 'user:profile-test' });
     expect(res.isError).toBeFalsy();
     const { brief } = JSON.parse(res.content) as { brief: Brief | null };

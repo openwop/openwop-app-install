@@ -29,6 +29,8 @@ import { registerSignTransactionalTemplates } from './signTemplates.js';
 import { registerBookingTransactionalTemplates } from './bookingTemplates.js';
 import type { BackendFeature } from '../types.js';
 import { registerContactLinkCheck } from '../../host/contactLinkCheck.js';
+import { registerCrmLinkCheck } from '../../host/crmLinks.js';
+import { callerMayLinkCrm } from './linkCheck.js';
 import { canLinkContact, contactViewerForRequest } from './contactVisibility.js';
 import { registerCrmRoutes } from './routes.js';
 import { registerCrmOrgRoutes } from './orgRoutes.js';
@@ -100,6 +102,7 @@ export const crmFeature: BackendFeature = {
     registerSignTransactionalTemplates(); // ADR 0905 D6 — the e-sign emails' kinds
     registerBookingTransactionalTemplates(); // ADR 0905 D6 — the booking emails' kinds
     registerContactLinkCheck((req, tenantId, orgId, id) => canLinkContact(() => contactViewerForRequest(req), tenantId, orgId, id)); // ADR 1256 D2 — for features that must not import crm
+    registerCrmLinkCheck(callerMayLinkCrm); // issue 7217: a project's and a card's CRM links
     registerCrmRoutes(deps); // preserved tenant-scoped contacts + triage (ADR 0001 §4)
     registerCrmOrgRoutes(deps); // org-scoped companies/deals/pipelines + RBAC (ADR 0008)
     registerCrmBookingRoutes(deps); // public booking links + slot claim (ADR 0402 §a)

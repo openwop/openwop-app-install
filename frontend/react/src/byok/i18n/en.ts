@@ -171,6 +171,8 @@ export const messages = {
   unscopedKeysChip: 'Unscoped keys',
   speechKeysHeading: 'Voice and narration keys',
   speechKeysLede: 'Keys for providers that only do speech, used by agent voices and narration.',
+  featureKeysHeading: 'Keys for other features',
+  featureKeysLede: 'Keys for providers the chat doesn’t use.',
   speechProvidersFailed: 'The voice providers couldn’t be loaded, so voice-only keys (such as ElevenLabs) may be listed as unscoped below. That is a failed read, not a missing provider.',
   unscopedKeysNoticeBefore: 'These credentials don’t carry a',
   unscopedKeysNoticeAfter: 'prefix. They still work, but the per-node picker can’t filter them by provider. Delete and re-add to scope them.',

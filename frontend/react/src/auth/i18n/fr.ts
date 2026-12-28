@@ -78,6 +78,9 @@ export const messages = {
   // SignInButton — account menu
   myProfile: 'Mon profil',
   team: 'Équipe',
+  signOutUnsentTitle_one: 'Se déconnecter et perdre {{count}} modification non envoyée ?',
+  signOutUnsentTitle_other: 'Se déconnecter et perdre {{count}} modifications non envoyées ?',
+  signOutUnsentBody: 'Les modifications faites hors ligne ne sont que sur cet appareil. La déconnexion les supprime.',
   signOut: 'Se déconnecter',
   deleteAccount: 'Supprimer le compte',
   // ADR 1170 — self-serve data export

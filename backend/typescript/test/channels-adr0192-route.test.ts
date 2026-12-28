@@ -90,7 +90,7 @@ interface ChannelRow {
 }
 interface SessionHeader { sessionId: string; title: string; messageCount: number; participants?: ParticipantRow[] }
 interface MessageRow { messageId: string; content: string; authorDisplayName?: string; authorKind?: string }
-interface Prefs { mutedConversations?: string[]; [k: string]: unknown }
+interface Prefs { mutedConversations?: string[]; snoozed?: Record<string, string>; [k: string]: unknown }
 interface Body {
   channel?: ChannelDetail;
   channels?: ChannelRow[];
@@ -405,6 +405,21 @@ describe('ADR 0192 D7 — notification prefs mutedConversations (merge-on-absent
     expect(legacyPut.body.preferences?.mutedConversations).toEqual(['conv-1', 'conv-2']);
     // ...and the merge is durable, not just echoed.
     expect((await c.get(PREFS)).body.preferences?.mutedConversations).toEqual(['conv-1', 'conv-2']);
+  });
+
+  // ADR 1384 — snoozed requests ride the same blob by the same rule.
+  it('keeps snoozed requests when an older client saves, drops one that is due, and bounds the rest', async () => {
+    const { c } = await login('owner');
+    const base = (await c.get(PREFS)).body.preferences!;
+    const at = (ms: number): string => new Date(Date.now() + ms).toISOString();
+    const later = at(3_600_000);
+    expect((await c.put(PREFS, { ...base, snoozed: { later, due: at(-1_000) } })).body.preferences?.snoozed).toEqual({ later });
+    const { snoozed: _dropped, ...older } = base;
+    await c.put(PREFS, older);
+    expect((await c.get(PREFS)).body.preferences?.snoozed).toEqual({ later });
+    expect((await c.put(PREFS, { ...base, snoozed: { later: at(91 * 86_400_000) } })).status).toBe(400);
+    expect((await c.put(PREFS, { ...base, snoozed: ['later'] })).status).toBe(400);
+    expect((await c.put(PREFS, { ...base, snoozed: {} })).body.preferences?.snoozed).toEqual({});
   });
 
   it('rejects an unbounded mute list', async () => {

@@ -11,9 +11,12 @@
  * except the listed ones, each with its reason.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import PDFDocument from 'pdfkit';
 import { describe, expect, it } from 'vitest';
+import { loadUnpdf } from '../src/host/fileText/parseFileText.js';
+import { inPdfThread, pdfCanvasModule, pdfStandardFontDataUrl, pdfWasmUrl } from '../src/host/fileText/pdfRuntime.js';
 
 const BACKEND = join(__dirname, '..');
 const OWNER = 'src/host/fileText/';
@@ -72,4 +75,48 @@ describe('ADR 1197 P1 — one file-to-text owner', () => {
       expect(existsSync(join(BACKEND, 'src', 'features', 'kb', 'parsers', moved)), `features/kb/parsers/${moved} is back`).toBe(false);
     }
   });
+});
+
+// Issue 7225 — what a module that renders or reads a PDF PAGE needs from pdf.js,
+// handed out by the owner so no feature names the parser package.
+describe('host/fileText/pdfRuntime — the page-rendering seam', () => {
+  const pdfWith = (text: string): Promise<Buffer> => new Promise((resolve, reject) => {
+    const doc = new PDFDocument();
+    const chunks: Buffer[] = [];
+    doc.on('data', (c: Buffer) => chunks.push(c)).on('end', () => resolve(Buffer.concat(chunks))).on('error', reject);
+    doc.text(text);
+    doc.end();
+  });
+
+  it('hands out pdf.js\'s own canvas, fonts and picture decoders', () => {
+    const canvas = pdfCanvasModule().createCanvas(4, 4);
+    expect(canvas.toBuffer('image/png').subarray(1, 4).toString('latin1')).toBe('PNG');
+    for (const [dir, holds] of [[pdfStandardFontDataUrl(), /\.(pfb|ttf)$/], [pdfWasmUrl(), /\.wasm$/]] as const) {
+      expect(dir.endsWith('/'), dir).toBe(true);
+      expect(readdirSync(dir).some((f) => holds.test(f)), dir).toBe(true);
+    }
+  });
+
+  it('reads a page in its own thread, through the patched pdf.js (H61)', async () => {
+    const pdf = await pdfWith('Sheet A-101');
+    const { getDocumentProxy, extractText } = await loadUnpdf();
+    let handled = 0;
+    const read = await inPdfThread(async (worker) => {
+      (worker.port as unknown as { on(e: 'message', f: () => void): void }).on('message', () => { handled += 1; });
+      const proxy = await getDocumentProxy(new Uint8Array(pdf), { isEvalSupported: false, worker });
+      return (await extractText(proxy, { mergePages: true })).text;
+    });
+    expect(read).toContain('Sheet A-101');
+    expect(handled, 'the thread answered, so the parse did not run here').toBeGreaterThan(0);
+  }, 30_000);
+
+  it('stops a read that takes too long, and one whose thread dies', async () => {
+    const never = (): Promise<never> => new Promise(() => undefined);
+    await expect(inPdfThread(never, 200)).rejects.toThrow('took too long');
+    await expect(inPdfThread((worker) => {
+      // A message pdf.js's worker cannot read ends its thread.
+      (worker.port as unknown as { postMessage(m: unknown): void }).postMessage(null);
+      return never();
+    }, 20_000)).rejects.toThrow(/^(?!.*took too long)/);
+  }, 30_000);
 });

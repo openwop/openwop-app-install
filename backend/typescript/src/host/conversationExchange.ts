@@ -22,6 +22,7 @@
  */
 
 import { clientRunStamp } from './runClientOrg.js';
+import { AiProviderError } from '../aiProviders/aiProvidersHost.js';
 import { ManagedProviderError } from '../providers/managedProvider.js';
 import { notifyHumanChatMessage } from './humanChatMessageObservers.js';
 import { getEventLog } from '../executor/eventLog.js';
@@ -68,6 +69,7 @@ import { runBackgroundTurn, type TurnGuard } from './exchange/backgroundTurn.js'
 import { createModelCallLog, modelsCalledSuffix } from './exchange/modelsCalled.js';
 import { reportedModelFor, withServedModelReports, type ServedModelReport } from '../providers/servedModelReports.js';
 import { withTenantScope } from '../storage/eventEraAdapter.js';
+import { withRunLimits } from './runLimits.js';
 
 // ── Public surface (preserved across the ADR 0327 P1 split) ────────────────
 export { loadTurns, __resetTurnsCacheForTests } from './exchange/loadTurns.js';
@@ -210,6 +212,23 @@ export function managedTierReason(err: unknown): string | undefined {
   return typeof managed === 'string' && MANAGED_TIER_REASONS.has(managed) ? managed : undefined;
 }
 
+/** Provider failures the chat has its own card for: each says what to do and offers
+ *  Retry. Without the reason they read "Something went wrong" over the raw sentence. */
+const PROVIDER_FAILURE_REASONS: ReadonlySet<string> = new Set(['provider_rate_limited', 'provider_unavailable', 'provider_timed_out']);
+
+/**
+ * Issue 7729 — the `details.reason` of a failed turn, from the failure's code: a
+ * managed-tier refusal, else a provider failure on the caller's OWN key. A provider
+ * failure behind the free tier is the free tier's outage: its card must not speak of
+ * the user's key.
+ */
+export function failedTurnReason(code: string | undefined, onFreeTier: boolean): string | undefined {
+  if (code === undefined) return undefined;
+  if (MANAGED_TIER_REASONS.has(code)) return code;
+  if (!PROVIDER_FAILURE_REASONS.has(code)) return undefined;
+  return onFreeTier ? 'managed_unavailable' : code;
+}
+
 export async function handleConversationResolve(
   storage: Storage,
   interrupt: InterruptRecord,
@@ -220,8 +239,6 @@ export async function handleConversationResolve(
   const data = (interrupt.data ?? {}) as { conversationId?: string };
   const conversationId = data.conversationId ?? `${interrupt.runId}:${interrupt.nodeId}:0`;
   const parsedResolve = parseResolveBody(resumeValue);
-  const { body, operation, exchangeWebSearch, exchangePermissionMode, exchangeModelOverride } = parsedResolve;
-  let { exchangeKey, to } = parsedResolve;
 
   const run = await storage.getRun(interrupt.runId);
   if (!run) throw new OpenwopError('run_not_found', `run ${interrupt.runId} missing during conversation resolve`, 404);
@@ -233,6 +250,19 @@ export async function handleConversationResolve(
     callerPrincipal: hostDeps?.callerPrincipal,
   });
 
+  // ADR 0787 (note of 2026-12-26) — the turn is the RUN's work, though a request carries
+  // it: from here on, the background path included, it has the run's limits.
+  return withRunLimits(run.metadata, () => resolveAuthorized({ ...parsedResolve, storage, interrupt, resumeValue, resume, hostDeps, conversationId, run, chatSessionId }));
+}
+
+type ParsedResolve = ReturnType<typeof parseResolveBody>;
+
+async function resolveAuthorized(input: ParsedResolve & {
+  storage: Storage; interrupt: InterruptRecord; resumeValue: unknown; resume: ResumeFn; hostDeps: ConversationHostDeps | undefined;
+  conversationId: string; run: RunRecord; chatSessionId: string | undefined;
+}): Promise<ConversationResolveResult> {
+  const { storage, interrupt, resumeValue, resume, hostDeps, conversationId, run, chatSessionId, body, operation, exchangeWebSearch, exchangePermissionMode, exchangeModelOverride } = input;
+  let { exchangeKey, to } = input;
   const existing = await loadTurns(storage, interrupt.runId, conversationId);
   const nextIndex = existing.length === 0 ? 1 : Math.max(...existing.map((t) => t.turnIndex)) + 1;
   const log = getEventLog();
@@ -804,9 +834,9 @@ export async function handleConversationResolve(
             }
             // `details.reason` is the machine-readable cause the chat keys its
             // error card on (the ADR 0482 `workflow_budget_exhausted` precedent).
+            const reason = failedTurnReason(toolTurn.error.code, toolTurn.served?.managed === true);
             throw new OpenwopError('internal_error', `Agent tool turn failed: ${toolTurn.error.message}`, 502, {
-              conversationId, toolError: toolTurn.error.code,
-              ...(MANAGED_TIER_REASONS.has(toolTurn.error.code) ? { reason: toolTurn.error.code } : {}),
+              conversationId, toolError: toolTurn.error.code, ...(reason ? { reason } : {}),
               ...(modelCalls.called.length ? { modelsCalled: [...modelCalls.called] } : {}),
             });
           }
@@ -841,7 +871,10 @@ export async function handleConversationResolve(
       // tool-turn path above (the ADR 0482 precedent). Without it every one of these
       // reached the SPA as a bare `internal_error` ("Something went wrong"), and an
       // anonymous visitor got no Sign in button.
-      const reason = managedTierReason(err);
+      // A provider failure on the user's own key carries its cause the same way; a folded
+      // managed refusal (`details.managedCode`) already had its chance above.
+      const coded = err instanceof AiProviderError && err.details.managedCode === undefined ? err.code : undefined;
+      const reason = managedTierReason(err) ?? failedTurnReason(coded, false);
       throw new OpenwopError('internal_error', `Conversation reply failed: ${msg}${modelsCalledSuffix(modelCalls.called)}`, 502, {
         conversationId, ...(reason ? { reason } : {}),
         ...(modelCalls.called.length ? { modelsCalled: [...modelCalls.called] } : {}),

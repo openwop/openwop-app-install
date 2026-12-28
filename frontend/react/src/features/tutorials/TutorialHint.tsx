@@ -38,13 +38,47 @@ function readDismissed(): string[] {
 }
 
 /**
- * Does this tutorial teach the current route? Exact match, or the route is a
- * child of a declared surface (`/funnels` teaches `/funnels/abc`). Deliberately
- * NOT a prefix match on raw strings — that would make `/commerce` claim
- * `/commerce-connect`, a different feature entirely.
+ * How closely a tutorial's surfaces match where the learner is; 0 for no match.
+ *
+ * A surface is a route, optionally narrowed:
+ *  - `/funnels` matches that page and its children (`/funnels/abc`). Deliberately
+ *    NOT a prefix match on raw strings: that would make `/commerce` claim
+ *    `/commerce-connect`, a different feature entirely.
+ *  - `*` stands for exactly one path segment. Put it where the campaign id goes in
+ *    `/campaign-studio/campaigns/<id>/review` to name that step of any campaign.
+ *  - `?key=value` narrows to a tab the page keeps in the URL:
+ *    `/campaign-brief?tab=personas`. Every pair must be present.
+ *
+ * The score orders matches so the hint offers the tutorial for the page, step or
+ * tab the learner is on, not the first one whose prefix happens to match: more
+ * path segments beat fewer, a named segment beats `*`, and a matching `?key=value`
+ * beats the same path without one.
  */
-function teachesRoute(surfaces: readonly string[] | undefined, pathname: string): boolean {
-  return (surfaces ?? []).some((s) => pathname === s || pathname.startsWith(`${s}/`));
+function surfaceScore(surface: string, pathname: string, search: string): number {
+  const [path = '', query = ''] = surface.split('?');
+  const want = path.split('/').filter(Boolean);
+  const have = pathname.split('/').filter(Boolean);
+  if (want.length === 0 || want.length > have.length) return 0;
+  let score = 0;
+  for (let i = 0; i < want.length; i++) {
+    if (want[i] === '*') score += 9;
+    else if (want[i] === have[i]) score += 10;
+    else return 0;
+  }
+  if (query) {
+    const params = new URLSearchParams(search);
+    for (const [key, value] of new URLSearchParams(query)) {
+      if (params.get(key) !== value) return 0;
+      score += 5;
+    }
+  }
+  return score;
+}
+
+function matchScore(surfaces: readonly string[] | undefined, pathname: string, search: string): number {
+  let best = 0;
+  for (const s of surfaces ?? []) best = Math.max(best, surfaceScore(s, pathname, search));
+  return best;
 }
 
 export function TutorialHint(): JSX.Element | null {
@@ -58,7 +92,7 @@ export function TutorialHint(): JSX.Element | null {
 
 function TutorialHintEnabled(): JSX.Element | null {
   const { t } = useTranslation('tutorials');
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
   const [dismissed, setDismissed] = useState<string[]>(readDismissed);
   /**
    * ADR 0488 D7 — tutorials this learner has already FINISHED.
@@ -91,11 +125,17 @@ function TutorialHintEnabled(): JSX.Element | null {
 
   const match = useMemo(() => {
     if (pathname === '/tutorials' || pathname.startsWith('/tutorials/')) return null;
-    return TUTORIALS.find((tut) =>
-      teachesRoute(tut.surfaces, pathname)
-      && !dismissed.includes(tut.id)
-      && !completed.has(tut.id)) ?? null;
-  }, [pathname, dismissed, completed]);
+    // The most specific match wins; registry order breaks a tie, so on a page
+    // with several tutorials the next one is offered once one is done or dismissed.
+    let best: (typeof TUTORIALS)[number] | null = null;
+    let bestScore = 0;
+    for (const tut of TUTORIALS) {
+      if (dismissed.includes(tut.id) || completed.has(tut.id)) continue;
+      const score = matchScore(tut.surfaces, pathname, search);
+      if (score > bestScore) { best = tut; bestScore = score; }
+    }
+    return best;
+  }, [pathname, search, dismissed, completed]);
 
   const hintRef = useRef<HTMLElement>(null);
   useTutorialHintClearance(hintRef, match !== null);

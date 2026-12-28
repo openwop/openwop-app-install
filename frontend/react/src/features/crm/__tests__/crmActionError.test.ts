@@ -12,7 +12,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import i18n from '../../../i18n/index.js';
 import { CrmRequestError } from '../crmRequestError.js';
-import { crmActionError, crmActionReason, revertedErr } from '../crmUiHelpers.js';
+import { contactSourceLabel, crmActionError, crmActionReason, revertedErr } from '../crmUiHelpers.js';
 
 const toastError = vi.hoisted(() => vi.fn());
 vi.mock('../../../ui/toast.js', () => ({ toast: { error: toastError, success: vi.fn() } }));
@@ -90,5 +90,40 @@ describe('revertedErr — the optimistic-revert shape (CRM-UX-19 shares it with 
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     revertedErr(new Error('Failed to fetch'));
     expect(toastError).toHaveBeenCalledWith(i18n.t('crm:changeReverted'));
+  });
+});
+
+// #7812 — the Contacts list printed the stored leadSource verbatim, so people
+// read `form:social` and a feature's own id.
+describe('contactSourceLabel — a stored source reads as words', () => {
+  it.each([
+    ['booking', 'Booking page'],            // a host id with a catalog name
+    ['anon-widget', 'Chat widget'],
+    ['form:social', 'Form: Social'],        // <kind>:<detail>, kind named
+    ['form', 'Form'],
+    ['casavoga-party', 'Casavoga party'],   // an id no catalog names: put into words, not hidden
+    ['partner_referral.2026', 'Partner referral 2026'],
+    ['Trade show', 'Trade show'],           // a person's own text is left alone
+    ['Webinar', 'Webinar'],
+    ['referral', 'referral'],
+    ['unknown:thing', 'unknown:thing'],     // an unnamed kind is not guessed at
+    ['  ', ''],
+  ])('%s → %s', (stored, shown) => {
+    expect(contactSourceLabel(stored)).toBe(shown);
+  });
+
+  it('is empty for a contact with no source', () => {
+    expect(contactSourceLabel(undefined)).toBe('');
+    expect(contactSourceLabel(null)).toBe('');
+  });
+
+  it('a catalog string for an id wins — how a distribution names an id it writes', () => {
+    i18n.addResource('en', 'crm', 'contactSource_casavoga-party', 'Party invitation');
+    try {
+      expect(contactSourceLabel('casavoga-party')).toBe('Party invitation');
+    } finally {
+      const bundle = i18n.getResourceBundle('en', 'crm') as Record<string, string>;
+      delete bundle['contactSource_casavoga-party'];
+    }
   });
 });

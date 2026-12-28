@@ -18,7 +18,7 @@ import type { Scope } from '../../host/accessControlService.js';
 import type { User } from '../users/usersService.js';
 import { ensureContact } from '../crm/contactsService.js';
 import { contactViewerForRequest } from '../crm/contactVisibility.js';
-import { assertOrderContact, assertPriceListBuyers } from './orderContact.js';
+import { assertOrderContact, assertPriceListBuyers, assertProjectLink } from './orderContact.js';
 import { getOrg } from '../../host/accessControlService.js';
 import { isSuperadmin, requireSuperadmin, superadminNeedsMfa } from '../../host/superadmin.js';
 import { resolveSecret } from '../../byok/secretResolver.js';
@@ -29,7 +29,7 @@ import { checkOwnerPublicAccess } from '../../host/publicLapse.js';
 import { createLogger } from '../../observability/logger.js';
 import {
   listProductsPage, getProducts, getProduct, createProduct, updateProduct, deleteProduct, isPubliclyListed,
-  listOrdersPage, orderCount, getOrder, createOrder, markAsPaid, refundOrder, cancelOrder, updateFulfillment,
+  listOrdersPage, orderCount, getOrder, createOrder, markAsPaid, refundOrder, cancelOrder, updateFulfillment, setOrderProject,
   listCoupons, createCoupon, setCouponActive, getCart, setCartItem, clearCart, checkoutCart,
   listStockMovements, commerceSummary, partialRefundOrder, listOrderRefunds, orderChargeTotal,
   ORDER_STATUSES, FULFILLMENT_STATUSES, type OrderStatus, type FulfillmentStatus, type Order,
@@ -69,6 +69,14 @@ async function assertProductFiles(req: Request, ctx: { tenantId: string; orgId: 
     await assertReadablePicks(ctx.tenantId, ctx.orgId, tokens(body[list]), tokens(product?.[list]), callerSubject(req));
   }
 }
+/** Issue 7217 — a sent `projectId` the caller may link; null clears it, absent leaves it. */
+async function projectLinkOf(req: Request, ctx: { tenantId: string; orgId: string }, raw: unknown): Promise<string | null | undefined> {
+  if (raw === undefined || raw === null) return raw;
+  if (typeof raw !== 'string' || !raw) throw new OpenwopError('validation_error', '`projectId` must be a project id or null.', 400, { field: 'projectId' });
+  await assertProjectLink(ctx.tenantId, ctx.orgId, raw, callerSubject(req));
+  return raw;
+}
+
 /** GEN-2d — the client order-idempotency key: the standard `Idempotency-Key` header,
  *  or a body `idempotencyKey` fallback. Bounded so a hostile client can't bloat the
  *  claim key. Absent → keyless (a fresh order per call, unchanged). */
@@ -252,12 +260,13 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
       let contactId: string | undefined;
       const cid = optionalString(b.contactId);
       if (cid) { await assertOrderContact(() => contactViewerForRequest(req), ctx.tenantId, ctx.orgId, cid); contactId = cid; }
+      const projectId = await projectLinkOf(req, ctx, (b as { projectId?: unknown }).projectId);
       const lines = Array.isArray(b.lines) ? b.lines.map((l) => ({ productId: String((l as { productId?: unknown })?.productId ?? ''), quantity: Number((l as { quantity?: unknown })?.quantity ?? 0) })) : [];
       const coupon = optionalString(b.couponCode);
       const affiliate = optionalString((b as { affiliateCode?: unknown }).affiliateCode);
       const shippingAddress = b && typeof (b as Record<string, unknown>).shippingAddress === 'object' && (b as Record<string, unknown>).shippingAddress !== null ? (b as { shippingAddress: Record<string, unknown> }).shippingAddress : undefined;
       const idempotencyKey = idempotencyKeyOf(req, b);
-      const order = await createOrder({ tenantId: ctx.tenantId, orgId: ctx.orgId, createdBy: ctx.user.userId, ...(contactId ? { contactId } : {}), ...(coupon ? { couponCode: coupon } : {}), ...(affiliate ? { affiliateCode: affiliate } : {}), ...(shippingAddress ? { shippingAddress } : {}), ...(idempotencyKey ? { idempotencyKey } : {}), lines });
+      const order = await createOrder({ tenantId: ctx.tenantId, orgId: ctx.orgId, createdBy: ctx.user.userId, ...(contactId ? { contactId } : {}), ...(projectId ? { projectId } : {}), ...(coupon ? { couponCode: coupon } : {}), ...(affiliate ? { affiliateCode: affiliate } : {}), ...(shippingAddress ? { shippingAddress } : {}), ...(idempotencyKey ? { idempotencyKey } : {}), lines });
       res.status(201).json(order);
     } catch (err) { next(err); }
   });
@@ -322,6 +331,16 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
   // + `refundId` on the order itself, not a ledger row — see refundOrder).
   app.get(`${BASE}/orders/:orderId/refunds`, async (req, res, next) => {
     try { const ctx = await authz(req, 'workspace:read'); res.json({ refunds: await listOrderRefunds(ctx.tenantId, ctx.orgId, req.params.orderId) }); } catch (err) { next(err); }
+  });
+  app.put(`${BASE}/orders/:orderId/project`, async (req, res, next) => {
+    try {
+      const ctx = await authz(req, 'workspace:write');
+      const sent = ((req.body ?? {}) as { projectId?: unknown }).projectId;
+      if (sent === undefined) throw new OpenwopError('validation_error', '`projectId` is required: a project id, or null to clear it.', 400, { field: 'projectId' });
+      const o = await setOrderProject(ctx.tenantId, ctx.orgId, req.params.orderId, (await projectLinkOf(req, ctx, sent)) ?? null, ctx.user.userId);
+      if (!o) throw new OpenwopError('not_found', 'Order not found.', 404, { orderId: req.params.orderId });
+      res.json(o);
+    } catch (err) { next(err); }
   });
   orderAction('cancel', (ctx, orderId) => cancelOrder(ctx.tenantId, ctx.orgId, orderId, { actor: ctx.user.userId }));
   orderAction('fulfillment', (ctx, orderId, b) => {
@@ -412,10 +431,12 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
       const ctx = await authz(req, 'workspace:write');
       const b = (req.body ?? {}) as Record<string, unknown>;
       const contactId = optionalString(b.contactId); // checked in the service, for every caller
+      const projectId = await projectLinkOf(req, ctx, b.projectId);
       const q = await createQuote({
         tenantId: ctx.tenantId, orgId: ctx.orgId, createdBy: ctx.user.userId, viewer: () => contactViewerForRequest(req),
         lines: quoteLines(b.lines),
         ...(contactId ? { contactId } : {}),
+        ...(projectId ? { projectId } : {}),
         ...(optionalString(b.companyId) ? { companyId: optionalString(b.companyId)! } : {}),
         ...(optionalString(b.dealId) ? { dealId: optionalString(b.dealId)! } : {}),
         note: b.note,
@@ -434,7 +455,9 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
     try {
       const ctx = await authz(req, 'workspace:write');
       const b = (req.body ?? {}) as Record<string, unknown>;
+      const projectId = await projectLinkOf(req, ctx, b.projectId);
       const q = await reviseQuote(ctx.tenantId, ctx.orgId, req.params.quoteId, {
+        ...(projectId !== undefined ? { projectId } : {}),
         ...(b.lines !== undefined ? { lines: quoteLines(b.lines) } : {}),
         ...(b.note !== undefined ? { note: b.note } : {}),
         ...(typeof b.expiresInDays === 'number' ? { expiresInDays: b.expiresInDays } : {}),

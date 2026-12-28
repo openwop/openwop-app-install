@@ -51,6 +51,9 @@ export const messages = {
   withLegend: '…and a tool then tries to…',
   groupAction: 'do this:',
   groupData: 'with data:',
+  groupMessages: 'messages to people outside the workspace:',
+  effectDraft: 'draft a message',
+  effectSend: 'send a message',
   verdictLabel: 'then',
   reasonPlaceholder: 'Reason shown to the user (optional)',
   addRule: 'Add rule',
@@ -76,7 +79,7 @@ export const messages = {
   exprLabel: 'Expression',
   exprPlaceholder: 'e.g. seen.read && next.egress:host-mediated',
   exprHelpTitle: 'Available facts',
-  exprHelpBody: 'seen.<class> and next.<class> are true/false; count.<class> is a number. Combine with && || ! and comparisons (>= <= > < == !=). Classes look like read, egress:host-mediated, scope:workspace:write, or kind:fan-out.',
+  exprHelpBody: 'seen.<class> and next.<class> are true/false; count.<class> is a number. Combine with && || ! and comparisons (>= <= > < == !=). Classes look like read, egress:host-mediated, scope:workspace:write, kind:fan-out, or effect:send.',
   needExpression: 'Enter an expression.',
   sentExpression: 'When this expression is true:',
 

@@ -32,7 +32,7 @@
  * (`runEffectContext.observedEffectKinds`).
  */
 
-import { isSamePerson } from './approvalIdentity.js';
+import { isAnyOfThem, isSamePerson } from './approvalIdentity.js';
 import { getNodeRegistry } from '../executor/nodeRegistry.js';
 import { getEventLog } from '../executor/eventLog.js';
 import type { NodeContext, NodeOutcome, WorkflowDefinition } from '../executor/types.js';
@@ -80,6 +80,7 @@ import {
 } from './approvalService.js';
 import { OpenwopError } from '../types.js';
 import { recordAuthorityAction } from './authorityContext.js';
+import { runCausesOf, runLimitsOf } from './runLimits.js';
 
 const log = createLogger('host.compensationRuntime');
 
@@ -788,6 +789,7 @@ async function gateCompensationApproval(
     ...(typeof run.metadata?.['actingUserId'] === 'string'
       ? { requestedBy: run.metadata['actingUserId'] }
       : {}),
+    submitterCauses: runCausesOf(runLimitsOf(run.metadata)),
     proposal:
       `Undo the effect committed by node '${obligation.nodeId ?? '(unknown)'}' of run ${run.runId} ` +
       `by running '${declaration.nodeTypeId}'. This is itself a real effect and can fail.`,
@@ -830,7 +832,7 @@ export function registerCompensationApprovalEligibility(): void {
         { compensationId },
       );
     }
-    if (requestedBy !== undefined && await isSamePerson(tenantId, decider, requestedBy)) {
+    if (await isAnyOfThem(tenantId, decider, [...(requestedBy !== undefined ? [requestedBy] : []), ...(approval.submitterCauses ?? [])])) {
       throw new OpenwopError(
         'forbidden_scope',
         'Separation of duties: the person whose run committed this effect cannot approve undoing it (RFC 0151 §E).',
@@ -1021,10 +1023,11 @@ async function invokeInverseAction(
     emit: async () => ({ eventId: '', sequence: 0 }),
   };
 
+  const runLimits = runLimitsOf(run.metadata);
   let outcome: NodeOutcome;
   try {
     outcome = await runWithEffectContext(
-      { runId: run.runId, replaying: run.forkMode === 'replay' },
+      { runId: run.runId, replaying: run.forkMode === 'replay', ...(runLimits ? { runLimits } : {}) },
       () => module.execute(ctx),
     );
   } catch (err) {

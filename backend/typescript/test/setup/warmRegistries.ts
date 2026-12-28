@@ -10,10 +10,12 @@
 /** Classes 10, 13 and 16: what each single-slot / append-only registration holds at worker
  *  start (after the feature registry import). Each returned function restores one. */
 export async function captureWorkerStartRegistrations(): Promise<Array<() => void>> {
-  const { __delegationLookupForTests, registerDelegationLookup } = await import('../../src/host/delegatedSubject.js');
+  const { __delegationLookupForTests, __keyIssuerLookupForTests, registerDelegationLookup, registerKeyIssuerLookup } = await import('../../src/host/delegatedSubject.js');
   const lookup = __delegationLookupForTests();
+  const issuerLookup = __keyIssuerLookupForTests();
   return [
     () => { if (lookup) registerDelegationLookup(lookup); },
+    () => { if (issuerLookup) registerKeyIssuerLookup(issuerLookup); },
     (await import('../../src/features/commerce/commerceService.js')).__snapshotOrderObservers(),
     (await import('../../src/host/evals/fixtureSuites.js')).__snapshotFixtureSuites(),
     (await import('../../src/host/agentToolProvider.js')).__snapshotAgentTools(), // class 13

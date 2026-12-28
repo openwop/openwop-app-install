@@ -47,6 +47,8 @@ import { currentTenantOpLease, tenantOpGenerationKey, tenantOpLockFenced, tenant
 import { createLogger } from '../observability/logger.js';
 import { checkValueSchema, observeReadSchema } from './hostExtSchema.js';
 import { recordEntry } from './tracegateEntry.js';
+import { HOSTEXT_INDEX_MAX_LIMIT, HOSTEXT_INDEX_STATE_KEY, checkHostExtIndexQuery, hostExtIndexName, type HostExtIndexSpec } from '../storage/hostExtIndexDdl.js';
+import { isBackfillDone } from './backfill/backfillRunner.js';
 
 const capLog = createLogger('hostext.value-cap');
 
@@ -749,6 +751,82 @@ export function setNamespaceRetentionWindow(ns: string, windowMs: number | null)
   else EXPIRY_WINDOW_MS.set(ns, windowMs);
 }
 
+/** ADR 1220 D3 / P8a — each namespace's declared indexes, by index name. Set by
+ *  `declareCollection` (the catalog imports this module, not the reverse). */
+const NAMESPACE_INDEXES = new Map<string, ReadonlyMap<string, HostExtIndexSpec>>();
+
+export function setNamespaceIndexes(ns: string, specs: readonly HostExtIndexSpec[]): void {
+  if (specs.length === 0) NAMESPACE_INDEXES.delete(ns);
+  else NAMESPACE_INDEXES.set(ns, new Map(specs.map((x) => [x.name, x])));
+}
+
+/** ADR 1220 D3 / P8a — a query on one declared index. Equality on the declared
+ *  fields in order, one optional range on the declared `order` field. */
+export interface ListByIndexOptions {
+  /** The row's tenant (omit only for a host-global collection). */
+  tenantId?: string;
+  equals: readonly string[];
+  range?: { gte?: string; lt?: string };
+  /** The `next` of the previous page. Opaque. */
+  after?: string;
+  /** 1 to 500. */
+  limit: number;
+}
+
+export interface ListByIndexPage<T> { items: T[]; next?: string }
+
+/** How long a reading of the index state and the namespace conversion is trusted. */
+const INDEX_GATE_TTL_MS = 60_000;
+let indexGate: { at: number; storage: Storage; ready: ReadonlySet<string>; nsStamped: boolean } | null = null;
+
+/** Test-only: forget the cached gate, so a test that changes the state reads it now. */
+export function __resetIndexGateForTests(): void { indexGate = null; }
+
+/** D3's gate, for the backends that have an indexed read: the reconciler recorded
+ *  the index `ready`, and `kv-namespace-stamp` is done (an unstamped row has no
+ *  `ns`, so the partial index cannot see it). Read at most once a minute. */
+async function indexReadable(storage: Storage, indexName: string): Promise<boolean> {
+  const now = Date.now();
+  if (!indexGate || indexGate.storage !== storage || now - indexGate.at > INDEX_GATE_TTL_MS) {
+    let ready = new Set<string>();
+    try {
+      const raw = await storage.kvGet(HOSTEXT_INDEX_STATE_KEY);
+      const state = raw ? JSON.parse(raw) as { indexes?: Record<string, { status?: string }> } : null;
+      ready = new Set(Object.entries(state?.indexes ?? {}).filter(([, e]) => e.status === 'ready').map(([n]) => n));
+    } catch { /* unreadable state: the slow path is always correct */ }
+    // The id is KV_NAMESPACE_BACKFILL_ID (`backfill/kvNamespaceBackfill.ts`), named
+    // here as a literal because that module imports this one.
+    const nsStamped = await isBackfillDone(storage, 'kv-namespace-stamp').catch(() => false);
+    indexGate = { at: now, storage, ready, nsStamped };
+  }
+  return indexGate.nsStamped && indexGate.ready.has(indexName);
+}
+
+const pathValue = (row: unknown, path: string): unknown => {
+  let cur: unknown = row;
+  for (const part of path.split('.')) {
+    if (typeof cur !== 'object' || cur === null) return undefined;
+    cur = (cur as Record<string, unknown>)[part];
+  }
+  return cur;
+};
+
+/** The same predicate as the SQL, in Node: string equality, string range. A
+ *  non-string value never matches, on either backend. */
+function matchesIndexQuery(row: unknown, spec: HostExtIndexSpec, q: ListByIndexOptions): boolean {
+  if (!spec.fields.every((f, i) => pathValue(row, f) === q.equals[i])) return false;
+  if (q.range) {
+    const v = pathValue(row, spec.order!);
+    if (typeof v !== 'string') return false;
+    if (q.range.gte !== undefined && v < q.range.gte) return false;
+    if (q.range.lt !== undefined && v >= q.range.lt) return false;
+  }
+  return true;
+}
+
+const encodeCursor = (key: string): string => Buffer.from(key, 'utf8').toString('base64url');
+const decodeCursor = (cursor: string): string => Buffer.from(cursor, 'base64url').toString('utf8');
+
 /** A namespace whose rows carry their own expiry (ADR 1219 D4). It wins over
  *  the class window. Return `null` to clear, `undefined` to keep. */
 export function registerExpiresOf<T>(ns: string, expiresOf: (row: T) => string | null | undefined): void {
@@ -1427,6 +1505,58 @@ export class DurableCollection<T> {
       else await kvWriteDelete(this.name, m.key).catch(() => undefined); // self-heal a stale/foreign marker
     }
     return out;
+  }
+
+  /**
+   * ADR 1220 D3 / P8a — one page of rows through a DECLARED index: equality on its
+   * fields, an optional range on its `order` field, in key order, at most `limit`
+   * (≤ 500). `next` is set when more rows may follow; pass it back as `after`.
+   * Uses the indexed SQL when the backend has one and D3's gate holds; otherwise
+   * it reads the tenant slice and filters in Node, so the answer is the same
+   * before the index exists. Either way each row's tenant is re-checked, and each
+   * row's version is recorded for compare-and-swap, as `list()` does.
+   */
+  async listByIndex(name: string, opts: ListByIndexOptions): Promise<ListByIndexPage<T>> {
+    const spec = NAMESPACE_INDEXES.get(this.name)?.get(name);
+    if (!spec) throw new Error(`listByIndex: '${this.name}' declares no index '${name}'`);
+    const tenantId = spec.hostGlobal ? null : (opts.tenantId ?? '');
+    const afterKey = opts.after !== undefined ? decodeCursor(opts.after) : undefined;
+    if (afterKey !== undefined && !afterKey.startsWith(this.prefix())) throw new Error(`listByIndex: a cursor from another collection`);
+    // One row past the page says whether another follows. The adapter caps a query at
+    // HOSTEXT_INDEX_MAX_LIMIT, so a page of that size cannot look ahead: a full one
+    // then says `next`, and the caller's next call may come back empty. Asking the
+    // adapter for one row more than its cap made every such read throw.
+    const lookAhead = opts.limit < HOSTEXT_INDEX_MAX_LIMIT;
+    const q = { tenantId, equals: opts.equals, ...(opts.range ? { range: opts.range } : {}), ...(afterKey !== undefined ? { afterKey } : {}), limit: lookAhead ? opts.limit + 1 : opts.limit };
+    checkHostExtIndexQuery(spec, { ...q, limit: opts.limit });
+    if (!spec.hostGlobal && !this.tenantOf) throw new Error(`listByIndex requires a tenantOf on '${this.name}'`);
+    const own = (row: T): boolean => (spec.hostGlobal || this.tenantOf!(row) === tenantId) && matchesIndexQuery(row, spec, opts);
+    const storage = requireStorage();
+    let rows: Array<{ key: string; item: T }>;
+    if (storage.kvListByIndex && await indexReadable(storage, hostExtIndexName(spec))) {
+      const versions = new Map<string, number>();
+      const raw = await storage.kvListByIndex(spec, q, (k, v) => { versions.set(k, v); });
+      // The page ends at the limit-th row the SQL returned, kept or not, so a row
+      // dropped by the re-check never hides the rows after it.
+      const window = raw.slice(0, opts.limit);
+      const items: T[] = [];
+      for (const r of window) {
+        const item = this.decode(r.value);
+        if (item === null || !own(item)) continue;
+        const version = versions.get(r.key);
+        if (version !== undefined) rememberVersion(item, r.key, version);
+        items.push(item);
+      }
+      const more = lookAhead ? raw.length > opts.limit : raw.length === opts.limit;
+      return { items, ...(more && window.length > 0 ? { next: encodeCursor(window[window.length - 1]!.key) } : {}) };
+    } else {
+      const all = spec.hostGlobal ? await this.list() : await this.listForTenantIndexed(tenantId!);
+      rows = all.filter(own).map((item) => ({ key: this.key(this.idOf(item)), item }))
+        .filter((r) => afterKey === undefined || r.key > afterKey)
+        .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    }
+    const page = rows.slice(0, opts.limit);
+    return { items: page.map((r) => r.item), ...(rows.length > opts.limit ? { next: encodeCursor(page[page.length - 1]!.key) } : {}) };
   }
 
   /**

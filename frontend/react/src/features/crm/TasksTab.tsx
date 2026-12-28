@@ -9,6 +9,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { confirm } from '../../ui/confirm.js';
 import { StateCard } from '../../ui/StateCard.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
 import { SkeletonRows } from '../../ui/Skeleton.js';
 import { DataTable, type DataColumn } from '../../ui/DataTable.js';
 import { toast } from '../../ui/toast.js';
@@ -88,7 +89,7 @@ export function TasksTab({ orgId }: Props): JSX.Element {
   const [title, setTitle] = useState('');
   const [dueDate, setDueDate] = useState('');
   const [dealId, setDealId] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
   // R2 CRM-R2-1 (promotes round-1's CRM-G2) — deal-linked tasks. The deals
   // list feeds the picker AND names the Deal column; a failed read is named
   // (the XCC-1 rule), never a silently absent picker.
@@ -106,7 +107,7 @@ export function TasksTab({ orgId }: Props): JSX.Element {
   const pendingFocusRef = useRef(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const captionRef = useRef<HTMLTableCaptionElement>(null);
-  const titleInputRef = useRef<HTMLInputElement>(null);
+  const addButtonRef = useRef<HTMLButtonElement>(null);
   // Collection kit (§4.5 rule 13): gated search + status facet → separate memo.
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'' | TaskStatus>('');
@@ -136,7 +137,7 @@ export function TasksTab({ orgId }: Props): JSX.Element {
   useEffect(() => {
     if (!pendingFocusRef.current) return;
     pendingFocusRef.current = false;
-    focusFirst(searchRef.current, captionRef.current, titleInputRef.current);
+    focusFirst(searchRef.current, captionRef.current, addButtonRef.current);
   }, [rows]);
   useEffect(() => {
     if (!orgId) return;
@@ -158,12 +159,9 @@ export function TasksTab({ orgId }: Props): JSX.Element {
 
   const add = useCallback(async () => {
     if (!title.trim()) return;
-    setBusy(true);
-    try {
-      await createTask(orgId, { title: title.trim(), ...(dueDate ? { dueDate } : {}), ...(dealId ? { dealId } : {}) });
-      setTitle(''); setDueDate(''); setDealId(''); load(); toast.success(t('taskAdded'));
-    }
-    catch (e) { toast.error(crmActionError(e, 'addFailed')); } finally { setBusy(false); }
+    try { await createTask(orgId, { title: title.trim(), ...(dueDate ? { dueDate } : {}), ...(dealId ? { dealId } : {}) }); }
+    catch (e) { throw new Error(crmActionError(e, 'addFailed')); }
+    setTitle(''); setDueDate(''); setDealId(''); load(); toast.success(t('taskAdded'));
   }, [orgId, title, dueDate, dealId, load, t]);
 
   const columns = useMemo<DataColumn<Task>[]>(() => [
@@ -182,6 +180,8 @@ export function TasksTab({ orgId }: Props): JSX.Element {
     { key: 'actions', header: '', render: (row) => <Button variant="quiet" onClick={() => void confirm({ title: t('deleteRecordConfirm', { name: row.title }), body: t('deleteTaskBody'), danger: true, confirmLabel: t('common:delete') }).then((ok) => { if (ok) deleteTask(orgId, row.taskId).then(() => { pendingFocusRef.current = true; load(); }).catch(crudErr); })}>{t('common:delete')}</Button> },
   ], [orgId, load, dealTitleById, t]);
 
+  const addButton = <Button variant="primary" size="sm" onClick={() => setAddOpen(true)}>{t('addTask')}</Button>;
+
   return (
     <div className="u-grid u-gap-4">
       {/* CRM-UX-4 — announced failed-read card + Retry (the SignTab.tsx bar),
@@ -195,8 +195,13 @@ export function TasksTab({ orgId }: Props): JSX.Element {
           action={<Button variant="secondary" onClick={load}>{tc('retry')}</Button>}
         />
       ) : null}
-      <form className="surface-card u-p-4 surface-form" onSubmit={(e) => { e.preventDefault(); void add(); }}>
-        <label className="u-grid u-gap-1"><span className="u-label-sm">{t('fieldTitle')}</span><input ref={titleInputRef} value={title} onChange={(e) => setTitle(e.target.value)} placeholder={t('taskTitlePlaceholder')} /></label>
+      <div className="action-bar">
+        <Button ref={addButtonRef} variant="primary" size="sm" onClick={() => setAddOpen(true)}>{t('addTask')}</Button>
+        <CrmExportButton entity="tasks" orgId={orgId} />
+      </div>
+      {addOpen ? (
+        <CreateDialog title={t('addTask')} submitLabel={t('addTask')} canSubmit={!!title.trim()} onSubmit={add} onClose={() => setAddOpen(false)} errorFallback={t('addFailed')}>
+        <label className="u-grid u-gap-1"><span className="u-label-sm">{t('fieldTitle')}</span><input value={title} onChange={(e) => setTitle(e.target.value)} placeholder={t('taskTitlePlaceholder')} /></label>
         <label className="u-grid u-gap-1"><span className="u-label-sm">{t('fieldDueDate')}</span><input type="date" value={dueDate} onChange={(e) => setDueDate(e.target.value)} /></label>
         <label className="u-grid u-gap-1"><span className="u-label-sm">{t('fieldDeal')}</span>
           <select value={dealId} onChange={(e) => setDealId(e.target.value)}>
@@ -205,9 +210,8 @@ export function TasksTab({ orgId }: Props): JSX.Element {
           </select>
           {dealsFailed ? <span className="muted u-fs-12">{t('dealsLoadFailedInline')}</span> : null}
         </label>
-        <Button variant="primary" type="submit" disabled={busy || !title.trim()}>{t('addTask')}</Button>
-        <CrmExportButton entity="tasks" orgId={orgId} />
-      </form>
+        </CreateDialog>
+      ) : null}
       {rows !== null && rows.length > 3 ? (
         <div className="filterbar" role="group" aria-label={t('filterGroup')}>
           <input
@@ -243,7 +247,7 @@ export function TasksTab({ orgId }: Props): JSX.Element {
             action={<Button variant="secondary" onClick={() => { setQuery(''); setStatusFilter(''); }}>{t('clearFilters')}</Button>}
           />
         ) : (
-          <StateCard icon={<CheckIcon />} title={t('noTasksTitle')} body={t('noTasksBody')} />
+          <StateCard icon={<CheckIcon />} title={t('noTasksTitle')} body={t('noTasksBody')} action={addButton} />
         )} />
     </div>
   );

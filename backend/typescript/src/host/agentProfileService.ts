@@ -43,7 +43,7 @@ import { ERASED, subjectKeyForms } from './subjectErasureRedaction.js';
 const profileKey = (tenantId: string, profileId: string): string => `${tenantId}:${agentStorageId(profileId)}`;
 const profiles = new DurableCollection<AgentProfile>('agent-profile', (p) => profileKey(p.tenantId, p.profileId));
 declareCollection('agent-profile', { // ADR 1169 P2
-  owner: 'host', description: 'The profile of one named agent: role, activated capabilities, autonomy, permissions, memory scope, department, config parameters, knowledge bindings and an optional digital-twin link to a user', tenantKey: 'id-prefix', pii: ['twin'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'agent configuration, kept until the agent is removed from the roster' }, references: [{ field: 'profileId', target: 'roster', onDelete: 'cascade' }],
+  owner: 'host', description: 'The profile of one named agent: role, activated capabilities, autonomy, permissions, memory scope, department, config parameters, knowledge bindings and an optional digital-twin link to a user', tenantKey: 'id-prefix', pii: ['twin'], erasure: 'eraser', eraser: 'eraseSubjectAgentTwinLinks', retention: { kind: 'permanent', reason: 'agent configuration, kept until the agent is removed from the roster' }, references: [{ field: 'profileId', target: 'roster', onDelete: 'cascade' }],
 });
 
 function nowIso(): string {

@@ -1352,7 +1352,7 @@ export function authMiddleware(): RequestHandler {
             principalId: `apikey:${key.keyId}`,
             tenants: [key.tenantId],
             token: bearerToken,
-            auth: { kind: 'api-key', issuer: key.createdBy, scopes: key.scopes },
+            auth: { kind: 'api-key', issuer: key.createdBy, scopes: key.scopes, ...(key.orgIds !== undefined ? { orgIds: key.orgIds } : {}) },
           };
           req.tenantId = key.tenantId; // pin tenant-scoped routes to the key's OWN tenant
           next();

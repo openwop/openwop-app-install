@@ -16,10 +16,13 @@ import { buildCsmSurface, CSM_SURFACE_POLICY } from './surface.js';
 import { registerCsmAgentTools } from './agentTools.js';
 import { onCrmRecordDeleted } from '../../host/crmRecordLifecycle.js';
 import { scrubCrmRefsForDeletedCompany } from './accountsService.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportCsmData } from './accountsService.js';
 
 export const csmFeature: BackendFeature = {
   id: 'csm',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('csm', exportCsmData); // ADR 1227 P5 — read-only workspace export
     registerCsmRoutes(deps);
     registerCsmAgentTools(); // CFP-1 — health-insights chat tool over ctx.features.csm (ADR 0308 D2)
     // ADR 0283 consumer (grade-data CRM-5) — scrub account.crmRef when its CRM

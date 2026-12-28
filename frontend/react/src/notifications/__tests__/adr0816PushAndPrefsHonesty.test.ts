@@ -67,6 +67,31 @@ describe('ADR 0816 NTFUX-1 — the quiet-hours zone is never silently dropped', 
   });
 });
 
+describe('ADR 1384 — muted conversations and snoozed requests follow a person across devices', () => {
+  // Red when: the read drops either field (the next save here would then erase them).
+  it('a read from the server keeps both', async () => {
+    const { getPreferences } = await vi.importActual<typeof import('../notificationsClient.js')>('../notificationsClient.js');
+    const until = new Date(Date.now() + 3_600_000).toISOString();
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ preferences: { ...defaultPreferences(), mutedConversations: ['c1', 7], snoozed: { r1: until, r2: 'soon' } } }), { status: 200 })));
+    try {
+      expect(await getPreferences()).toMatchObject({ mutedConversations: ['c1'], snoozed: { r1: until } });
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('snoozing keeps the other ones, drops one that is due, and takes it off the unread badge', () => {
+    const later = new Date(Date.now() + 3_600_000);
+    const row = { notificationId: 'r1', tenantId: 't', type: 'workflow.completed', priority: 'normal', status: 'unread', title: 't', message: 'm', createdAt: later.toISOString() } as const;
+    useNotificationStore.setState({ notifications: [row], preferences: { ...defaultPreferences(), mutedConversations: ['c1'], snoozed: { old: '2020-01-01T00:00:00.000Z', r2: later.toISOString() } } });
+    useNotificationStore.getState().snooze('r1', later);
+    expect(useNotificationStore.getState().preferences).toMatchObject({ mutedConversations: ['c1'] });
+    expect(useNotificationStore.getState().preferences.snoozed).toEqual({ r2: later.toISOString(), r1: later.toISOString() });
+    expect(useNotificationStore.getState().unreadCount).toBe(0);
+    useNotificationStore.getState().snooze('r1', null);
+    expect(useNotificationStore.getState().preferences.snoozed).toEqual({ r2: later.toISOString() });
+    expect(useNotificationStore.getState().unreadCount).toBe(1);
+  });
+});
+
 describe('ADR 0816 NTFUX-2/3 — push state is the server\'s truth', () => {
   beforeEach(() => {
     push.binding = 'none';

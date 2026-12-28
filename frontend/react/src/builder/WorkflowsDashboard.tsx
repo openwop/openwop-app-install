@@ -776,15 +776,13 @@ function ChainTemplateCard({ chain, onUse }: ChainTemplateCardProps) {
         <span className="chip chip--muted" title={chain.packName}>{chain.category ?? t('categoryPack')}</span>
       </div>
       <p className="workflow-template-description muted">{chain.description}</p>
-      <div className="workflow-card-meta muted">
-        <span title={chain.packName}>{chain.packName}</span>
-        {chain.parameters?.required?.length ? (
-          <>
-            <span aria-hidden="true">·</span>
-            <span>{t('templateAsksQuestions', { count: chain.parameters.required.length })}</span>
-          </>
-        ) : null}
-      </div>
+      {/* issue 7812 — the pack id (`vendor.<name>.workflows.<id>`) is not for the row:
+          it stays on the category chip's tooltip above. */}
+      {chain.parameters?.required?.length ? (
+        <div className="workflow-card-meta muted">
+          <span>{t('templateAsksQuestions', { count: chain.parameters.required.length })}</span>
+        </div>
+      ) : null}
       {/* Zero-connections sits bottom-start, opposite the CTA (align-center
           keeps the chip on the button's midline). */}
       <div className="workflow-template-actions u-justify-between u-items-center">

@@ -199,12 +199,33 @@ describe('UsersPage — Delete (USERS-UX-15)', () => {
 });
 
 describe('UsersPage — add-user form (USERS-UX-16)', () => {
+  /** Issue 5921 — the form opens from the header button. */
+  async function openAdd(): Promise<HTMLElement> {
+    expect(screen.queryByLabelText(/Principal id/), 'no form sits above the list').toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Add user' }));
+    return screen.findByRole('dialog', { name: 'Add user' });
+  }
+
+  it('a refused add stays in the dialog and says why; a good one closes it', async () => {
+    mocks.createUser.mockRejectedValueOnce(new Error('boom'));
+    await renderPage();
+    const dialog = await openAdd();
+    fireEvent.change(within(dialog).getByLabelText(/Principal id/), { target: { value: 'oidc:new' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add user' }));
+    expect(await within(dialog).findByText('Add failed.')).toBeTruthy();
+    mocks.createUser.mockResolvedValueOnce(other);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add user' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(mocks.createUser).toHaveBeenCalledTimes(2);
+  });
+
   it('a duplicate principal is refused inline (aria-invalid + role=alert) without calling the client', async () => {
     await renderPage();
-    const input = screen.getByLabelText(/Principal id/);
+    const dialog = await openAdd();
+    const input = within(dialog).getByLabelText(/Principal id/);
     fireEvent.change(input, { target: { value: 'oidc:bob' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Add user' }));
-    const err = await screen.findByRole('alert');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add user' }));
+    const err = await within(dialog).findByRole('alert');
     expect(err.textContent).toMatch(/already exists/);
     expect(input.getAttribute('aria-invalid')).toBe('true');
     expect(mocks.createUser).not.toHaveBeenCalled();
@@ -213,10 +234,11 @@ describe('UsersPage — add-user form (USERS-UX-16)', () => {
   it('a server validation_error lands on the field, localized', async () => {
     mocks.createUser.mockRejectedValue(new UsersApiError('Field `principalId` is required', 400, { error: 'validation_error', message: 'Field `principalId` is required', details: { field: 'principalId' } }));
     await renderPage();
-    const input = screen.getByLabelText(/Principal id/);
+    const dialog = await openAdd();
+    const input = within(dialog).getByLabelText(/Principal id/);
     fireEvent.change(input, { target: { value: 'oidc:new' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Add user' }));
-    const err = await screen.findByRole('alert');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add user' }));
+    const err = await within(dialog).findByRole('alert');
     // The refusal came from the SERVER (the local whitespace check shows the same copy).
     expect(mocks.createUser).toHaveBeenCalledWith({ principalId: 'oidc:new' });
     expect(err.textContent).toMatch(/single token without spaces/);

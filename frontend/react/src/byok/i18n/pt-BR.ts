@@ -171,6 +171,8 @@ export const messages = {
   unscopedKeysChip: 'Chaves sem escopo',
   speechKeysHeading: 'Chaves de voz e narração',
   speechKeysLede: 'Chaves de provedores que só fazem voz, usadas pelas vozes dos agentes e pela narração.',
+  featureKeysHeading: 'Chaves para outros recursos',
+  featureKeysLede: 'Chaves de provedores que o chat não usa.',
   speechProvidersFailed: 'Não foi possível carregar os provedores de voz, então chaves só de voz (como ElevenLabs) podem aparecer abaixo como sem escopo. É uma leitura que falhou, não um provedor ausente.',
   unscopedKeysNoticeBefore: 'Essas credenciais não carregam um prefixo',
   unscopedKeysNoticeAfter: '. Elas ainda funcionam, mas o seletor por nó não consegue filtrá-las por provedor. Exclua e adicione novamente para defini-las com escopo.',

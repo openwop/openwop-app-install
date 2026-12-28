@@ -47,6 +47,8 @@ import { isActionNeeded as isActionNeededFor, subjectProjectId } from './types.j
 import { archiveResolvedNotifications, requestResolutionOf } from './requestResolution.js';
 import type { RequestResolutionState } from './requestResolution.js';
 import { SubjectChip } from './SubjectChip.js';
+import { snoozedUntil } from './preferences.js';
+import { SNOOZE_CHOICES, snoozeUntil, type SnoozeChoice } from './snooze.js';
 import { askerOf, groupCards, isOpenRequest, reasonOf } from './inboxCards.js';
 import { featureActionNeededTypes } from '../features/registry.js';
 import { listProjects } from '../features/projects/projectsClient.js';
@@ -81,6 +83,10 @@ const RESOLUTION_KEYS: Record<RequestResolutionState, string> = {
 };
 
 type Tab = InboxTab;
+
+const SNOOZE_KEYS: Record<SnoozeChoice, string> = { hours: 'snoozeHours', tomorrow: 'snoozeTomorrow', nextWeek: 'snoozeNextWeek' };
+/** `setTimeout` overflows past this and fires at once. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /** ADR 1125 D4 — the endings that are someone's decision. */
 const DECISION_STATES: ReadonlySet<RequestResolutionState> = new Set<RequestResolutionState>(['approved', 'rejected', 'changes-requested', 'answered']);
@@ -125,6 +131,8 @@ export function NotificationsPage(): JSX.Element {
   const markAsUnread = useNotificationStore((s) => s.markAsUnread);
   const error = useNotificationStore((s) => s.error);
   const loading = useNotificationStore((s) => s.loading);
+  const preferences = useNotificationStore((s) => s.preferences);
+  const snooze = useNotificationStore((s) => s.snooze);
 
   const navigate = useNavigate();
   const [tab, setTab] = useState<Tab>('needs-you');
@@ -189,14 +197,36 @@ export function NotificationsPage(): JSX.Element {
   // (the shared-deck key-guard lesson).
   const [cursorId, setCursorId] = useState<string | null>(null);
 
+  // ADR 1384 — a request this person put off leaves Needs you and its count, and comes back
+  // by itself: `now` moves on when the next one is due.
+  const [now, setNow] = useState(() => Date.now());
+  const isSnoozed = useCallback((n: Notification): boolean => isActionNeeded(n) && snoozedUntil(n.notificationId, preferences, now) !== undefined, [preferences, now]);
+  const snoozed = useMemo(() => notifications.filter((n) => n.status !== 'archived' && isSnoozed(n)), [notifications, isSnoozed]);
+  useEffect(() => {
+    const due = snoozed.map((n) => Date.parse(snoozedUntil(n.notificationId, preferences, now) ?? '')).filter((x) => !Number.isNaN(x));
+    if (due.length === 0) return;
+    const timer = setTimeout(() => setNow(Date.now()), Math.min(Math.max(Math.min(...due) - Date.now() + 50, 0), MAX_TIMEOUT_MS));
+    return () => clearTimeout(timer);
+  }, [snoozed, preferences, now]);
+  const [showSnoozed, setShowSnoozed] = useState(false);
+  const snoozedOnly = tab === 'needs-you' && showSnoozed && snoozed.length > 0;
+  // A link to a snoozed request still opens it.
+  const snoozedTargetFor = useRef('');
+  useEffect(() => {
+    if (!target || snoozedTargetFor.current === target.notificationId) return;
+    snoozedTargetFor.current = target.notificationId;
+    if (isSnoozed(target)) setShowSnoozed(true);
+  }, [target, isSnoozed]);
+
   const inTab = useMemo<Notification[]>(() => {
     if (tab === 'archived') return notifications.filter((n) => n.status === 'archived');
     const nonArchived = notifications.filter((n) => n.status !== 'archived');
     // ADR 1125 D4 — each row is on one tab: an open request on Needs you, news and
     // finished requests on Updates.
-    if (tab === 'needs-you') return nonArchived.filter(isActionNeeded);
+    if (snoozedOnly) return snoozed;
+    if (tab === 'needs-you') return nonArchived.filter((n) => isActionNeeded(n) && !isSnoozed(n));
     return nonArchived.filter((n) => !isActionNeeded(n));
-  }, [notifications, tab]);
+  }, [notifications, tab, snoozedOnly, snoozed, isSnoozed]);
 
   const urgentInTab = useMemo(
     () => inTab.filter((n) => n.priority === 'urgent' || n.priority === 'high').length,
@@ -301,11 +331,11 @@ export function NotificationsPage(): JSX.Element {
     const nonArchived = notifications.filter((n) => n.status !== 'archived');
     const open = nonArchived.filter(isActionNeeded).length;
     return {
-      'needs-you': open + queueCount,
+      'needs-you': open - snoozed.length + queueCount,
       'updates':   nonArchived.length - open,
       'archived':  notifications.filter((n) => n.status === 'archived').length,
     } satisfies Record<Tab, number>;
-  }, [notifications, queueCount]);
+  }, [notifications, queueCount, snoozed]);
 
   const needsYouCount = counts['needs-you'];
   // The empty Needs-you state names the newest decision, when there is one.
@@ -433,6 +463,14 @@ export function NotificationsPage(): JSX.Element {
         );
       })()}
 
+      {tab === 'needs-you' && snoozed.length > 0 ? (
+        <div className="action-bar u-items-center u-gap-2 u-mb-2">
+          <Button id="inbox-snoozed-toggle" variant={snoozedOnly ? 'secondary' : 'quiet'} size="sm" aria-pressed={snoozedOnly} onClick={() => setShowSnoozed(!snoozedOnly)}>
+            {t('snoozedCount', { count: snoozed.length })}
+          </Button>
+        </div>
+      ) : null}
+
       {/* Offered only when it would DO something — a toggle that can only ever
           show the same list is noise. */}
       {urgentInTab > 0 && urgentInTab < inTab.length ? (
@@ -453,7 +491,7 @@ export function NotificationsPage(): JSX.Element {
 
       {/* ADR 1125 D4 — the approval queue is the first section of Needs you. It stays
           mounted on every tab so its count is always in the band above. */}
-      <div hidden={tab !== 'needs-you'}>
+      <div hidden={tab !== 'needs-you' || snoozedOnly}>
         <NeedsYouInbox onResolved={() => void refresh()} focusApprovalId={deepLink.approvalId} onApprovalFocused={onApprovalFocused} onCountChange={setQueueCount} />
       </div>
 
@@ -495,7 +533,7 @@ export function NotificationsPage(): JSX.Element {
         )
       )}
 
-      <div className="page-enter u-grid u-gap-3">
+      <div className="page-enter u-grid u-gap-3 notifpage-list">
         {groups.map((g) => (
           <Fragment key={g.key}>
             {[g.head, ...(expanded.has(g.key) ? g.rest : [])].map((n) => (
@@ -503,6 +541,15 @@ export function NotificationsPage(): JSX.Element {
                 key={n.notificationId}
                 notification={n}
                 projectNames={projectNames}
+                snoozedUntil={isSnoozed(n) ? snoozedUntil(n.notificationId, preferences, now) : undefined}
+                onSnooze={(until) => {
+                  // The card leaves the list, so focus goes to its neighbour, or to the
+                  // Snoozed button when it was the last one.
+                  const neighbour = neighbourOf(visible, n.notificationId);
+                  snooze(n.notificationId, until);
+                  if (neighbour) focusCard(neighbour.notificationId);
+                  else requestAnimationFrame(() => document.getElementById('inbox-snoozed-toggle')?.focus());
+                }}
                 active={n.notificationId === focusId}
                 cursor={n.notificationId === cursorId}
                 cardRef={n.notificationId === focusId ? focusRef : undefined}
@@ -549,6 +596,10 @@ interface NotificationCardProps {
   notification: Notification;
   /** ADR 1109 D4 — the reader's visible projects, id → name. */
   projectNames: ReadonlyMap<string, string>;
+  /** ADR 1384 — when this person's snooze ends, while it lasts. */
+  snoozedUntil?: string | undefined;
+  /** Put the request off until then, or bring it back now (`null`). */
+  onSnooze: (until: Date | null) => void;
   /** Deep-link focus target (ADR 0336 Rec Phase 3) — draws the focus ring + is
    *  the scroll anchor; the row is programmatically focused. */
   active?: boolean | undefined;
@@ -569,6 +620,8 @@ interface NotificationCardProps {
 function NotificationCard({
   notification,
   projectNames,
+  snoozedUntil: until,
+  onSnooze,
   active,
   cursor,
   cardRef,
@@ -603,6 +656,9 @@ function NotificationCard({
   // activity log; a run that was deleted has none (ADR 1124).
   const menu: MenuEntry[] = [
     ...(onToggleRead ? [{ id: 'read', label: t(isUnread ? 'rowMarkRead' : 'rowMarkUnread'), onSelect: onToggleRead }] : []),
+    // ADR 1384 — an open request can't be silenced for good, only put off.
+    ...(open && notification.status !== 'archived' && !until ? SNOOZE_CHOICES.map((c) => ({ id: `snooze-${c}`, label: t(SNOOZE_KEYS[c]), onSelect: () => onSnooze(snoozeUntil(c)) })) : []),
+    ...(until ? [{ id: 'unsnooze', label: t('snoozeEnd'), onSelect: () => onSnooze(null) }] : []),
     ...(!open && notification.status !== 'archived' ? [{ id: 'archive', label: t('archive'), onSelect: onArchive }] : []),
     ...(!open ? [{ id: 'delete', label: t('common:delete'), onSelect: onDelete }] : []),
     ...(notification.runId && resolution?.state !== 'run-deleted'
@@ -627,6 +683,7 @@ function NotificationCard({
         ) : notification.priority === 'high' || notification.priority === 'urgent' ? (
           priorityChip(notification.priority, t)
         ) : null}
+        {until ? <span className="chip chip--muted">{t('snoozedUntil', { when: formatDateTime(until) })}</span> : null}
         <span className="muted u-ml-auto u-fs-12" title={formatDateTime(notification.createdAt)}>
           {when ?? formatDateTime(notification.createdAt)}
         </span>

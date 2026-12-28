@@ -25,6 +25,8 @@
  * @see src/host/schedulingService.ts — the process-local host-ext precedent
  */
 
+import { onCrmRecordDeleted, onCrmRecordMerged, onCrmRecordUnmerged } from './crmRecordLifecycle.js';
+import { mergedCrmLink, unmergedCrmLink, type CrmLink } from './crmLinks.js';
 import type { HandoffRecordV1 } from './handoff/handoffRecord.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection, publishHostExtEvent, subscribeHostExtEvent } from './hostExtPersistence.js';
@@ -37,9 +39,10 @@ import {
 import { casRepoint } from './forkRepoint.js';
 import type { Subject } from './subject.js';
 import { registerSubjectEraser } from './subjectErasure.js';
+import { currentRunLimits, type RunLimits } from './runLimits.js';
 import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { createLogger } from '../observability/logger.js';
-import { ERASED, subjectKeyForms } from './subjectErasureRedaction.js';
+import { ERASED, freeTextMentionForms, mentionsSubject, redactMentioningStrings, subjectKeyForms } from './subjectErasureRedaction.js';
 import { getRetentionHold } from './retentionHold.js';
 import { isWorkspaceMember } from './accessControlService.js';
 import { subjectReadAllowed, subjectRoleResolver } from './subjectAccess.js';
@@ -168,6 +171,9 @@ export interface KanbanCard {
    *  1–{@link FACET_VALUE_MAX} characters. Labels are free tags; facets are what
    *  a board groups and filters by. */
   facets?: KanbanCardFacets;
+  /** Issue 7217 — the contact, company or deal this card is about. Cleared when the record
+   *  is deleted; follows a merge. The board route checks who may set it. */
+  crmRef?: CrmLink;
   /** Ids of tasks this one depends on (host.kanban timelinePlan critical path,
    *  getReadyTasks). A lightweight DAG over cards on the same board. */
   dependsOn?: string[];
@@ -356,6 +362,9 @@ export type KanbanWorkItemState = 'proposed' | 'ready' | 'running' | 'blocked' |
  * starts the selected tenant-owned workflow through the normal run outbox. */
 export interface KanbanWorkItemExecution {
   mode: 'manual' | 'auto';
+  /** An `auto` item that only a person may start now: erasing somebody changed what it starts
+   *  with. `mode` stays what the source asked for, since a source is recognised by it. */
+  held?: true;
   maxAttempts: number;
   attempts: number;
   status: 'idle' | 'starting' | 'running' | 'failed' | 'succeeded';
@@ -391,6 +400,9 @@ export interface KanbanWorkItem {
    *  orgs. Narrows only. Not part of the work identity (a retry by another
    *  person is the same work) and not projected. */
   requestedBy?: string;
+  /** ADR 0787 (note of 2026-12-26) — the limits of the run that asked for this item, for the
+   *  run the daemon starts from it. Taken from that run, never from a caller; not projected. */
+  runLimits?: RunLimits;
 }
 
 /**
@@ -413,6 +425,9 @@ export type KanbanWorkItemProjection = Pick<
 };
 
 /** The sole core projection boundary for presentation and host read paths. */
+/** Who may start it: a held item counts as `manual`. */
+const startMode = (execution: KanbanWorkItemExecution): 'manual' | 'auto' => (execution.held ? 'manual' : execution.mode);
+
 export function toKanbanWorkItemProjection(item: KanbanWorkItem): KanbanWorkItemProjection {
   return {
     workItemId: item.workItemId,
@@ -425,7 +440,7 @@ export function toKanbanWorkItemProjection(item: KanbanWorkItem): KanbanWorkItem
     state: item.state,
     order: item.order,
     execution: {
-      mode: item.execution.mode,
+      mode: startMode(item.execution),
       maxAttempts: item.execution.maxAttempts,
       attempts: item.execution.attempts,
       status: item.execution.status,
@@ -665,6 +680,8 @@ export interface KanbanCardPatch {
   labels?: string[];
   /** ADR 1155 D1 — `null` clears the map; a key set to `null` clears that key. */
   facets?: Record<string, string | null> | null;
+  /** Issue 7217 — `null` clears it. */
+  crmRef?: CrmLink | null;
   dependsOn?: string[];
 }
 
@@ -830,13 +847,13 @@ export function workingColumnOf(board: KanbanBoard): KanbanColumn | undefined {
 
 const boards = new DurableCollection<KanbanBoard>('kanban:board', (b) => b.id);
 declareCollection('kanban:board', { // ADR 1169 P2
-  owner: 'host', description: 'A kanban board of a tenant: name, columns and their triggers, the owning agent or user, and the group-by key', tenantKey: 'field', pii: ['ownerUserId', 'ownerSubject'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the board or the tenant is deleted' },
+  owner: 'host', description: 'A kanban board of a tenant: name, columns and their triggers, the owning agent or user, and the group-by key', tenantKey: 'field', pii: ['ownerUserId', 'ownerSubject'], erasure: 'eraser', eraser: 'eraseSubjectKanban', retention: { kind: 'permanent', reason: 'kept until a user deletes the board or the tenant is deleted' },
 });
 // ADR 0872 — indexed by the stamped board tenant. An unstamped (legacy) row maps
 // to '' and gets no marker; it keeps the index unverified until it is stamped.
 const cardRows = new DurableCollection<KanbanCard>('kanban:card', (c) => c.id, undefined, (c) => c.tenantId ?? '');
 declareCollection('kanban:card', { // ADR 1169 P2
-  owner: 'host', description: 'A kanban card: title, description, column, bound workflow and last run, source, priority, due date, assignee, creator, assignment reason, handoff note, blocker note, labels, facets and dependencies', tenantKey: 'indexed', pii: ['title', 'description', 'createdBy', 'assigneeId', 'assignmentReason', 'handoff', 'handoffBy', 'blockerNote', 'facets'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes the card or its board' }, references: [{ field: 'boardId', target: 'kanban:board', onDelete: 'cascade' }],
+  owner: 'host', description: 'A kanban card: title, description, column, bound workflow and last run, source, priority, due date, assignee, creator, assignment reason, handoff note, blocker note, labels, facets, linked CRM record and dependencies', tenantKey: 'indexed', pii: ['title', 'description', 'createdBy', 'assigneeId', 'assignmentReason', 'handoff', 'handoffBy', 'blockerNote', 'facets'], erasure: 'eraser', eraser: 'eraseSubjectKanban', retention: { kind: 'permanent', reason: 'kept until a user deletes the card or its board' }, references: [{ field: 'boardId', target: 'kanban:board', onDelete: 'cascade' }, { field: 'crmRef.id', target: 'crm:contact', onDelete: 'unlink', when: { field: 'crmRef.kind', in: ['contact'] } }, { field: 'crmRef.id', target: 'crm:company', onDelete: 'unlink', when: { field: 'crmRef.kind', in: ['company'] } }, { field: 'crmRef.id', target: 'crm:deal', onDelete: 'unlink', when: { field: 'crmRef.kind', in: ['deal'] } }],
 });
 
 // ADR 1155 P3b — the card read index: an ADR 1110 P5 store index over `kanban:card`
@@ -958,7 +975,7 @@ const workItems = new DurableCollection<KanbanWorkItem>(
   (item) => toKanbanWorkItemProjection(item),
 );
 declareCollection('kanban:work-item', { // ADR 1169 P2
-  owner: 'host', description: 'The work aggregate behind a kanban card: scope, source, dependencies, workflow, run input, execution state and attempts, and the requesting user', tenantKey: 'indexed', pii: ['requestedBy', 'input'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'kept until its card or board is deleted' }, references: [{ field: 'cardId', target: 'kanban:card', onDelete: 'cascade' }, { field: 'boardId', target: 'kanban:board', onDelete: 'cascade' }],
+  owner: 'host', description: 'The work aggregate behind a kanban card: scope, source, dependencies, workflow, run input, execution state and attempts, and the requesting user', tenantKey: 'indexed', pii: ['requestedBy', 'runLimits', 'input'], erasure: 'eraser', eraser: 'eraseSubjectKanban', retention: { kind: 'permanent', reason: 'kept until its card or board is deleted' }, references: [{ field: 'cardId', target: 'kanban:card', onDelete: 'cascade' }, { field: 'boardId', target: 'kanban:board', onDelete: 'cascade' }],
 });
 const workItemAudit = new DurableCollection<KanbanWorkItemAuditEntry>(
   'kanban:work-item-audit',
@@ -1623,6 +1640,8 @@ export async function createCard(input: {
   /** ADR 1155 D1. */
   facets?: KanbanCardFacets;
   dependsOn?: string[];
+  /** Issue 7217. */
+  crmRef?: CrmLink;
   /** Internal core projection link; only `applyBoardCommand` should supply it. */
   workItemId?: string;
   sourceConversationId?: string;
@@ -1673,6 +1692,7 @@ export async function createCard(input: {
     ...(input.labels !== undefined ? { labels: input.labels } : {}),
     ...(facets !== undefined && Object.keys(facets).length > 0 ? { facets } : {}),
     ...(input.dependsOn !== undefined ? { dependsOn: input.dependsOn } : {}),
+    ...(input.crmRef !== undefined ? { crmRef: input.crmRef } : {}),
     ...(input.workItemId !== undefined ? { workItemId: input.workItemId } : {}),
     version: 1,
     order: nextCardOrder(siblings),
@@ -2188,6 +2208,7 @@ export async function applyBoardCommand(
   const prepared = prepareWorkItems(board, command);
   await assertAssigneesCanRead(board, command.items);
   const now = nowIso();
+  const limits = currentRunLimits();
   const projectedWorkItems = prepared.map(({ proposal, workItemId, cardId, dependencyIds }, order) => ({
     workItemId,
     tenantId: command.tenantId,
@@ -2206,6 +2227,7 @@ export async function applyBoardCommand(
     createdAt: now,
     updatedAt: now,
     ...(command.requestedBy ? { requestedBy: command.requestedBy } : {}),
+    ...(limits ? { runLimits: limits } : {}),
   } satisfies KanbanWorkItem));
   const projectedCards = prepared.map(({ proposal, cardId, workItemId, dependencyIds }) => ({
     id: cardId,
@@ -2318,6 +2340,8 @@ function applyKanbanCardPatch(card: KanbanCard, patch: KanbanCardPatch): KanbanC
   if (patch.sourceLabel !== undefined) next.sourceLabel = patch.sourceLabel;
   if (patch.sourceRef === null) delete next.sourceRef;
   else if (patch.sourceRef !== undefined) next.sourceRef = { label: patch.sourceRef.label, path: patch.sourceRef.path };
+  if (patch.crmRef === null) delete next.crmRef;
+  else if (patch.crmRef !== undefined) next.crmRef = patch.crmRef;
   if (patch.priority !== undefined) next.priority = patch.priority;
   if (patch.dueAt === null) delete next.dueAt;
   else if (patch.dueAt !== undefined) next.dueAt = patch.dueAt;
@@ -2932,7 +2956,14 @@ export async function claimEligibleWorkItemExecution(
     // A human may operate a `manual` item and the worker may operate an `auto`
     // item, but a caller cannot use the generic endpoint to silently override
     // the policy selected in the builder-editable materializer.
-    if (item.execution.mode !== mode) return { kind: 'skip' };
+    if (startMode(item.execution) !== mode) {
+      // The worker that had reserved a held item may be gone. Hand it to a person when its lease ends.
+      const { held, status, runId, claimExpiresAt } = item.execution;
+      if (mode !== 'auto' || !held || status !== 'starting' || !runId) return { kind: 'skip' };
+      if (claimExpiresAt !== undefined && Date.parse(claimExpiresAt) > now) return { kind: 'defer', availableAt: claimExpiresAt };
+      await failWorkItemExecutionReservation(tenantId, workItemId, runId, 'work_item_held', now);
+      return { kind: 'skip' };
+    }
     const [board, card] = await Promise.all([boards.get(item.boardId), cards.get(item.cardId)]);
     if (!board || board.tenantId !== tenantId || !card || card.boardId !== board.id) return { kind: 'skip' };
     const execution = item.execution;
@@ -2959,6 +2990,7 @@ export async function claimEligibleWorkItemExecution(
       state: 'running',
       execution: {
         mode: execution.mode,
+        ...(execution.held ? { held: true as const } : {}),
         maxAttempts: execution.maxAttempts,
         status: 'starting',
         attempts: runAttempt,
@@ -3023,11 +3055,12 @@ export async function failWorkItemExecutionReservation(
     if (!item || item.tenantId !== tenantId || item.execution.runId !== runId || item.execution.status !== 'starting') return false;
     const [board, card] = await Promise.all([boards.get(item.boardId), cards.get(item.cardId)]);
     if (!board || !card || card.boardId !== board.id) return false;
-    const retryable = item.execution.mode === 'auto' && item.execution.attempts < item.execution.maxAttempts;
+    const again = item.execution.mode === 'auto' && item.execution.attempts < item.execution.maxAttempts;
+    const retryable = again && !item.execution.held; // a held one is ready too, for a person
     const at = new Date(now).toISOString();
     const next: KanbanWorkItem = {
       ...item,
-      state: retryable ? await workItemReadyState(board, item, card) : 'blocked',
+      state: again ? await workItemReadyState(board, item, card) : 'blocked',
       execution: { ...item.execution, status: 'failed', lastError: reason.slice(0, 500) },
       version: item.version + 1,
       updatedAt: at,
@@ -3076,10 +3109,11 @@ export async function settleWorkItemExecutionFromRun(
     const latestCard = await cards.get(current.cardId);
     if (!latestCard) return false;
     const succeeded = status === 'completed';
-    const retryable = !succeeded && current.execution.mode === 'auto' && current.execution.attempts < current.execution.maxAttempts;
+    const again = !succeeded && current.execution.mode === 'auto' && current.execution.attempts < current.execution.maxAttempts;
+    const retryable = again && !current.execution.held;
     const resumedState = succeeded
       ? 'completed'
-      : retryable
+      : again
         ? await workItemReadyState(board, current, latestCard)
         : 'blocked';
     const next: KanbanWorkItem = {
@@ -3183,6 +3217,28 @@ export async function updateCardFields(
     type: 'card.patch', tenantId: board.tenantId, boardId: board.id, cardId, patch,
   })).card;
 }
+
+/** Issue 7217 — move or clear the CRM link of every card of the tenant `fn` answers for. */
+async function rewriteCrmRefs(tenantId: string, fn: (link: CrmLink) => CrmLink | null | undefined): Promise<void> {
+  for (const listed of await cards.listForTenantIndexed(tenantId)) {
+    const to = listed.crmRef ? fn(listed.crmRef) : undefined;
+    if (to === undefined || listed.tenantId !== tenantId) continue;
+    try {
+      await applyKanbanCardPatchCommand({
+        type: 'card.patch', tenantId, boardId: listed.boardId, cardId: listed.id, patch: { crmRef: to },
+        precondition: (fresh) => fresh.crmRef !== undefined && fn(fresh.crmRef) !== undefined,
+      });
+    } catch (err) {
+      // Deleted or re-linked meanwhile: nothing left to clean. One card never stops the rest.
+      if ((err as { code?: unknown }).code !== 'kanban_card_precondition_failed' && (err as { code?: unknown }).code !== 'kanban_card_not_found') {
+        log.warn('kanban_crm_ref_cleanup_failed', { tenantId, cardId: listed.id, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  }
+}
+onCrmRecordDeleted('kanban-crm-unlink', (e) => rewriteCrmRefs(e.tenantId, (l) => (l.kind === e.entity && l.id === e.recordId ? null : undefined)));
+onCrmRecordMerged('kanban-crm-relink', (e) => rewriteCrmRefs(e.tenantId, (l) => mergedCrmLink(l, e) ?? undefined));
+onCrmRecordUnmerged('kanban-crm-relink', (e) => rewriteCrmRefs(e.tenantId, (l) => unmergedCrmLink(l, e) ?? undefined));
 
 /** ADR 1155 D3 — one page of an already-ordered "assigned to me" list. The cursor is
  *  the last card's `(updatedAt, id)`, so a page boundary survives cards added later. */
@@ -3599,6 +3655,7 @@ export function notifyBoardChanged(boardId: string): void {
 export async function eraseSubjectKanban(tenantId: string, subjectKey: string): Promise<void> {
   if (!tenantId || !subjectKey) return;
   const { forms } = subjectKeyForms(subjectKey);
+  const mention = freeTextMentionForms(forms);
   const tenantBoards = (await boards.list()).filter((b) => b.tenantId === tenantId);
   const boardIds = new Set(tenantBoards.map((b) => b.id));
   // Boards the subject owns — anonymize the owner in place (never delete).
@@ -3646,7 +3703,36 @@ export async function eraseSubjectKanban(tenantId: string, subjectKey: string): 
     }
     if (!settled) throw new Error('kanban_subject_erasure_conflict');
   }
+  // A work item names who asked for it, the people behind a limited run (ADR 0787) and, in what
+  // its workflow is started with, whoever that was about. It keeps its place: started later, it
+  // is bounded by somebody who is no member anywhere. One whose input changed no longer starts
+  // by itself: it would work with `[erased]` where a recipient or the whole request stood.
+  for (const listed of await workItems.listForTenantIndexed(tenantId)) {
+    if (!workItemNames(listed, forms, mention)) continue;
+    let settled = false;
+    for (let attempt = 0; attempt < 5 && !settled; attempt += 1) {
+      const item = await workItems.get(listed.workItemId);
+      if (!item || item.tenantId !== tenantId || !workItemNames(item, forms, mention)) { settled = true; break; }
+      const erased = (id: string): string => (forms.has(id) ? ERASED : id);
+      settled = await workItems.compareAndSwap(item, {
+        ...item,
+        ...(item.requestedBy !== undefined ? { requestedBy: erased(item.requestedBy) } : {}),
+        ...(item.runLimits ? { runLimits: { ...item.runLimits, people: item.runLimits.people.map(erased) } } : {}),
+        ...(item.input && mentionsSubject(item.input, mention) ? {
+          input: redactMentioningStrings(item.input, mention) as Record<string, unknown>,
+          ...(item.execution.mode === 'auto' ? { execution: { ...item.execution, held: true as const } } : {}),
+        } : {}),
+        version: item.version + 1,
+        updatedAt: nowIso(),
+      });
+    }
+    if (!settled) throw new Error('kanban_subject_erasure_conflict');
+  }
 }
+
+const workItemNames = (item: KanbanWorkItem, forms: ReadonlySet<string>, mention: readonly string[]): boolean =>
+  (item.requestedBy !== undefined && forms.has(item.requestedBy)) || (item.runLimits?.people.some((p) => forms.has(p)) ?? false)
+  || mentionsSubject(item.input, mention);
 
 /** Register the kanban DSAR eraser (idempotent — the seam dedupes by reference).
  *  Called from the host-erasers boot step (host/hostSubjectErasers.ts). */
@@ -3699,12 +3785,15 @@ onWorkflowForked('kanban', async (tenantId, from, to) => {
  *    redacts). The other of `createdBy`/`assigneeId`, a handoff author and a
  *    handoff decider who is someone else become the `other-participant` marker;
  *  - `kanbanHandoffs`: on other people's cards, the handoff the person wrote
- *    (deciders masked), or only the decisions they made.
+ *    (deciders masked), or only the decisions they made;
+ *  - `kanbanWorkItems`: references to the work items asked for by them, by a run they were behind, or started with
+ *    something that names them.
  * Read only.
  */
 export async function exportSubjectKanban(tenantId: string, subjectKey: string): Promise<SubjectExportSections> {
   if (!tenantId || !subjectKey) return {};
   const { forms } = subjectKeyForms(subjectKey);
+  const mention = freeTextMentionForms(forms);
   const mask = (v: string | undefined): string | undefined => (v === undefined || forms.has(v) ? v : 'other-participant');
   const maskHandoff = (h: HandoffRecordV1): HandoffRecordV1 => ({
     ...h, decisions: h.decisions.map((d) => (d.decidedBy !== undefined ? { ...d, decidedBy: mask(d.decidedBy) } : d)),
@@ -3740,9 +3829,12 @@ export async function exportSubjectKanban(tenantId: string, subjectKey: string):
     const decided = card.handoff.decisions.filter((d) => d.decidedBy !== undefined && forms.has(d.decidedBy));
     if (decided.length) handoffs.push({ ...ref, decisions: decided });
   }
+  const asked = (await workItems.listForTenantIndexed(tenantId)).filter((i) => workItemNames(i, forms, mention))
+    .map((i) => ({ workItemId: i.workItemId, boardId: i.boardId, cardId: i.cardId, state: i.state, createdAt: i.createdAt }));
   return {
     ...(owned.length ? { kanbanBoardsOwned: owned } : {}),
     ...(own.length ? { kanbanCards: own } : {}),
+    ...(asked.length ? { kanbanWorkItems: asked } : {}),
     ...(handoffs.length ? { kanbanHandoffs: handoffs } : {}),
   };
 }

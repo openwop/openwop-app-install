@@ -184,6 +184,7 @@ describe('CC-SP-9 — Deals companies dropdown failure is named', () => {
     listDeals.mockResolvedValue([]);
     listCompanies.mockRejectedValue(new Error('boom'));
     render(<MemoryRouter><DealsTab orgId="org:1" /></MemoryRouter>);
+    fireEvent.click((await screen.findAllByRole('button', { name: 'New deal' }))[0]!);
     await screen.findByText(/couldn.t load companies/i);
   });
 });

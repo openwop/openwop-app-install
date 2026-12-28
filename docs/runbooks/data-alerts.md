@@ -424,17 +424,23 @@ can carry ids.
 
 ## data pool pressure
 
-**What fired.** At least 3 `pg_pool_pressure` windows (30 s each) in 15 minutes
-on this instance (chosen; `OPENWOP_DATA_ALERT_DATA_POOL_PRESSURE` overrides the
-count).
+**What fired.** At least 1 `pg_pool_pressure` window (30 s) in 15 minutes on
+this instance (chosen; `OPENWOP_DATA_ALERT_DATA_POOL_PRESSURE` overrides the
+count). A window is logged only when a caller waited at least 100 ms for a
+database connection (`waitThresholdMs`), not merely when the pool was busy.
+*(Corrected 2026-12-26, ADR 1242 D5: this used to be 3 windows, and a window was
+logged whenever one request started while every connection was busy, so it fired
+on every window.)*
 
-**Check, in order.** 1. Whether a deploy overlap, certify run or load test is
-running. 2. `OPENWOP_PG_POOL_MAX` against the connection budget.
+**Check, in order.** 1. The line's `topCallers` (who waited), `maxWaitMs` (how
+long) and `maxWaiting` (how deep the queue got). 2. Whether a deploy overlap,
+certify run or load test is running. 3. `OPENWOP_PG_POOL_MAX` against the
+connection budget.
 
 **Do not** raise the pool size past the database's `max_connections` budget.
 
-**Not an incident** during a certify or load run, or one window in a deploy
-overlap (ADR 0802).
+**Not an incident** during a certify or load run. One window in a deploy
+overlap (ADR 0802) is worth a look but is usually not an incident.
 
 ## data delete shutdown-cap
 

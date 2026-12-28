@@ -43,6 +43,7 @@ import { pauseLateLaunch, pauseTenantCampaignAds } from './campaignPause.js';
 import { registerAccountDeletionHook } from '../../host/accountDeletion.js';
 import { registerLateLaunchPauser } from '../../host/adsAdapter.js';
 import { campaignOrchestrationDemo } from './demoSeeders.js';
+import { onChannelRunTerminal } from './channelRejection.js';
 import { onSearchBriefTerminal, SEARCH_ARTICLE_WORKFLOWS, setSearchArticleDeps } from './searchArticle.js';
 import { onAnyRunTerminal } from '../../executor/runLifecycle.js';
 
@@ -51,6 +52,9 @@ export const campaignOrchestrationFeature: BackendFeature = {
   demo: campaignOrchestrationDemo, // ADR 1241 S4 — this feature's example-data seeders
   // ADR 0852 D1 — a campaign's board, chat and team ledger live on its linked project.
   dependsOn: ['projects'],
+  // The campaign page's tutorials ship with it (see `campaigns/feature.ts`).
+  // Build scope only: no disable-lock on the `tutorials` toggle.
+  buildRequires: ['tutorials'],
   // ADR 1347 D9 — the SEO chains a campaign's "Write a search article" starts. Given
   // no owning feature on purpose: a workspace's own copies of them are not Campaign
   // Studio's to gate (the routes are).
@@ -65,6 +69,8 @@ export const campaignOrchestrationFeature: BackendFeature = {
     // ADR 1347 D9 — a finished search brief starts its draft (as its starter).
     setSearchArticleDeps({ storage: deps.storage, hostSuite: deps.hostSuite });
     onAnyRunTerminal('campaign-search-article', (runId, status) => onSearchBriefTerminal(runId, status).catch(() => undefined));
+    // ADR 1154 D4 — a rejected draft fails its run, so the host records the rejection.
+    onAnyRunTerminal('campaign-channel-rejection', onChannelRunTerminal);
     registerCampaignStudioRoutes(deps);
     // ADR 0945 × 0942 — the publish gate's "did a person approve this asset at this verdict?"
     registerCreativeReviewApproval(isCreativeReviewApproved);

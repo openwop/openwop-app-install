@@ -98,15 +98,18 @@ export function effectiveMenuConfig(adopter: AdopterMenuConfig, ...stored: MenuC
 /**
  * ADR 1106 D2 — apply an adopter rename to a declared nav entry. Setting
  * `label` and/or `labelKey` replaces the declared label PAIR (a declared host
- * key would otherwise beat an adopter literal); `hint`/`hintKey` likewise. An
- * override without words returns the entry unchanged.
+ * key would otherwise beat an adopter literal); `hint`/`hintKey` likewise. The
+ * pages that light the entry (`activeFor`, `notUnder`) are added to its own. An
+ * override with none of these returns the entry unchanged.
  */
 export function adopterNav(nav: FeatureNav, ov: AdopterItemOverride | undefined): FeatureNav {
   if (!ov) return nav;
   const renamesLabel = ov.label !== undefined || ov.labelKey !== undefined;
   const renamesHint = ov.hint !== undefined || ov.hintKey !== undefined;
-  if (!renamesLabel && !renamesHint) return nav;
+  if (!renamesLabel && !renamesHint && !ov.activeFor && !ov.notUnder) return nav;
   const out: FeatureNav = { ...nav };
+  if (ov.activeFor) out.activeFor = [...(nav.activeFor ?? []), ...ov.activeFor];
+  if (ov.notUnder) out.notUnder = [...(nav.notUnder ?? []), ...ov.notUnder];
   if (renamesLabel) {
     delete out.label; delete out.labelKey;
     if (ov.label !== undefined) out.label = ov.label;
@@ -208,7 +211,7 @@ export function resolveNav({ features, adopter = EMPTY_ADOPTER_MENU, tenant = EM
     const orderEff = ov.order ?? f.nav.order;
 
     // exactOptionalPropertyTypes: only set `order` when defined (never `: undefined`).
-    // 4. words — an adopter rename (ADR 1106 D2); never from a stored layer.
+    // 4. words and highlight paths — adopter layer only (ADR 1106 D2, issue 7256).
     const navEff = { ...adopterNav(f.nav, adopter.items[f.path]), group: groupEff, ...(orderEff !== undefined ? { order: orderEff } : {}) };
     // A saved legacy `tier` override is deliberately ignored. The declared
     // tier selects the route shell and its authority gate; menu configuration

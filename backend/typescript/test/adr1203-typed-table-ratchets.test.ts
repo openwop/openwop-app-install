@@ -50,7 +50,7 @@ const COLLECTION_REGISTRY_ACCESSORS = [
 const NO_TYPED_TABLE_WALK: Readonly<Record<string, string>> = {
   'host/accessControlService.ts': 'Org-delete guard: counts `orgColumn` rows on every typed table. Wired with the first DOC-9 table; P13 has none in production.',
   'host/retentionSweepDaemon.ts': 'Tenant teardown: typed rows are deleted by `deleteAllTenantData` (tenant_id introspection). The ADR 1191 `table:` step comes with the first DOC-9 table.',
-  'routes/account.ts': 'Tenant teardown: as `host/retentionSweepDaemon.ts`.',
+  'host/tenantWipe.ts': 'Tenant teardown: as `host/retentionSweepDaemon.ts`.',
   'host/storageGrowthGauge.ts': 'Namespace growth (ADR 1221 P6): measures rows and bytes per host_ext_kv namespace. A typed table is its own table, so its size is measured per table, which comes with the first DOC-9 table; none is in production.',
   'host/kvAgeOut.ts': 'Not applicable: key-value age-out is replaced by `TypedTable.purgeBefore` (D5).',
   'host/retentionClassSweep.ts': 'Class sweep (ADR 1221 P3): deletes expired `host_ext_kv` rows by namespace. A typed table ages out through `TypedTable.purgeBefore` (D5), and a class for one comes with the first DOC-9 table; none is in production.',

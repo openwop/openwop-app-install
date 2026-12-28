@@ -102,3 +102,20 @@ export async function revokeToolApproval(sessionId: string, toolName: string, re
 export function isExpiredApproval(a: ToolApproval, nowMs: number = Date.now()): boolean {
   return a.expiresAt !== undefined && Date.parse(a.expiresAt) <= nowMs;
 }
+
+// #7727 — a decision made on one surface (the held-call card under a reply) must
+// reach the others that show the same ledger (the composer chip). A decision
+// that starts no turn (Decline) changed nothing the chip was listening to.
+const ledgerListeners = new Map<string, Set<() => void>>();
+/** Call `fn` whenever a decision is recorded for this conversation's ledger.
+ *  Returns the unsubscribe. */
+export function onLedgerChanged(sessionId: string, fn: () => void): () => void {
+  const set = ledgerListeners.get(sessionId) ?? new Set<() => void>();
+  set.add(fn);
+  ledgerListeners.set(sessionId, set);
+  return () => { set.delete(fn); if (set.size === 0) ledgerListeners.delete(sessionId); };
+}
+/** Tell every surface showing this conversation's ledger to read it again. */
+export function notifyLedgerChanged(sessionId: string): void {
+  for (const fn of [...(ledgerListeners.get(sessionId) ?? [])]) fn();
+}

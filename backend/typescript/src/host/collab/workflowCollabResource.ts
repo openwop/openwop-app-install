@@ -24,7 +24,7 @@ import { isHostDriverWorkflowId } from '../workflowId.js';
 import { lifecycleOf } from '../workflowLifecycle.js';
 import { recordRevision } from '../workflowRevisions.js';
 import { requireWorkflowWrite } from '../workflowWriteAuthority.js';
-import { registerWorkflowDurable, getRegisteredWorkflowAsync, onWorkflowDeleted } from '../workflowsRegistry.js';
+import { registerWorkflowIfUnchanged, onWorkflowDeleted, readRegisteredWorkflowFresh } from '../workflowsRegistry.js';
 import { validateWorkflowDefinition } from '../workflowDefinitionValidation.js';
 import { getChainBackedWorkflow } from '../chainBackedWorkflows.js';
 import { assertNoDisabledPacks } from '../packEnablement.js';
@@ -36,6 +36,7 @@ import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
 import type { BackendFeature } from '../../features/types.js';
 import type { WorkflowDefinition } from '../../executor/types.js';
+import { definitionWriterKey, type WorkflowWriter } from '../workflowWriter.js';
 import { workflowClientReader } from '../workflowClientAccess.js';
 
 const log = createLogger('host.collab.workflow');
@@ -66,6 +67,44 @@ export async function workflowCollabEligible(tenantId: string, workflowId: strin
 }
 
 /* ── the derive driver ──────────────────────────────────────────────────── */
+
+/**
+ * Write what `next` makes of the stored head, only while it is still the head, with its
+ * ownership row and revision. `null` when the workflow was deleted meanwhile.
+ */
+async function saveHead(
+  tenantId: string, workflowId: string, writer: WorkflowWriter, createdBy: string | undefined,
+  next: (head: WorkflowDefinition | null) => WorkflowDefinition,
+): Promise<WorkflowDefinition | null> {
+  let def: WorkflowDefinition | null = null;
+  for (let attempt = 0; attempt < 8 && !def; attempt++) {
+    const head = await readRegisteredWorkflowFresh(workflowId);
+    def = await registerWorkflowIfUnchanged(next(head.def), head.raw, writer);
+  }
+  if (!def) throw new Error(`workflow ${workflowId} kept changing while its room was saved`);
+  // Code-review H2 — the delete-resurrection TOCTOU: a DELETE landing between
+  // the eligibility check and the register would be silently undone (and
+  // the orphan def publicly readable). Re-check ownership AFTER the register;
+  // gone ⇒ tear the resurrection back down (hook prunes are idempotent).
+  if (!(await getOwned(tenantId, workflowId))) {
+    const { deleteRegisteredWorkflow } = await import('../workflowsRegistry.js');
+    deleteRegisteredWorkflow(workflowId, [tenantId]);
+    log.warn('collab save raced a delete — resurrection torn down', { workflowId });
+    return null;
+  }
+  const name = typeof def.metadata?.name === 'string' ? def.metadata.name : undefined;
+  // Code-review M2 — pass the denormalized lifecycle flags like every other
+  // write site (omitting them CLEARED transient/archivedAt on the row).
+  const lc = lifecycleOf(def);
+  await recordOwnership(tenantId, workflowId, {
+    ...(name !== undefined ? { name } : {}),
+    nodeCount: def.nodes.length,
+    ...(lc.transient !== undefined ? { transient: lc.transient } : {}),
+    ...(lc.archivedAt !== undefined ? { archivedAt: lc.archivedAt } : {}),
+  });
+  await recordRevision(tenantId, def, createdBy !== undefined ? { createdBy } : undefined);
+  return def;
+}
 
 async function deriveWorkflowHead(roomId: string, doc: Y.Doc, meta: RoomMeta): Promise<void> {
   const workflowId = roomId.slice(WORKFLOW_ROOM_PREFIX.length);
@@ -114,7 +153,7 @@ async function deriveWorkflowHead(roomId: string, doc: Y.Doc, meta: RoomMeta): P
   // the client serialized (code-review M3 — a headless-lifecycle workflow
   // would otherwise register a client-chosen transient/archivedAt verbatim),
   // then reapply the CURRENT head's.
-  const current = await getRegisteredWorkflowAsync(workflowId);
+  //
   // ADR 0524 — a room peer on an older bundle serializes a definition with no
   // node `inputs` (and no def-level `variables`), and the room's `definition`
   // scalar is last-writer-wins, so that peer would erase what a corrected peer
@@ -134,45 +173,46 @@ async function deriveWorkflowHead(roomId: string, doc: Y.Doc, meta: RoomMeta): P
   //
   // So this lane MERGES, exactly like the REST route. Consistency is the point:
   // two write paths with different loss semantics is how this class started.
-  const collabMerge = preserveDroppedFields(candidate, current ?? null);
-  if (collabMerge.preserved.length > 0) {
-    log.warn('collab workflow derive restored fields a peer dropped', {
-      workflowId, preserved: collabMerge.preserved,
-    });
-    candidate = collabMerge.definition;
-  }
-  const lifecycle = (current?.metadata as { lifecycle?: unknown } | undefined)?.lifecycle;
-  const strippedMeta = { ...(candidate.metadata ?? {}) } as Record<string, unknown>;
-  delete strippedMeta.lifecycle;
-  const def: WorkflowDefinition = {
-    ...candidate,
-    metadata: (lifecycle !== undefined ? { ...strippedMeta, lifecycle } : strippedMeta) as WorkflowDefinition['metadata'],
-  } as WorkflowDefinition;
-  // ADR 0770 D2 (grade-code WBCD-7) — durable before the ownership/revision
-  // writes below, like every REST write lane.
-  await registerWorkflowDurable(def);
-  // Code-review H2 — the delete-resurrection TOCTOU: a DELETE landing between
-  // the eligibility check and registerWorkflow would be silently undone (and
-  // the orphan def publicly readable). Re-check ownership AFTER the register;
-  // gone ⇒ tear the resurrection back down (hook prunes are idempotent).
-  if (!(await getOwned(meta.tenantId, workflowId))) {
-    const { deleteRegisteredWorkflow } = await import('../workflowsRegistry.js');
-    deleteRegisteredWorkflow(workflowId, [meta.tenantId]);
-    log.warn('collab derive raced a delete — resurrection torn down', { workflowId });
-    return;
-  }
-  const name = typeof def.metadata?.name === 'string' ? def.metadata.name : undefined;
-  // Code-review M2 — pass the denormalized lifecycle flags like every other
-  // write site (omitting them CLEARED transient/archivedAt on the row).
-  const lc = lifecycleOf(def);
-  await recordOwnership(meta.tenantId, workflowId, {
-    ...(name !== undefined ? { name } : {}),
-    nodeCount: def.nodes.length,
-    ...(lc.transient !== undefined ? { transient: lc.transient } : {}),
-    ...(lc.archivedAt !== undefined ? { archivedAt: lc.archivedAt } : {}),
+  // ADR 0770 D2 (grade-code WBCD-7) — durable before the ownership/revision writes
+  // below, like every REST write lane.
+  //
+  // ADR 0787 (note of 2026-12-26): the room holds many hands and its snapshot names none
+  // of them, so a derive keeps the writer the head already has. `recordRoomKey` may set
+  // it on ANOTHER instance, so the head is read from storage, not from this instance's
+  // cache, and written only if it is still that one.
+  const content = candidate;
+  const def = await saveHead(meta.tenantId, workflowId, 'unchanged', 'collab', (current) => {
+    const collabMerge = preserveDroppedFields(content, current);
+    if (collabMerge.preserved.length > 0) {
+      log.warn('collab workflow derive restored fields a peer dropped', {
+        workflowId, preserved: collabMerge.preserved,
+      });
+    }
+    const merged = collabMerge.preserved.length > 0 ? collabMerge.definition : content;
+    const lifecycle = (current?.metadata as { lifecycle?: unknown } | undefined)?.lifecycle;
+    const strippedMeta = { ...(merged.metadata ?? {}) } as Record<string, unknown>;
+    delete strippedMeta.lifecycle;
+    return {
+      ...merged,
+      metadata: (lifecycle !== undefined ? { ...strippedMeta, lifecycle } : strippedMeta) as WorkflowDefinition['metadata'],
+    } as WorkflowDefinition;
   });
-  await recordRevision(meta.tenantId, def, { createdBy: 'collab' });
-  log.info('collab derived workflow head', { workflowId, nodes: def.nodes.length });
+  if (def) log.info('collab derived workflow head', { workflowId, nodes: def.nodes.length });
+}
+
+/**
+ * A key was let into the workflow's room, where it can change the content. Edits in a
+ * room carry no author (not across instances, not in its snapshot), so the key counts
+ * as the last writer from the moment it joins. The room's own derives keep that; a
+ * person's save after the room closes ends it.
+ */
+export async function recordRoomKey(tenantId: string, workflowId: string, keySubject: string): Promise<void> {
+  const { def } = await readRegisteredWorkflowFresh(workflowId);
+  if (!def || definitionWriterKey(def) === keySubject) return;
+  await saveHead(tenantId, workflowId, { by: keySubject }, undefined, (head) => {
+    if (!head) throw new Error(`workflow ${workflowId} was deleted`);
+    return head;
+  });
 }
 
 registerCollabResourceDriver('workflow', {

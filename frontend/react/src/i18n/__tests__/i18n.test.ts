@@ -17,12 +17,14 @@
  * print nothing to the console (a vendor notice, as i18next 25 printed unless
  * `showSupportNotice: false`, reds the last case).
  */
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import {
   formatNumber, formatCurrency, formatCurrencyMinor, formatPercent, formatList,
   formatRelativeTime, formatBytes, getFormatLocale, setFormatLocale,
 } from '../format.js';
-import { resolveLocale, directionFor, SUPPORTED_LOCALES, DEFAULT_LOCALE } from '../locales.js';
+import {
+  advertisedFrom, choosableFrom, DEFAULT_LOCALE, detectLocale, directionFor, LOCALE_STORAGE_KEY, offeredFrom, resolveLocale, SUPPORTED_LOCALES,
+} from '../locales.js';
 import { pseudoLocalize } from '../pseudo.js';
 import { resourcesByLocale, NAMESPACES, loadLocaleResources, lazyLocaleNamespaces, loadLocaleNamespace } from '../resources.js';
 
@@ -167,5 +169,102 @@ describe('i18next init', () => {
       for (const s of spies) s.mockRestore();
     }
     expect(printed.filter((line) => /locize|support/i.test(line))).toEqual([]);
+  });
+});
+
+// Issue 5887 — a build may offer fewer languages than it ships (contributed by CasaVoga).
+const EN = ['en'] as const;
+const browser = (language: string): void => { vi.stubGlobal('navigator', { ...navigator, language }); };
+afterEach(() => { vi.unstubAllGlobals(); localStorage.removeItem(LOCALE_STORAGE_KEY); });
+
+describe('ADR 0065 — the advertised set, from the build value', () => {
+  it('is every supported locale when the build sets nothing', () => {
+    expect(advertisedFrom(undefined)).toEqual(SUPPORTED_LOCALES);
+    expect(advertisedFrom('')).toEqual(SUPPORTED_LOCALES);
+    expect(advertisedFrom(' , ')).toEqual(SUPPORTED_LOCALES);
+  });
+  it('narrows to the named locales, always with the default, in the supported order', () => {
+    expect(advertisedFrom('en')).toEqual(['en']);
+    expect(advertisedFrom('es, FR')).toEqual(['en', 'fr', 'es']);
+    expect(advertisedFrom('pt-br')).toEqual(['en', 'pt-BR']);
+  });
+  it('ignores a name that is not a supported locale, so a typo never widens the set', () => {
+    expect(advertisedFrom('english')).toEqual(['en']);
+    expect(advertisedFrom('de,es')).toEqual(['en', 'es']);
+  });
+  it('leaves the supported set as it was: the catalogs stay loadable', () => {
+    expect(SUPPORTED_LOCALES).toEqual(['en', 'pt-BR', 'fr', 'es']);
+  });
+});
+
+describe('ADR 0065 — negotiation with the narrowed set', () => {
+  it('a Spanish, French or Portuguese browser gets English when only English is advertised', () => {
+    for (const language of ['es-ES', 'es', 'fr-FR', 'pt-BR', 'pt-PT']) {
+      browser(language);
+      expect(detectLocale(EN, EN), language).toBe('en');
+    }
+  });
+  it('and gets its own language when the build advertises it', () => {
+    browser('es-MX');
+    expect(detectLocale(SUPPORTED_LOCALES, SUPPORTED_LOCALES)).toBe('es');
+    browser('fr-CA');
+    expect(detectLocale(advertisedFrom('en,fr'), advertisedFrom('en,fr'))).toBe('fr');
+  });
+  it('a stored choice of a locale that is no longer offered falls back to English, without an error, and is kept', () => {
+    localStorage.setItem(LOCALE_STORAGE_KEY, 'es');
+    browser('es-ES');
+    expect(() => detectLocale(EN, EN)).not.toThrow();
+    expect(detectLocale(EN, EN)).toBe('en');
+    expect(localStorage.getItem(LOCALE_STORAGE_KEY)).toBe('es');
+    localStorage.setItem(LOCALE_STORAGE_KEY, 'not-a-locale');
+    expect(detectLocale(EN, EN)).toBe('en');
+  });
+  it('resolving a choice outside the offered set gives the default', () => {
+    expect(resolveLocale('es', EN)).toBe('en');
+    expect(resolveLocale('fr-CA', ['en', 'fr'])).toBe('fr');
+    expect(resolveLocale('es')).toBe('es');
+  });
+});
+
+describe('ADR 0065 — preview still offers every supported locale', () => {
+  it('lists them all under preview, and only the advertised ones without it', () => {
+    expect(offeredFrom(EN, true)).toEqual(SUPPORTED_LOCALES);
+    expect(offeredFrom(EN, false)).toEqual(['en']);
+  });
+  it('honours a reviewer\'s stored choice under preview, but the browser\'s language still does not pick an unadvertised locale', () => {
+    const all = offeredFrom(EN, true);
+    browser('es-ES');
+    expect(detectLocale(EN, all)).toBe('en');
+    localStorage.setItem(LOCALE_STORAGE_KEY, 'es');
+    expect(detectLocale(EN, all)).toBe('es');
+  });
+});
+
+describe('ADR 0065 — choose-only locales', () => {
+  it('parses the build value: none when unset, unknown names ignored, supported order kept', () => {
+    expect(choosableFrom(undefined)).toEqual([]);
+    expect(choosableFrom('')).toEqual([]);
+    expect(choosableFrom('es, xx, PT-br')).toEqual(['pt-BR', 'es']);
+  });
+  it('adds them to what a person may choose, never to what the browser picks', () => {
+    const offeredNow = offeredFrom(EN, false, ['pt-BR', 'fr', 'es']);
+    expect(offeredNow).toEqual(['en', 'pt-BR', 'fr', 'es']);
+    browser('fr-FR');
+    expect(detectLocale(EN, offeredNow)).toBe('en');
+    localStorage.setItem(LOCALE_STORAGE_KEY, 'fr');
+    expect(detectLocale(EN, offeredNow)).toBe('fr');
+  });
+});
+
+describe('ADR 0065 — a build that advertises English only', () => {
+  afterEach(() => { vi.unstubAllEnvs(); vi.resetModules(); });
+  it('hides the switcher; adding choose-only languages brings it back', async () => {
+    const count = async (): Promise<number> => { vi.resetModules(); return (await import('../LanguageSwitcher.js')).localeOptionCount(); };
+    vi.stubEnv('DEV', false); // dev lists every language, as `?preview=1` does
+    expect(await count()).toBe(SUPPORTED_LOCALES.length);
+    vi.stubEnv('VITE_OPENWOP_ADVERTISED_LOCALES', 'en');
+    expect(await count()).toBe(1);
+    vi.stubEnv('VITE_OPENWOP_CHOOSABLE_LOCALES', 'es,fr');
+    expect(await count()).toBe(3);
   });
 });

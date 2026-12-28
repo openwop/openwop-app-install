@@ -51,7 +51,7 @@ describe('ADR 1185 ISO-9 — SQLite migration 60', () => {
 
       applyMigrations(db);
 
-      expect((db.prepare(`SELECT version FROM __schema_version WHERE id = 1`).get() as { version: number }).version).toBe(68); // 61 once #6516 (messaging_routing_rules.workflow_id nullable) is on top; 62/63 with ADR 1008 (envelope_correlations dropped); 64 with ADR 1221 P2 (host_ext_kv_ns_expires); 65 with `webhooks.created_by`; 66 with ADR 1226 P5a (idx_runs_completed); 67 with ADR 1219 P4 (media_bytes); 68 with MSG-2 (routing-rule target triggers)
+      expect((db.prepare(`SELECT version FROM __schema_version WHERE id = 1`).get() as { version: number }).version).toBe(69); // 61 once #6516 (messaging_routing_rules.workflow_id nullable) is on top; 62/63 with ADR 1008 (envelope_correlations dropped); 64 with ADR 1221 P2 (host_ext_kv_ns_expires); 65 with `webhooks.created_by`; 66 with ADR 1226 P5a (idx_runs_completed); 67 with ADR 1219 P4 (media_bytes); 68 with MSG-2 (routing-rule target triggers)
       for (const t of PARENT_TENANT_TABLES) expect(hasCol(db, t), t).toEqual({ notnull: 0 });
       expect(db.prepare(`SELECT count, tenant_id FROM run_budget`).all()).toEqual([{ count: 3, tenant_id: null }]);
       expect(db.prepare(`SELECT tenant_id FROM effect_escape_ledger`).all()).toEqual([{ tenant_id: null }]);

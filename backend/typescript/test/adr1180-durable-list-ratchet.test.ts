@@ -150,7 +150,7 @@ const COLLECTION_LIST_SITES: Record<string, number> = {
   'host/externalCollaborators.ts': 1,
   'host/featureToggles/service.ts': 6,
   'host/governanceService.ts': 1,
-  'host/hostExtPersistence.ts': 2,
+  'host/hostExtPersistence.ts': 3, // the third: listByIndex's fallback on a HOST-GLOBAL index, which has no tenant to slice by (ADR 1220 P8a)
   'host/ignitionGuard.ts': 1,
   'host/inMemorySurfaces.ts': 4,
   'host/kanbanService.ts': 21,
@@ -178,7 +178,7 @@ const COLLECTION_LIST_SITES: Record<string, number> = {
 };
 
 /** The headline number: the sum of the table above. Moves with it, in the same commit. */
-const COLLECTION_LIST_CEILING = 329;
+const COLLECTION_LIST_CEILING = 330;
 
 /** src-relative file → [zero-arg `.list()` calls the scanner did NOT resolve, what they are]. */
 const UNRESOLVED_LIST_SITES: Record<string, [number, string]> = {

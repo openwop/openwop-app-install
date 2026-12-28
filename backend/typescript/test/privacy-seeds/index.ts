@@ -2,11 +2,12 @@
  *  catalog namespace SEEDED in the D3 ratchet. */
 import type { PrivacySeed } from './kit.js';
 import { hostChatSeed } from './host-chat.js';
-import { hostCanvasSeed, hostKanbanSeed, hostMembersSeed, hostMemorySeed, hostSchedulerSeed } from './host-workspace.js';
+import { hostCanvasSeed, hostDeactivatedMembersSeed, hostKanbanSeed, hostMembersSeed, hostMemorySeed, hostSchedulerSeed } from './host-workspace.js';
 import { consentSeed, usersSeed } from './users-consent.js';
 import { SEEDS_A } from './batch-a.js';
 import { SEEDS_B, SUPERADMIN_SEEDS_B } from './batch-b.js';
 import { SEEDS_C } from './batch-c.js';
+import { actorTrailSeed } from './actor-trail.js';
 import { emailScheduleSeed } from './email-schedule.js';
 import { adUploadReportSeed } from './ad-upload-report.js';
 import { brandRuleProposalSeed } from './brand-rule-proposal.js';
@@ -19,6 +20,7 @@ export const PRIVACY_SEEDS: readonly PrivacySeed[] = [
   usersSeed,
   consentSeed,
   hostMembersSeed,
+  hostDeactivatedMembersSeed,
   hostChatSeed,
   hostKanbanSeed,
   hostSchedulerSeed,
@@ -27,6 +29,7 @@ export const PRIVACY_SEEDS: readonly PrivacySeed[] = [
   ...SEEDS_A,
   ...SEEDS_B,
   ...SEEDS_C,
+  actorTrailSeed,
   emailScheduleSeed,
   adUploadReportSeed,
   brandRuleProposalSeed,

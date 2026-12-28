@@ -8,6 +8,7 @@
  * the suspended node's index + the resolved value as input.
  */
 
+import { actorTrailEnabled, noteActor } from '../host/actorTrail.js';
 import { gateRequiresSession, REQUIRES_SESSION_REASON } from '../host/approvalGateDecide.js';
 import { APPROVAL_DATA_LOOPBACK_FIELD, LOOPBACK_EXHAUSTED_REASON } from '../executor/loopbackWire.js';
 import { isRefineResolution } from '../executor/loopback.js';
@@ -21,6 +22,7 @@ import type { Storage } from '../storage/storage.js';
 import { credentialStatusFor } from '../features/connections/connectionsService.js';
 import { OpenwopError, type InterruptRecord, type RunRecord } from '../types.js';
 import { getInstanceId } from '../host/instanceId.js';
+import { withTenantScope } from '../storage/eventEraAdapter.js';
 import { assertResumeMatchesSchema } from '../host/resumeSchemaValidation.js';
 import { assertAnswersNameRaisedQuestions } from '../host/interruptFormRules.js';
 import { expiringPromptOf, registerExpiringPromptProfile, setExpiringPromptResumer } from '../host/interruptExpiry.js';
@@ -369,6 +371,7 @@ export function registerInterruptRoutes(app: Express, deps: Deps): void {
       // ADR 0778 D6 — one derivation for both session lanes (`reviewerOf`).
       await resolveAndResume(storage, hostSuite, interrupt.interruptId, body?.resumeValue, await reviewerOf(req));
       const run = await storage.getRun(runId);
+      if (run) noteActor(req, { kind: 'interrupt.answer', tenantId: run.tenantId, target: { runId }, nodeId });
       res.json({ runId, nodeId, status: run?.status ?? 'running' });
     } catch (err) {
       next(err);
@@ -405,6 +408,7 @@ export function registerInterruptRoutes(app: Express, deps: Deps): void {
       // no session reaches this route, so a cookie never stands in for the proof.
       await resolveAndResume(storage, hostSuite, interrupt.interruptId, body?.resumeValue, { capabilityToken: true, tokenPresented: true });
       const run = await storage.getRun(interrupt.runId);
+      if (run) noteActor(req, { kind: 'interrupt.answer', tenantId: run.tenantId, target: { runId: run.runId }, nodeId: interrupt.nodeId, viaLink: true });
       res.json({ runId: interrupt.runId, nodeId: interrupt.nodeId, status: run?.status });
     } catch (err) {
       next(err);
@@ -503,6 +507,16 @@ ${bodyHtml}
         ...(voter ? { voter, voterSig: sig } : {}),
         ...(comment ? { comment } : {}),
       }, { capabilityToken: true, tokenPresented: true });
+      // ADR 1381 D2: the trail never fails the act, and the decision is already recorded,
+      // so the run lookup it needs happens only when the trail is on, and its failure is logged.
+      if (actorTrailEnabled()) {
+        try {
+          const run = await storage.getRun(interrupt.runId);
+          if (run) noteActor(req, { kind: 'interrupt.answer', tenantId: run.tenantId, target: { runId: run.runId }, nodeId: interrupt.nodeId, viaLink: true });
+        } catch (err) {
+          log.warn('actor_trail_write_failed', { kind: 'interrupt.answer', error: err instanceof Error ? err.message : String(err) });
+        }
+      }
       res.status(200).type('html').send(confirmShell('Decision recorded',
         `<h1 style="font-size:1.1rem">Decision recorded</h1><p>Your ${esc(action === 'approve' ? 'approval' : 'rejection')} was recorded. You can close this page.</p>`));
     } catch (err) {
@@ -1807,7 +1821,11 @@ export async function dispatchGateResume(
   // returns immediately (we don't await `next` here) — only the
   // background executor work serializes.
   const prevChain = runResumeChains.get(interrupt.runId) ?? Promise.resolve();
-  const next: Promise<void> = prevChain.then(async () => {
+  // ADR 1189: this work outlives the request, whose database scope ends with the
+  // response. It runs under the run's own tenant, as the async chat turn does
+  // (ADR 1238). Without it the read below found no run under enforced row-level
+  // security: the decision was recorded and the run waited for ever.
+  const next: Promise<void> = prevChain.then(() => withTenantScope(run.tenantId, async () => {
     // Read the run AFTER the previous resume's executor has fully settled
     // and persisted its snapshot, and after any execution on another host
     // has parked it. This is what fixes the race — pre-chain, every
@@ -1864,7 +1882,7 @@ export async function dispatchGateResume(
     // AWAIT here — the chain's whole purpose is that the next
     // resume's snapshot read sees this executor's persist.
     await executeRun(storage, freshRun, wf.definition, { ...resumeOptions, ...(parked.claimed ? { executionPreclaimed: true } : {}) });
-  }).catch((err) => {
+  })).catch((err) => {
     log.error('resume dispatch failed', {
       runId: interrupt.runId,
       error: err instanceof Error ? err.message : String(err),

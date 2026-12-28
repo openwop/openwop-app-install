@@ -57,9 +57,11 @@ export interface CanvasHandlers {
   onComments?: (sectionId: string) => void;
 }
 
-export function CmsCanvas({ sections, editingId, selectedId, structure, formOnly, renderEditor, handlers, openComments = null }: {
+export function CmsCanvas({ sections, keyOf, editingId, selectedId, structure, formOnly, renderEditor, handlers, openComments = null }: {
   /** The sections as drawn (shared references and the preview locale resolved). */
   sections: Section[];
+  /** The id a section came with, which stays when its first save gives it another. */
+  keyOf?: ((sectionId: string) => string) | undefined;
   editingId: string | null;
   selectedId: string | null;
   /** False on the translator surface: no moving, duplicating, deleting or adding. */
@@ -106,7 +108,7 @@ export function CmsCanvas({ sections, editingId, selectedId, structure, formOnly
 
   const items = sections.map((s, i) => (
     <CanvasSection
-      key={s.sectionId}
+      key={keyOf?.(s.sectionId) ?? s.sectionId}
       section={s}
       index={i}
       count={sections.length}

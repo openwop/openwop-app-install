@@ -260,6 +260,12 @@ describe('never a grant', () => {
       // NARROWS: the fired run's surface calls go through bindRunToClient, which
       // checks THAT person's scope on the exact client org; absent ⇒ refused.
       'features/campaign-ops/reports/schedule.ts',
+      // ADR 0787 (note of 2026-12-26): NARROWS only — a run whose workflow a key last changed
+      // records its causing member among the people whose scopes narrow the key's own.
+      'host/runLimits.ts',
+      // ADR 0787 (same note): NARROWS only — a definition a run writes is marked with the
+      // run's key, when a key is behind it; the mark can only add that key's limits.
+      'host/workflowWriter.ts',
       'host/scheduleDaemon.ts', // forwarded from host-written job metadata onto the run
       'routes/scheduler.ts', // RESERVED job-metadata key — stripped from client metadata
       'host/schedulingService.ts', // DSAR: an erased creator's stamp is scrubbed. ADR 0908 D2: a goal's job also STOPS with this person; it never grants

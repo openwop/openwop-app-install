@@ -15,6 +15,7 @@
  * @see src/routes/runs.ts — the POST /v1/runs recipe this mirrors
  */
 
+import { limitsOfStartingRun, type RunLimits } from './runLimits.js';
 import { randomUUID } from 'node:crypto';
 import { OpenwopError } from '../types.js';
 import type { RunRecord } from '../types.js';
@@ -84,6 +85,11 @@ export async function startWorkflowRun(
      *  Stamped onto the reserved `run.metadata.orgScopeSubject` after the strip;
      *  it narrows which orgs the run's surfaces may reach and grants nothing. */
     orgScopeSubject?: string;
+    /** Whoever set this run off without being its actor (the caller of a schedule's
+     *  "Run now"). A key's limits bind the run (`host/runLimits.ts`); a person's do not. */
+    startedBy?: string;
+    /** The limits of the run that set this one up for later (`ScheduledJob.runLimits`). */
+    limits?: RunLimits;
     /** ADR 1211 D5.1 — `orgScopeSubject` started THIS run by their own action (pressed
      *  Run, approved it), so it may open the project files they can open. Never set it
      *  for whoever set up a trigger or a schedule. */
@@ -169,6 +175,7 @@ export async function startWorkflowRun(
       { workflowId: input.workflowId, reason: 'workflow_budget_exhausted' },
     );
   }
+  const hostEventCause = input.metadata?.hostEvent !== undefined;
   const runId = input.runId ?? randomUUID();
   const now = new Date().toISOString();
   const run: RunRecord = {
@@ -210,7 +217,12 @@ export async function startWorkflowRun(
     // and the budget cap above (the ADR 0823 ordering requirement): a foreign,
     // missing or refused workflow never consumes a run, and an insert that throws
     // (including a peer's identical deterministic run) gives the unit back.
-    await insertRunWithStartContext(storage, run, { definition: wf.definition, enqueueDispatch: true, admission: chargedAdmission(), ...(input.idempotencyCommit ? { idempotencyCommit: input.idempotencyCommit } : {}) });
+    // A key that armed or started this run binds it, and so do the limits, whole, of the run
+    // that is starting it. A host event is a new cause: whatever raised it, the binding's
+    // own author and the workflow's writer decide.
+    if (!hostEventCause) run.metadata = { ...run.metadata, ...limitsOfStartingRun(input.limits) };
+    const limitKeys = [input.startedBy, input.orgScopeSubject].filter((k): k is string => k !== undefined);
+    await insertRunWithStartContext(storage, run, { definition: wf.definition, limitKeys, enqueueDispatch: true, admission: chargedAdmission(), ...(input.idempotencyCommit ? { idempotencyCommit: input.idempotencyCommit } : {}) });
   } catch (err) {
     // Two workers can observe an expired Kanban/work-source lease at the same
     // time. The deterministic primary key is the final arbiter: when another

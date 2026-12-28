@@ -5,6 +5,7 @@ import { registerJob } from '../../src/host/schedulingService.js';
 import { addSubjectNote } from '../../src/host/subjectMemory.js';
 import { setSubjectKnowledge } from '../../src/host/subjectKnowledge.js';
 import { createCanvasForTenant, snapshotCanvas } from '../../src/host/canvasSurface.js';
+import { createMember, createOrg, deactivateMember } from '../../src/host/accessControlService.js';
 import { personSubject } from '../../src/host/subject.js';
 import { seedMembersPath } from '../helpers/seedMember.js';
 import { canary, expectStatus, subjectEvidence, type PrivacySeed } from './kit.js';
@@ -18,6 +19,20 @@ export const hostMembersSeed: PrivacySeed = {
     const r = await ctx.admin.post(seedMembersPath(orgId), { displayName: ctx.canary('access-members'), subject: userId, email, roles: ['viewer'] });
     expectStatus('seed member', r, 201);
     return [canary(ctx, 'access-members')];
+  },
+};
+
+/** ADR 0815 D7 — in a second org: in the subject's own, `hostMembersSeed` keeps them active. */
+export const hostDeactivatedMembersSeed: PrivacySeed = {
+  id: 'host-deactivated-members',
+  owner: 'host',
+  covers: ['access-deactivated-members'],
+  async run(ctx) {
+    const { tenantId, userId, email } = ctx.subject;
+    const { orgId } = await createOrg({ tenantId, createdBy: 'user:privacy-seed', name: ctx.probe('access-deactivated-members') });
+    const m = await createMember({ tenantId, orgId, subject: userId, email, displayName: ctx.canary('access-deactivated-members') });
+    if (!(await deactivateMember(m.memberId))) throw new Error('seed: the member was not deactivated');
+    return [canary(ctx, 'access-deactivated-members')];
   },
 };
 

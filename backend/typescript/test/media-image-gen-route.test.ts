@@ -15,10 +15,17 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { getSetCookies } from './headerCookies.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { Resvg } from '@resvg/resvg-js';
 import { createApp } from '../src/index.js';
+import { cutoutBounds, layoutPieces } from '../src/features/scene-composer/compose.js';
+import { buildSceneComposerSurface } from '../src/features/scene-composer/surface.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { setSecret } from '../src/byok/secretResolver.js';
+import { issueApiKey } from '../src/features/developer-keys/apiKeyService.js';
+import { storeMediaAsset } from '../src/host/inMemorySurfaces.js';
+import { createProject } from '../src/features/projects/projectsService.js';
+import { createAsset, getAsset } from '../src/features/media/mediaService.js';
 
 let BASE: string;
 let server: http.Server;
@@ -230,5 +237,116 @@ describe('ai-edit / ai-upscale routes (ADR 0401 P3)', () => {
     const r = await c.get<ProvidersBody>(M(orgId, '/image-providers'));
     const rep = r.body.providers.find((p) => p.provider === 'replicate');
     expect(rep?.ops.sort()).toEqual(['background-remove', 'edit', 'generate', 'inpaint', 'upscale']);
+  });
+});
+
+/** ADR 1383. Red when: an image with a background is placed; the paid room is bought before
+ *  the pieces are checked; a product's pixels change; the provenance loses a source; the
+ *  toggle or `workspace:write` stops gating; another org's image is accepted. */
+describe('scene composer (ADR 1383)', () => {
+  const png = (w: number, h: number, body: string): string =>
+    Buffer.from(new Resvg(`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}">${body}</svg>`).render().asPng()).toString('base64');
+  const SOFA = png(200, 100, '<rect x="20" y="20" width="160" height="60" fill="#12a34b"/>');
+  const LAMP = png(50, 100, '<rect x="10" y="10" width="30" height="80" fill="#a01070"/>');
+  const SOLID = png(100, 100, '<rect width="100" height="100" fill="#cccccc"/>');
+  const ROOM = png(1200, 800, '<rect width="1200" height="800" fill="#f0f0f0"/>');
+  const C = (orgId: string): string => `/host/openwop-app/scene-composer/orgs/${encodeURIComponent(orgId)}/compose`;
+  interface Composed { asset: AssetView; sceneAssetId: string; placed: Array<{ assetId: string; x: number; y: number; w: number; h: number }> }
+  const upload = async (c: ReturnType<typeof client>, orgId: string, contentBase64: string, name: string): Promise<string> => {
+    const r = await c.post<AssetView>(M(orgId, '/assets'), { contentBase64, contentType: 'image/png', name });
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    return r.body.assetId;
+  };
+  const toggle = (status: 'on' | 'off') => saveConfig({ ...getToggleDefault('scene-composer')!, status }, 'test');
+  afterAll(() => toggle('off'));
+
+  it('places the pieces in a room from the library, pixels unchanged, with every source on record', async () => {
+    const { c, orgId, tenantId } = await ownerWithOrg();
+    const [sofa, lamp, room] = [await upload(c, orgId, SOFA, 'sofa.png'), await upload(c, orgId, LAMP, 'lamp.png'), await upload(c, orgId, ROOM, 'room.png')];
+    const body = { scene: { assetId: room }, items: [{ assetId: sofa, scale: 0.4 }, { assetId: lamp, place: 'tabletop' }], name: 'Den' };
+    await toggle('off');
+    expect((await c.post(C(orgId), body)).status, 'off by default').toBe(404);
+    await toggle('on');
+    const r = await c.post<Composed>(C(orgId), body);
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    const [s, l] = r.body.placed;
+    expect(s!.w).toBeCloseTo(0.4, 2);
+    expect(l!.y + l!.h, 'the lamp stands on the sofa').toBeCloseTo(s!.y, 5);
+    expect(r.body.asset.lineage).toMatchObject({ grounding: { mode: 'composite', op: 'compose-scene', sources: [{ assetId: room }, { assetId: sofa }, { assetId: lamp }] } });
+    expect(r.body.asset.lineage, 'nothing in it was made by AI').not.toHaveProperty('generatedBy');
+
+    const bytes = Buffer.from(await (await fetch(`${BASE}${r.body.asset.serveUrl}`)).arrayBuffer());
+    const at = (x: number, y: number): number[] => {
+      const g = new Resvg(`<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800"><image width="1200" height="800" href="data:image/png;base64,${bytes.toString('base64')}"/></svg>`).render();
+      const o = (Math.round(y * 800) * 1200 + Math.round(x * 1200)) * 4;
+      return [...g.pixels.subarray(o, o + 3)];
+    };
+    expect(at(s!.x + s!.w / 2, s!.y + s!.h / 2)).toEqual([0x12, 0xa3, 0x4b]);
+    expect(at(l!.x + l!.w / 2, l!.y + l!.h / 2)).toEqual([0xa0, 0x10, 0x70]);
+    expect(at(0.02, 0.05)).toEqual([0xf0, 0xf0, 0xf0]);
+
+    // The same request is the same picture, so it is the same library image.
+    expect((await c.post<Composed>(C(orgId), body)).body.asset.assetId).toBe(r.body.asset.assetId);
+    // A workflow gets ids, never a link that opens the file.
+    const fromRun = await buildSceneComposerSurface({ tenantId }).compose!({ orgId, sceneAssetId: room, items: body.items });
+    expect(fromRun).toEqual({ assetId: r.body.asset.assetId, placed: r.body.placed });
+  });
+
+  it('takes a project write check on whoever acts in a run, not on someone who only approved it (ADR 1211 D5.1)', async () => {
+    const tenantId = `user:scene-${uniq()}`, orgId = tenantId;
+    const ownerSubject = { kind: 'project' as const, id: (await createProject(tenantId, orgId, { name: 'Launch' }, tenantId)).id };
+    const reader = `apikey:${(await issueApiKey({ tenantId, name: 'k', createdBy: tenantId, scopes: ['workspace:read'] })).key.keyId}`;
+    const inProject = async (contentBase64: string, name: string): Promise<string> => {
+      const { token } = await storeMediaAsset(tenantId, { contentBase64, contentType: 'image/png', owner: { orgId, ownerSubject } });
+      return (await createAsset({ tenantId, orgId, name, contentType: 'image/png', sizeBytes: 70, storageRef: token, serveToken: token, uploadedBy: tenantId, ownerSubject })).assetId;
+    };
+    const [sofa, room] = [await inProject(SOFA, 'sofa.png'), await inProject(ROOM, 'room.png')];
+    const compose = (who: object) => buildSceneComposerSurface({ tenantId, ...who }).compose!({ orgId, sceneAssetId: room, items: [{ assetId: sofa }] });
+    await expect(compose({ actingUserId: reader })).rejects.toMatchObject({ code: 'not_found', message: 'Owning project not found in this organization.' });
+    const made = await compose({ orgScopeSubject: reader, orgScopeSubjectStartedRun: true });
+    expect(await getAsset(tenantId, orgId, String(made.assetId))).toMatchObject({ ownerSubject, uploadedBy: 'system' });
+  });
+
+  it('makes the room from a brief, and checks the pieces before paying for it', async () => {
+    const { c, orgId } = await ownerWithOrg();
+    await toggle('on');
+    const [sofa, solid] = [await upload(c, orgId, SOFA, 'sofa.png'), await upload(c, orgId, SOLID, 'solid.png')];
+    const scene = { brief: 'A bright living room with oak floors', provider: 'mock' };
+    const names = async (): Promise<string[]> => (await c.get<AssetsBody>(M(orgId, '/assets'))).body.assets.map((a) => a.name).sort();
+    const refused = await c.post(C(orgId), { scene, items: [{ assetId: sofa }, { assetId: solid }] });
+    expect(refused.status).toBe(422);
+    expect(refused.body.details).toMatchObject({ reason: 'background_not_removed', items: [1] });
+    expect(await names(), 'no room was made').toEqual(['sofa.png', 'solid.png']);
+
+    const ok = await c.post<Composed>(C(orgId), { scene, items: [{ assetId: sofa }] });
+    expect(ok.status, JSON.stringify(ok.body)).toBe(201);
+    expect(ok.body.asset.lineage).toMatchObject({ generatedBy: 'ai', derivedFrom: ok.body.sceneAssetId });
+    expect(await names()).toHaveLength(4);
+    const noKey = await c.post(C(orgId), { scene: { brief: 'A den' }, items: [{ assetId: sofa }] });
+    expect(noKey.status).toBe(409);
+  });
+
+  it('refuses a bad request, a reader, and another organization\'s image', async () => {
+    const { owner, viewer, orgId } = await ownerWithViewer();
+    await toggle('on');
+    const [sofa, room] = [await upload(owner, orgId, SOFA, 'sofa.png'), await upload(owner, orgId, ROOM, 'room.png')];
+    const items = [{ assetId: sofa }];
+    for (const bad of [{ items }, { scene: { assetId: room, brief: 'x' }, items }, { scene: { assetId: room }, items: [] }, { scene: { assetId: room }, items: Array(9).fill(items[0]) }, { scene: { assetId: room }, items: [{ assetId: sofa, place: 'ceiling' }] }, { scene: { assetId: room }, items: [{ assetId: sofa, scale: 2 }] }, { scene: { assetId: room }, items: [{ assetId: sofa, rotate: 1 }] }]) {
+      expect((await owner.post(C(orgId), bad)).status, JSON.stringify(bad)).toBe(400);
+    }
+    expect((await viewer.post(C(orgId), { scene: { assetId: room }, items })).status).toBe(403);
+    const other = await ownerWithOrg();
+    expect((await other.c.post(C(orgId), { scene: { assetId: room }, items })).status).toBe(404);
+    expect((await other.c.post(C(other.orgId), { scene: { assetId: room }, items })).status).toBe(404);
+  });
+
+  it('keeps every piece inside the picture, however many or tall', () => {
+    const pieces = Array.from({ length: 8 }, (_, i) => ({ place: (['floor', 'wall', 'tabletop'] as const)[i % 3]!, aspect: i % 2 ? 0.05 : 9, x: i / 7 }));
+    for (const b of layoutPieces(pieces, 1.5)) {
+      expect(Math.min(b.x, b.y)).toBeGreaterThanOrEqual(0);
+      expect(b.x + b.w).toBeLessThanOrEqual(1.000001);
+      expect(b.y + b.h).toBeLessThanOrEqual(1);
+    }
+    expect(cutoutBounds({ mime: 'image/png', base64: png(10, 10, '') }), 'an empty picture is not a piece').toBeNull();
   });
 });

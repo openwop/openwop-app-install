@@ -17,6 +17,7 @@
 import type { Express, Request } from 'express';
 import { OpenwopError } from '../types.js';
 import {
+  assertNotDeactivated,
   createMember,
   deleteMember,
   getMember,
@@ -252,6 +253,7 @@ export function registerOrgAddExistingRoutes(app: Express, g: AddExistingGuards)
         await deleteMember(placeholder.memberId, actor ? { actor } : {});
         memberAdded(linked, actor);
       } else {
+        await assertNotDeactivated(tenantId, req.params.orgId, who.subject); // ADR 0815 D7
         const updated = await updateMember(placeholder.memberId, { subject: who.subject });
         if (!updated) throw new OpenwopError('not_found', 'Member not found.', 404, { memberId: req.params.memberId });
         linked = updated;

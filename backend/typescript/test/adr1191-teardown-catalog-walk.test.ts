@@ -68,6 +68,7 @@ import { registerReleaseOrgDeletedHook } from '../src/features/cms/releaseServic
 import { registerSiteStateOrgDeletedHook } from '../src/features/publishing/siteStateOrgDelete.js';
 import { registerLegacyMigrationOrgDeletedHook } from '../src/features/cms/pageExperimentsService.js';
 import { registerWorkspaceSsoOrgDeletedHook } from '../src/host/auth/workspaceSso.js';
+import { registerOrgKeysOrgDeletedHook } from '../src/routes/byok.js';
 import { pruneAbandonedAnonTenants, isLaterThan } from '../src/host/retentionSweepDaemon.js';
 import { buildDataHealthReport } from '../src/features/data-health/service.js';
 import type { RunRecord } from '../src/types.js';
@@ -217,7 +218,20 @@ describe('ADR 1191 — (2)-(4) compareTenantTeardown', () => {
     const skipped = await compareTenantTeardown(s2, T, { entries });
     expect(storeOf(skipped, 'w:cycle-a')).toMatchObject({ status: 'incomplete', skipped: 1 });
     expect(skipped.complete).toBe(false);
+    // Issue 7539: finding a row of the tenant's own beside it does not make the store read in full.
+    await put(s2, 'w:cycle-a', 'mine', { tenantId: T });
+    const both = await compareTenantTeardown(s2, T, { entries });
+    expect(storeOf(both, 'w:cycle-a')).toMatchObject({ status: 'leftover', remaining: 1, skipped: 1 });
+    expect(both.complete).toBe(false);
     await s2.close();
+    // Nor does a marker, when the store's rows do not name their tenant.
+    const s3 = await openStorage('memory://');
+    await put(s3, 'w:line', 'l1', { note: 'no tenant field' });
+    await s3.kvSet(`hostextidx:w:line:${T}:l1`, '1');
+    const marked = await compareTenantTeardown(s3, T, { entries });
+    expect(storeOf(marked, 'w:line')).toMatchObject({ status: 'leftover', remaining: 0, markersOnly: true });
+    expect(marked.complete).toBe(false);
+    await s3.close();
 
     // Out of budget: stores past the read budget are not reached, and the walk says so.
     const budget = await compareTenantTeardown(s, T, { entries, maxReads: 1 });
@@ -713,7 +727,7 @@ describe('ADR 1191 — (8) the org-delete subscribers the catalog implies', () =
   });
 
   it('M5: on the committed catalog, deleteOrg plus the REAL registered hooks cover every implied subscriber', async () => {
-    // The real registrations: orgs at module load, webinars, cms, publishing and workspace sign-on through the
+    // The real registrations: orgs at module load, webinars, cms, publishing, workspace sign-on and org keys through the
     // functions their features' registerRoutes call.
     registerWebinarSyncOrgDeletedHook();
     registerLegacyMigrationOrgDeletedHook();
@@ -722,6 +736,7 @@ describe('ADR 1191 — (8) the org-delete subscribers the catalog implies', () =
     registerComponentOrgDeletedHook();
     registerProposalOrgDeletedHook();
     registerWorkspaceSsoOrgDeletedHook();
+    registerOrgKeysOrgDeletedHook();
     const hooks = listOrgDeletedHooks();
     expect(hooks.map((h) => h.id)).toEqual(expect.arrayContaining(['orgs.invitations', 'webinars.sync-state', 'cms.experiments-legacy-migration', 'workspace-sso.connection']));
     const here = dirname(fileURLToPath(import.meta.url));
@@ -729,8 +744,8 @@ describe('ADR 1191 — (8) the org-delete subscribers the catalog implies', () =
     const d = compareOrgDeletedSubscribers(catalog.entries, { ownCascade: ORG_DELETE_OWN_CASCADE, hooks });
     expect(d.missing).toEqual([]);
     expect(d.unmapped).toEqual([]);
-    // The four stores whose org link is in the key are covered by it, not diffs.
-    expect(d.coveredByKey.map((u) => u.collection).sort()).toEqual(['auth:workspace-sso', 'experiments:legacy-migration', 'orgs:invite-hashidx', 'webinars:sync-state']);
+    // The five stores whose org link is in the key are covered by it, not diffs.
+    expect(d.coveredByKey.map((u) => u.collection).sort()).toEqual(['auth:workspace-sso', 'experiments:legacy-migration', 'orgs:invite-hashidx', 'sql:byok_secrets', 'webinars:sync-state']);
     expect(d.undeclared).toEqual([]);
     expect(d.diffs).toBe(0);
     expect(d.refuseGuarded).toBeGreaterThan(0);
@@ -738,7 +753,7 @@ describe('ADR 1191 — (8) the org-delete subscribers the catalog implies', () =
     const s = await openStorage('memory://');
     try {
       const health = await buildDataHealthReport({ storage: s });
-      expect(health.checks.find((c) => c.id === 'org-subscribers')).toMatchObject({ code: 'clean', params: expect.objectContaining({ coveredByKey: 4, missing: 0, unmapped: 0 }) });
+      expect(health.checks.find((c) => c.id === 'org-subscribers')).toMatchObject({ code: 'clean', params: expect.objectContaining({ coveredByKey: 5, missing: 0, unmapped: 0 }) });
     } finally { await s.close(); }
   });
 });

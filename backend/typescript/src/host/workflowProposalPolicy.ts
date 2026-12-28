@@ -37,7 +37,7 @@ const store = new DurableCollection<ProposalAutoApprovePolicy>(
   (r) => r.tenantId,
 );
 declareCollection('workflow-proposal-autoapprove', { // ADR 1169 P2
-  owner: 'host', description: 'One auto-approve policy for read-only workflow proposals from one agent profile in a tenant, and the super admin who enabled it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'tenant policy, kept until cleared' }, references: [{ field: 'agentProfileId', target: 'agent-profile', onDelete: 'keep' }],
+  owner: 'host', description: 'One auto-approve policy for read-only workflow proposals from one agent profile in a tenant, and the super admin who enabled it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseSubjectProposalPolicies', retention: { kind: 'permanent', reason: 'tenant policy, kept until cleared' }, references: [{ field: 'agentProfileId', target: 'agent-profile', onDelete: 'keep' }],
 });
 
 // Grade-code C3 — tenant ids themselves contain ':' (`org:*`, `anon:*`), so

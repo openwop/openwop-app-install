@@ -96,6 +96,9 @@ interface NotificationPreferences {
    *  notifications keyed `metadata.conversationId` (dormant until a producer
    *  emits conversation-addressed notifications — ADR 0196 OQ-1). */
   mutedConversations?: string[];
+  /** Requests this person put off: notification id → when it comes back (ISO). Only their
+   *  own inbox reads it; the request stays open for everyone, and its deadline runs on. */
+  snoozed?: Record<string, string>;
   version: 1;
   updatedAt: string;
 }
@@ -107,7 +110,7 @@ const prefs = new DurableCollection<NotificationPreferences>(
   (p) => `${p.tenantId}:${p.userId}`,
 );
 declareCollection('notifications:prefs', { // ADR 1169 P2
-  owner: 'notifications', description: 'The notification preferences of one user: global mute, per-type settings, quiet hours with time zone and muted conversations', tenantKey: 'id-prefix', pii: ['userId', 'quietHours.timezone', 'mutedConversations'], erasure: 'eraser', eraser: 'eraseNotificationPreferencesSubject', retention: { kind: 'permanent', reason: 'one row per user, overwritten on save and deleted on subject erasure' },
+  owner: 'notifications', description: 'The notification preferences of one user: global mute, per-type settings, quiet hours with time zone, muted conversations and snoozed requests', tenantKey: 'id-prefix', pii: ['userId', 'quietHours.timezone', 'mutedConversations'], erasure: 'eraser', eraser: 'eraseNotificationPreferencesSubject', retention: { kind: 'permanent', reason: 'one row per user, overwritten on save and deleted on subject erasure' },
 });
 
 /** The seeded defaults, returned when a user has never saved prefs. Matches the
@@ -218,7 +221,8 @@ export function registerNotificationPreferenceRoutes(app: Express): void {
       // whole-blob replace, so a client built before the field existed (an older
       // SPA tab, the chat widget) would otherwise silently wipe every mute.
       const stored = await prefs.get(`${user.tenantId}:${user.userId}`);
-      const next_ = validatePreferences(req.body, user.tenantId, user.userId, new Date().toISOString(), stored?.mutedConversations);
+      // `snoozed` merges the same way, for the same reason.
+      const next_ = validatePreferences(req.body, user.tenantId, user.userId, new Date().toISOString(), stored ?? undefined);
       await prefs.put(next_);
       res.json({ preferences: next_ });
     } catch (err) {
@@ -229,14 +233,15 @@ export function registerNotificationPreferenceRoutes(app: Express): void {
 
 // ─── validation (every field bounded on write) ─────────────────────────────
 
-function validatePreferences(raw: unknown, tenantId: string, userId: string, now: string, storedMuted?: readonly string[]): NotificationPreferences {
+function validatePreferences(raw: unknown, tenantId: string, userId: string, now: string, stored?: Pick<NotificationPreferences, 'mutedConversations' | 'snoozed'>): NotificationPreferences {
   if (raw === null || typeof raw !== 'object') {
     throw new OpenwopError('validation_error', 'Request body MUST be a preferences object.', 400, {});
   }
   const body = raw as Record<string, unknown>;
   const mutedConversations = body.mutedConversations !== undefined
     ? validateMutedConversations(body.mutedConversations)
-    : storedMuted !== undefined ? [...storedMuted] : undefined; // merge-on-absent (ADR 0192 D7)
+    : stored?.mutedConversations; // merge-on-absent (ADR 0192 D7)
+  const snoozed = body.snoozed !== undefined ? validateSnoozed(body.snoozed, now) : stored?.snoozed;
   return {
     tenantId,
     userId,
@@ -244,6 +249,7 @@ function validatePreferences(raw: unknown, tenantId: string, userId: string, now
     types: validateTypes(body.types),
     quietHours: validateQuietHours(body.quietHours),
     ...(mutedConversations !== undefined ? { mutedConversations } : {}),
+    ...(snoozed !== undefined ? { snoozed } : {}),
     version: 1,
     updatedAt: now,
   };
@@ -268,6 +274,25 @@ function validateMutedConversations(raw: unknown): string[] {
     out.push(id);
   }
   return out;
+}
+
+/** At most 500 requests, each for at most 90 days. One that is already due is dropped, so
+ *  the row does not grow with every request a person ever put off. */
+function validateSnoozed(raw: unknown, now: string): Record<string, string> {
+  const bad = (message: string): OpenwopError => new OpenwopError('validation_error', message, 400, { field: 'snoozed' });
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw bad('Field `snoozed` MUST map notification ids to times.');
+  const entries = Object.entries(raw);
+  if (entries.length > 500) throw bad('Field `snoozed` MUST have at most 500 entries.');
+  const at = Date.parse(now);
+  const out: Array<[string, string]> = [];
+  for (const [id, until] of entries) {
+    const due = typeof until === 'string' ? Date.parse(until) : NaN;
+    if (id.length === 0 || id.length > 128 || Number.isNaN(due) || due > at + 90 * 86_400_000) {
+      throw bad('Each `snoozed` entry MUST map an id of 1-128 chars to a time within 90 days.');
+    }
+    if (due > at) out.push([id, new Date(due).toISOString()]);
+  }
+  return Object.fromEntries(out);
 }
 
 function validateTypes(raw: unknown): TypePreference[] {

@@ -19,6 +19,8 @@ import { catalogVisible, type CatalogVisibilityOpts } from './workflowLifecycle.
 import { tryDurableStorage } from './durable/durableStore.js';
 import { createLogger } from '../observability/logger.js';
 import { afterEntityDeleted } from './entityDeleted.js';
+import { revisionHashOf } from './definitionHash.js';
+import { definitionWriterKey, stampWriter, type WorkflowWriter } from './workflowWriter.js';
 
 const log = createLogger('host.workflowsRegistry');
 
@@ -28,18 +30,33 @@ const registry = new Map<string, WorkflowDefinition>();
 const KEY_PREFIX = 'wfreg:';
 const key = (workflowId: string): string => `${KEY_PREFIX}${workflowId}`;
 
+/** `def` with its writer recorded (`host/workflowWriter.ts`). The write functions below
+ *  default to `'host'` for tests; host code must say who is writing, which
+ *  `test/adr0787-schedule-door.test.ts` holds over every call in `src/`. The head is compared only
+ *  when it names a key: that is the only case the comparison can change. */
+function stampedFor(def: WorkflowDefinition, writer: WorkflowWriter, head: WorkflowDefinition | null): WorkflowDefinition {
+  const same = head !== null && definitionWriterKey(head) !== undefined && revisionHashOf(head) === revisionHashOf(def);
+  return stampWriter(def, writer, head, same);
+}
+
 /** ADR 0473 (grade-data D5) — `registerWorkflow` with the durable write
  *  AWAITED. The propose path persists ownership + the approval hold durably;
  *  a fire-and-forget def write losing the race would leave a pending approval
  *  over a draft other instances can't resolve. Callers that need the
  *  cache-first fast path keep `registerWorkflow`. */
-export async function registerWorkflowDurable(def: WorkflowDefinition): Promise<void> {
+export async function registerWorkflowDurable(input: WorkflowDefinition, writer: WorkflowWriter = 'host'): Promise<WorkflowDefinition> {
   // ADR 0770 D2 — storage FIRST, cache second. The cache-first order meant a
   // failed durable write left THIS instance serving a definition no other
   // instance could resolve, behind a route that had already answered 201.
   const storage = tryDurableStorage();
+  // The head comes from STORAGE: this instance's cache never expires, and another
+  // instance may have taken the key's save.
+  const raw = storage && writer !== 'unchanged' ? await storage.kvGet(key(input.workflowId)) : null;
+  const head = raw ? (JSON.parse(raw) as WorkflowDefinition) : storage ? null : registry.get(input.workflowId) ?? null;
+  const def = stampedFor(input, writer, head);
   if (storage) await storage.kvSet(key(def.workflowId), JSON.stringify(def));
   registry.set(def.workflowId, def);
+  return def;
 }
 
 /** ADR 0770 D5 — the stored head, read FRESH (never the per-instance cache,
@@ -69,23 +86,25 @@ export async function readRegisteredWorkflowFresh(
 /** ADR 0770 D5 — register `def` only if the stored head is still `expectedRaw`
  *  (`null` ⇒ only if absent). Atomic ACROSS instances via
  *  `Storage.kvCompareAndSwap`; the cache is refreshed only on a won swap.
- *  Returns whether the write happened. */
-export async function registerWorkflowIfUnchanged(def: WorkflowDefinition, expectedRaw: string | null): Promise<boolean> {
+ *  Returns the definition as stored, or `null` when the swap was lost. */
+export async function registerWorkflowIfUnchanged(input: WorkflowDefinition, expectedRaw: string | null, writer: WorkflowWriter = 'host'): Promise<WorkflowDefinition | null> {
+  const def = stampedFor(input, writer, expectedRaw ? (JSON.parse(expectedRaw) as WorkflowDefinition) : null);
   const storage = tryDurableStorage();
   if (!storage) {
     const cached = registry.get(def.workflowId);
     const current = cached ? JSON.stringify(cached) : null;
-    if (current !== expectedRaw) return false;
+    if (current !== expectedRaw) return null;
     registry.set(def.workflowId, def);
-    return true;
+    return def;
   }
   const { swapped, actual } = await storage.kvCompareAndSwap(key(def.workflowId), expectedRaw, JSON.stringify(def));
   if (swapped) registry.set(def.workflowId, def);
   else if (actual) registry.set(def.workflowId, JSON.parse(actual) as WorkflowDefinition); // lost: adopt the winner
-  return swapped;
+  return swapped ? def : null;
 }
 
-export function registerWorkflow(def: WorkflowDefinition): void {
+export function registerWorkflow(input: WorkflowDefinition, writer: WorkflowWriter = 'host'): void {
+  const def = stampedFor(input, writer, registry.get(input.workflowId) ?? null);
   registry.set(def.workflowId, def);
   // Write through to durable storage so another instance can resolve it.
   const storage = tryDurableStorage();

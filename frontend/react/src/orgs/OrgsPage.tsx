@@ -88,6 +88,10 @@ export function OrgsPage(): JSX.Element {
           startEdit={c.startEdit}
           onDeleteMember={c.onDeleteMember}
           onSaveRoles={c.onSaveRoles}
+          onDeactivateMember={c.onDeactivateMember}
+          deactivated={c.deactivated}
+          onReactivateMember={c.onReactivateMember}
+          onRemoveDeactivated={c.onRemoveDeactivated}
           groupName={c.groupName}
           setGroupName={c.setGroupName}
           groupRoles={c.groupRoles}

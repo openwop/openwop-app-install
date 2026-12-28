@@ -63,9 +63,11 @@ const FRESH = new Date(now - 10 * DAY).toISOString();
 
 // Partial row shapes — the purgers read only { tenantId, updatedAt } + the key field, so a
 // minimal row over the real collection name exercises the real delete path (no `as` cast).
-const crmCol = () => new DurableCollection<{ contactId: string; tenantId: string; updatedAt: string }>('crm:contact', (c) => c.contactId);
-const profileCol = () => new DurableCollection<{ userId: string; tenantId: string; updatedAt: string }>('profiles:profile', (p) => p.userId);
-const commentCol = () => new DurableCollection<{ commentId: string; tenantId: string; updatedAt: string }>('comments:thread', (c) => c.commentId);
+// Each names its tenant like the shipped handle: the last handle built owns the registry
+// slot, and a warm worker's later files read it (adr1181-orphan-scan-catalog CAT-12).
+const crmCol = () => new DurableCollection<{ contactId: string; tenantId: string; updatedAt: string }>('crm:contact', (c) => c.contactId, undefined, (c) => c.tenantId);
+const profileCol = () => new DurableCollection<{ userId: string; tenantId: string; updatedAt: string }>('profiles:profile', (p) => p.userId, undefined, (p) => p.tenantId);
+const commentCol = () => new DurableCollection<{ commentId: string; tenantId: string; updatedAt: string }>('comments:thread', (c) => c.commentId, undefined, (c) => c.tenantId);
 
 let storage: Storage;
 beforeEach(async () => {

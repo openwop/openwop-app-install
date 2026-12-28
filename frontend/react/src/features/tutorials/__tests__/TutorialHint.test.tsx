@@ -62,6 +62,56 @@ describe('ADR 0488 D7 — contextual placement', () => {
     expect(screen.getByText('Teach me this')).toBeTruthy();
   });
 
+  it('offers the tutorial for the page, campaign step or tab the learner is on', () => {
+    // Each Campaign Studio page, each step of a campaign and each URL-bound tab has
+    // its own tutorial. The most specific surface wins: a named step beats the
+    // campaign overview, and a `?tab=` / `?view=` surface beats the bare page.
+    const href = (path: string): string | null | undefined => {
+      const { unmount } = renderAt(path);
+      const got = screen.queryByText('Teach me this')?.closest('a')?.getAttribute('href');
+      unmount();
+      return got;
+    };
+    const offered: Array<[string, string]> = [
+      ['/campaign-studio', 'campaign-studio-home'],
+      ['/campaigns', 'campaign-studio-home'],
+      ['/brand', 'campaign-studio-brand'],
+      ['/campaign-brief', 'campaign-studio-first-brief'],
+      ['/campaign-brief?tab=briefs', 'campaign-studio-briefs'],
+      ['/campaign-brief?tab=personas', 'campaign-studio-personas-and-research'],
+      ['/campaign-brief?brief=b1&tab=personas', 'campaign-studio-personas-and-research'],
+      ['/campaign-studio/campaigns/c1', 'campaign-studio-review-to-results'],
+      ['/campaign-studio/campaigns/c1/brief', 'campaign-studio-briefs'],
+      ['/campaign-studio/campaigns/c1/plan', 'campaign-studio-campaign-plan'],
+      ['/campaign-studio/campaigns/c1/create', 'campaign-studio-campaign-create'],
+      ['/campaign-studio/campaigns/c1/review', 'campaign-studio-campaign-review'],
+      ['/campaign-studio/campaigns/c1/launch', 'campaign-studio-campaign-launch'],
+      ['/campaign-studio/campaigns/c1/measure', 'campaign-studio-campaign-measure'],
+      ['/campaign-studio/plans/canvas-1', 'campaign-studio-plan-editor'],
+      ['/campaign-ops', 'campaign-studio-operations'],
+      ['/campaign-performance', 'campaign-studio-performance'],
+      ['/campaign-intelligence', 'campaign-studio-intelligence'],
+      ['/campaign-intelligence?view=links', 'campaign-studio-tagged-links'],
+      ['/campaign-playbooks', 'campaign-studio-playbooks'],
+    ];
+    for (const [path, id] of offered) expect(href(path), path).toBe(`/tutorials/${id}`);
+  });
+
+  it('every tutorial is offered somewhere, and every surface names a real route', async () => {
+    const { FEATURES } = await import('../../../chrome/features.js');
+    const routes = FEATURES.map((f) => f.path.split('/').filter(Boolean));
+    // `*` in a surface and `:param` in a route each stand for one segment.
+    const real = (surface: string): boolean => {
+      const want = (surface.split('?')[0] ?? '').split('/').filter(Boolean);
+      return routes.some((have) => have.length >= want.length
+        && want.every((seg, i) => seg === '*' || have[i]!.startsWith(':') || have[i] === seg));
+    };
+    for (const tut of TUTORIALS) {
+      expect(tut.surfaces?.length ?? 0, `${tut.id} is offered on no page`).toBeGreaterThan(0);
+      for (const s of tut.surfaces ?? []) expect(real(s), `${tut.id}: no route matches ${s}`).toBe(true);
+    }
+  });
+
   it('does NOT prefix-match a different feature (/commerce must not claim /commerce-connect)', () => {
     renderAt('/commerce-connect');
     expect(screen.queryByText('Teach me this')).toBeNull();

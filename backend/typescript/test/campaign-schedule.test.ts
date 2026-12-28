@@ -148,3 +148,52 @@ describe('a campaign schedule', () => {
     expect(() => parseCampaignSchedule({ startDate: '2027-02-29' })).toThrow(/calendar date/);
   });
 });
+
+/** ADR 0167 (addition 2026-12-26). Sabotage: dropping the per-platform `allowed` list in
+ *  `parseCampaignAdTarget`, or a required extra, reds the refusal case; dropping
+ *  `sameAdTarget` in `setCampaignAdTarget` reds the "same choice" step. */
+describe('a campaign ad account', () => {
+  const META = { platform: 'meta', adAccountId: 'act_123', landingUrl: 'https://acme.test/spring', dailyBudgetMinor: 2500, currency: 'USD', pageId: '998877' };
+  const targetOf = async (tenantId: string, id: string) => (await getCampaign(tenantId, id))?.adTarget;
+
+  it('is set, kept by a rename, written once, and cleared', async () => {
+    const s = await setup();
+    const set = await s.user.patch(s.path, { adTarget: META });
+    expect(set.status, set.text).toBe(200);
+    expect(await targetOf(s.tenantId, s.id)).toEqual(META);
+    await new Promise((r) => setTimeout(r, 5));
+    expect((await s.user.patch(s.path, { adTarget: { ...META } })).body.campaign?.updatedAt).toBe(set.body.campaign?.updatedAt);
+    await s.user.patch(s.path, { name: 'Renamed' });
+    expect(await targetOf(s.tenantId, s.id)).toEqual(META);
+    expect((await s.user.patch(s.path, { adTarget: null })).status).toBe(200);
+    expect(await getCampaign(s.tenantId, s.id)).not.toHaveProperty('adTarget');
+  });
+
+  it('refuses a choice the platform could not use, and writes nothing', async () => {
+    const s = await setup();
+    const { pageId: _page, ...noPage } = META;
+    const refused: Array<[unknown, string]> = [
+      ['act_123', 'adTarget'],
+      [{ ...META, platform: 'googel' }, 'adTarget.platform'],
+      [{ ...META, adAccountId: 'act_1; DROP' }, 'adTarget.adAccountId'],
+      [{ ...META, landingUrl: 'http://acme.test' }, 'adTarget.landingUrl'],
+      [{ ...META, dailyBudgetMinor: 0 }, 'adTarget.dailyBudgetMinor'],
+      [{ ...META, dailyBudgetMinor: 25.5 }, 'adTarget.dailyBudgetMinor'],
+      [{ ...META, currency: 'usd' }, 'adTarget.currency'],
+      [noPage, 'adTarget.pageId'],
+      [{ ...noPage, platform: 'tiktok' }, 'adTarget.identityId'],
+      [{ ...noPage, platform: 'google' }, 'adTarget.euPoliticalAdvertising'],
+      [{ ...META, platform: 'linkedin' }, 'adTarget'],
+    ];
+    for (const [adTarget, field] of refused) {
+      const r = await s.user.patch(s.path, { adTarget, name: 'Must not be applied' });
+      expect(r.status, JSON.stringify(adTarget)).toBe(400);
+      expect(r.body, JSON.stringify(adTarget)).toMatchObject({ error: 'validation_error', details: { field } });
+    }
+    const other = await setup();
+    expect((await other.user.patch(s.path, { adTarget: META })).status).toBe(404);
+    const after = await getCampaign(s.tenantId, s.id);
+    expect(after).not.toHaveProperty('adTarget');
+    expect(after?.name).not.toBe('Must not be applied');
+  });
+});

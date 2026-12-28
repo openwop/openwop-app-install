@@ -443,3 +443,21 @@ New HTTP, unified-card, exact-row CAS, write-acknowledgement, compensation-fault
 actorless real-executor and erasure witnesses are authored. They have **not run**;
 focused and full validation remain pending behind the single resource-monitored
 test slot. This correction does not mark the ADR's later email phases complete.
+
+## Addition: a deployment layout for transactional mail (2026-12-26, issue 7228)
+
+D6 let a white-label build replace a kind's words, not its look. A deployment may now
+register one layout at boot: `registerTransactionalLayout((brand, body) => ({ html, text? }))`.
+
+- **Every registered kind goes through it**: the transactional seam, the organization
+  invitation, the share-link code, and the approval and form-response notices. They render
+  with `renderTransactionalMail`, which adds an HTML part beside the plain text. Without a
+  layout, mail is unchanged.
+- **`brand` is the app's own identity** (Admin → Appearance): name, home address, logo and
+  colours. It never comes from the request or a tenant. A field nobody set is absent.
+- **`body.html` is already safe.** Everything in it is escaped, and only an address on this
+  deployment becomes a link, so a URL inside a person's name does not. `escapeMailHtml` is
+  for a layout's other fills.
+- **A layout that throws or returns nothing costs the look, not the mail.** The plain text
+  is sent and `transactional_layout_failed` is logged.
+- There is still no per-tenant editing, for D6's reason.

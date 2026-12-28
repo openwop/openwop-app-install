@@ -130,6 +130,8 @@ import { recordInboundMessage } from '../src/features/whatsapp/whatsappService.j
 import { createRosterEntry } from '../src/host/rosterService.js';
 import { deleteRosterMemberCascade } from '../src/host/rosterCascade.js';
 import { createBoard } from '../src/features/advisory-board/service.js';
+import { createProject, getProject, updateProject } from '../src/features/projects/projectsService.js';
+import { createBoard as createKanbanBoard, createCard } from '../src/host/kanbanService.js';
 import { upsertAgentProfile } from '../src/host/agentProfileService.js';
 import { upsertAgentToolAllowlistOverride } from '../src/host/agentToolAllowlistService.js';
 import { setAgentPinned } from '../src/features/profiles/profilesService.js';
@@ -157,7 +159,7 @@ import { savePolicy, openVetoWindow } from '../src/host/autonomyPolicy/index.js'
 import { persistRecords } from '../src/features/campaign-connectors/performanceService.js';
 import { createCap } from '../src/features/campaign-intel/spendCaps.js';
 import { createVariantSet } from '../src/features/campaign-orchestration/variants/variantSetService.js';
-import { createTeam, createMember, createGroup, createCustomRole } from '../src/host/accessControlService.js';
+import { createTeam, createMember, createGroup, createCustomRole, deactivateMember } from '../src/host/accessControlService.js';
 import { createInvitation } from '../src/features/orgs/invitationsService.js';
 import type { WorkflowDefinition } from '../src/executor/types.js';
 
@@ -198,11 +200,27 @@ const workflowDef = (workflowId: string): WorkflowDefinition => ({ workflowId, n
 
 const siteRow = (c: Ctx) => ({ tenantId: c.tenant, orgId: c.id, createdBy: USER, updatedBy: USER, createdAt: iso(), updatedAt: iso() });
 
+/** Issue 7217 — a project and a card that link the CRM record being deleted. The project
+ *  links a second record too: a list with other entries must still be scanned and unlinked. */
+const crmLinkEdges = (kind: 'contact' | 'company' | 'deal'): Seam['edges'] => ({
+  'projects:project.related.id': async (c) => {
+    const p = await createProject(c.tenant, c.org, { name: `Ref ${kind} project` }, USER);
+    const other = { kind: kind === 'company' ? 'contact' : 'company', id: 'ref2b-other' };
+    await updateProject(c.tenant, p.id, { related: [other, { kind, id: c.id }] }, { canLink: async () => true });
+    must((await getProject(c.tenant, p.id))?.related?.length === 2, 'project links');
+  },
+  'kanban:card.crmRef.id': async (c) => {
+    const board = await createKanbanBoard({ tenantId: c.tenant, name: `Ref ${kind} board` });
+    await createCard({ boardId: board.id, columnId: board.columns[0]!.id, title: 'Ref card', crmRef: { kind, id: c.id } });
+  },
+});
+
 const SEAMS: Record<string, Seam> = {
   'crm:contact': {
     create: async (c) => (await createContact({ tenantId: c.tenant, name: 'Ref Contact', email: `ref2b-${c.tenant}@example.com`, contactId: `crm:ref2b-${c.tenant}` })).contactId,
     delete: async (c) => { must(await deleteContact(c.id), 'deleteContact'); },
     edges: {
+      ...crmLinkEdges('contact'),
       // Raw: the only writer takes a whole Order (`captureSavedPmFromPaidIntent`).
       'commerce:saved-pm.contactId': async (c) => {
         const id = `${c.tenant}:${c.org}:order:ord-ref2b`;
@@ -228,6 +246,7 @@ const SEAMS: Record<string, Seam> = {
     create: async (c) => (await createCompany({ tenantId: c.tenant, orgId: c.org, name: 'Ref Co', createdBy: USER, companyId: `cmp:ref2b-${c.tenant}` })).companyId,
     delete: async (c) => { must(await deleteCompany(c.tenant, c.org, c.id), 'deleteCompany'); },
     edges: {
+      ...crmLinkEdges('company'),
       'csm:account.crmRef.companyId': async (c) => { await createAccount({ tenantId: c.tenant, name: 'Acct', crmRef: { orgId: c.org, companyId: c.id } }); },
       // ADR 1222 D9 — the `tasks-crm-unlink` / `activities-crm-unlink` company halves.
       'crm:activity.companyId': async (c) => { await createActivity({ tenantId: c.tenant, orgId: c.org, kind: 'note', body: 'n', companyId: c.id, createdBy: USER, validators: makeLinkValidators(c.tenant, c.org) }); },
@@ -238,6 +257,7 @@ const SEAMS: Record<string, Seam> = {
     create: async (c) => (await createDeal({ tenantId: c.tenant, orgId: c.org, title: 'Ref Deal', createdBy: USER, validateCompany: async () => true, validateContact: async () => true, dealId: `deal:ref2b-${c.tenant}` })).dealId,
     delete: async (c) => { must(await deleteDeal(c.tenant, c.org, c.id), 'deleteDeal'); },
     edges: {
+      ...crmLinkEdges('deal'),
       'job-search:digest.dealId': async (c) => {
         await jobDigests.put({
           dealId: c.id, tenantId: c.tenant, version: 1, title: 'T', companyName: 'C', location: null, remote: null, skills: [], requirements: [], responsibilities: [],
@@ -338,6 +358,10 @@ const SEAMS: Record<string, Seam> = {
     delete: async (c) => { must((await deleteOrg(c.id)).org, 'deleteOrg'); },
     edges: {
       'access-custom-roles.orgId': async (c) => { await createCustomRole({ orgId: c.id, tenantId: c.tenant, name: 'R', scopes: [] }); },
+      'access-deactivated-members.orgId': async (c) => {
+        const m = await createMember({ orgId: c.id, tenantId: c.tenant, displayName: 'D' });
+        must(await deactivateMember(m.memberId), 'deactivateMember');
+      },
       'access-groups.orgId': async (c) => { await createGroup({ orgId: c.id, tenantId: c.tenant, name: 'G' }); },
       'access-members.orgId': async (c) => { await createMember({ orgId: c.id, tenantId: c.tenant, displayName: 'M' }); },
       'access-teams.orgId': async (c) => { await createTeam({ orgId: c.id, tenantId: c.tenant, name: 'T' }); },
@@ -843,9 +867,9 @@ const EXPECTED: Record<string, Omit<Observed, 'decoys' | 'keep' | 'outside'>> = 
  */
 const survived = (keys: readonly string[]): Record<string, DecoyVerdict> => Object.fromEntries(keys.map((k) => [k, 'survived']));
 const DECOYS: Record<string, Record<string, DecoyVerdict>> = {
-  'crm:contact': survived(['commerce:saved-pm.contactId', 'forms:submission.contactId']),
-  'crm:company': {},
-  'crm:deal': survived(['job-search:digest.dealId', 'job-search:draft.dealId', 'job-search:followup.dealId']),
+  'crm:contact': survived(['commerce:saved-pm.contactId', 'forms:submission.contactId', 'kanban:card.crmRef.id', 'projects:project.related.id']),
+  'crm:company': survived(['kanban:card.crmRef.id', 'projects:project.related.id']),
+  'crm:deal': survived(['job-search:digest.dealId', 'job-search:draft.dealId', 'job-search:followup.dealId', 'kanban:card.crmRef.id', 'projects:project.related.id']),
   'commerce:product': survived(['discovery:collection.productIds', 'discovery:merch-rule.actions.productId', 'promotions:promo.scope.productIds']),
   roster: survived(['agent-profile.profileId', 'agent-toolallowlist-override.agentId', 'profiles:profile.pinnedAgentIds', 'profiles:profile.pinnedChatAgentIds', 'scheduler:job.rosterId']),
   'connections:connection': survived(['whatsapp:conversation.connectionId']),
@@ -854,7 +878,7 @@ const DECOYS: Record<string, Record<string, DecoyVerdict>> = {
     'chat:message-reactions.conversationId', 'chat:read-state.conversationId', 'chat:tool-summary-conv.conversationId', 'chat:tool-summary.conversationId',
     'conversation-tools:approval.conversationId', 'intent-ledger:ledgers.conversationId',
   ]),
-  'access-orgs': { 'access-custom-roles.orgId': 'deleted', 'access-groups.orgId': 'deleted', 'access-members.orgId': 'deleted', 'access-teams.orgId': 'deleted', ...survived(['cms:component.orgId', 'cms:componentversion.orgId', 'cms:proposal.orgId', 'cms:release.orgId', 'cms:releaseitem.orgId', 'cms:releasetimer.orgId', 'site:brand.orgId']) },
+  'access-orgs': { 'access-custom-roles.orgId': 'deleted', 'access-groups.orgId': 'deleted', 'access-members.orgId': 'deleted', 'access-teams.orgId': 'deleted', ...survived(['access-deactivated-members.orgId', 'cms:component.orgId', 'cms:componentversion.orgId', 'cms:proposal.orgId', 'cms:release.orgId', 'cms:releaseitem.orgId', 'cms:releasetimer.orgId', 'site:brand.orgId']) },
   wfreg: survived(['workflow:budget.workflowId', 'workflow:debug-pin.workflowId', 'workflow:eval-online.workflowId', 'workflow:eval-result.workflowId', 'workflow:eval-set.workflowId', 'workflow:spend-day.workflowId']),
   'campaign-orchestration:campaign': survived([
     'autonomy:binding.campaignId', 'autonomy:veto.campaignId', 'campaign-connectors:perf.campaignId', 'campaign-intel:pacing.campaignId', 'campaign-intel:prediction.campaignId',

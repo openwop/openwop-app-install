@@ -20,10 +20,13 @@ import { registerFormFieldReader } from '../../host/formFieldReader.js';
 import { siteFormPort } from './siteForm.js';
 import { registerSinkRetrySweep } from './sinkRetry.js';
 import { registerSubmissionAlertSink } from './submissionAlert.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportFormsData } from './formsService.js';
 
 export const formsFeature: BackendFeature = {
   id: 'forms',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('forms', exportFormsData); // ADR 1227 P5 — read-only workspace export
     registerFormsRoutes(deps);
     // CFP-1 — the Forms Lead Insights agent's real read tools (list-forms /
     // list-submissions). Process-wide + inert until the pack allowlists the ids;

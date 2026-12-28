@@ -12,6 +12,8 @@ import { registerEnvironmentsRoutes } from './routes.js';
 import { publishPointersDomain } from './domains/publishPointersDomain.js';
 import { workflowPinsDomain } from './domains/workflowPinsDomain.js';
 import { registerEnvironmentsErasure } from './erasure.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportEnvironmentsData } from './environmentsService.js';
 import type { ConfigDomain } from '../../host/configDomains.js';
 
 /** The config domains this feature contributes through the `registerConfigDomain`
@@ -38,6 +40,7 @@ export const ENVIRONMENTS_CONFIG_DOMAINS: readonly ConfigDomain[] = [
 export const environmentsFeature: BackendFeature = {
   id: 'environments',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('environments', exportEnvironmentsData); // ADR 1227 P5 — read-only workspace export
     registerEnvironmentsRoutes(deps);
     for (const domain of ENVIRONMENTS_CONFIG_DOMAINS) registerConfigDomain(domain);
     // ENV2-B1 — subject erasure. Registered HERE so it is greppable from the

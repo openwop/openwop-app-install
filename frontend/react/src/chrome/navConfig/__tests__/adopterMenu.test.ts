@@ -33,6 +33,10 @@ function menuProblems(menu: AdopterMenuConfig, paths: ReadonlySet<string>, hasKe
   const out: string[] = [];
   for (const [path, ov] of Object.entries(menu.items)) {
     if (!paths.has(path)) out.push(`items["${path}"]: no such route`);
+    // A highlight path may be a whole section, so it must be a route or hold one.
+    for (const f of ['activeFor', 'notUnder'] as const) for (const p of ov[f] ?? []) {
+      if (!paths.has(p) && ![...paths].some((r) => r.startsWith(`${p}/`))) out.push(`items["${path}"].${f}: no page at or under ${p}`);
+    }
     for (const k of [ov.labelKey, ov.hintKey]) if (k && !hasKey(k)) out.push(`items["${path}"]: no nav key ${k}`);
   }
   for (const h of menu.headers) if (h.labelKey && !hasKey(h.labelKey)) out.push(`headers["${h.id}"]: no nav key ${h.labelKey}`);
@@ -67,12 +71,15 @@ describe('the shipped adopter menu', () => {
 
   it('the route and key check catches a typo (fixture)', () => {
     const typo: AdopterMenuConfig = {
-      items: { '/buidler': { group: 'Pinned' }, '/builder': { labelKey: 'workflowsLable', hintKey: 'workflowsHint' } },
+      items: { '/buidler': { group: 'Pinned' }, '/builder': { labelKey: 'workflowsLable', hintKey: 'workflowsHint' },
+        '/projects': { activeFor: ['/boards', '/setpu'], notUnder: ['/projcets'] } },
       headers: [{ id: 'Pipeline', tier: 'workspace', labelKey: 'nope.groupPipeline' }],
     };
     expect(menuProblems(typo, NAV_PATHS, navHasKey)).toEqual([
       'items["/buidler"]: no such route',
       'items["/builder"]: no nav key workflowsLable',
+      'items["/projects"].activeFor: no page at or under /setpu',
+      'items["/projects"].notUnder: no page at or under /projcets',
       'headers["Pipeline"]: no nav key nope.groupPipeline',
     ]);
   });
@@ -89,14 +96,14 @@ describe('checkAdopterMenu', () => {
     const menu = checkAdopterMenu(at({
       items: {
         '/dashboard': { group: 'Pinned', order: 10, label: 'Home', labelKey: 'casavoga-dashboards.homeLabel', hint: 'h', hintKey: 'k' },
-        '/work-patterns': { hidden: true },
+        '/work-patterns': { hidden: true, activeFor: ['/setup'], notUnder: ['/setup/old'] },
       },
       headers: [{ id: 'Pipeline', tier: 'workspace', labelKey: 'casavoga-intake.groupPipeline', order: 1 }],
     }));
     expect(menu).toEqual({
       items: {
         '/dashboard': { group: 'Pinned', order: 10, label: 'Home', labelKey: 'casavoga-dashboards.homeLabel', hint: 'h', hintKey: 'k' },
-        '/work-patterns': { hidden: true },
+        '/work-patterns': { hidden: true, activeFor: ['/setup'], notUnder: ['/setup/old'] },
       },
       headers: [{ id: 'Pipeline', tier: 'workspace', labelKey: 'casavoga-intake.groupPipeline', order: 1 }],
     });
@@ -110,6 +117,9 @@ describe('checkAdopterMenu', () => {
     ['a stored-only item field (tier)', at({ items: { '/x': { tier: 'admin' } }, headers: [] }), /unknown field\(s\): tier/],
     ['an unknown top-level field', at({ items: {}, headers: [], menus: [] }), /unknown field\(s\): menus/],
     ['a non-boolean hidden', at({ items: { '/x': { hidden: 'yes' } }, headers: [] }), /hidden must be a boolean/],
+    ['a highlight list that is not a list', at({ items: { '/x': { activeFor: '/y' } }, headers: [] }), /activeFor must be a non-empty list of paths/],
+    ['an empty highlight list', at({ items: { '/x': { notUnder: [] } }, headers: [] }), /notUnder must be a non-empty list of paths/],
+    ['the bare "/" as a highlight path (it matches the chat page only)', at({ items: { '/x': { activeFor: ['/'] } }, headers: [] }), /activeFor must be a non-empty list of paths/],
     ['an empty label', at({ items: { '/x': { label: '' } }, headers: [] }), /label must be a non-empty string/],
     ['a header with an unknown tier', at({ items: {}, headers: [{ id: 'G', tier: 'sidebar' }] }), /tier must be one of/],
     ['a duplicate header id', at({ items: {}, headers: [{ id: 'G', tier: 'workspace' }, { id: 'G', tier: 'admin' }] }), /duplicate header "G"/],

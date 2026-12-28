@@ -18,6 +18,7 @@
  */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
+import { createSubmit, openCreate } from '../__testing__/createDialog.js';
 import { MemoryRouter } from 'react-router-dom';
 import i18n from '../../../i18n/index.js';
 import type { Task } from '../crmOrgClient.js';
@@ -97,24 +98,26 @@ describe('CRM tasks — setting a due date (CRM-G1)', () => {
     listTasks.mockResolvedValue([]);
     createTask.mockResolvedValue(task('t1', 'New task'));
     renderTab();
-    await screen.findByRole('button', { name: /add task/i });
+    await openCreate(/add task/i);
 
     fireEvent.change(screen.getByLabelText(/^title$/i, { selector: 'input' }), { target: { value: 'New task' } });
     const dueInput = screen.getByLabelText(/^due date$/i, { selector: 'input' });
     fireEvent.change(dueInput, { target: { value: day(5) } });
-    fireEvent.click(screen.getByRole('button', { name: /add task/i }));
+    fireEvent.click(createSubmit(/add task/i));
 
     await waitFor(() => expect(createTask).toHaveBeenCalledWith('org:1', { title: 'New task', dueDate: day(5) }));
-    await waitFor(() => expect((dueInput as HTMLInputElement).value).toBe(''));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await openCreate(/add task/i);
+    expect(screen.getByLabelText<HTMLInputElement>(/^due date$/i, { selector: 'input' }).value).toBe('');
   });
 
   it('omits the field entirely when no date was picked', async () => {
     listTasks.mockResolvedValue([]);
     createTask.mockResolvedValue(task('t1', 'New task'));
     renderTab();
-    await screen.findByRole('button', { name: /add task/i });
+    await openCreate(/add task/i);
     fireEvent.change(screen.getByLabelText(/^title$/i, { selector: 'input' }), { target: { value: 'New task' } });
-    fireEvent.click(screen.getByRole('button', { name: /add task/i }));
+    fireEvent.click(createSubmit(/add task/i));
     // `{ dueDate: '' }` would be a value; the absent key is the honest shape.
     await waitFor(() => expect(createTask).toHaveBeenCalledWith('org:1', { title: 'New task' }));
   });
@@ -142,9 +145,10 @@ describe('R2 CRM-R2-1/2 — deal-linked tasks + due-date sort (XCC-5)', () => {
     const dealLink = await screen.findByRole('link', { name: 'Globex expansion' });
     expect(dealLink.getAttribute('href')).toContain('/crm/deals/d1');
     // Pick the deal in the form and create.
+    await openCreate(/add task/i);
     fireEvent.change(screen.getByLabelText(/^deal$/i), { target: { value: 'd1' } });
     fireEvent.change(screen.getByLabelText(/^title$/i), { target: { value: 'Call about renewal' } });
-    fireEvent.click(screen.getByRole('button', { name: /add task/i }));
+    fireEvent.click(createSubmit(/add task/i));
     await waitFor(() => expect(createTask).toHaveBeenCalled());
     expect(createTask.mock.calls[0]![1]).toMatchObject({ title: 'Call about renewal', dealId: 'd1' });
   });
@@ -153,8 +157,9 @@ describe('R2 CRM-R2-1/2 — deal-linked tasks + due-date sort (XCC-5)', () => {
     listTasks.mockResolvedValue([]);
     createTask.mockResolvedValue(task('t9', 'New'));
     renderTab();
-    fireEvent.change(await screen.findByLabelText(/^title$/i), { target: { value: 'Standalone' } });
-    fireEvent.click(screen.getByRole('button', { name: /add task/i }));
+    await openCreate(/add task/i);
+    fireEvent.change(screen.getByLabelText(/^title$/i), { target: { value: 'Standalone' } });
+    fireEvent.click(createSubmit(/add task/i));
     await waitFor(() => expect(createTask).toHaveBeenCalled());
     expect('dealId' in (createTask.mock.calls[0]![1] as Record<string, unknown>)).toBe(false);
   });

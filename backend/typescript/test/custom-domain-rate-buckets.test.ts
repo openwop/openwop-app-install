@@ -34,7 +34,9 @@ import { __resetCustomDomainRateLimitsForTests } from '../src/middleware/customD
 let BASE: string; let PORT = 0; let server: http.Server;
 const LIMIT_ENV = [
   'OPENWOP_CUSTOM_DOMAIN_REQS_PER_MIN', 'OPENWOP_CUSTOM_DOMAIN_IP_REQS_PER_MIN', 'OPENWOP_CUSTOM_DOMAIN_MISS_IP_REQS_PER_MIN',
-  'OPENWOP_CUSTOM_DOMAIN_LB_IP',
+  'OPENWOP_CUSTOM_DOMAIN_FILE_REQS_PER_MIN', 'OPENWOP_CUSTOM_DOMAIN_FILE_IP_REQS_PER_MIN', 'OPENWOP_CUSTOM_DOMAIN_LB_IP',
+  'OPENWOP_RATELIMIT_IP_REQS_PER_MIN', 'OPENWOP_RATELIMIT_IP_READ_REQS_PER_MIN', 'OPENWOP_PAGES_HOST', 'OPENWOP_PAGES_HOST_REPORT',
+  'OPENWOP_RATELIMIT_IP_SITE_CALL_REQS_PER_MIN', 'OPENWOP_RATELIMIT_IP_SITE_FILE_REQS_PER_MIN',
 ] as const;
 const saved: Record<string, string | undefined> = {};
 
@@ -71,9 +73,9 @@ function client() {
 /** A GET on `host` as the client at `xff` (the socket peer is loopback, a
  *  trusted hop, so `clientIp` reads the forwarded chain like it does behind the
  *  load balancer). */
-function get(path: string, host: string, xff: string): Promise<number> {
+function get(path: string, host: string, xff: string, method = 'GET'): Promise<number> {
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: '127.0.0.1', port: PORT, method: 'GET', path, headers: { host, 'x-forwarded-for': xff } }, (res) => {
+    const req = http.request({ host: '127.0.0.1', port: PORT, method, path, headers: { host, 'x-forwarded-for': xff } }, (res) => {
       res.resume();
       res.on('end', () => resolve(res.statusCode ?? 0));
     });
@@ -83,7 +85,7 @@ function get(path: string, host: string, xff: string): Promise<number> {
 }
 
 let seq = 0;
-async function boundSite(host: string): Promise<void> {
+async function boundSite(host: string): Promise<string> {
   const post = client();
   const login = await post('/host/openwop-app/test/login', { email: `cdb-${Date.now()}-${seq++}@acme.test` });
   expect(login.status).toBe(201);
@@ -96,6 +98,7 @@ async function boundSite(host: string): Promise<void> {
   const added = await addDomain({ tenantId, orgId, createdBy: 'u', hostname: host });
   await verifyDomain(tenantId, orgId, host, async () => [[added.verificationToken]]);
   invalidateHostCache();
+  return orgId;
 }
 
 const A = '203.0.113.7';
@@ -128,6 +131,106 @@ describe('custom-domain rate limits are per client', () => {
     expect(await get('/', 'share.acme.test', A), 'A spent its share').toBe(429);
     expect(await get('/', 'share.acme.test', A)).toBe(429);
     expect(await get('/', 'share.acme.test', B), 'B is unaffected').toBe(200);
+  });
+
+  // A first visit asks for about ten files. Sabotage: charge them to the page budget again.
+  it('the site\'s own files spend no page budget, and have one of their own', async () => {
+    await __resetCustomDomains();
+    const org = await boundSite('files.acme.test');
+    process.env.OPENWOP_CUSTOM_DOMAIN_REQS_PER_MIN = '4';
+    process.env.OPENWOP_CUSTOM_DOMAIN_IP_REQS_PER_MIN = '2';
+    process.env.OPENWOP_CUSTOM_DOMAIN_FILE_REQS_PER_MIN = '9';
+    process.env.OPENWOP_CUSTOM_DOMAIN_FILE_IP_REQS_PER_MIN = '6';
+    const file = `/host/openwop-app/public/${encodeURIComponent(org)}/_rt/none.css`; // the route's own 404: served, and charged
+    for (let i = 0; i < 6; i++) expect(await get(file, 'files.acme.test', A)).toBe(404);
+    expect(await get('/', 'files.acme.test', A), 'six files later the page still opens').toBe(200);
+    expect(await get(file, 'files.acme.test', A), 'one IP has its share of files').toBe(429);
+    for (let i = 0; i < 3; i++) expect(await get(file, 'files.acme.test', B)).toBe(404);
+    expect(await get(file, 'files.acme.test', B), 'and the site has a ceiling').toBe(429);
+    expect(await get('/', 'files.acme.test', B)).toBe(200);
+  });
+
+  // Sabotage: send the envelope to everyone.
+  it('a reader over the limit gets a page in their language; a script gets the envelope', async () => {
+    await __resetCustomDomains();
+    const org = await boundSite('busy.acme.test');
+    process.env.OPENWOP_CUSTOM_DOMAIN_IP_REQS_PER_MIN = '1';
+    const ask = (accept: string, language: string, path = '/') => new Promise<{ status: number; type: string; retry: string; text: string }>((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port: PORT, path, headers: { host: 'busy.acme.test', 'x-forwarded-for': A, accept, 'accept-language': language } }, (res) => {
+        let text = ''; res.setEncoding('utf8'); res.on('data', (c: string) => { text += c; });
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, type: res.headers['content-type'] ?? '', retry: res.headers['retry-after'] ?? '', text }));
+      });
+      req.on('error', reject); req.end();
+    });
+    expect((await ask('text/html', 'en')).status).toBe(200);
+    const french = await ask('text/html,*/*;q=0.8', 'fr-CA,fr;q=0.9');
+    expect(french).toMatchObject({ status: 429, retry: '60' });
+    expect(french.type).toMatch(/^text\/html/);
+    expect(french.text).toContain('<html lang="fr">');
+    expect(french.text).toContain('Patientez une minute');
+    const script = await ask('application/json', 'fr');
+    expect(script.status).toBe(429);
+    expect(JSON.parse(script.text)).toMatchObject({ error: 'rate_limited' });
+
+    // The app-wide read limit, which counts the site's files as well, answers a reader the same way.
+    __resetCustomDomainRateLimitsForTests();
+    process.env.OPENWOP_RATELIMIT_IP_REQS_PER_MIN = '1';
+    process.env.OPENWOP_RATELIMIT_IP_READ_REQS_PER_MIN = '1';
+    const spanish = await ask('text/html', 'es');
+    expect(spanish).toMatchObject({ status: 429 });
+    expect(Number(spanish.retry)).toBeGreaterThan(0);
+    expect(spanish.text).toContain('<html lang="es">');
+    // An API call under the `/api` alias has a rewritten address too, and `fetch` accepts anything: still the envelope.
+    __resetCustomDomainRateLimitsForTests();
+    const api = await ask('*/*', 'es', `/api/host/openwop-app/public-store/${encodeURIComponent(org)}/products`);
+    expect(api.status).toBe(429);
+    expect(JSON.parse(api.text)).toMatchObject({ error: 'rate_limited' });
+  });
+
+  // Sabotage: count them in the app-wide limit as well. Each visit sends several statistics
+  // calls, so ten visitors behind one address spent the write budget a contact form needs.
+  it('files and statistics spend none of the app-wide limit; pages and forms still do', async () => {
+    await __resetCustomDomains();
+    const org = encodeURIComponent(await boundSite('office.acme.test'));
+    const office = '192.0.2.44';
+    process.env.OPENWOP_RATELIMIT_IP_REQS_PER_MIN = '2';
+    process.env.OPENWOP_RATELIMIT_IP_READ_REQS_PER_MIN = '2';
+    for (let i = 0; i < 5; i++) {
+      expect(await get(`/host/openwop-app/public-analytics/${org}/collect`, 'office.acme.test', office, 'POST'), 'a statistics call').not.toBe(429);
+      expect(await get(`/host/openwop-app/public/${org}/_rt/none.css`, 'office.acme.test', office)).toBe(404);
+    }
+    for (let i = 0; i < 2; i++) expect(await get('/', 'office.acme.test', office, 'POST'), 'the form still goes through').not.toBe(429);
+    expect(await get('/', 'office.acme.test', office, 'POST'), 'forms keep the tight limit').toBe(429);
+    for (let i = 0; i < 2; i++) expect(await get('/', 'office.acme.test', office)).toBe(200);
+    expect(await get('/', 'office.acme.test', office), 'and so do pages').toBe(429);
+  });
+
+  // The guard's budgets are per site, and there is no end to the number of sites.
+  // Sabotage: let these requests past the app-wide limiter uncounted.
+  it('one address has one ceiling for files and one for statistics over all sites', async () => {
+    await __resetCustomDomains();
+    process.env.OPENWOP_PAGES_HOST = 'pages.acme.test';
+    process.env.OPENWOP_PAGES_HOST_REPORT = 'mailto:abuse@acme.test';
+    process.env.OPENWOP_RATELIMIT_IP_SITE_CALL_REQS_PER_MIN = '4';
+    process.env.OPENWOP_RATELIMIT_IP_SITE_FILE_REQS_PER_MIN = '4';
+    const one = encodeURIComponent(await boundSite('one.acme.test')); const two = encodeURIComponent(await boundSite('two.acme.test'));
+    const call = (org: string) => `/host/openwop-app/public-analytics/${org}/collect`;
+    const file = (org: string) => `/host/openwop-app/public/${org}/_rt/none.css`;
+    // Two sites on their own domains, then two workspaces of the shared pages host.
+    for (const [ip, a, b] of [['192.0.2.61', 'one.acme.test', 'two.acme.test'], ['192.0.2.62', 'pages.acme.test', 'pages.acme.test']] as const) {
+      for (let i = 0; i < 2; i++) {
+        for (const [host, org] of [[a, one], [b, two]] as const) {
+          expect(await get(call(org), host, ip, 'POST'), `a call on ${host}`).not.toBe(429);
+          expect(await get(file(org), host, ip), `a file on ${host}`).toBe(404);
+        }
+      }
+      for (const [host, org] of [[a, one], [b, two]] as const) {
+        expect(await get(call(org), host, ip, 'POST'), 'the fifth call, on either site').toBe(429);
+        expect(await get(file(org), host, ip), 'the fifth file').toBe(429);
+      }
+    }
+    expect(await get('/', 'one.acme.test', '192.0.2.61', 'POST'), 'a form from that address still goes through').not.toBe(429);
+    expect(await get(file(one), 'one.acme.test', '192.0.2.63'), 'another address is not touched').toBe(404);
   });
 
   it('the host ceiling still caps a flood spread over many IPs', async () => {

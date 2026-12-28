@@ -17,7 +17,7 @@
  * set reds SR-5 + F3.
  */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
-import { render, screen, cleanup, act, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, cleanup, act, fireEvent, waitFor, within } from '@testing-library/react';
 import type * as C from '../sharingClient.js';
 import type { ShareLink } from '../sharingClient.js';
 
@@ -49,6 +49,13 @@ const LINK: ShareLink = {
   createdAt: '2026-08-01T09:00:00.000Z', revoked: false, viewCount: 3, maxViews: 5,
 };
 
+/** Issue 5921 — the form opens from the header button (closed again after each link). */
+async function openCreate(): Promise<void> {
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  fireEvent.click(screen.getByRole('button', { name: /create link/i }));
+  await screen.findByRole('dialog');
+}
+
 const mount = async (): Promise<void> => {
   render(<SharingPage />);
   await act(async () => {});
@@ -65,9 +72,10 @@ beforeEach(() => {
 describe('SR-4 — invalid expiry is a NAMED error, never a silent drop', () => {
   it("'7 days' blocks the mint with a field error; createLink is never called", async () => {
     await mount();
+    await openCreate();
     fireEvent.change(screen.getByLabelText(/resource$/i), { target: { value: 'r1' } });
     fireEvent.change(screen.getByLabelText(/expires in days/i), { target: { value: '7 days' } });
-    fireEvent.click(screen.getByRole('button', { name: /create link/i }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /create link/i }));
     await screen.findByText(/whole number of days/i);
     expect(createLink).not.toHaveBeenCalled();
   });
@@ -75,14 +83,16 @@ describe('SR-4 — invalid expiry is a NAMED error, never a silent drop', () => 
   it("a valid '7' mints with expiresInDays: 7; empty mints with none", async () => {
     createLink.mockResolvedValue({ ...LINK, token: 'raw-tok' });
     await mount();
+    await openCreate();
     fireEvent.change(screen.getByLabelText(/resource$/i), { target: { value: 'r1' } });
     fireEvent.change(screen.getByLabelText(/expires in days/i), { target: { value: '7' } });
-    fireEvent.click(screen.getByRole('button', { name: /create link/i }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /create link/i }));
     await waitFor(() => expect(createLink).toHaveBeenCalledWith('o1', expect.objectContaining({ expiresInDays: 7 })));
 
+    await openCreate();
     fireEvent.change(screen.getByLabelText(/resource$/i), { target: { value: 'r1' } });
     fireEvent.change(screen.getByLabelText(/expires in days/i), { target: { value: '' } });
-    fireEvent.click(screen.getByRole('button', { name: /create link/i }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /create link/i }));
     await waitFor(() => expect(createLink).toHaveBeenCalledTimes(2));
     expect(createLink.mock.calls[1]![1]).not.toHaveProperty('expiresInDays');
   });

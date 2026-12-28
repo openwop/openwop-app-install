@@ -235,6 +235,7 @@ export function registerDocumentsAgentTools(): void {
   registerFeatureAgentTool({
     contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
+    outboundMessage: 'draft',
     def: {
       name: EMAIL_DRAFT_TOOL_ID,
       description:

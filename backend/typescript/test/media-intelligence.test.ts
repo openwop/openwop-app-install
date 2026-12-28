@@ -180,6 +180,16 @@ describe('SHA-256 dedup (P2)', () => {
     expect((await __listUsageRefs()).filter((u) => u.assetId === asset.assetId)).toHaveLength(0);
   });
 
+  it('issue 7217: deleting a project sweeps its usage rows, also once its own row is gone', async () => {
+    const { syncUsageRefs, __listUsageRefs } = await import('../src/features/media/mediaService.js');
+    const { purgeSubjectDependents } = await import('../src/host/subjectDependents.js');
+    const { c, orgId } = await ownerWithOrg();
+    const asset = (await c.post<AssetView>(M(orgId, '/assets'), { contentBase64: PNG_A, contentType: 'image/png', name: 'sofa.png' })).body;
+    for (const id of ['gone', 'kept']) await syncUsageRefs(asset.tenantId, orgId, { kind: 'project', id, label: id }, [asset.serveToken]);
+    await purgeSubjectDependents(asset.tenantId, { kind: 'project', id: 'gone' }); // no such project row: its org cannot be read
+    expect((await __listUsageRefs()).filter((u) => u.assetId === asset.assetId).map((u) => u.refId)).toEqual(['kept']);
+  });
+
   it('the workflow surface createAssetFromServeUrl hashes + dedups like the route (MEDIA-CODE-3)', async () => {
     const { buildMediaSurface } = await import('../src/features/media/surface.js');
     const mediaStorage = await import('../src/features/media/mediaStorage.js');

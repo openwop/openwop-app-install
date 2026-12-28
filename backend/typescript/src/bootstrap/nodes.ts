@@ -471,11 +471,10 @@ const dispatchNode: NodeModule = {
     // Reapply its recorded child order before the current wave's mappings, so
     // the later wave still wins a deliberate parent-variable collision.
     if (resumedWave?.wave.priorChildren) {
-      const { hydrateRunVariables, snapshotRunVariables } = await import('../host/variablesRuntime.js');
+      const { finishedRunVariables } = await import('../host/variablesRuntime.js');
       for (const child of resumedWave.wave.priorChildren) {
         if (child.childStatus !== 'completed') continue;
-        await hydrateRunVariables(child.childRunId);
-        const variables = snapshotRunVariables(child.childRunId) ?? {};
+        const variables = await finishedRunVariables(child.childRunId) ?? {};
         const mapping = perWorkerOutputMappings?.[child.childWorkflowId] ?? defaultOutputMapping;
         for (const [parentVar, childVar] of Object.entries(mapping ?? {})) {
           if (Object.prototype.hasOwnProperty.call(variables, childVar)) ctx.variables?.set(parentVar, variables[childVar]);
@@ -487,18 +486,17 @@ const dispatchNode: NodeModule = {
       if (resumedWave && decisionIndex < resumedWave.wave.decisionIndex) continue;
       if (resumedWave && decisionIndex === resumedWave.wave.decisionIndex) {
         const { foldJoin } = await import('../host/dispatchFanOut.js');
-        const { hydrateRunVariables, snapshotRunVariables } = await import('../host/variablesRuntime.js');
+        const { finishedRunVariables } = await import('../host/variablesRuntime.js');
         const byId = new Map(resumedWave.wave.children.map((c) => [c.childRunId, c]));
         const terminals: WaveTerminal[] = [];
         for (const t of resumedWave.join.terminals) {
           const child = byId.get(t.childRunId);
           if (!child) continue;
-          await hydrateRunVariables(t.childRunId);
           terminals.push({
             childRunId: t.childRunId,
             status: t.status,
             workflowId: child.workflowId,
-            childVariables: snapshotRunVariables(t.childRunId) ?? {},
+            childVariables: await finishedRunVariables(t.childRunId) ?? {},
             ...(child.error ? { error: child.error } : {}),
           });
         }
@@ -933,12 +931,21 @@ const subWorkflowNode: NodeModule = {
       : undefined;
     const onChildFailure = cfg.onChildFailure === 'continue' ? 'continue' : 'fail-parent';
 
-    const { dispatchSubWorkflow } = await import('../executor/subWorkflowDispatcher.js');
+    const { collectFinishedChild, dispatchSubWorkflow } = await import('../executor/subWorkflowDispatcher.js');
+    const { SUBWORKFLOW_WAIT_KEY } = await import('../host/subWorkflowMirrorGuard.js');
+    const { SuspendSignal } = await import('../executor/suspendSignal.js');
+    // ADR 0964 D3 — the host re-runs this step once the child it waited for has finished.
+    const finished = await ctx.suspend?.({ kind: 'external-event', resumeKey: SUBWORKFLOW_WAIT_KEY }).catch((err: unknown) => {
+      if (err instanceof SuspendSignal) return undefined; // not a resume: a first run, which starts the child
+      throw err;
+    }) as { childRunId: string } | undefined;
     // ADR 1011 — a restart cut this step off after its child failed in doubt: report that
     // child, because a new one could repeat what it did.
     const inDoubt = currentEffectContext()?.childInDoubt;
     try {
-      const result: SubWorkflowResult = inDoubt !== undefined
+      const result: SubWorkflowResult = finished
+        ? await collectFinishedChild({ parentRunId: ctx.runId, parentTenantId: ctx.tenantId, childRunId: finished.childRunId, ...(outputMapping ? { outputMapping } : {}) })
+        : inDoubt !== undefined
         ? { childRunId: inDoubt, childStatus: 'failed', childVariables: {}, outputMappingSkipped: outputMapping !== undefined }
         : await dispatchSubWorkflow({
         parentRunId: ctx.runId,
@@ -966,6 +973,8 @@ const subWorkflowNode: NodeModule = {
               childRunId: result.childRunId,
               childInterruptNodeId: result.childInterruptNodeId,
               childStatus: result.childStatus,
+              __resumeKey: SUBWORKFLOW_WAIT_KEY,
+              __resumeStyle: 'reinvoke',
             },
           },
         };
@@ -996,7 +1005,7 @@ const subWorkflowNode: NodeModule = {
       return {
         status: 'failure',
         error: {
-          code: 'internal_error',
+          code: finished ? 'subworkflow_child_result_missing' : 'internal_error',
           message: err instanceof Error ? err.message : String(err),
         },
       };

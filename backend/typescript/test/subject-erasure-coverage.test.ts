@@ -117,6 +117,7 @@ const ERASED = new Map<string, string>([
   ['canvas', 'ownerSubject anonymized (canvasSurface eraser)'],
   ['canvas:version', 'capturedBy → [erased] across all snapshots (ADR 0464 §1 incident 1; canvasSurface eraser)'],
   ['chat:conversation', 'ownerUserId/ownerSubject/participants redacted (conversationStore eraser)'],
+  ['host:actor-trail', 'rows naming the subject deleted, tenant-wide (actorTrail eraser, ADR 1381)'],
   ['chat:message-feedback', 'subjectRef + reason rows deleted (messageFeedbackStore eraser)'],
   ['chat:read-state', 'subjectRef read markers deleted (conversationReadState eraser)'],
   ['chat:tool-summary', 'per-call tool display summaries DELETED where actingUserId is a form of the subject (chatToolSummaries eraser, ADR 1040 D7 F3)'],
@@ -145,6 +146,7 @@ const ERASED = new Map<string, string>([
   // cms/entities parity seam but cms-owned for lifecycle).
   ['cms:langsettings', 'eraseCmsSubject → eraseContentLanguageSettingsSubject — updatedBy anonymized in place; the locale config itself is org data and is kept'],
   ['access-members', 'email/displayName redacted in place; opaque subject key + role retained for org integrity (accessControlService eraser)'],
+  ['access-deactivated-members', 'email/displayName redacted in place, as on access-members; opaque subject key + roles retained (accessControlService eraser, ADR 0815 D7)'],
   ['access-orgs', 'createdBy anonymized (accessControlService eraser)'],
   // TWIN-DEBT-1 — this row said "grantedByUserId anonymized"; the eraser
   // DELETES the row (`twinService.eraseSubjectTwinGrants` → `grants.delete`).

@@ -19,6 +19,7 @@ import { buildNodeCatalog, findSinglePortEdgeViolations, findUnknownTypeIds, typ
 import { validateWorkflowDefinition, findWorkflowCycleError } from '../../host/workflowDefinitionValidation.js';
 import { assertNoDisabledPacks } from '../../host/packEnablement.js';
 import { registerWorkflowDurable, getRegisteredWorkflowAsync, listRegisteredWorkflows, readRegisteredWorkflowFresh, registerWorkflowIfUnchanged } from '../../host/workflowsRegistry.js';
+import type { WorkflowWriter } from '../../host/workflowWriter.js';
 import { revisionHashOf } from '../../host/definitionHash.js';
 import { recordRevision, getRevision } from '../../host/workflowRevisions.js';
 import { canonicalize } from '../../host/auditChainService.js';
@@ -207,6 +208,8 @@ export async function persistAuthoredWorkflow(
   raw: unknown,
   opts: {
     tenantId: string;
+    /** Whose change this is (`host/workflowWriter.ts`). */
+    writer?: WorkflowWriter;
     /**
      * ADR 0595 §Correction 1 — the ADR 0524 Phase E0 field DECLARATION, reached
      * from this lane. A caller that declares it models a field is telling the
@@ -479,7 +482,7 @@ export async function persistAuthoredWorkflow(
   // precondition read; ownership is recorded AFTER a won swap, so a lost race
   // leaves no trace. A new workflow keeps the durable register below.
   if (casBase?.def) {
-    const won = await registerWorkflowIfUnchanged(defToPersist, casBase.raw);
+    const won = await registerWorkflowIfUnchanged(defToPersist, casBase.raw, opts.writer);
     if (!won) {
       throw new OpenwopError(
         'conflict',
@@ -504,7 +507,7 @@ export async function persistAuthoredWorkflow(
   //    told the user "it is open in the builder". The sibling compose lane fixed
   //    exactly this (`host/workflowComposeTool.ts` `registerTransientDraft`,
   //    ADR 0473 D5); this matches that shape rather than inventing a second one.
-  if (!casBase?.def) await registerWorkflowDurable(defToPersist);
+  if (!casBase?.def) await registerWorkflowDurable(defToPersist, opts.writer);
   // 5. ADR 0474 — append the content revision beside ownership (history).
   //    MUST be `defToPersist`: the revision store is content-addressed, so
   //    recording the pre-merge `def` would hash content that was never the head.

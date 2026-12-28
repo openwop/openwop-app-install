@@ -108,6 +108,7 @@ const SAFE = new Set([
   'createAsset', // the caller's own new file
   'findAssetByContentHash', // only a file with the same owner as the one being stored
   'setAssetOwnerSubject', // checks both projects itself
+  'readAssetForGrant', // the granted project's own file, else `readAssetAs` with no person (ADR 1099 D11)
 ]);
 
 /**
@@ -268,7 +269,7 @@ describe('ADR 1211 D5.1 — a feature reads a media file as a person, not as an 
     }
     expect(unfiltered).toEqual([]);
     expect(found, 'A new lookup: read the file with `readAssetAs`. A removed one: lower the number here.').toEqual(ORG_ONLY_USES);
-  });
+  }, 60_000); // parses every feature file: over 15 s on a loaded worker
 
   it('a feature reads a file by its token alone only where it is pinned', () => {
     const found: Record<string, number> = {};
@@ -279,7 +280,7 @@ describe('ADR 1211 D5.1 — a feature reads a media file as a person, not as an 
       if (uses > 0) found[file] = uses;
     }
     expect(found, 'A new read: use `readTokenAs`. A removed one: lower the number here.').toEqual(TOKEN_USES);
-  });
+  }, 60_000); // parses every feature file: over 15 s on a loaded worker
 
   it('every media function that answers with an asset is listed as safe or organization-only', () => {
     const answers = assetAnswers(readFileSync(join(SRC, 'features/media/mediaService.ts'), 'utf8'));

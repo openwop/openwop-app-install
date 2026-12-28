@@ -20,6 +20,7 @@ import { registerSubjectExporter, type SubjectExportSections } from '../../host/
 import { scrubSecretShaped } from '../../host/redactSecrets.js';
 import { createLogger } from '../../observability/logger.js';
 import { OpenwopError } from '../../types.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 
 const log = createLogger('feature.team-intent-ledger.suggestions');
 
@@ -240,4 +241,9 @@ export async function deleteSuggestionsForProject(tenantId: string, projectId: s
     if (s.tenantId === tenantId && s.projectId === projectId && (await rows.delete(s.suggestionId))) n += 1;
   }
   return n;
+}
+
+/** ADR 1227 P5 (ADR 0820 §7) — the workspace's decision suggestions, read only. */
+export async function exportSuggestionRows(tenantId: string): Promise<FeatureDataSections> {
+  return { suggestions: (await rows.listForTenantIndexed(tenantId)).filter((s) => s.tenantId === tenantId) };
 }

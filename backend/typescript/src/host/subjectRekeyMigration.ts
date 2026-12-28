@@ -25,6 +25,7 @@
  * `user:<...>` and re-keys nothing.
  */
 
+import { deactivatedInTenant } from './deactivatedMembers.js';
 import {
   listTenantMembers,
   rekeyMemberSubject,
@@ -58,7 +59,12 @@ function isCanonicalSubject(subject: string | undefined): subject is string {
  * `user:<userId>`. Returns a `{ scanned, rekeyed, skipped }` ledger.
  */
 export async function rekeyLegacyMemberSubjects(tenantId: string): Promise<SubjectRekeyResult> {
-  const tenantMembers = await listTenantMembers(tenantId);
+  // ADR 0815 D7 — a deactivated membership has no member row, and left under the old
+  // spelling it would not stop the person joining again under the new one.
+  const tenantMembers: Array<{ subject?: string | undefined }> = await listTenantMembers(tenantId);
+  const active = new Set(tenantMembers.map((m) => m.subject));
+  const gone = new Set((await deactivatedInTenant(tenantId)).map((d) => d.subject).filter((s) => s !== undefined && !active.has(s)));
+  tenantMembers.push(...[...gone].map((subject) => ({ subject })));
   let rekeyed = 0;
   let skipped = 0;
 

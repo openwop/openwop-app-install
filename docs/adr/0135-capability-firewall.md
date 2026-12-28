@@ -325,3 +325,21 @@ e.g. `seen.read && next.egress:host-mediated` (equivalent to today's seed rule e
 > agent-tool population is still unclassified (`FW2-D4`, ADR 0834). Witness:
 > `safe-mode-egress-gate-implied.test.ts` R5 (the exact class, and the other http tools
 > still null).
+
+> **ADDED 2026-12-26 (issue 7459, asked for by CasaVoga CV-0197 P4) — drafting a message
+> is told apart from sending one.** A tool that saves a draft and a tool that sends it were
+> the same class, so "may draft, may not send" could not be said. A tool now declares
+> `outboundMessage: 'draft' | 'send'` on its registration, and `{ effect: 'draft' | 'send' }`
+> is a class a rule, a count or an expression (`next.effect:send`) can name.
+>
+> - **On the tool, not in the classification table.** The table lists node ids, which no
+>   agent tool id matches (ADR 0834), so a row there would never have fired. A row also
+>   sets the egress class, which would have changed what existing rules match.
+> - **Existing rules are unchanged.** Under `skip`, an unclassified tool that declares an
+>   effect is judged only by rules that name one.
+> - **What it does not see.** A tool that declares nothing matches neither class. That
+>   includes tools from an outside MCP server, and `workflows.compose-and-run`, which can
+>   run a workflow that sends (safe mode asks for it by name). A workspace that must stop
+>   every send also needs a rule on `egress:host-mediated`.
+> - Host-only: RFC 0078's descriptor is not changed. Witness: `simulator.test.ts` (live and
+>   simulated agree) and the exact list in `safe-mode-baseline-census.test.ts`.

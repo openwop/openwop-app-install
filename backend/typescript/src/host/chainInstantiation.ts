@@ -13,6 +13,7 @@ import type { WorkflowDefinition } from '../executor/types.js';
 import { expandChain, coRegisterSubChains, SubChainError, type SubChainDeps, type WorkflowChain } from './workflowChainPackLoader.js';
 import { requiredConfigKeysFor } from './nodeCatalogBuilder.js';
 import { getRegisteredWorkflowAsync, registerWorkflowDurable, readRegisteredWorkflowFresh, registerWorkflowIfUnchanged } from './workflowsRegistry.js';
+import type { WorkflowWriter } from './workflowWriter.js';
 import { recordRevision, listRevisions, revisionVisibleTo } from './workflowRevisions.js';
 import { recordOwnership, getOwned, uniqueOwnedName, isAuthoredByOtherTenant } from './workflowOwnership.js';
 import { lifecycleOf, withLifecycle } from './workflowLifecycle.js';
@@ -27,6 +28,8 @@ export interface InstantiateOwnedChainInput {
   params: Record<string, unknown>;
   deferred?: boolean;
   createdBy?: string;
+  /** Who asked for the copy: a key's limits then bind its runs (`host/runLimits.ts`). */
+  writer?: WorkflowWriter;
   /** ADR 0913 — a feature-owned erasure label on the PARENT only. */
   subject?: string;
   /** ADR 1132 D1 — the client org this definition is for, on the PARENT only:
@@ -113,7 +116,7 @@ async function commitSubChainChild(
     toWrite = withLifecycle(childDef, { transient: lc.transient, archivedAt: lc.archivedAt, generatedBy: lc.generatedBy });
     outcome = 'refreshed';
   }
-  if (!(await registerWorkflowIfUnchanged(toWrite, fresh.raw))) return 'reused'; // it moved under us — keep theirs
+  if (!(await registerWorkflowIfUnchanged(toWrite, fresh.raw, 'host'))) return 'reused'; // it moved under us — keep theirs
   await recordRevision(tenantId, toWrite);
   const lc = lifecycleOf(toWrite);
   // grade-data D-7 — a chain-version bump rightly mints a NEW child (the id keys
@@ -234,17 +237,17 @@ export async function instantiateOwnedChain(input: InstantiateOwnedChainInput): 
       throw new OpenwopError('conflict', 'This workflow changed since the upgrade was planned.', 409, { workflowId, reason: 'workflow_head_moved' });
     }
     await into.beforeCommit?.(revisionHashOf(def));
-    if (!identical && !(await registerWorkflowIfUnchanged(def, fresh.raw))) {
+    if (!identical && !(await registerWorkflowIfUnchanged(def, fresh.raw, input.writer))) {
       throw new OpenwopError('conflict', 'This workflow changed while it was being upgraded.', 409, { workflowId, reason: 'workflow_head_moved' });
     }
   } else if (reservedHead) {
     if (reservedOwner?.archivedAt || (reservedHead.def && lifecycleOf(reservedHead.def).archivedAt)
       || (reservedHead.def && revisionHashOf(reservedHead.def) !== revisionHashOf(def))
-      || (!reservedHead.def && !(await registerWorkflowIfUnchanged(def, null)))) {
+      || (!reservedHead.def && !(await registerWorkflowIfUnchanged(def, null, input.writer)))) {
       throw new OpenwopError('conflict', 'The reserved workflow changed; review it before retrying the installation.', 409, { reason: 'workflow_head_moved' });
     }
   } else {
-    await registerWorkflowDurable(def); // ADR 0770 D2
+    await registerWorkflowDurable(def, input.writer); // ADR 0770 D2
   }
   // ADR 0474 — the instantiation IS the first revision (an upgrade appends one).
   await recordRevision(input.tenantId, def, { ...(input.createdBy ? { createdBy: input.createdBy } : {}) });

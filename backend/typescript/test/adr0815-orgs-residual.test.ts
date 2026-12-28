@@ -25,6 +25,8 @@
  *      demotion cascade dropped; the inviter row taken from act-as;
  *      `disableSchedulesActingAs` a no-op; trigger not refusing a paused job;
  *      re-registration re-arming it; `jobActorIsInactive` never true
+ *  D7  `assertNotDeactivated` a no-op; the owner check on reactivate reading the stored
+ *      roles only, or dropped; `rekeyDeactivated` a no-op; roles deleted meanwhile restored
  *  Groups  `groupCountsFor` without its organization check, or any one reader asking the
  *      tenant and the id only; the member-id check dropped from the POST or the PATCH route
  *  D5  role-set equality no-op removed (rename fires roles-changed); saml subject not redacted
@@ -40,7 +42,7 @@ import { __hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { getSetCookies } from './headerCookies.js';
 import {
   createGroup, createMember, createOrg, deleteMember, getMember, getMembersWithRole, hasDistinctScopeHolder, holdsOwnerRoleInTenant, isWorkspaceMember, listGroups,
-  listSharedTenantOwners, relationshipRoles, resolveEffectiveAccess, resolveTenantLevelScopes, resolveSubjectScopesUnion, rolesHeldInTenant, updateMember,
+  assertNotDeactivated, deactivateMember, listMembers, deleteOrg, eraseSubjectAccessControl, exportSubjectAccessControl, listDeactivatedMembers, listSharedTenantOwners, rekeyMemberSubject, removeDeactivatedMembershipsOf, relationshipRoles, resolveEffectiveAccess, resolveTenantLevelScopes, resolveSubjectScopesUnion, rolesHeldInTenant, updateMember,
 } from '../src/host/accessControlService.js';
 import { getJob, jobActorIsInactive, registerJob, updateJob } from '../src/host/schedulingService.js';
 import { registerSessionAuthority } from '../src/host/sessionAuthority.js';
@@ -577,10 +579,191 @@ describe('ADR 0815 D5 — member lifecycle events', () => {
     await owner.del(`${membersPath(ws)}/${add.body.memberId}`);
     await owner.del(`${membersPath(ws)}/${add.body.memberId}`); // nothing left to remove
     expect(seen.map((e) => e.type)).toEqual(['host.orgs.member.added', 'host.orgs.member.roles-changed', 'host.orgs.member.removed']);
+    // ADR 0815 D7 — `deactivated` in place of `removed`, and `reactivated`.
+    const kept = await owner.post(membersPath(ws), { displayName: 'K', subject: `saml:k-${n++}`, roles: ['viewer'] });
+    for (const what of ['deactivate', 'reactivate']) expect((await owner.post(`${membersPath(ws)}/${kept.body.memberId}/${what}`, {})).status).toBe(200);
+    expect(seen.slice(4).map((e) => e.type)).toEqual(['host.orgs.member.deactivated', 'host.orgs.member.reactivated']);
     const blob = JSON.stringify(seen.map((e) => e.payload));
     expect(blob).not.toContain('ada@acme.test');
     expect(blob).not.toContain('Ada Lovelace');
     expect((seen[0]!.payload as Record<string, unknown>).subject).toBe('saml:(redacted)');
+  });
+});
+
+describe('ADR 0815 D7 — a deactivated member (issue 7223)', () => {
+  const act = (c: Client, ws: string, id: string, what: 'deactivate' | 'reactivate') => c.post(`${membersPath(ws)}/${id}/${what}`, {});
+  const deactivated = async (c: Client, ws: string): Promise<M[]> => {
+    const r = await c.get(`${membersPath(ws)}/deactivated`);
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    return r.body.members!;
+  };
+
+  it('loses every access at once, stays on the list, and comes back with the same roles and groups', async () => {
+    const { owner, ws, other, otherMember } = await fixture('editor');
+    const g = await owner.post(groupsPath(ws), { name: 'Crew', roles: ['admin'], memberIds: [otherMember.memberId] });
+    expect(g.status, JSON.stringify(g.body)).toBe(201);
+    expect((await other.get(membersPath(ws))).status).toBe(200);
+
+    expect((await act(owner, ws, otherMember.memberId, 'deactivate')).status).toBe(200);
+    expect([403, 404]).toContain((await other.get(membersPath(ws))).status);
+    expect(await isWorkspaceMember(otherMember.subject!, ws)).toBe(false);
+    expect((await resolveEffectiveAccess(ws, { subject: otherMember.subject!, orgId: ws })).scopes).toEqual([]);
+    expect((await members(owner, ws)).map((m) => m.memberId)).not.toContain(otherMember.memberId);
+    expect(await deactivated(owner, ws)).toMatchObject([{ memberId: otherMember.memberId, email: otherMember.email, roles: ['editor'] }]);
+
+    expect((await act(owner, ws, otherMember.memberId, 'reactivate')).status).toBe(200);
+    expect(await isWorkspaceMember(otherMember.subject!, ws)).toBe(true);
+    expect((await getMember(otherMember.memberId))?.roles).toEqual(['editor']);
+    expect([...await relationshipRoles(otherMember.memberId)].sort()).toEqual(['admin', 'editor']);
+    expect(await deactivated(owner, ws)).toEqual([]);
+    expect((await act(owner, ws, otherMember.memberId, 'reactivate')).status).toBe(404);
+  });
+
+  it('no other lane lets them back in: a direct add, an invite, or linking a placeholder', async () => {
+    const { owner, ws, ownerMember, other, otherMember } = await fixture('viewer');
+    const invite = await owner.post(`${H}/orgs/${encodeURIComponent(ws)}/invites`, { email: otherMember.email, role: 'admin' });
+    await act(owner, ws, otherMember.memberId, 'deactivate');
+    await expect(createMember({ tenantId: ws, orgId: ws, subject: otherMember.subject!, displayName: 'x' })).rejects.toMatchObject({ details: { reason: 'member_deactivated' } });
+    expect(invite.status, JSON.stringify(invite.body)).toBe(201);
+    expect(reasonOf(await other.post(`${H}/orgs/invitations/accept`, { token: invite.body.token }))).toBe('member_deactivated');
+    expect(await isWorkspaceMember(otherMember.subject!, ws)).toBe(false);
+
+    const sub = await createOrg({ tenantId: ws, name: `Sub ${n++}`, createdBy: 'user:seed' });
+    await createMember({ tenantId: ws, orgId: sub.orgId, subject: ownerMember.subject!, displayName: 'O', roles: ['owner'] });
+    const subject = `saml:d7-${n++}`;
+    const inSub = await createMember({ tenantId: ws, orgId: sub.orgId, subject, displayName: 'S', roles: ['viewer'] });
+    const blank = await createMember({ tenantId: ws, orgId: sub.orgId, displayName: 'Blank', roles: ['editor'] });
+    expect((await act(owner, sub.orgId, inSub.memberId, 'deactivate')).status).toBe(200);
+    const bind = await owner.patch(`${membersPath(sub.orgId)}/${blank.memberId}`, { subject });
+    expect([bind.status, reasonOf(bind)]).toEqual([409, 'member_deactivated']);
+    expect((await getMember(blank.memberId))?.subject).toBeUndefined();
+  });
+
+  it('only an owner deactivates or brings back an owner, and the last one stays', async () => {
+    const { owner, ws, ownerMember, other: admin, otherMember } = await fixture('admin');
+    expect(reasonOf(await act(admin, ws, ownerMember.memberId, 'deactivate'))).toBe('owner_required');
+    expect(reasonOf(await act(owner, ws, ownerMember.memberId, 'deactivate'))).toBe('last_owner');
+    expect(await deactivated(owner, ws)).toEqual([]);
+    expect((await getMember(ownerMember.memberId))?.roles).toContain('owner');
+
+    // The group became an owner group while they were away: judged on what they would get now.
+    const { m: ed } = await joinAs(owner, ws, 'editor');
+    const g = await owner.post(groupsPath(ws), { name: 'Later owners', roles: ['viewer'], memberIds: [ed.memberId] });
+    expect((await act(admin, ws, ed.memberId, 'deactivate')).status).toBe(200);
+    expect((await owner.patch(`${groupsPath(ws)}/${g.body.groupId}`, { roles: ['owner'] })).status).toBe(200);
+    expect(reasonOf(await act(admin, ws, ed.memberId, 'reactivate'))).toBe('owner_required');
+    expect(reasonOf(await admin.del(`${membersPath(ws)}/${ed.memberId}`))).toBe('owner_required');
+    expect(await getMember(ed.memberId)).toBeNull();
+    // A plain member can do neither.
+    const { c: viewer } = await joinAs(owner, ws, 'viewer');
+    expect((await act(viewer, ws, otherMember.memberId, 'deactivate')).status).toBe(403);
+    expect((await act(viewer, ws, ed.memberId, 'reactivate')).status).toBe(403);
+    // Removing them from the list ends it.
+    expect((await owner.del(`${membersPath(ws)}/${ed.memberId}`)).status).toBe(204);
+    expect(await deactivated(owner, ws)).toEqual([]);
+  });
+
+  it('a role deleted meanwhile is not given back', async () => {
+    const { owner, ws, otherMember } = await fixture('viewer');
+    const role = await owner.post(`${H}/orgs/${encodeURIComponent(ws)}/roles`, { name: 'Temp', scopes: ['workspace:read'] });
+    const roleId = (role.body as { roleId?: string }).roleId!;
+    expect(roleId, JSON.stringify(role.body)).toBeTruthy();
+    expect((await owner.patch(`${membersPath(ws)}/${otherMember.memberId}`, { roles: ['viewer', roleId] })).status).toBe(200);
+    await act(owner, ws, otherMember.memberId, 'deactivate');
+    await owner.del(`${H}/orgs/${encodeURIComponent(ws)}/roles/${roleId}`);
+    await act(owner, ws, otherMember.memberId, 'reactivate');
+    expect((await getMember(otherMember.memberId))?.roles).toEqual(['viewer']);
+  });
+
+  it('erasure, export, a changed sign-in, account deletion and org deletion all reach it', async () => {
+    const { owner, ws, ownerMember } = await fixture('viewer');
+    const sub = await createOrg({ tenantId: ws, name: `Sub ${n++}`, createdBy: 'user:seed' });
+    await createMember({ tenantId: ws, orgId: sub.orgId, subject: ownerMember.subject!, displayName: 'O', roles: ['owner'] });
+    const from = `scim:d7-${n++}`;
+    const to = `user:d7-${n++}`;
+    const m = await createMember({ tenantId: ws, orgId: sub.orgId, subject: from, displayName: 'Ada L', email: 'ada@acme.test', roles: ['editor'] });
+    await act(owner, sub.orgId, m.memberId, 'deactivate');
+    await rekeyMemberSubject(from, to, { tenantId: ws });
+    await expect(assertNotDeactivated(ws, sub.orgId, to)).rejects.toMatchObject({ details: { reason: 'member_deactivated' } });
+    await expect(assertNotDeactivated(ws, sub.orgId, from)).resolves.toBeUndefined();
+
+    expect(await exportSubjectAccessControl(ws, to)).toMatchObject({ orgMembershipsDeactivated: [{ email: 'ada@acme.test', roles: ['editor'] }] });
+    await eraseSubjectAccessControl(ws, to);
+    expect(JSON.stringify(await listDeactivatedMembers(ws, sub.orgId))).not.toMatch(/Ada L|ada@acme/);
+    expect(await removeDeactivatedMembershipsOf(to)).toBe(1);
+
+    const again = await createMember({ tenantId: ws, orgId: sub.orgId, subject: to, displayName: 'B' });
+    await act(owner, sub.orgId, again.memberId, 'deactivate');
+    expect((await deleteOrg(sub.orgId)).org).toBe(true);
+    await expect(assertNotDeactivated(ws, sub.orgId, to)).resolves.toBeUndefined();
+  });
+
+  it('one person under two sign-in ids: moving a live row never undoes the deactivation', async () => {
+    const { owner, ws, ownerMember } = await fixture('viewer');
+    const sub = await createOrg({ tenantId: ws, name: `Sub ${n++}`, createdBy: 'user:seed' });
+    await createMember({ tenantId: ws, orgId: sub.orgId, subject: ownerMember.subject!, displayName: 'O', roles: ['owner'] });
+    const [from, to] = [`oidc:d7-${n++}`, `user:d7-${n++}`];
+    const seat = (subject: string, orgId = sub.orgId, roles = ['editor']) => createMember({ tenantId: ws, orgId, subject, displayName: 'Two Ids', roles });
+    const inOrg = async (orgId = sub.orgId) => (await listMembers(ws, orgId)).map((m) => m.subject);
+
+    // Deactivated under the new id, live under the old one: the live row ends.
+    await act(owner, sub.orgId, (await seat(to)).memberId, 'deactivate');
+    await seat(from);
+    await rekeyMemberSubject(from, to, { tenantId: ws });
+    expect(await inOrg()).toEqual([ownerMember.subject]);
+    await expect(assertNotDeactivated(ws, sub.orgId, to)).rejects.toMatchObject({ details: { reason: 'member_deactivated' } });
+
+    // The other way round, the org already sees them as active: they stay, with no leftover.
+    const [from2, to2] = [`oidc:d7-${n++}`, `user:d7-${n++}`];
+    await act(owner, sub.orgId, (await seat(from2)).memberId, 'deactivate');
+    await seat(to2);
+    await rekeyMemberSubject(from2, to2, { tenantId: ws });
+    expect(await inOrg()).toContain(to2);
+    await expect(assertNotDeactivated(ws, sub.orgId, to2)).resolves.toBeUndefined();
+
+    // The org's last owner is never ended.
+    const solo = await createOrg({ tenantId: ws, name: `Solo ${n++}`, createdBy: 'user:seed' });
+    const [from3, to3] = [`oidc:d7-${n++}`, `user:d7-${n++}`];
+    await seat(from3, solo.orgId, ['owner']);
+    expect(await deactivateMember((await seat(to3, solo.orgId, ['owner'])).memberId)).not.toBeNull();
+    await rekeyMemberSubject(from3, to3, { tenantId: ws });
+    expect(await inOrg(solo.orgId)).toEqual([to3]);
+    await expect(assertNotDeactivated(ws, solo.orgId, to3)).resolves.toBeUndefined();
+  });
+
+  it('two deactivations at once keep the groups, and a plain removal leaves no record behind', async () => {
+    const { owner, ws, otherMember } = await fixture('editor');
+    const g = await owner.post(groupsPath(ws), { name: 'Crew', roles: ['viewer'], memberIds: [otherMember.memberId] });
+    await Promise.all([deactivateMember(otherMember.memberId), deactivateMember(otherMember.memberId)]);
+    expect((await listDeactivatedMembers(ws, ws)).map((d) => d.groupIds)).toEqual([[g.body.groupId]]);
+
+    // Operator access is let in past the record; removing that row clears both.
+    const floor = await createMember({ tenantId: ws, orgId: ws, subject: otherMember.subject!, displayName: 'Operator', roles: ['viewer'], evenIfDeactivated: true });
+    expect((await owner.del(`${membersPath(ws)}/${floor.memberId}`)).status).toBe(204);
+    await expect(assertNotDeactivated(ws, ws, otherMember.subject!)).resolves.toBeUndefined();
+  });
+});
+
+// ADR 0270 (issue 7227) — who may limit a key to which orgs. What such a key can then do is
+// `adr0795-key-authority.test.ts`.
+describe('creating an API key limited to organizations', () => {
+  it('names orgs the issuer manages, here, with a scope that can use them; the answer and the list say which', async () => {
+    const { owner, ws, ownerMember, other } = await fixture('editor');
+    const mint = (c: Client, orgIds: unknown, scopes = ['workspace:read']) => c.post(`${H}/developer-keys`, { name: 'k', scopes, orgIds });
+    const sub = await createOrg({ tenantId: ws, name: `Sub ${n++}`, createdBy: 'user:seed' });
+    await createMember({ tenantId: ws, orgId: sub.orgId, subject: ownerMember.subject!, displayName: 'O', roles: ['owner'] });
+    const ok = await mint(owner, [sub.orgId, sub.orgId]);
+    expect([ok.status, (ok.body as { key?: { orgIds?: string[] } }).key?.orgIds]).toEqual([201, [sub.orgId]]);
+    const listed = (await owner.get(`${H}/developer-keys`)).body as { keys?: Array<{ orgIds?: string[] }> };
+    expect(listed.keys?.map((k) => k.orgIds)).toEqual([[sub.orgId]]);
+
+    // An editor manages no org; another workspace's org is nobody's here. Both read as absent.
+    const elsewhere = await createOrg({ tenantId: 'ws:other-7227', name: 'E', createdBy: 'user:seed' });
+    await createMember({ tenantId: 'ws:other-7227', orgId: elsewhere.orgId, subject: ownerMember.subject!, displayName: 'O', roles: ['owner'] });
+    expect((await mint(other, [ws])).status).toBe(404);
+    expect((await mint(owner, [sub.orgId, elsewhere.orgId])).status).toBe(404);
+    for (const bad of [[], 'x', [1], null]) expect((await mint(owner, bad)).status, JSON.stringify(bad)).toBe(400);
+    expect((await mint(owner, [sub.orgId], ['runs:read'])).status, 'a scope it could never use').toBe(400);
   });
 });
 

@@ -7,6 +7,7 @@
  * tree definition and the RFC 0130 PreviewPanel path, over a mocked client.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import axe from 'axe-core';
 import { render, cleanup, fireEvent, screen, waitFor, within, act } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import type { CanvasClient, CanvasRecord, CatalogResponse } from '../canvasClient.js';
@@ -46,7 +47,7 @@ vi.mock('../canvasClient.js', async (importOriginal) => {
 import { CanvasEditorPage, type CanvasEditorDefinition } from '../CanvasEditorPage.js';
 import { treeOps, type TreeNodeBase } from '../treeOps.js';
 import { frameOps, type FrameBase } from '../frameOps.js';
-import type { CanvasNode } from '../types.js';
+import type { CanvasAdderContext, CanvasNode, FrameMenuContext, InteractivePreviewProps } from '../types.js';
 import { slidesDefinition } from '../../features/slides/definition.js';
 import { drawingsDefinition } from '../../features/drawings/definition.js';
 import { cadDefinition } from '../../features/cad/definition.js';
@@ -71,6 +72,13 @@ function mount<Doc extends object, F extends FrameBase, N extends TreeNodeBase>(
       </Routes>
     </MemoryRouter>,
   );
+}
+
+/** axe's owned-children rule only (#7639, #7813): a tablist may own only tabs,
+ *  a listbox only options. Returns the selectors of the failing nodes. */
+async function ownedChildrenFailures(node: Element): Promise<string[]> {
+  const res = await axe.run(node, { runOnly: { type: 'rule', values: ['aria-required-children'] } });
+  return res.violations.flatMap((v) => v.nodes.map((n) => n.target.join(' ')));
 }
 
 // ADR 1196 — the left-rail section slot and the selectFrame API, over the real
@@ -115,6 +123,59 @@ describe('ADR 1196 — the rail section slot and selectFrame', () => {
   });
 });
 
+// Issue 5924 — what a canvas type can place or read without reaching into the page.
+describe('issue 5924 — the frame menu, the element list and the context a type is given', () => {
+  const twoSlides = {
+    canvasId: 'c1', canvasTypeId: 'canvas.slides', version: 3,
+    state: { title: 'Pitch', slides: [{ layout: 'title', title: 'Hello' }, { layout: 'blank' }] },
+  };
+
+  it("adds the type's own frame-menu items above Delete, for the frame whose menu is open", async () => {
+    state.record = twoSlides;
+    const asked: FrameMenuContext[] = [];
+    const run = vi.fn();
+    mount({ ...slidesDefinition, frameMenuItems: (ctx) => { asked.push(ctx); return [{ id: 'delete', label: 'Frame size', onSelect: () => run(ctx.frame.id) }]; } });
+    const tabs = await screen.findAllByRole('tab');
+    fireEvent.click(tabs[1]!);
+    const strip = document.querySelector<HTMLElement>('.cv-editor__screens')!;
+    fireEvent.click(strip.querySelector('.cv-editor__screen-menu')!);
+    const labels = screen.getAllByRole('menuitem').map((m) => m.textContent);
+    // Its id is the same as the built-in Delete's; both must stay in the menu.
+    expect(labels.slice(-2)).toEqual(['Frame size', 'Delete slide']);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Frame size' }));
+    expect(run).toHaveBeenCalledExactlyOnceWith(tabs[1]!.id.replace(/^cv-tab-/, ''));
+    expect(asked.at(-1)).toMatchObject({ orgId: 'org1', canvasId: 'c1', docName: 'Pitch', writeAccess: true });
+  });
+
+  it('tells the canvas surface and an adder which frame is open', async () => {
+    state.record = twoSlides;
+    const { tree: _tree, ...slidesWithoutTree } = slidesDefinition;
+    const surface: { current: InteractivePreviewProps | null } = { current: null };
+    const made: (CanvasAdderContext | undefined)[] = [];
+    mount({
+      ...slidesWithoutTree,
+      elements: [{ key: 'pins', max: 5, adders: [{ id: 'pin', label: 'Pin', make: (ctx) => { made.push(ctx); return { frameId: ctx?.activeFrame?.id }; } }], labelFor: () => 'pin', propDefs: () => [] }],
+      InteractivePreview: (p) => { surface.current = p as unknown as InteractivePreviewProps; return <div />; },
+    });
+    const tabs = await screen.findAllByRole('tab');
+    fireEvent.click(tabs[1]!);
+    const second = tabs[1]!.id.replace(/^cv-tab-/, '');
+    await waitFor(() => expect(surface.current).toMatchObject({ orgId: 'org1', canvasId: 'c1', activeFrame: { id: second } }));
+    fireEvent.click(screen.getByRole('button', { name: 'Pin' }));
+    expect(made).toEqual([expect.objectContaining({ orgId: 'org1', canvasId: 'c1', activeFrame: expect.objectContaining({ id: second }) })]);
+  });
+
+  it('puts the element list under the canvas, or in the right rail when the type asks', async () => {
+    state.record = { canvasId: 'c1', canvasTypeId: 'canvas.drawing', version: 1, state: { title: 'Scene', width: 400, height: 300, shapes: [{ kind: 'rect', x: 1, y: 2, width: 10, height: 10 }] } };
+    const first = mount(drawingsDefinition);
+    expect((await screen.findByRole('listbox')).closest('.cv-editor__center')).toBeTruthy();
+    first.unmount();
+    mount({ ...drawingsDefinition, elementListPlacement: 'rail' });
+    const list = await screen.findByRole('listbox'); // one list, not two
+    expect(list.closest('.cv-editor__props')).toBeTruthy();
+  });
+});
+
 describe('frames mode (the real slides definition)', () => {
   beforeEach(() => {
     // Version 7 (not 1): a save that sends a hard-coded 1 must not pass.
@@ -122,6 +183,23 @@ describe('frames mode (the real slides definition)', () => {
       canvasId: 'c1', canvasTypeId: 'canvas.slides', version: 7,
       state: { title: 'Pitch', slides: [{ layout: 'title', title: 'Hello' }, { layout: 'blank' }] },
     };
+  });
+
+  it('#7639/#7813: the frame strip passes axe with its menu and add button, and the editor adds no second <main>', async () => {
+    const { container } = mount(slidesDefinition);
+    const tabs = await screen.findAllByRole('tab');
+    // The strip really holds the non-tab controls this rule is about.
+    const strip = container.querySelector('.cv-editor__screens')!;
+    expect(strip.querySelectorAll('button:not([role="tab"])').length).toBeGreaterThanOrEqual(2);
+    expect(await ownedChildrenFailures(container)).toEqual([]);
+    // The tablist owns exactly the tabs, in order.
+    expect(screen.getByRole('tablist').getAttribute('aria-owns')).toBe(tabs.map((t) => t.id).join(' '));
+    // The app shell renders the page's <main>; the editor must not nest another.
+    expect(container.querySelector('main')).toBeNull();
+    // While a frame is being renamed its tab is gone, so it must leave aria-owns.
+    fireEvent.doubleClick(tabs[0]!);
+    expect(screen.getByRole('tablist').getAttribute('aria-owns')).toBe(tabs[1]!.id);
+    expect(await ownedChildrenFailures(container)).toEqual([]);
   });
 
   it('renders the frame strip, binds the panel to the active slide, and saves with the read version', async () => {
@@ -226,6 +304,16 @@ describe('elements mode (the real drawings definition)', () => {
     };
   });
 
+  it('#7813: the element list passes axe with the lock/hide buttons in its rows', async () => {
+    const { container } = mount(drawingsDefinition);
+    await screen.findAllByText('Shapes');
+    const option = within(container.querySelector<HTMLElement>('.cv-editor__outline')!).getAllByRole('option')[0]!;
+    // The row really carries the buttons this rule is about.
+    expect(option.closest('li')!.querySelectorAll('button').length).toBe(2);
+    expect(await ownedChildrenFailures(container)).toEqual([]);
+    expect(screen.getAllByRole('listbox')[0]!.getAttribute('aria-owns')).toContain(option.id);
+  });
+
   it('renders the collection list + adders; doc props show when nothing is selected', async () => {
     mount(drawingsDefinition);
     // The shapes section heading + one row (labelled by localized kind).
@@ -268,7 +356,8 @@ describe('elements mode (the real drawings definition)', () => {
     expect(listbox.getAttribute('aria-multiselectable')).toBe('true');
     // Scoped to the listbox — the doc-props panel's native <select> options
     // (ADR 0333 Phase 7 symmetry enum) also carry role=option.
-    const opts = within(listbox).getAllByRole('option');
+    // (the listbox owns its options through aria-owns, so query its container).
+    const opts = within(listbox.parentElement!).getAllByRole('option');
     expect(opts).toHaveLength(3);
 
     // Click row 0 → single-select (aria-selected + the panel edits it).

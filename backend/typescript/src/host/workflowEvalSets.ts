@@ -105,7 +105,7 @@ const sets = new DurableCollection<WorkflowEvalSet>(
   (r) => r.tenantId,
 );
 declareCollection('workflow:eval-set', { // ADR 1169 P2
-  owner: 'host', description: 'An eval set of a workflow: name, promote-gate flag, online scoring settings, the test cases with inputs, pinned outputs and assertions, and the creating user', tenantKey: 'indexed', pii: ['cases', 'createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user deletes it or the workflow is deleted' }, references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
+  owner: 'host', description: 'An eval set of a workflow: name, promote-gate flag, online scoring settings, the test cases with inputs, pinned outputs and assertions, and the creating user', tenantKey: 'indexed', pii: ['cases', 'createdBy'], erasure: 'eraser', eraser: 'eraseSubjectEvalRows', retention: { kind: 'permanent', reason: 'kept until a user deletes it or the workflow is deleted' }, references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
 });
 const results = new DurableCollection<WorkflowEvalResult>(
   'workflow:eval-result',
@@ -114,7 +114,7 @@ const results = new DurableCollection<WorkflowEvalResult>(
   (r) => r.tenantId,
 );
 declareCollection('workflow:eval-result', { // ADR 1169 P2
-  owner: 'host', description: 'One run of an eval set against a workflow revision: per-case run ids, statuses and assertion details, and the starting user', tenantKey: 'indexed', pii: ['cases', 'startedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 20 results per eval set are kept; deleted with the eval set or the workflow' }, references: [{ field: 'evalSetId', target: 'workflow:eval-set', onDelete: 'cascade' }, { field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
+  owner: 'host', description: 'One run of an eval set against a workflow revision: per-case run ids, statuses and assertion details, and the starting user', tenantKey: 'indexed', pii: ['cases', 'startedBy'], erasure: 'eraser', eraser: 'eraseSubjectEvalRows', retention: { kind: 'permanent', reason: 'the newest 20 results per eval set are kept; deleted with the eval set or the workflow' }, references: [{ field: 'evalSetId', target: 'workflow:eval-set', onDelete: 'cascade' }, { field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
 });
 
 const setKey = (tenantId: string, workflowId: string, evalSetId: string): string =>

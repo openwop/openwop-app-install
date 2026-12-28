@@ -20,6 +20,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, cleanup, waitFor, fireEvent, within } from '@testing-library/react';
+import { createSubmit, openCreate } from '../__testing__/createDialog.js';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 // Type-only (erased at runtime, so it does not race `vi.mock`).
 import type * as CrmClient from '../crmClient.js';
@@ -170,10 +171,11 @@ describe('CRM-UX-7 — the definitions page', () => {
   it('creates a plain field', async () => {
     viewFields();
     await screen.findByText('Tier');
+    await openCreate('Add field');
     fireEvent.change(screen.getByLabelText('Label'), { target: { value: 'Renewal date' } });
     fireEvent.change(screen.getByLabelText('Key'), { target: { value: 'renewal_date' } });
     fireEvent.change(screen.getByLabelText('Type'), { target: { value: 'date' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Add field' }));
+    fireEvent.click(createSubmit('Add field'));
     await waitFor(() => expect(api.createContactField).toHaveBeenCalledWith({
       key: 'renewal_date', label: 'Renewal date', type: 'date', required: false,
     }));
@@ -182,15 +184,16 @@ describe('CRM-UX-7 — the definitions page', () => {
   it('refuses a CHOICE field with no options — a control with nothing to pick', async () => {
     viewFields();
     await screen.findByText('Tier');
+    await openCreate('Add field');
     fireEvent.change(screen.getByLabelText('Label'), { target: { value: 'Plan' } });
     fireEvent.change(screen.getByLabelText('Key'), { target: { value: 'plan' } });
     fireEvent.change(screen.getByLabelText('Type'), { target: { value: 'enum' } });
     expect(await screen.findByText(/needs at least one option/)).toBeTruthy();
-    expect((screen.getByRole('button', { name: 'Add field' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(createSubmit('Add field').disabled).toBe(true);
 
     fireEvent.change(screen.getByLabelText('Options'), { target: { value: 'Free, Pro' } });
-    expect((screen.getByRole('button', { name: 'Add field' }) as HTMLButtonElement).disabled).toBe(false);
-    fireEvent.click(screen.getByRole('button', { name: 'Add field' }));
+    expect(createSubmit('Add field').disabled).toBe(false);
+    fireEvent.click(createSubmit('Add field'));
     await waitFor(() => expect(api.createContactField).toHaveBeenCalledWith({
       key: 'plan', label: 'Plan', type: 'enum', required: false, options: ['Free', 'Pro'],
     }));
@@ -199,11 +202,12 @@ describe('CRM-UX-7 — the definitions page', () => {
   it('a REFERENCE field carries the entity it points at', async () => {
     viewFields();
     await screen.findByText('Tier');
+    await openCreate('Add field');
     fireEvent.change(screen.getByLabelText('Label'), { target: { value: 'Parent' } });
     fireEvent.change(screen.getByLabelText('Key'), { target: { value: 'parent' } });
     fireEvent.change(screen.getByLabelText('Type'), { target: { value: 'reference' } });
     fireEvent.change(screen.getByLabelText('Refers to'), { target: { value: 'deal' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Add field' }));
+    fireEvent.click(createSubmit('Add field'));
     await waitFor(() => expect(api.createContactField).toHaveBeenCalledWith({
       key: 'parent', label: 'Parent', type: 'reference', required: false, refEntityType: 'deal',
     }));

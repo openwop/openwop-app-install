@@ -16,6 +16,7 @@
  * Every bound resolution of an external-effect class, `auto` included, appends
  * `campaign.autonomy.decision` to the tenant audit chain (D8) — never on a replay.
  */
+import { runCausesOf, runLimitsOf } from '../runLimits.js';
 import { createHash } from 'node:crypto';
 import type { Storage } from '../../storage/storage.js';
 import { appendAudit } from '../auditChainService.js';
@@ -176,7 +177,7 @@ export async function enforceCampaignAction(
   if (d.outcome === 'blocked') return { kind: 'blocked', reason: d.reason, ruleId: r.ruleId, layer: r.layer, policyHash: r.policyHash };
   if (d.outcome === 'approve') {
     const metadata = run.metadata ?? {};
-    const acting = typeof metadata.actingUserId === 'string' && metadata.actingUserId.trim() ? [metadata.actingUserId] : [];
+    const acting = typeof metadata.actingUserId === 'string' && metadata.actingUserId.trim() ? [metadata.actingUserId, ...runCausesOf(runLimitsOf(metadata))] : [];
     // Actor-else-cause, as in the central isAutonomyRequester check. Causes
     // only deny a vote; they gain no notification or credential authority.
     const causes = !acting.length && typeof metadata.orgScopeSubject === 'string' && metadata.orgScopeSubject.trim() ? [metadata.orgScopeSubject] : [];

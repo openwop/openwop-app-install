@@ -14,7 +14,7 @@
  * winning; the simulator writes a decision-log row; the shared matcher's `with` side stops
  * matching the next tool's classes.
  */
-import { describe, it, expect, beforeAll } from 'vitest';
+import { afterAll, describe, it, expect, beforeAll } from 'vitest';
 import { initHostExtPersistence } from '../../../host/hostExtPersistence.js';
 import { openStorage } from '../../../storage/index.js';
 import { simulateFirewall } from '../simulator.js';
@@ -22,6 +22,7 @@ import { setCapabilityRules, setPlatformRules } from '../ruleStore.js';
 import { buildFirewallHook, recommendedExfilRule } from '../firewallHook.js';
 import { listGovernanceDecisions } from '../../../host/governanceDecisionLog.js';
 import type { CapabilityRule } from '../types.js';
+import { __unregisterFeatureAgentTool, registerFeatureAgentTool, type BuiltinTool } from '../../../host/agentToolProvider.js';
 
 const TENANT = 'tenant-sim';
 
@@ -101,5 +102,55 @@ describe('simulateFirewall (ADR 0397 P2)', () => {
     } finally {
       await setPlatformRules([], 'root'); // clear the global floor so other tests aren't affected
     }
+  });
+});
+
+describe('a rule on drafting or sending a message (issue 7459)', () => {
+  const T2 = 'tenant-effect';
+  const tool = (name: string, outboundMessage?: 'draft' | 'send'): BuiltinTool => ({
+    contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'write', ...(outboundMessage ? { outboundMessage } : {}),
+    def: { name, description: name, inputSchema: { type: 'object' } }, run: async () => ({ content: '{}' }),
+  });
+  const DRAFT = 'openwop:test-msg.draft';
+  const SEND = 'openwop:test-msg.send';
+  const OTHER = 'openwop:test-msg.other';
+  const noSend: CapabilityRule = { id: 'no-send', description: '', verdict: 'deny', reason: 'The studio sends its own messages.', when: { with: [{ effect: 'send' }] } };
+  const wildcard: CapabilityRule = { id: 'any', description: '', verdict: 'deny', reason: 'x', when: { anyOf: [{ safetyTier: 'read' }] } };
+  beforeAll(() => { registerFeatureAgentTool(tool(DRAFT, 'draft')); registerFeatureAgentTool(tool(SEND, 'send')); registerFeatureAgentTool(tool(OTHER)); });
+  afterAll(() => { for (const id of [DRAFT, SEND, OTHER]) __unregisterFeatureAgentTool(id); });
+
+  /** Live and simulated, which must agree. */
+  const decide = async (rules: CapabilityRule[], policy: 'skip' | 'treat-as-risky', next: string, seen: string[] = []) => {
+    await setCapabilityRules(T2, rules, policy, 'tester');
+    const live = buildFirewallHook({ rules, unknownToolPolicy: policy }).evaluate(seen, next).decision;
+    const sim = await simulateFirewall(T2, { seen: seen.map((toolName) => ({ toolName })), next: { toolName: next } });
+    expect(sim.decision).toBe(live);
+    return live;
+  };
+
+  it('holds the send and leaves the draft alone, under either policy for unclassified tools', async () => {
+    for (const policy of ['skip', 'treat-as-risky'] as const) {
+      expect([policy, await decide([noSend], policy, SEND), await decide([noSend], policy, DRAFT), await decide([noSend], policy, OTHER)])
+        .toEqual([policy, 'deny', 'allow', 'allow']);
+      expect(await decide([{ ...noSend, when: { expression: 'next.effect:send' } }], policy, SEND)).toBe('deny');
+    }
+  });
+
+  it('declaring an effect changes no rule that does not name one', async () => {
+    // Under `skip` an unclassified tool is outside every such rule, wildcards included.
+    expect(await decide([wildcard], 'skip', SEND, ['openwop:knowledge.search'])).toBe('allow');
+    // Under `treat-as-risky` it is judged as before: a write that may leave the host.
+    expect(await decide([wildcard], 'treat-as-risky', SEND, ['openwop:knowledge.search'])).toBe('deny');
+    expect(await decide([recommendedExfilRule()], 'treat-as-risky', DRAFT, ['openwop:knowledge.search'])).toBe('require-approval');
+  });
+
+  it('a platform rule on sending holds even when the tenant skips unclassified tools', async () => {
+    await setPlatformRules([noSend], 'root');
+    try {
+      await setCapabilityRules(T2, [], 'skip', 'tester');
+      expect(buildFirewallHook({ rules: [], unknownToolPolicy: 'skip', platformRules: [noSend] }).evaluate([], SEND).decision).toBe('deny');
+      expect((await simulateFirewall(T2, { next: { toolName: SEND } })).decision).toBe('deny');
+      expect((await simulateFirewall(T2, { next: { toolName: DRAFT } })).decision).toBe('allow');
+    } finally { await setPlatformRules([], 'root'); }
   });
 });

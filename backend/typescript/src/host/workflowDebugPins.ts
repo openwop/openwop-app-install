@@ -46,7 +46,7 @@ const store = new DurableCollection<WorkflowDebugPin>(
   (r) => r.tenantId,
 );
 declareCollection('workflow:debug-pin', { // ADR 1169 P2
-  owner: 'host', description: 'A pinned node output of a workflow for debug runs: node, the output (secret-stripped), the source run and the creating user', tenantKey: 'indexed', pii: ['output', 'createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'at most 200 pins per workflow, kept until unpinned; deleted with the workflow' }, references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
+  owner: 'host', description: 'A pinned node output of a workflow for debug runs: node, the output (secret-stripped), the source run and the creating user', tenantKey: 'indexed', pii: ['output', 'createdBy'], erasure: 'eraser', eraser: 'eraseSubjectDebugPins', retention: { kind: 'permanent', reason: 'at most 200 pins per workflow, kept until unpinned; deleted with the workflow' }, references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
 });
 
 const keyOf = (tenantId: string, workflowId: string, nodeId: string): string =>

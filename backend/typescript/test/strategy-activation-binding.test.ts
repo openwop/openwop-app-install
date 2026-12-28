@@ -34,13 +34,14 @@
  * precondition alone is a race guard no case here claims.
  */
 
+import { RUN_LIMITS_METADATA_KEY, withRunLimits } from '../src/host/runLimits.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildStrategySurface, SURFACE_VERB_ACCESS } from '../src/features/strategy/surface.js';
 import { getStrategy, updateStrategy } from '../src/features/strategy/strategyService.js';
-import { canonicalDecider } from '../src/features/strategy/activationApproval.js';
+import { canonicalDecider, queueStrategyActivationIfGated } from '../src/features/strategy/activationApproval.js';
 import { createMember, createOrg, hasDistinctScopeHolder } from '../src/host/accessControlService.js';
 import { createStrategyActivationApproval, getApproval } from '../src/host/approvalService.js';
 import { nodes as strategyNodes } from '../../../packs/feature.strategy.nodes/index.mjs';
@@ -192,6 +193,24 @@ describe('STR3WF-4 — the submitter cannot clear their own gate when another ap
       const other = await admin.post(`${APPROVALS}/${appr.approvalId}/claim`);
       expect(other.status, JSON.stringify(other.body)).toBe(200);
       expect((await owner.get<StrategyRes>(`${S}/${s.id}`)).body.status).toBe('active');
+    });
+  });
+
+  it('the person behind a run that acts as a key cannot clear it either; another admin can (ADR 0787)', async () => {
+    const { owner, ownerId, orgId, tenantId } = await ownerWithOrg();
+    const admin = client(); const adminUser = await signup(admin, tenantId);
+    expect((await addMember(owner, orgId, adminUser.userId, ['admin'])).status).toBeLessThan(300);
+    await withGate(async () => {
+      const s = (await owner.post<StrategyRes>(S, { orgId, title: 'By a run' })).body;
+      const stored = (await getStrategy(tenantId, s.id))!;
+      expect(await withRunLimits({ [RUN_LIMITS_METADATA_KEY]: { keys: ['apikey:k'], people: [ownerId] } }, () =>
+        queueStrategyActivationIfGated(tenantId, stored, 'user:the-key'))).toBe(true);
+      const appr = (await pendingActivation(owner, s.id))!;
+      const self = await owner.post(`${APPROVALS}/${appr.approvalId}/claim`);
+      expect(self.status, JSON.stringify(self.body)).toBe(403);
+      expect(JSON.stringify(self.body)).toContain('separation-of-duties');
+      const other = await admin.post(`${APPROVALS}/${appr.approvalId}/claim`);
+      expect(other.status, JSON.stringify(other.body)).toBe(200);
     });
   });
 

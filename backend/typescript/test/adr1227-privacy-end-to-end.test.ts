@@ -56,6 +56,7 @@ const D2_AUDIT_LOG_TABLE = 'audit_log';
 const D2_OPAQUE_ID_NAMESPACES: ReadonlyMap<string, string> = new Map([
   ['users:user', 'userEraser scrubs email and displayName and keeps the account row (id, principal, status): the consent DSAR erases a person\'s data in a workspace, it does not delete their sign-in, which is the users erase door (ADR 0833 D3)'],
   ['access-members', 'the membership eraser redacts email and displayName in place and keeps the opaque subject key and role "for org integrity" (ADR 0464, subject-erasure-coverage ERASED map)'],
+  ['access-deactivated-members', 'the same eraser, the same redaction, for a membership the org deactivated and kept (ADR 0815 D7)'],
 ]);
 /** MEASURED by P1 (2026-12-10), ruled by review: a store that keeps the subject's
  *  EMAIL after erasure, with its legal basis. Only the `email` marker may remain:
@@ -85,7 +86,7 @@ const D2_SECOND_EXPORT_ALLOWED: ReadonlyMap<string, { sections: readonly string[
   ['exportAmbientWorkGraphSubject', { sections: ['workGraphPause'], why: 'the eraser writes an `erased` suppression row FIRST so the next sweep does not mine the subject\'s runs again (ADR 0930 D5/A1); it holds a hashed principal and a reason' }],
   ['userExporter', { sections: ['account'], why: 'the account row D2_OPAQUE_ID_NAMESPACES keeps (users:user), without email or display name' }],
   ['exportAutonomyPolicySubject', { sections: ['autonomyVetoWindowsNamed'], why: 'the open veto windows D2_OPEN_VETO_WINDOWS keeps naming the subject (id, campaign, status only)' }],
-  ['exportSubjectAccessControl', { sections: ['orgMemberships'], why: 'the membership row D2_OPAQUE_ID_NAMESPACES keeps (access-members), its personal fields `[erased]`' }],
+  ['exportSubjectAccessControl', { sections: ['orgMemberships', 'orgMembershipsDeactivated'], why: 'the membership rows D2_OPAQUE_ID_NAMESPACES keeps (access-members, access-deactivated-members), its personal fields `[erased]`' }],
 ]);
 
 // ── D3: the seed ratchet. ──

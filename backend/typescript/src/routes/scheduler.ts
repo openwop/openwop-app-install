@@ -30,6 +30,7 @@
  * @see RFCS/0052-scheduling-and-time-based-triggers.md §B
  */
 
+import { RUN_LIMITS_METADATA_KEY } from '../host/runLimits.js';
 import { withPlanLapse } from '../host/schedulePlanLapse.js';
 import { randomUUID } from 'node:crypto';
 import type { Express, Request, Response } from 'express';
@@ -103,7 +104,7 @@ function tenantOf(req: Request): string {
 // feature-configured guard read: a client may neither forge nor drop them.
 // ADR 0921 D3 — the campaign-ops run stamp rides onto every run a job fires, so a
 // client may not set it on a job either (the same rule as `POST /runs`).
-const RESERVED_JOB_METADATA_KEYS = new Set<string>(['actingUserId', 'heartbeat', 'schedule', 'kanban', 'approval', 'assistantLoop', 'disabledReason', 'orgScopeSubject', 'personalTenant', 'goalId', 'purpose', 'openwop-app.campaignOps',
+const RESERVED_JOB_METADATA_KEYS = new Set<string>(['actingUserId', 'heartbeat', 'schedule', 'kanban', 'approval', 'assistantLoop', 'disabledReason', 'orgScopeSubject', 'personalTenant', 'goalId', 'purpose', 'openwop-app.campaignOps', RUN_LIMITS_METADATA_KEY,
   // ADR 0985 (review M2) — the chat tools' marker: their per-user caps count it.
   'tool', ...CALLER_LINKAGE_KEYS, ...CALLER_AI_DEFAULT_KEYS, ...APPROVER_SCOPE_KEYS,
   // RFC 0132 — job metadata rides onto every run the job fires, so the anon-actor

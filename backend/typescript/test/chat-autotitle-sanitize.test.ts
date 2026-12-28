@@ -26,7 +26,7 @@ vi.mock('../src/providers/managedProvider.js', async (importOriginal) => {
   };
 });
 
-import { generateTitle, sanitizeTitle } from '../src/features/chat-autotitle/titleGenerator.js';
+import { buildTitleMessages, generateTitle, sanitizeTitle } from '../src/features/chat-autotitle/titleGenerator.js';
 
 /** ADR 1019 D3 — a conversation the managed tier served (the title rides its ladder). */
 const managedConv = (tenantId: string) => ({ tenantId, credentialRef: 'managed:openwop-free', served: { provider: 'openwop-free', model: 'openwop-free', managed: true as const } });
@@ -67,6 +67,23 @@ describe('ADR 0151 — sanitizeTitle', () => {
     expect(sanitizeTitle('New chat')).toBeNull();
     expect(sanitizeTitle('untitled')).toBeNull();
     expect(sanitizeTitle('x')).toBeNull();
+  });
+});
+
+// #7728 — a small model answered the prompt's old opening ("Detect the language…")
+// and three of three chats were titled "English".
+describe('#7728 — a language name is not a title', () => {
+  it.each(['English', 'english.', 'Français', 'Español', 'Deutsch', '日本語', 'Portuguese', 'inglés', 'Language: English', 'English language'])(
+    'refuses %s', (raw) => { expect(sanitizeTitle(raw)).toBeNull(); });
+
+  it.each(['English grammar tips', 'Learning French verbs', 'Trip to Germany', 'Kitchen mood board'])(
+    'keeps a real title that only mentions one: %s', (raw) => { expect(sanitizeTitle(raw)).toBe(raw); });
+
+  it('the prompt asks for the title, and does not open by asking for the language', () => {
+    const system = buildTitleMessages('Plan a kitchen', 'Sure.').filter((m) => m.role === 'system').map((m) => String(m.content)).join(' ');
+    expect(system).toMatch(/Write a concise title/);
+    expect(system).not.toMatch(/Detect the language/);
+    expect(system).toMatch(/Never answer with the name of a language/);
   });
 });
 

@@ -38,6 +38,7 @@ import { getProjectPortfolio } from './portfolio.js';
 import { resolveComputedProjectHealth } from '../../host/projectHealthProviders.js';
 import type { Request } from 'express';
 import { OpenwopError } from '../../types.js';
+import { callerCanLinkCrm } from '../../host/crmLinks.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { requireString, requireFeatureEnabled } from '../featureRoute.js';
 import { resolveEffectiveAccess, type Scope } from '../../host/accessControlService.js';
@@ -207,7 +208,7 @@ export function registerProjectsRoutes(deps: RouteDeps): void {
     try {
       const project = await requireProject(req, 'workspace:write');
       const { id } = project;
-      await updateProject(tenantOf(req), id, (req.body ?? {}) as { name?: unknown; workflows?: unknown; charter?: unknown; moderatorRosterId?: unknown; turnPolicy?: unknown }, { ...(actingUserOf(req) ? { actor: actingUserOf(req) } : {}), origin: 'direct' });
+      await updateProject(tenantOf(req), id, (req.body ?? {}) as { name?: unknown; workflows?: unknown; charter?: unknown; moderatorRosterId?: unknown; turnPolicy?: unknown; related?: unknown }, { canLink: (orgId, link) => callerCanLinkCrm(req, tenantOf(req), orgId, link), ...(actingUserOf(req) ? { actor: actingUserOf(req) } : {}), origin: 'direct' });
       res.json(await withComputedHealth(req, await view(tenantOf(req))(id, actingUserOf(req))));
     } catch (err) { next(err); }
   });

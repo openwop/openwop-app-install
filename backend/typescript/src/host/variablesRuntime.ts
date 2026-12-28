@@ -45,6 +45,55 @@ const key = (runId: string): string => `${KEY_PREFIX}${runId}`;
 function persistBag(runId: string): void {
   const storage = tryDurableStorage();
   if (!storage) return;
+  const value = storedBag(runId);
+  const put = async (): Promise<void> => {
+    try {
+      await storage.kvSet(key(runId), value);
+      storedAs.set(runId, value);
+    } catch (err) {
+      log.warn('run_variables_persist_failed', { runId, error: err instanceof Error ? err.message : String(err) });
+    }
+  };
+  // One write at a time per run, so an older value can never land last.
+  const before = pendingWrites.get(runId);
+  const write: Promise<void> = (before ? before.then(put) : put()).finally(() => {
+    if (pendingWrites.get(runId) === write) pendingWrites.delete(runId);
+  });
+  pendingWrites.set(runId, write);
+}
+
+/** The stored value this process last wrote or read, per run. When the store holds anything
+ *  else, another instance has written since and the cached bag is old. */
+const storedAs = new Map<string, string>();
+
+/** Writes `persistBag` started and has not seen finish, per run. */
+const pendingWrites = new Map<string, Promise<void>>();
+
+/**
+ * Make the stored bag the run's last word, and wait for it. Called before a child run is
+ * marked finished: its parent may be resumed by another instance, which can only read the
+ * stored copy. Throws when the store does. A run that resumed here read the stored bag first
+ * (`refreshRunVariables`), so this never puts an older one back.
+ */
+export async function saveRunVariables(runId: string): Promise<void> {
+  const storage = tryDurableStorage();
+  if (!storage || !runVariables.has(runId)) return;
+  await pendingWrites.get(runId);
+  const value = storedBag(runId);
+  if (storedAs.get(runId) === value) return;
+  await storage.kvSet(key(runId), value);
+  storedAs.set(runId, value);
+}
+
+/**
+ * The variables a FINISHED run left behind, from the store. This process may hold an older
+ * copy: it started the run, and another instance finished it. `null` when nothing is stored.
+ */
+export async function finishedRunVariables(runId: string): Promise<Record<string, unknown> | null> {
+  return tryDurableStorage() ? readPersistedRunVariables(runId) : snapshotRunVariables(runId);
+}
+
+function storedBag(runId: string): string {
   const bag = runVariables.get(runId);
   const obj = bag ? Object.fromEntries(bag.entries()) : {};
   // ADR 0779 D4 (grade-code BYOKCD-2) — a node can `ctx.variables.set` a value
@@ -52,9 +101,7 @@ function persistBag(runId: string): void {
   // known-run-secret scrub as the scheduler snapshot (JSON first, so the walker
   // sees exactly what was always written). The in-memory bag keeps the value.
   const persisted = stripKnownRunSecrets(JSON.parse(JSON.stringify(obj)) as unknown);
-  void storage.kvSet(key(runId), JSON.stringify(persisted)).catch((err) => {
-    log.warn('run_variables_persist_failed', { runId, error: err instanceof Error ? err.message : String(err) });
-  });
+  return JSON.stringify(persisted);
 }
 
 /**
@@ -72,9 +119,27 @@ export async function hydrateRunVariables(runId: string): Promise<void> {
     if (!raw) return;
     const obj = JSON.parse(raw) as Record<string, unknown>;
     runVariables.set(runId, new Map(Object.entries(obj)));
+    storedAs.set(runId, raw);
   } catch (err) {
     log.warn('run_variables_hydrate_failed', { runId, error: err instanceof Error ? err.message : String(err) });
   }
+}
+
+/**
+ * `hydrateRunVariables` for a run that is CONTINUING. This process may have cached the bag
+ * before the run waited, and another instance may have run the next steps, so a cached bag
+ * is kept only while the store still holds what this process last put there. Keeping it
+ * matters: the cached bag has the live values, the stored one has known secrets scrubbed.
+ * A failed read throws: going on with an old bag would save it over the newer one.
+ */
+export async function refreshRunVariables(runId: string): Promise<void> {
+  const storage = tryDurableStorage();
+  if (!storage) return;
+  await pendingWrites.get(runId);
+  const raw = await storage.kvGet(key(runId));
+  if (!raw || (runVariables.has(runId) && storedAs.get(runId) === raw)) return;
+  runVariables.set(runId, new Map(Object.entries(JSON.parse(raw) as Record<string, unknown>)));
+  storedAs.set(runId, raw);
 }
 
 /**
@@ -224,6 +289,7 @@ export function setRunVariable(runId: string, name: string, value: unknown): voi
  *  any host-side caller that retires a bag mid-lifecycle. */
 export function clearRunVariables(runId: string): void {
   runVariables.delete(runId);
+  storedAs.delete(runId);
   const storage = tryDurableStorage();
   if (storage) {
     void storage.kvDelete(key(runId)).catch((err) => {
@@ -236,6 +302,7 @@ export function clearRunVariables(runId: string): void {
  *  from leaking across scenarios. */
 export function __resetAllRunVariablesForTests(): void {
   runVariables.clear();
+  storedAs.clear();
 }
 
 /**

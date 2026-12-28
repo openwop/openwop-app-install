@@ -9,6 +9,7 @@ import { useCallback, useEffect, useMemo, useState, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { StateCard } from '../../ui/StateCard.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
 import { SkeletonRows } from '../../ui/Skeleton.js';
 import { DataTable, type DataColumn } from '../../ui/DataTable.js';
 import { ViewToggle, useViewMode } from '../../ui/ViewToggle.js';
@@ -29,7 +30,7 @@ export function CompaniesTab({ orgId }: Props): JSX.Element {
   const [name, setName] = useState('');
   const [domain, setDomain] = useState('');
   const [q, setQ] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
   const [viewMode, setViewMode] = useViewMode('crm-companies', 'list');
   // R2 CC-SP-12 — the debounce cancels un-SENT requests only; two in-flight
   // responses could still land out of order (type "ab", pause, "abc": the
@@ -60,9 +61,9 @@ export function CompaniesTab({ orgId }: Props): JSX.Element {
 
   const add = useCallback(async () => {
     if (!name.trim()) return;
-    setBusy(true);
-    try { await createCompany(orgId, { name: name.trim(), ...(domain.trim() ? { domain: domain.trim() } : {}) }); setName(''); setDomain(''); load(); toast.success(t('companyAdded')); }
-    catch (e) { toast.error(crmActionError(e, 'addFailed')); } finally { setBusy(false); }
+    try { await createCompany(orgId, { name: name.trim(), ...(domain.trim() ? { domain: domain.trim() } : {}) }); }
+    catch (e) { throw new Error(crmActionError(e, 'addFailed')); }
+    setName(''); setDomain(''); load(); toast.success(t('companyAdded'));
   }, [orgId, name, domain, load, t]);
 
   // Rule 12 — the destructive delete moved OFF the collection cell to the
@@ -72,6 +73,8 @@ export function CompaniesTab({ orgId }: Props): JSX.Element {
     { key: 'domain', header: t('colDomain'), cellClassName: 'muted', render: (c) => c.domain ?? '—' },
     { key: 'tags', header: t('colTags'), render: (c) => <span className="action-bar">{c.tags.map((tag) => <span key={tag} className="chip">{tag}</span>)}</span> },
   ], [orgId, t]);
+
+  const addButton = <Button variant="primary" size="sm" onClick={() => setAddOpen(true)}>{t('addCompany')}</Button>;
 
   return (
     <div className="u-grid u-gap-4">
@@ -86,12 +89,16 @@ export function CompaniesTab({ orgId }: Props): JSX.Element {
           action={<Button variant="secondary" onClick={load}>{tc('retry')}</Button>}
         />
       ) : null}
-      <form className="surface-card u-p-4 surface-form" onSubmit={(e) => { e.preventDefault(); void add(); }}>
+      <div className="action-bar">
+        {addButton}
+        <CrmExportButton entity="companies" orgId={orgId} />
+      </div>
+      {addOpen ? (
+        <CreateDialog title={t('addCompany')} submitLabel={t('addCompany')} canSubmit={!!name.trim()} onSubmit={add} onClose={() => setAddOpen(false)} errorFallback={t('addFailed')}>
         <label className="u-grid u-gap-1"><span className="u-label-sm">{t('fieldName')}</span><input value={name} onChange={(e) => setName(e.target.value)} placeholder={t('companyNamePlaceholder')} /></label>
         <label className="u-grid u-gap-1"><span className="u-label-sm">{t('fieldDomain')}</span><input value={domain} onChange={(e) => setDomain(e.target.value)} placeholder={t('companyDomainPlaceholder')} /></label>
-        <Button variant="primary" type="submit" disabled={busy || !name.trim()}>{t('addCompany')}</Button>
-        <CrmExportButton entity="companies" orgId={orgId} />
-      </form>
+        </CreateDialog>
+      ) : null}
       {/* One filterbar row (§4.5 rules 5+11+13). The search is SERVER-side
           (debounced), so the >3 gate reads the unfiltered load; an active query
           keeps it mounted so it can't vanish mid-search. */}
@@ -130,7 +137,7 @@ export function CompaniesTab({ orgId }: Props): JSX.Element {
             action={<Button variant="secondary" onClick={() => setQ('')}>{t('clearSearch')}</Button>}
           />
         ) : (
-          <StateCard icon={<BuildingIcon />} title={t('noCompaniesTitle')} body={t('noCompaniesBody')} />
+          <StateCard icon={<BuildingIcon />} title={t('noCompaniesTitle')} body={t('noCompaniesBody')} action={addButton} />
         );
         if (viewMode === 'grid' && rows !== null) {
           return rows.length === 0 ? emptyState : (

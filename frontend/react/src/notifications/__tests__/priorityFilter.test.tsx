@@ -47,6 +47,7 @@ function withNotifications(list: Notification[]): void {
   storeState = ({
     notifications: list,
     unreadCount: list.filter((n) => n.status === 'unread').length,
+    preferences: { globalMute: false, types: [], quietHours: { enabled: false, start: '22:00', end: '08:00', days: [], allowUrgent: true }, version: 1 }, snooze: vi.fn(),
     loading: false,
     error: null,
     refresh: vi.fn(),

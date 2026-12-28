@@ -21,6 +21,7 @@
  * subgraph is `skipped`. Published/production launches NEVER read pins.
  */
 
+import { limitsForCopiedRun } from '../host/runLimits.js';
 import { CALLER_LINKAGE_KEYS } from '../host/runLinkage.js';
 import type { Express, Request } from 'express';
 import { AdmissionRefusedError, type Storage } from '../storage/storage.js';
@@ -30,6 +31,7 @@ import { OpenwopError } from '../types.js';
 import { tenantOf, personalTenantOf } from '../host/requestSubject.js';
 import { getOwned } from '../host/workflowOwnership.js';
 import { getRegisteredWorkflowAsync } from '../host/workflowsRegistry.js';
+import { noteActor } from '../host/actorTrail.js';
 import { loadOwnedRun } from '../host/runAccess.js';
 import { resolveRunDefinition } from '../host/resolveRunDefinition.js';
 import { isAgentEvalRun } from '../host/evals/agentEvalRun.js';
@@ -464,6 +466,7 @@ export function registerWorkflowDebugRoutes(app: Express, deps: { storage: Stora
           // closed, arriving from the other direction.
           const inheritedCompaction = (source.metadata as Record<string, unknown> | undefined)?.compaction;
           if (inheritedCompaction !== undefined) run.metadata.compaction = inheritedCompaction;
+          Object.assign(run.metadata, limitsForCopiedRun(source.metadata as Record<string, unknown> | undefined));
           // ADR 0942 review (P1) — the same rule for every REGISTERED inherited host
           // stamp (`host/inheritedRunMetadata.ts`: the ADR 0941 goal, the ADR 0942
           // autonomy policy and fork posture). They are reserved, so `buildRunRecord`
@@ -498,6 +501,7 @@ export function registerWorkflowDebugRoutes(app: Express, deps: { storage: Stora
             payload: { workflowId: source.workflowId, tenantId: source.tenantId, redriveOf: sourceRunId },
           });
           dispatchRunInBackground({ storage: deps.storage, run, definition: resolved.definition, hostSuite: deps.hostSuite });
+          noteActor(req, { kind: 'run.start', tenantId: run.tenantId, target: { runId: run.runId } });
           results.push({ runId: sourceRunId, redriveRunId: run.runId });
         } catch (err) {
           results.push({

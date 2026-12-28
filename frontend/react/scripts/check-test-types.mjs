@@ -53,13 +53,10 @@ let raw = { output: '', status: 0, spawnFailed: false, spawnCode: '' };
 try {
   execFileSync(
     process.execPath,
-    // An explicit heap. This project's typecheck needs about 2.6 GB, and Node's
-    // DEFAULT old-space limit scales with the machine's RAM: 2096 MB on an 8 GB
-    // host, where tsc then dies with "JavaScript heap out of memory" after
-    // thrashing for ten minutes (MEASURED 2026-11-26: 767 s to fail at the
-    // default, 108 s to pass at 4096). 4096 is a ceiling, not a reservation.
-    // `package.json`'s `build` and `typecheck` scripts carry the same flag.
-    ['--max-old-space-size=4096', resolve(ROOT, 'node_modules/typescript/bin/tsc'), '-p', resolve(ROOT, 'tsconfig.test.json')],
+    // TypeScript 7 (native), installed beside 5.9 as the backend does (ADR 0880 P0). The
+    // 5.9 compiler needs about 2.6 GB here, and on a machine short of memory it swapped for
+    // over an hour (MEASURED 2026-12-27; native, same tree: under two minutes, 1.5 GB).
+    [resolve(ROOT, 'node_modules/@typescript/native/bin/tsc'), '-p', resolve(ROOT, 'tsconfig.test.json')],
     { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
   );
 } catch (err) {

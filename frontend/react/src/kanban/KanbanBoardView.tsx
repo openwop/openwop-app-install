@@ -193,7 +193,8 @@ function WorkItemSummary({
   const { t } = useTranslation('kanban');
   const canRun = workItem.execution.mode === 'manual'
     && workItem.state === 'ready'
-    && workItem.execution.status === 'idle'
+    // Failed and ready: it would have been retried by itself, and now waits for a person.
+    && (workItem.execution.status === 'idle' || workItem.execution.status === 'failed')
     && Boolean(workItem.workflowId)
     && Boolean(onRun);
   const runStatus = workItem.execution.status === 'starting' || workItem.execution.status === 'running'

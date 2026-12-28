@@ -17,7 +17,7 @@
 import { authedHeaders, config, fetchOpts } from '../client/config.js';
 import { readSseFrames } from '../client/sseFrames.js';
 import { defaultPreferences } from './types.js';
-import { sanitizeQuietHours, sanitizeTypePrefs } from './preferences.js';
+import { sanitizeMutedConversations, sanitizeQuietHours, sanitizeSnoozed, sanitizeTypePrefs } from './preferences.js';
 import type { Notification, NotificationPreferences, NotificationPriority, NotificationStatus } from './types.js';
 
 const VALID_STATUSES: readonly NotificationStatus[] = ['unread', 'read', 'archived'];
@@ -169,10 +169,15 @@ function normalizeServerPreferences(raw: unknown): NotificationPreferences {
   const d = defaultPreferences();
   if (raw === null || typeof raw !== 'object') return d;
   const r = raw as Record<string, unknown>;
+  const mutedConversations = sanitizeMutedConversations(r.mutedConversations);
+  const snoozed = sanitizeSnoozed(r.snoozed);
   return {
     globalMute: typeof r.globalMute === 'boolean' ? r.globalMute : d.globalMute,
     types: sanitizeTypePrefs(r.types),
     quietHours: sanitizeQuietHours(r.quietHours),
+    // Dropping these made a second device forget every mute, and its next save erase them.
+    ...(mutedConversations ? { mutedConversations } : {}),
+    ...(snoozed ? { snoozed } : {}),
     version: 1,
   };
 }

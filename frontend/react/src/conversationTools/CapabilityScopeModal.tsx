@@ -21,7 +21,7 @@ import { Notice } from '../ui/Notice.js';
 import { toast } from '../ui/toast.js';
 import { CheckIcon, XIcon, PlusIcon } from '../ui/icons/index.js';
 import {
-  getCapabilityScope, setCapabilityScope, resolveToolApproval, revokeToolApproval, isExpiredApproval, ApprovalConflictError,
+  getCapabilityScope, setCapabilityScope, resolveToolApproval, revokeToolApproval, isExpiredApproval, ApprovalConflictError, notifyLedgerChanged,
   type ApprovalGrain, type CapabilityScope, type CapabilityScopeView, type ScopeMode, type ToolApproval,
 } from './capabilityScopeClient.js';
 
@@ -72,6 +72,7 @@ export default function CapabilityScopePanel({ sessionId, onClose, onContinue, o
       await resolveToolApproval(sessionId, a.toolName, decision, a.requestedAt, decision === 'approved' ? grain : undefined);
       if (decision === 'approved') setApprovedOne(true);
       onChanged?.();
+      notifyLedgerChanged(sessionId); // #7727 — the held-call cards show this ledger too
       await load();
     } catch (e) {
       if (e instanceof ApprovalConflictError) { toast.error(t('approvalChanged')); await load(); }
@@ -86,6 +87,7 @@ export default function CapabilityScopePanel({ sessionId, onClose, onContinue, o
       await revokeToolApproval(sessionId, a.toolName, a.resolvedAt);
       toast.success(t('revoked', { tool: a.toolName }));
       onChanged?.();
+      notifyLedgerChanged(sessionId);
       await load();
     } catch (e) {
       if (e instanceof ApprovalConflictError) { toast.error(t('approvalChanged')); await load(); }

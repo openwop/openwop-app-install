@@ -75,7 +75,7 @@ export interface TwinGrant {
 // GEN-TWIN-1 ordering constraint.
 const grants = new DurableCollection<TwinGrant>('twin-grant', (g) => g.key, undefined, (g) => g.tenantId);
 declareCollection('twin-grant', { // ADR 1169 P2
-  owner: 'host', description: 'A grant from a user letting a roster agent act as their digital twin, with scopes and status', tenantKey: 'indexed', pii: ['grantedByUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept while the grant exists; a revoked grant stays as the consent record; erased with the user' },
+  owner: 'host', description: 'A grant from a user letting a roster agent act as their digital twin, with scopes and status', tenantKey: 'indexed', pii: ['grantedByUserId'], erasure: 'eraser', eraser: 'eraseSubjectTwinGrants', retention: { kind: 'permanent', reason: 'kept while the grant exists; a revoked grant stays as the consent record; erased with the user' },
 });
 
 const grantKey = (tenantId: string, agentId: string, userId: string): string => `${tenantId}:${agentId}:${userId}`;

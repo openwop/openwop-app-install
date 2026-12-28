@@ -28,6 +28,7 @@
  *      project against)
  */
 
+import { limitsForChildRun } from '../host/runLimits.js';
 import { randomUUID } from 'node:crypto';
 import { chargedAdmission, insertRunWithStartContext } from '../host/runInsert.js';
 import { stripReservedRunMetadata } from '../host/runDispatch.js';
@@ -44,6 +45,7 @@ import type { RunRecord } from '../types.js';
 import { childPlanExemptionStamp } from '../host/operatorPlanExemption.js';
 import {
   deferredConfigurableInputs,
+  finishedRunVariables,
   seedRunVariables,
   snapshotRunVariables,
   setRunVariable,
@@ -328,7 +330,7 @@ export async function dispatchSubWorkflow(
     inputs: childInputs,
     // ADR 0941 D2b — registered host stamps (the campaign run tag + frozen goal)
     // are projected from the PARENT ROW, after the handoff strip.
-    metadata: { ...stripReservedRunMetadata(opts.childMetadata), ...inheritedRunMetadata(parentMetadata), ...(parentPerson ? { orgScopeSubject: parentPerson } : {}), ...(parentPersonStarted ? { orgScopeSubjectStartedRun: true } : {}), ...childExemption, ...parentStepStamp(opts.parentRunId) },
+    metadata: { ...stripReservedRunMetadata(opts.childMetadata), ...inheritedRunMetadata(parentMetadata), ...limitsForChildRun(parentMetadata), ...(parentPerson ? { orgScopeSubject: parentPerson } : {}), ...(parentPersonStarted ? { orgScopeSubjectStartedRun: true } : {}), ...childExemption, ...parentStepStamp(opts.parentRunId) },
     configurable: {
       ...(opts.parentCredentialRefs && opts.parentCredentialRefs.length > 0 ? { credentialRefs: [...opts.parentCredentialRefs] } : {}),
       ...(opts.parentAi ? { ai: { ...opts.parentAi } } : {}),
@@ -425,6 +427,30 @@ export async function dispatchSubWorkflow(
     };
   }
 
+  return { ...await foldChildTerminal(storage, { ...opts, childRunId, childStatus, childVariables }), ...(childRuntimeError ? { childRuntimeError } : {}) };
+}
+
+/** ADR 0964 D3 — the outcome of a child that finished AFTER its parent began waiting for
+ *  it, folded like one that finished at once. Read from storage: only a finished child of
+ *  this very run counts. */
+export async function collectFinishedChild(opts: { parentRunId: string; parentTenantId: string; childRunId: string; outputMapping?: Record<string, string> }): Promise<SubWorkflowResult> {
+  if (!deps) throw new Error('subWorkflow: dispatcher not wired');
+  const { storage } = deps;
+  const child = await storage.getRun(opts.childRunId);
+  if (!child || child.parentRunId !== opts.parentRunId || child.tenantId !== opts.parentTenantId || !['completed', 'failed', 'cancelled'].includes(child.status)) {
+    throw new Error(`subWorkflow: run '${opts.childRunId}' is not a finished child of this run`);
+  }
+  const childVariables = await finishedRunVariables(child.runId);
+  if (!childVariables && child.status === 'completed' && opts.outputMapping) throw new Error(`subWorkflow: the results of child run '${child.runId}' are no longer stored`);
+  return foldChildTerminal(storage, { ...opts, childStatus: child.status, childVariables: childVariables ?? {} });
+}
+
+/** What a finished child gives its parent, whichever way the parent learned of it. */
+async function foldChildTerminal(
+  storage: Storage,
+  opts: { parentRunId: string; childRunId: string; childStatus: string; childVariables: Record<string, unknown>; outputMapping?: Record<string, string> },
+): Promise<SubWorkflowResult> {
+  const { childRunId, childStatus, childVariables } = opts;
   // Apply outputMapping per RFC 0022 §A. SKIPPED when child terminates
   // non-completed per HVMAP-1b.
   let outputMappingSkipped = false;
@@ -442,7 +468,6 @@ export async function dispatchSubWorkflow(
     childVariables,
     outputMappingSkipped,
     parentVariableWrites,
-    ...(childRuntimeError ? { childRuntimeError } : {}),
     ...(childSkippedTerminals ? { childSkippedTerminals } : {}),
   };
 }

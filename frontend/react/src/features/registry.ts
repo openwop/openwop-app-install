@@ -132,6 +132,7 @@ import type { DashboardTileDef } from './dashboard/tileTypes.js';
 import type { Project } from './projects/projectsClient.js';
 import type { ReviewArtifactRendererProps } from '../chat/reviews/reviewArtifactRenderers.js';
 import type { ReviewRequest } from '../chat/reviews/reviewClient.js';
+import type { ArtifactProjection } from '../chat/artifacts/artifactClient.js';
 import type { ComponentType } from 'react';
 // ADR 0084 correction — notebooks (Sources) + podcasts are surfaced as PROJECT tabs
 // (ProjectDetailPage), not standalone top-level nav destinations. Their feature
@@ -324,6 +325,13 @@ export interface FeatureLazyExtensions {
   dashboardTiles?: readonly DashboardTileDef[];
   /** As `FrontendFeature.reviewArtifactRenderers`, appended after them. */
   reviewArtifactRenderers?: readonly FeatureReviewArtifactRenderer[];
+  /** Issue 7222 — editors for drafts held at an approval gate, by artifact type. A gate that
+   *  lists `edit-accept` and has one approver then offers "Edit and approve" on the chat
+   *  card and in the inbox. The first editor registered for a type wins. */
+  approvalArtifactEditors?: readonly FeatureApprovalArtifactEditor[];
+  /** ADR 1380 — how a canvas type this feature owns looks to someone holding a public share
+   *  link. Pairs with the server's `registerCanvasShare`, which decides what `state` holds. */
+  sharedCanvasViewers?: readonly FeatureSharedCanvasViewer[];
   /** A section this feature adds to every review card (ADR 0068 ReviewCard), after
    *  the host's own. The component decides whether it applies (null otherwise). */
   reviewCardSections?: readonly FeatureReviewCardSection[];
@@ -331,9 +339,19 @@ export interface FeatureLazyExtensions {
    *  (`{ en: { '<workflowId>': 'Name' } }`). Consulted after the `chat` catalog's
    *  `workflowNames` and before the backend's English default. */
   chatWorkflowNames?: Readonly<Record<string, Readonly<Record<string, string>>>>;
-  /** BYOK ref prefixes a card of this feature owns: the Keys page's unscoped bucket
-   *  leaves them out (they would read as unscoped keys). */
+  /** BYOK ref prefixes a card of this feature owns: the Keys page neither lists nor
+   *  counts them (they would read as unscoped keys). Like the two fields below, this
+   *  applies only while the feature is visible and not plan-locked: with the feature
+   *  off its card is gone, so its keys are listed again and can still be deleted. */
   cardOwnedCredentialRefPrefixes?: readonly string[];
+  /** Cards this feature adds to the Keys page (`byok/KeysPage`), after the host's own,
+   *  each in an element with the id `keys-card-<id>` that a `#keys-card-<id>` link
+   *  scrolls to. The natural home for the refs claimed above. Keep it `lazy(...)`. */
+  keysPageCards?: readonly FeatureKeysPageCard[];
+  /** Providers the chat does not use that this feature needs keys for. The Keys page
+   *  gives each one its own section (add, list, delete) for refs `<id>:<label>`, and
+   *  never offers "Use for chat". An id the host already lists is ignored. */
+  keysPageProviders?: readonly FeatureKeysPageProvider[];
   /** ADR 1099 D10 — sections this feature adds to a collaborator's portal page
    *  (`collab/CollabGrantPage`), each the display half of a server section the
    *  feature registers with `registerGrantViewSection`. The SERVER decides which
@@ -468,6 +486,34 @@ export interface FeatureChatHeaderAction {
   };
 }
 
+/** What a feature's Keys page card receives. */
+export interface KeysPageCardProps {
+  /** Every stored ref the page read (names only, never values). */
+  refs: readonly string[];
+  /** The caller may add and delete keys. */
+  canManage: boolean;
+  /** Re-read the page after the card stored or deleted a key. */
+  onChanged: () => Promise<void>;
+}
+
+/** One feature-contributed Keys page card. */
+export interface FeatureKeysPageCard {
+  /** Unique across features: it is also the anchor (`#keys-card-<id>`). */
+  id: string;
+  component: ComponentType<KeysPageCardProps>;
+}
+
+/** One feature-declared provider with its own Keys page section. */
+export interface FeatureKeysPageProvider {
+  /** The ref prefix: keys are stored as `<id>:<label>`. */
+  id: string;
+  /** The vendor's name, shown as is in every language. */
+  label: string;
+  apiKeyPrefix?: string;
+  apiKeyPlaceholder?: string;
+  apiKeyConsoleUrl?: string;
+}
+
 /** What an org-members section receives from `orgs/MembersPanel`. */
 export interface OrgMemberSectionProps {
   orgId: string;
@@ -489,7 +535,18 @@ export interface PortalSectionProps {
   grantId: string;
   data: Readonly<Record<string, unknown>>;
   refresh: () => void;
+  /** ADR 1099 D12 — the buttons this person may press here, by action id. Show a
+   *  button only when its id is listed. */
+  actions?: readonly string[];
+  /** Press one: the firm reviews what is sent, so say "sent for review", never "saved".
+   *  Rejects with a `CollabError` whose message, when it has one, is for the person. */
+  onAction?: (actionId: string, input: Record<string, unknown>) => Promise<PortalActionResult>;
+  /** ADR 1099 D11 — the address of a file this section names, by library id. */
+  assetUrl?: (assetId: string) => string;
 }
+
+/** What a button sent: items held for review, and items the firm already has. */
+export interface PortalActionResult { held: number; alreadySent: number }
 
 /** ADR 1099 D10 — one feature-contributed portal section. */
 export interface FeaturePortalSection {
@@ -516,6 +573,29 @@ export interface FeatureReviewArtifactRenderer {
   component: ComponentType<ReviewArtifactRendererProps>;
   /** Shape check that lets UNTYPED content render in this type's layout. */
   matches?: (content: string) => boolean;
+}
+
+/** ADR 1380 — see `sharedCanvasViewers`. Keep `component` `lazy(...)`. It renders for an
+ *  anonymous visitor: no session, no app shell, and only the state it is given. */
+export interface FeatureSharedCanvasViewer {
+  canvasTypeId: `canvas.${string}`;
+  component: ComponentType<{ title: string; state: Record<string, unknown> }>;
+}
+
+/** Issue 7222 — see `approvalArtifactEditors`. Keep `component` `lazy(...)`. */
+export interface FeatureApprovalArtifactEditor {
+  artifactTypeId: string;
+  component: ComponentType<ApprovalArtifactEditorProps>;
+}
+export interface ApprovalArtifactEditorProps {
+  artifact: ArtifactProjection;
+  /** The held draft (parsed when it is JSON), then whatever `onChange` was last given. */
+  value: unknown;
+  /** The whole edited draft. It is sent as `editedArtifactData`. The server
+   *  checks its shape only when the gate declares a `resumeSchema`. */
+  onChange: (value: unknown) => void;
+  /** The decision is being sent, or was made elsewhere. */
+  disabled: boolean;
 }
 
 /** ADR 1090 — a feature-contributed project tab. `key` is the `?tab=` value. */
@@ -658,6 +738,11 @@ export function featureActionNeededTypes(): ReadonlySet<string> {
 
 export function featureAgentWorkspaceTabs(): Array<AgentWorkspaceTab & { featureId: string }> {
   return FRONTEND_FEATURES.flatMap((f) => (f.agentWorkspaceTabs ?? []).map((t) => ({ ...t, featureId: f.id })));
+}
+
+/** ADR 0873 D14 — whether any feature may queue writes offline. */
+export function anyWriteQueue(): boolean {
+  return FRONTEND_FEATURES.some((f) => f.offline?.queue !== undefined);
 }
 
 /** ADR 0873 D12 — the features whose online answers `FeatureAccessProvider`

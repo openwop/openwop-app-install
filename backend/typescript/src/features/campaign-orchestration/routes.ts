@@ -14,11 +14,11 @@ import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { listMembers, resolveEffectiveAccess, type Scope } from '../../host/accessControlService.js';
 import { requireFeatureEnabled, requireString, toggleSubjectOf } from '../featureRoute.js';
-import { createBrief, getBrief, listBriefs } from '../campaign-brief/briefService.js';
+import { createBrief, getBrief, listBriefs, onBriefConfirmed, withLiveKernelReview } from '../campaign-brief/briefService.js';
 import { CAMPAIGN_CHANNELS, type CampaignBrief } from '../campaign-brief/types.js';
 import {
-  listCampaigns, getCampaign, assertCampaignRoom, assertStatusRoom, ensureDraftCampaign, finalizeFromBrief, renameCampaign,
-  listCampaignVersions, setCampaignParent, setCampaignGoal, setCampaignOwner, setCampaignSchedule,
+  listCampaigns, getCampaign, assertCampaignRoom, assertStatusRoom, ensureDraftCampaign, finalizeFromBrief, refreshDraftFromBrief, renameCampaign,
+  listCampaignVersions, setCampaignParent, setCampaignGoal, setCampaignOwner, setCampaignAdTarget, setCampaignSchedule,
 } from './campaignService.js';
 import { deleteCampaignStoppingAds, setCampaignStatus } from './campaignPause.js';
 import { MAX_PRODUCT_REFS, readCampaignLinks, setCampaignLinks, type CampaignLinksPatch } from './campaignLinks.js';
@@ -41,6 +41,7 @@ import {
 import { buildCommandSnapshot, campaignRunOf } from './commandService.js';
 import { resolveRunDefinition } from '../../host/resolveRunDefinition.js';
 import { runPreflight } from './preflight.js';
+import { withRejectedChannels } from './channelRejection.js';
 import { foldProgress, readCampaignProgress, type ProgressInputs } from './progress.js';
 import { HOME_VIEWS, homeViewsOf, isHomeView, type HomeView } from './homeViews.js';
 import { CHANNEL_REFINE_OPS, campaignLabelOptions, parseCampaignLabels, retryChannel, startChannel } from './channelRetry.js';
@@ -50,6 +51,7 @@ import { personalTenantOf } from '../../host/requestSubject.js';
 import { planExemptStampOf } from '../../host/operatorPlanExemption.js';
 import { readChannelChecks, readChannelOutputs } from './channelChecks.js';
 import { leaveOutRejected } from '../campaign-brief/draftVerdicts.js';
+import { parseCampaignAdTarget } from './adTarget.js';
 import { KIND_OF, UPLOAD_PLATFORMS, buildUploadFile, parseDailyBudget, parseFinalUrl, type UploadFile, type UploadPlatform } from './adUploadFiles.js';
 import { campaignImages, parseImagePick, uploadGroupsFor, uploadZip } from './adUploadGroups.js';
 import { createLogger } from '../../observability/logger.js';
@@ -203,6 +205,10 @@ function parseProductRefs(raw: unknown): CampaignProductRef[] {
 export function registerCampaignStudioRoutes(deps: RouteDeps): void {
   const { app } = deps;
   const BASE = '/host/openwop-app/campaign-orchestration';
+
+  // ADR 1154 D3 — a confirmed brief refreshes the draft campaign that was made with it.
+  // Registered here because this file already reads campaign-brief (ADR 1106 D4 import closure).
+  onBriefConfirmed('campaign-orchestration', refreshDraftFromBrief);
 
   app.get(`${BASE}/campaigns`, async (req, res, next) => {
     try {
@@ -368,6 +374,7 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
       }
       const goal = body.goal !== undefined ? parseCampaignGoal(body.goal) : undefined;
       const schedule = body.schedule !== undefined ? parseCampaignSchedule(body.schedule) : undefined;
+      const adTarget = body.adTarget !== undefined ? parseCampaignAdTarget(body.adTarget) : undefined;
       // CMP-01 — the owner: null clears; otherwise a member of THIS campaign's
       // client. Someone outside it is refused in the same words as an unknown id.
       let owner: string | null | undefined;
@@ -403,6 +410,9 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
       }
       if (schedule !== undefined) {
         updated = await setCampaignSchedule(tenantOf(req), campaign.id, schedule, actingUserOf(req) ?? 'unknown');
+      }
+      if (adTarget !== undefined) {
+        updated = await setCampaignAdTarget(tenantOf(req), campaign.id, adTarget, actingUserOf(req) ?? 'unknown');
       }
       if (owner !== undefined) {
         updated = await setCampaignOwner(tenantOf(req), campaign.id, owner, actingUserOf(req) ?? 'unknown');
@@ -525,7 +535,8 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
   };
   const briefOf = async (req: Request, campaign: MarketingCampaign): Promise<ProgressInputs['brief']> => {
     if (!campaign.briefId) return null;
-    try { return await getBrief(tenantOf(req), campaign.briefId); } catch { return 'unknown'; }
+    // A waiting-message marker counts only while its run still waits (ADR 1020 D8).
+    try { const b = await getBrief(tenantOf(req), campaign.briefId); return b ? await withLiveKernelReview(b, deps.storage) : null; } catch { return 'unknown'; }
   };
 
   app.get(`${BASE}/campaigns/:campaignId/progress`, async (req, res, next) => {
@@ -853,8 +864,13 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
         const views = homeViewsOf(c.status);
         for (const v of views) counts[v] += 1;
         if (!views.includes(view)) continue;
-        const brief: ProgressInputs['brief'] = !c.briefId ? null : briefs === 'unknown' ? 'unknown' : briefs.get(c.briefId) ?? null;
-        const p = foldProgress({ campaign: c, brief, waiting: waiting === 'unknown' ? 'unknown' : waiting.get(c.id) ?? 0 });
+        const stored = !c.briefId ? null : briefs === 'unknown' ? 'unknown' : briefs.get(c.briefId) ?? null;
+        // Same read as the workspace: a marker counts only while its run waits (ADR 1020 D8).
+        const brief: ProgressInputs['brief'] = stored && stored !== 'unknown' ? await withLiveKernelReview(stored, deps.storage) : stored;
+        const waitingHere = waiting === 'unknown' ? 'unknown' : waiting.get(c.id) ?? 0;
+        // A run is read only for a channel noted as unsettled while nothing waits:
+        // one rejected before rejections were recorded, or one still drafting.
+        const p = foldProgress({ campaign: await withRejectedChannels(c, waitingHere), brief, waiting: waitingHere });
         campaigns.push({
           id: c.id, orgId: c.orgId, name: c.name, status: c.status, objective: c.objective, updatedAt: c.updatedAt,
           current: p.current, next: p.next, steps: p.steps.map((s) => ({ step: s.step, state: s.state, ...(s.reason ? { reason: s.reason } : {}) })),

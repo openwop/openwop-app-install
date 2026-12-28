@@ -973,3 +973,13 @@ at a time.
 1. Resume after a day cap at midnight? **No.** A person switches spend on.
 2. May an agent propose a bulk edit? **Yes,** through the existing propose tool, never apply.
 3. **(User)** Any platform AI feature on by default for your own accounts? **Off** until you choose.
+
+## Correction — alert links open Campaign Intelligence itself (2026-12-26)
+
+D4's links were `/campaigns?tab=campaign-intelligence&…`. That address worked while
+`/campaigns` was a tab of the hub. ADR 1154 P6 retired the tabs, `/campaigns` became the
+campaign list, and the list read none of the query, so every pacing and spend-cap alert
+opened the list with nothing staged. The links are now `/campaign-intelligence?…`
+(`CAMPAIGN_INTELLIGENCE_PATH`, one constant for the actions and both fallbacks). Alerts
+already sent keep the old address, so `/campaigns` redirects that one tab id with the rest
+of its query.

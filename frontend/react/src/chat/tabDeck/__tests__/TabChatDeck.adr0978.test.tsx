@@ -133,7 +133,7 @@ async function mount(): Promise<void> {
   await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); });
 }
 const stripIds = (): string[] =>
-  within(screen.getByRole('tablist', { name: 'Open chat tabs' })).getAllByRole('tab').map((el) => el.getAttribute('data-sid')!);
+  within(screen.getByRole('tablist', { name: 'Open chat tabs' }).parentElement!).getAllByRole('tab').map((el) => el.getAttribute('data-sid')!);
 async function clickNewTab(): Promise<void> {
   const btn = screen.getAllByRole('button', { name: 'New chat' }).find((b) => !b.closest('.conversations-rail'))!;
   await act(async () => { fireEvent.click(btn); });

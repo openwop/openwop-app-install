@@ -333,7 +333,7 @@ const eligibility = new DurableCollection<OrgEligibility>(
   'analytics:replay-org-eligibility', (e) => `${e.tenantId}:${e.orgId}`, undefined, (e) => e.tenantId,
 );
 declareCollection('analytics:replay-org-eligibility', { // ADR 1169 P2
-  owner: 'analytics', description: 'An admin attestation that a client org is not in a health or finance category, with the attesting user and time', tenantKey: 'indexed', pii: ['attestedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until an admin withdraws the attestation' },
+  owner: 'analytics', description: 'An admin attestation that a client org is not in a health or finance category, with the attesting user and time', tenantKey: 'indexed', pii: ['attestedBy'], erasure: 'eraser', eraser: 'eraseReplayMemberSubject', retention: { kind: 'permanent', reason: 'kept until an admin withdraws the attestation' },
 });
 // Census wave F — `attestedBy` is the member who attested; eraseReplayMemberSubject tombstones it.
 declarePiiFields('analytics:replay-org-eligibility', ['attestedBy'], { maskGloballyByFieldName: false });

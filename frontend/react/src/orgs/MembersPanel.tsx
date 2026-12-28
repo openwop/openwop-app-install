@@ -10,7 +10,7 @@
 import { Button } from '../ui/Button.js';
 import type { Dispatch, FormEvent, SetStateAction } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { OrgMember, EffectiveAccess } from '../client/accessClient.js';
+import type { DeactivatedMember, OrgMember, EffectiveAccess } from '../client/accessClient.js';
 import { StateCard } from '../ui/StateCard.js';
 import { featureOrgMemberSections } from '../features/featureExtensions.js';
 import { UserIcon, ShieldIcon, PencilIcon, TrashIcon } from '../ui/icons/index.js';
@@ -42,6 +42,11 @@ export interface MembersPanelProps {
   startEdit: (m: OrgMember) => void;
   onDeleteMember: (m: OrgMember) => void;
   onSaveRoles: (m: OrgMember) => void;
+  /** ADR 0815 D7 — end their access but keep them on the list. */
+  onDeactivateMember: (m: OrgMember) => void;
+  deactivated: DeactivatedMember[];
+  onReactivateMember: (m: DeactivatedMember) => void;
+  onRemoveDeactivated: (m: DeactivatedMember) => void;
   can: (scope: string) => boolean;
   /** ADR 0815 D2 — the members the server treats as owners (direct, group, twin). */
   ownerIds?: ReadonlySet<string>;
@@ -53,7 +58,8 @@ export function MembersPanel({
   orgId,
   members, memberName, setMemberName, memberEmail, setMemberEmail, memberRoles, setMemberRoles,
   assignableRoleIds, editingId, setEditingId, draftRoles, setDraftRoles, accessFor, access,
-  onCreateMember, onMembersChanged, isSuperadmin, onShowAccess, startEdit, onDeleteMember, onSaveRoles, can, ownerIds, roleLabel, toggleStr,
+  onCreateMember, onMembersChanged, isSuperadmin, onShowAccess, startEdit, onDeleteMember, onSaveRoles, onDeactivateMember, deactivated, onReactivateMember, onRemoveDeactivated,
+  can, ownerIds, roleLabel, toggleStr,
 }: MembersPanelProps): JSX.Element {
   const { t } = useTranslation('orgs');
   // ADR 0815 D2 — an owner row is owner-tier: an admin may manage every member
@@ -117,6 +123,9 @@ export function MembersPanel({
                 <Button variant="secondary" disabled={!canTouch(m)} title={lockedTitle(m)} onClick={() => startEdit(m)} aria-label={t('editRolesAriaLabel', { name: m.displayName })}>
                   <PencilIcon size={13} /> {t('rolesButton')}
                 </Button>
+                <Button variant="secondary" disabled={!canTouch(m)} title={lockedTitle(m)} onClick={() => void onDeactivateMember(m)} aria-label={t('deactivateMemberAriaLabel', { name: m.displayName })}>
+                  {t('deactivateMember')}
+                </Button>
                 <Button variant="secondary" disabled={!canTouch(m)} title={lockedTitle(m)} onClick={() => void onDeleteMember(m)} aria-label={t('removeMemberAriaLabel', { name: m.displayName })}>
                   <TrashIcon size={13} />
                 </Button>
@@ -176,6 +185,39 @@ export function MembersPanel({
           </div>
         ))
       )}
+
+      {/* ADR 0815 D7 — people whose access ended and whom the org kept. */}
+      {deactivated.length > 0 ? (
+        <section aria-label={t('deactivatedHeading')} className="u-mt-3">
+          <h4 className="u-fs-14">{t('deactivatedHeading')}</h4>
+          <p className="members-muted u-mb-2">{t('deactivatedNote')}</p>
+          {deactivated.map((m) => {
+            const allowed = can('host:members:manage') && (ownerTier || !m.owner);
+            const why = can('host:members:manage') && !allowed ? t('ownerRowLocked') : undefined;
+            return (
+              <div key={m.memberId} className="surface-card u-mb-2">
+                <div className="u-flex u-justify-between u-items-baseline u-gap-2">
+                  <span>
+                    <strong>{m.displayName}</strong>
+                    {m.email ? <span className="members-muted"> · {m.email}</span> : null}
+                  </span>
+                  <span className="action-bar">
+                    <Button variant="secondary" disabled={!allowed} title={why} onClick={() => void onReactivateMember(m)} aria-label={t('reactivateMemberAriaLabel', { name: m.displayName })}>
+                      {t('reactivateMember')}
+                    </Button>
+                    <Button variant="secondary" disabled={!allowed} title={why} onClick={() => void onRemoveDeactivated(m)} aria-label={t('removeMemberAriaLabel', { name: m.displayName })}>
+                      <TrashIcon size={13} />
+                    </Button>
+                  </span>
+                </div>
+                <div className="u-flex u-wrap u-gap-1-5 u-mt-1-5">
+                  {m.roles.map((r) => <span key={r} className="chip chip--muted">{roleLabel(r)}</span>)}
+                </div>
+              </div>
+            );
+          })}
+        </section>
+      ) : null}
     </>
   );
 }

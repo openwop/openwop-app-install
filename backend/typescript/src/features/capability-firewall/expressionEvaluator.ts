@@ -56,6 +56,7 @@ function normalizeKey(body: string): string | null {
   if (ns === 'safetyTier') return SAFETY_TIERS.has(val) ? body : null;
   if (ns === 'egress') return EGRESS.has(val) ? body : null;
   if (ns === 'kind') return val === 'fan-out' ? body : null;
+  if (ns === 'effect') return val === 'draft' || val === 'send' ? body : null;
   if (ns === 'scope') return body;
   return null;
 }

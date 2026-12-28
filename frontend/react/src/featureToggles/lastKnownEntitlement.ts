@@ -104,6 +104,11 @@ export function clearLastKnownEntitlements(): void {
   write(EMPTY);
 }
 
+/** Whose the last online answer was, or null. ADR 0873 D14 stamps queued writes with it. */
+export function lastKnownIdentity(): EntitlementIdentity | null {
+  return read().identity;
+}
+
 /** Whether the identity of the last online answer holds an unexpired grant for
  *  `featureId`. A grant dated in the future (a clock moved back) does not count. */
 export function hasLastKnownEntitlement(featureId: string, now: number = Date.now(), ttlMs: number = lastKnownTtlMs()): boolean {

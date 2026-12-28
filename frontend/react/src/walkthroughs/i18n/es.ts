@@ -70,7 +70,7 @@ export const messages = {
   csWalkthroughNameBrief: 'Tu turno: ponle nombre al brief. Consejo: empieza con “[Walkthrough]” para encontrarlo y limpiarlo fácilmente.',
   csWalkthroughCreate: 'Crea el brief.',
   csWalkthroughCheckpoint: 'Comprobando que el brief se creó…',
-  csWalkthroughCampaignsTab: 'Por último, Campañas es donde un brief confirmado se convierte en una campaña activa.',
+  csWalkthroughCampaignsTab: 'Por último, esta es la página de inicio de Campaign Studio. Muestra cada campaña y cada brief, el paso en que está cada uno y lo que necesita a continuación.',
   recording: 'Grabando',
   stepsCaptured: '{{n}} pasos',
   recordNamePlaceholder: 'Nombra esta visita…',

@@ -30,7 +30,7 @@ import { listSecretRefs } from '../../byok/secretResolver.js';
 import { resolveUserNamedSecret } from '../../byok/userNamedSecret.js';
 import { resolveMediaAsset } from '../../host/inMemorySurfaces.js';
 import * as mediaStorage from './mediaStorage.js';
-import { withOrgCapacity, createAsset, findAssetByContentHash, ownerOfDerived, readAssetAs, mergeAssetMetadataOnDedup, viewAsset, groundingForGenerated, stampGroundingIfAbsent, type MediaAssetLineage } from './mediaService.js';
+import { withOrgCapacity, createAsset, findAssetByContentHash, ownerOfDerived, readAssetAs, mergeAssetMetadataOnDedup, viewAsset, groundingForGenerated, stampGroundingIfAbsent, type MediaAsset, type MediaAssetLineage } from './mediaService.js';
 import { callerSubject } from '../../host/requestSubject.js';
 import { sniffImageType } from '../../host/allowedUploadMime.js';
 
@@ -57,6 +57,118 @@ function toRouteError(err: AiProviderError): OpenwopError {
   return new OpenwopError(mapped.code, err.message, mapped.status, { ...(err.details ?? {}), providerCode: err.code });
 }
 
+/**
+ * ADR 0401 P1 — prompt → the one image dispatch → durable library asset(s). `body` is the
+ * request as sent; it is checked here. Two callers: the media route, and the scene
+ * composer's empty room (ADR 1383). The caller has checked `workspace:write` in the org.
+ */
+export async function generateLibraryImages(args: {
+  tenantId: string; orgId: string; userId: string; nodeId: string;
+  policyResolver: RouteDeps['hostSuite']['providerPolicyResolver'];
+  body: Record<string, unknown>;
+}): Promise<MediaAsset[]> {
+  const { tenantId, orgId, body } = args;
+  const prompt = requireString(body.prompt, 'prompt');
+  if (prompt.length > MAX.prompt) {
+    throw new OpenwopError('validation_error', `\`prompt\` exceeds ${MAX.prompt} characters.`, 400, { field: 'prompt' });
+  }
+  const provider = optionalString(body.provider) ?? 'openai';
+  // 'mock' passes through ONLY under the test seam (the adapter enforces the
+  // same defense-in-depth — in prod it falls to honest capability-missing).
+  const allowMock = provider === 'mock' && process.env.OPENWOP_TEST_SEAM_ENABLED === 'true';
+  if (!allowMock && !(NATIVE_IMAGE_PROVIDERS as readonly string[]).includes(provider)) {
+    throw new OpenwopError('validation_error', `\`provider\` must be one of: ${NATIVE_IMAGE_PROVIDERS.join(', ')}.`, 400, { field: 'provider' });
+  }
+  const n = Math.min(Math.max(1, typeof body.n === 'number' && Number.isFinite(body.n) ? Math.floor(body.n) : 1), MAX.n);
+
+  // Resolve the tenant's key for the chosen provider (explicit ref wins;
+  // else the same prefix rule the adapter uses). Missing ⇒ honest 409.
+  let credentialRef = optionalString(body.credentialRef);
+  if (credentialRef && !refMatchesProvider(credentialRef, provider)) {
+    throw new OpenwopError('validation_error', '`credentialRef` does not belong to the chosen provider.', 400, { field: 'credentialRef' });
+  }
+  if (!credentialRef) {
+    const refs = await listSecretRefs({ tenantId: tenantId });
+    credentialRef = refs.find((r) => refMatchesProvider(r, provider));
+  }
+  const apiKey = allowMock ? 'mock' : credentialRef ? await resolveUserNamedSecret(credentialRef, { tenantId: tenantId }) : null;
+  if (allowMock) credentialRef = 'mock';
+  if (!credentialRef || !apiKey) {
+    throw new OpenwopError('host_capability_missing', `No stored ${provider} credential for this workspace — add one under Providers.`, 409, { provider });
+  }
+
+  const adapter = createAiProvidersAdapter({
+    runId: `images:route:${randomUUID()}`,
+    nodeId: args.nodeId,
+    tenantId,
+    actingUserId: args.userId,
+    attempt: 1,
+    secrets: { [credentialRef]: apiKey },
+    policyResolver: args.policyResolver,
+  });
+
+  let result;
+  try {
+    result = await adapter.callImageGenerator({
+      prompt, provider, n, credentialRef,
+      ...(optionalString(body.model) ? { model: optionalString(body.model) } : {}),
+      ...(optionalString(body.size) ? { size: optionalString(body.size) } : {}),
+    });
+  } catch (err) {
+    if (err instanceof AiProviderError) throw toRouteError(err);
+    throw err;
+  }
+
+  // Re-store each scratch asset on the DURABLE library path (the media
+  // surface's createAssetFromServeUrl shape): hash-dedup, capacity gate
+  // BEFORE storing, provenance lineage. ADR 0352 renditions/select apply
+  // to the new row unchanged.
+  const assets: MediaAsset[] = [];
+  for (const img of result.images) {
+    const token = img.url.match(/\/assets\/([A-Za-z0-9_-]{1,512})\/?$/)?.[1];
+    const entry = token ? await resolveMediaAsset(token) : null;
+    if (!entry || entry.tenantId !== tenantId) continue; // defensive — the adapter minted it for this tenant
+    // ADR 0818 §2 — a provider's label is not trusted: store what the bytes are.
+    const contentType = sniffImageType(Buffer.from(entry.contentBase64, 'base64'));
+    if (!contentType) continue;
+    const contentHash = createHash('sha256').update(Buffer.from(entry.contentBase64, 'base64')).digest('hex');
+    const lineage = { generatedBy: 'ai', prompt: prompt.slice(0, 500), provider, ...(optionalString(body.model) ? { model: optionalString(body.model) } : {}), op: 'generate' };
+    // ADR 0945 D4 — the write-once provenance stamp (full-prompt hash, the
+    // model the adapter actually dispatched), from the adapter's record.
+    const grounding = await groundingForGenerated(tenantId, orgId, entry.aiOrigin, { claimedLineage: lineage });
+    const existing = await findAssetByContentHash(tenantId, orgId, contentHash);
+    if (existing) {
+      const stamped = grounding ? await stampGroundingIfAbsent(existing, grounding) : existing;
+      assets.push(await mergeAssetMetadataOnDedup(stamped, {}));
+      continue;
+    }
+    const asset = await withOrgCapacity(tenantId, orgId, entry.bytes, async () => {
+      const stored = await mediaStorage.put(tenantId, { contentBase64: entry.contentBase64, contentType, owner: { orgId } }); // ADR 1211 D4 — the library row's org
+      return createAsset({
+        tenantId,
+        orgId,
+        ...(optionalString(body.collectionId) ? { collectionId: optionalString(body.collectionId) } : {}),
+        name: `${prompt.replace(/[^\w .-]/g, ' ').trim().slice(0, 80) || 'generated image'}.png`,
+        contentType,
+        sizeBytes: stored.sizeBytes,
+        storageRef: stored.storageRef,
+        serveToken: stored.serveToken,
+        tags: ['ai-generated'],
+        uploadedBy: args.userId,
+        lineage,
+        ...(grounding ? { grounding } : {}),
+        contentHash,
+        bytes: Buffer.from(entry.contentBase64, 'base64'), // #5928 ask 4 — width/height from the header
+      });
+    });
+    assets.push(asset);
+  }
+  if (assets.length === 0) {
+    throw new OpenwopError('host_capability_missing', 'The provider returned no images.', 502, { provider });
+  }
+  return assets;
+}
+
 export function registerImageGenRoutes(deps: RouteDeps): void {
   const { app, hostSuite } = deps;
   const BASE = '/host/openwop-app/media/orgs/:orgId';
@@ -81,106 +193,11 @@ export function registerImageGenRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/assets/generate`, async (req, res, next) => {
     try {
       const { user, orgId, tenantId } = await requireOrgScope(req, 'workspace:write');
-      const body = (req.body ?? {}) as { prompt?: unknown; provider?: unknown; model?: unknown; size?: unknown; n?: unknown; credentialRef?: unknown; collectionId?: unknown };
-      const prompt = requireString(body.prompt, 'prompt');
-      if (prompt.length > MAX.prompt) {
-        throw new OpenwopError('validation_error', `\`prompt\` exceeds ${MAX.prompt} characters.`, 400, { field: 'prompt' });
-      }
-      const provider = optionalString(body.provider) ?? 'openai';
-      // 'mock' passes through ONLY under the test seam (the adapter enforces the
-      // same defense-in-depth — in prod it falls to honest capability-missing).
-      const allowMock = provider === 'mock' && process.env.OPENWOP_TEST_SEAM_ENABLED === 'true';
-      if (!allowMock && !(NATIVE_IMAGE_PROVIDERS as readonly string[]).includes(provider)) {
-        throw new OpenwopError('validation_error', `\`provider\` must be one of: ${NATIVE_IMAGE_PROVIDERS.join(', ')}.`, 400, { field: 'provider' });
-      }
-      const n = Math.min(Math.max(1, typeof body.n === 'number' && Number.isFinite(body.n) ? Math.floor(body.n) : 1), MAX.n);
-
-      // Resolve the tenant's key for the chosen provider (explicit ref wins;
-      // else the same prefix rule the adapter uses). Missing ⇒ honest 409.
-      let credentialRef = optionalString(body.credentialRef);
-      if (credentialRef && !refMatchesProvider(credentialRef, provider)) {
-        throw new OpenwopError('validation_error', '`credentialRef` does not belong to the chosen provider.', 400, { field: 'credentialRef' });
-      }
-      if (!credentialRef) {
-        const refs = await listSecretRefs({ tenantId: tenantId });
-        credentialRef = refs.find((r) => refMatchesProvider(r, provider));
-      }
-      const apiKey = allowMock ? 'mock' : credentialRef ? await resolveUserNamedSecret(credentialRef, { tenantId: tenantId }) : null;
-      if (allowMock) credentialRef = 'mock';
-      if (!credentialRef || !apiKey) {
-        throw new OpenwopError('host_capability_missing', `No stored ${provider} credential for this workspace — add one under Providers.`, 409, { provider });
-      }
-
-      const adapter = createAiProvidersAdapter({
-        runId: `images:route:${randomUUID()}`,
-        nodeId: 'images.generate',
-        tenantId,
-        actingUserId: user.userId,
-        attempt: 1,
-        secrets: { [credentialRef]: apiKey },
-        policyResolver: hostSuite.providerPolicyResolver,
+      const assets = await generateLibraryImages({
+        tenantId, orgId, userId: user.userId, nodeId: 'images.generate', policyResolver: hostSuite.providerPolicyResolver,
+        body: (req.body ?? {}) as Record<string, unknown>,
       });
-
-      let result;
-      try {
-        result = await adapter.callImageGenerator({
-          prompt, provider, n, credentialRef,
-          ...(optionalString(body.model) ? { model: optionalString(body.model) } : {}),
-          ...(optionalString(body.size) ? { size: optionalString(body.size) } : {}),
-        });
-      } catch (err) {
-        if (err instanceof AiProviderError) throw toRouteError(err);
-        throw err;
-      }
-
-      // Re-store each scratch asset on the DURABLE library path (the media
-      // surface's createAssetFromServeUrl shape): hash-dedup, capacity gate
-      // BEFORE storing, provenance lineage. ADR 0352 renditions/select apply
-      // to the new row unchanged.
-      const assets = [];
-      for (const img of result.images) {
-        const token = img.url.match(/\/assets\/([A-Za-z0-9_-]{1,512})\/?$/)?.[1];
-        const entry = token ? await resolveMediaAsset(token) : null;
-        if (!entry || entry.tenantId !== tenantId) continue; // defensive — the adapter minted it for this tenant
-        // ADR 0818 §2 — a provider's label is not trusted: store what the bytes are.
-        const contentType = sniffImageType(Buffer.from(entry.contentBase64, 'base64'));
-        if (!contentType) continue;
-        const contentHash = createHash('sha256').update(Buffer.from(entry.contentBase64, 'base64')).digest('hex');
-        const lineage = { generatedBy: 'ai', prompt: prompt.slice(0, 500), provider, ...(optionalString(body.model) ? { model: optionalString(body.model) } : {}), op: 'generate' };
-        // ADR 0945 D4 — the write-once provenance stamp (full-prompt hash, the
-        // model the adapter actually dispatched), from the adapter's record.
-        const grounding = await groundingForGenerated(tenantId, orgId, entry.aiOrigin, { claimedLineage: lineage });
-        const existing = await findAssetByContentHash(tenantId, orgId, contentHash);
-        if (existing) {
-          const stamped = grounding ? await stampGroundingIfAbsent(existing, grounding) : existing;
-          assets.push(viewAsset(await mergeAssetMetadataOnDedup(stamped, {})));
-          continue;
-        }
-        const asset = await withOrgCapacity(tenantId, orgId, entry.bytes, async () => {
-          const stored = await mediaStorage.put(tenantId, { contentBase64: entry.contentBase64, contentType, owner: { orgId } }); // ADR 1211 D4 — the library row's org
-          return createAsset({
-            tenantId,
-            orgId,
-            ...(optionalString(body.collectionId) ? { collectionId: optionalString(body.collectionId) } : {}),
-            name: `${prompt.replace(/[^\w .-]/g, ' ').trim().slice(0, 80) || 'generated image'}.png`,
-            contentType,
-            sizeBytes: stored.sizeBytes,
-            storageRef: stored.storageRef,
-            serveToken: stored.serveToken,
-            tags: ['ai-generated'],
-            uploadedBy: user.userId,
-            lineage,
-            ...(grounding ? { grounding } : {}),
-            contentHash,
-            bytes: Buffer.from(entry.contentBase64, 'base64'), // #5928 ask 4 — width/height from the header
-          });
-        });
-        assets.push(viewAsset(asset));
-      }
-      if (assets.length === 0) {
-        throw new OpenwopError('host_capability_missing', 'The provider returned no images.', 502, { provider });
-      }
-      res.status(201).json({ assets });
+      res.status(201).json({ assets: assets.map(viewAsset) });
     } catch (err) { next(err); }
   });
 

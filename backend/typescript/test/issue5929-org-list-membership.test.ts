@@ -12,6 +12,10 @@
  *  - the Access hub's org count follows the same list.
  *
  * Red on the old reader: the viewer legs see B.
+ *
+ * Issue 7849: the by-id reads (`/orgs/:orgId` and its members, teams, groups and
+ * roles) follow the same list. Red on the old guard: the viewer read B's member
+ * name and email with B's id.
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -114,5 +118,47 @@ describe('issue 5929 item 2 — GET /orgs lists only the orgs the caller can act
     const s = await get<{ orgs?: { count: number } }>('/host/openwop-app/access/summary', { cookie: cookies.viewer });
     expect(s.status).toBe(200);
     expect(s.body.orgs?.count).toBe(2);
+  });
+});
+
+describe('issue 7849 — the by-id org reads follow GET /orgs', () => {
+  const READS = ['', '/members', '/teams', '/groups', '/roles'];
+  const statuses = async (orgId: string, headers: Record<string, string>): Promise<number[]> => {
+    const out: number[] = [];
+    for (const r of READS) out.push((await get(`/host/openwop-app/orgs/${orgId}${r}`, headers)).status);
+    return out;
+  };
+  const all = (status: number): number[] => READS.map(() => status);
+
+  beforeAll(async () => {
+    await createMember({ tenantId: wsTenant, orgId: clientB, subject: 'user:ol-b-person', displayName: 'Bea Private', email: 'bea@client-b.test', roles: ['viewer'] });
+  });
+
+  it('a member of client A reads A and the workspace, and gets 404 for every read of B', async () => {
+    const headers = { cookie: cookies.viewer };
+    expect(await statuses(clientA, headers)).toEqual(all(200));
+    expect(await statuses(wsTenant, headers)).toEqual(all(200));
+    expect(await statuses(clientB, headers)).toEqual(all(404));
+  });
+
+  it('the refusal names no one in B and matches the answer for an id that does not exist', async () => {
+    const headers = { cookie: cookies.viewer };
+    const hidden = await get<{ error?: unknown; message?: unknown }>(`/host/openwop-app/orgs/${clientB}/members`, headers);
+    const missing = await get<{ error?: unknown; message?: unknown }>('/host/openwop-app/orgs/org-none/members', headers);
+    expect(JSON.stringify(hidden.body)).not.toMatch(/Bea|bea@/);
+    expect(missing.status).toBe(404);
+    expect([hidden.body.error, hidden.body.message]).toEqual([missing.body.error, missing.body.message]);
+  });
+
+  it('the owner and a workspace admin still read B and its people', async () => {
+    for (const cookie of [cookies.owner, cookies.admin]) {
+      expect(await statuses(clientB, { cookie })).toEqual(all(200));
+      const r = await get<{ members: { email?: string }[] }>(`/host/openwop-app/orgs/${clientB}/members`, { cookie });
+      expect(r.body.members.map((m) => m.email)).toContain('bea@client-b.test');
+    }
+  });
+
+  it('act-as narrows: the admin acting as the viewer gets 404 for B', async () => {
+    expect(await statuses(clientB, { cookie: cookies.admin, 'x-openwop-act-as': viewerMemberId })).toEqual(all(404));
   });
 });

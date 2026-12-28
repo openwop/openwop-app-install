@@ -221,6 +221,13 @@ export const messages = {
   // ADR 1125 D3 — the card's line 2, its "…" menu and collapsed news.
   cardMoreActions: "Plus d'actions",
   cardActivityLog: "Voir le journal d'activité",
+  // ADR 1384 — putting a request off.
+  snoozeHours: 'Reporter de 3 heures',
+  snoozeTomorrow: 'Reporter à demain matin',
+  snoozeNextWeek: 'Reporter à lundi matin',
+  snoozeEnd: 'La faire revenir maintenant',
+  snoozedCount: 'Reportées ({{count}})',
+  snoozedUntil: "Reportée jusqu'au {{when}}",
   cardFrom: 'de {{asker}}',
   cardReasonNamed: 'vous êtes approbateur désigné',
   cardReasonAdmins: 'envoyé aux administrateurs',

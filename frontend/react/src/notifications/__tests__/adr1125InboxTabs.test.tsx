@@ -15,17 +15,18 @@
  *  - drop the DECISION_STATES filter → "a withdrawn request is not a decision".
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, cleanup, fireEvent } from '@testing-library/react';
+import { act, render, screen, cleanup, fireEvent, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { useEffect } from 'react';
 import type { useNotificationStore as RealStore } from '../notificationStore.js';
 import type { Notification } from '../types.js';
 import { messages as en } from '../i18n/en.js';
+import { snoozeUntil } from '../snooze.js';
 
 type StoreState = ReturnType<typeof RealStore.getState>;
-const store = vi.hoisted(() => ({ notifications: [] as unknown[], queue: 0 }));
+const store = vi.hoisted(() => ({ notifications: [] as unknown[], queue: 0, snoozed: {} as Record<string, string>, snooze: vi.fn() }));
 const storeState = (): Partial<StoreState> => ({
-  notifications: store.notifications as Notification[], unreadCount: 0, loading: false, error: null,
+  notifications: store.notifications as Notification[], unreadCount: 0, preferences: { globalMute: false, types: [], quietHours: { enabled: false, start: '22:00', end: '08:00', days: [], allowUrgent: true }, snoozed: store.snoozed, version: 1 }, snooze: store.snooze, loading: false, error: null,
   refresh: vi.fn(), markAllRead: vi.fn(), markAsRead: vi.fn(), markAsUnread: vi.fn(), markRead: vi.fn(),
   archive: vi.fn(), archiveRead: vi.fn(), delete: vi.fn(),
 } as Partial<StoreState>);
@@ -50,7 +51,7 @@ vi.mock('../../auth/backendSession.js', () => ({ useBackendSession: () => ({ use
 
 const { NotificationsPage } = await import('../NotificationsPage.js');
 Element.prototype.scrollIntoView = vi.fn();
-afterEach(() => { cleanup(); vi.clearAllMocks(); store.notifications = []; store.queue = 0; window.history.replaceState({}, '', '/'); });
+afterEach(() => { cleanup(); vi.clearAllMocks(); store.notifications = []; store.queue = 0; store.snoozed = {}; vi.useRealTimers(); window.history.replaceState({}, '', '/'); });
 
 // A loaded gate box renders slowly (a 52 s run was seen at load 15): wait on
 // what the page shows, with room, rather than on testing-library's 1 s default.
@@ -117,6 +118,48 @@ describe('ADR 1125 D4 — the Inbox tabs and one count', () => {
     expect(card('open')).toBeNull();
     expect(card('done')).toBeTruthy();
     expect(card('n')).toBeTruthy();
+  });
+
+  // ADR 1384. Red when: a snoozed request still counts, or has no way back.
+  it('a snoozed request leaves Needs you and its count, and can be brought back', async () => {
+    store.notifications = [request('r1'), request('r2')];
+    store.snoozed = { r1: new Date(Date.now() + 3_600_000).toISOString() };
+    renderAt();
+    await vi.waitFor(() => expect(tabButton(en.tabNeedsYou).textContent).toContain('1'), SLOW);
+    expect(card('r1')).toBeNull();
+    fireEvent.click(within(card('r2') as HTMLElement).getByRole('button', { name: en.cardMoreActions }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: en.snoozeTomorrow }));
+    const [id, until] = store.snooze.mock.calls[0] as [string, Date];
+    expect([id, until.getHours()]).toEqual(['r2', 8]);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Snoozed (1)' }));
+    expect(card('r2'), 'only the snoozed ones').toBeNull();
+    expect(card('r1')!.textContent).toContain('Snoozed until');
+    fireEvent.click(within(card('r1') as HTMLElement).getByRole('button', { name: en.cardMoreActions }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: en.snoozeEnd }));
+    expect(store.snooze).toHaveBeenLastCalledWith('r1', null);
+  });
+
+  it('it comes back by itself when it is due, and a link to it opens it before that', async () => {
+    store.notifications = [request('r1')];
+    store.snoozed = { r1: new Date(Date.now() + 3_600_000).toISOString() };
+    renderAt('/inbox?notification=r1');
+    await vi.waitFor(() => expect(card('r1')).toBeTruthy(), SLOW);
+    cleanup();
+    vi.useFakeTimers();
+    store.snoozed = { r1: new Date(Date.now() + 3_600_000).toISOString() };
+    renderAt();
+    expect(card('r1')).toBeNull();
+    act(() => { vi.advanceTimersByTime(3_600_100); });
+    expect(card('r1')).toBeTruthy();
+  });
+
+  it('the choices are 3 hours, tomorrow at 8 and Monday at 8, never today', () => {
+    const at = (iso: string, c: 'hours' | 'tomorrow' | 'nextWeek'): Date => snoozeUntil(c, new Date(iso));
+    expect(at('2026-12-27T10:00:00', 'hours')).toEqual(new Date('2026-12-27T13:00:00'));
+    expect(at('2026-12-31T23:30:00', 'tomorrow')).toEqual(new Date('2027-01-01T08:00:00'));
+    expect(at('2026-12-27T10:00:00', 'nextWeek'), 'Sunday').toEqual(new Date('2026-12-28T08:00:00'));
+    expect(at('2026-12-28T07:00:00', 'nextWeek'), 'Monday').toEqual(new Date('2027-01-04T08:00:00'));
   });
 
   it('a finished request\'s deep link opens Updates', async () => {

@@ -53,6 +53,21 @@ renders, so an effect can depend on it.
 chassis internals. A type that needs more uses a slot. If a slot is missing, the
 type asks for one here rather than reaching into the DOM.
 
+### D4 — frame-menu items, the element list's place, and the open frame (added 2026-12-26, #5924)
+
+CasaVoga's studio still worked around three things. Each is now optional on the
+type definition, and a type that sets none of them is unchanged.
+
+- **`frameMenuItems(ctx)`** adds the type's own items to a frame's "…" menu, above
+  Delete. `ctx.frame` is the frame whose menu is open, which need not be the active
+  one. It is called while rendering, so it must not have side effects. A type hides
+  its write actions when `ctx.writeAccess` is false; the server still refuses.
+- **`elementListPlacement: 'rail'`** puts the element list below the properties in
+  the right rail. The default, `'center'`, keeps it under the canvas.
+- **`InteractivePreview`** receives `orgId`, `canvasId` and `activeFrame`, and an
+  adder's **`make(ctx)`** receives the same three, so a new element can be placed on
+  the frame that is open.
+
 ## Alternatives weighed
 
 1. **Declare the class name and tab id stable.** This freezes markup, and the

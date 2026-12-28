@@ -346,6 +346,24 @@ describe('safe-mode baseline census (ADR 0834 D4)', () => {
     expect(live.filter((id) => builtinAgentTool(id)?.contentOrigin === 'outside').sort()).toEqual(OUTSIDE.map(([id]) => id).sort());
   });
 
+  it('outboundMessage: the tools that draft or send a message to a person are exact (issue 7459)', () => {
+    // A new tool that messages someone outside the workspace belongs here: a rule "may
+    // draft, may not send" cannot see a tool that does not declare it.
+    const declared = Object.fromEntries(builtinAgentToolIds().flatMap((id) => {
+      const e = builtinAgentTool(id)?.outboundMessage;
+      return e ? [[id, e]] : [];
+    }));
+    expect(declared).toEqual({
+      'openwop:assistant.enqueue-action': 'draft', // a person approves each one before it goes
+      'openwop:email.draft': 'draft',
+      'openwop:email.save-draft': 'draft',
+      'openwop:email.schedule': 'send',
+      'openwop:email.submit-for-review': 'draft',
+      'openwop:servicedesk.draft-reply': 'draft',
+      ...declaredIdTable<string>('firewall.outboundMessage'),
+    });
+  });
+
   it('compose-and-run points the model at the reviewed lane when held', () => {
     expect(safeModeBaseline().reasons.get('openwop:workflows.compose-and-run')).toContain('openwop:workflows.propose');
   });

@@ -1,9 +1,9 @@
 --- a/backend/typescript/src/storage/postgres/schema.ts
 +++ b/backend/typescript/src/storage/postgres/schema.ts
-@@ -1579,5 +1579,5 @@ export async function applyMigrationsLocked(
+@@ -1875,5 +1875,5 @@ export async function applyMigrationsLocked(
    opts: { timeoutMs?: number; pollMs?: number; onWait?: (waitedMs: number) => void; onUnavailable?: (reason: string) => void; contractGrant?: ContractGrant } = {},
    migrations: Record<number, (client: Queryable) => Promise<void>> = MIGRATIONS,
- ): Promise<{ from: number; to: number; applied: number[]; deferred: { version: number; expands: number } | null }> {
+ ): Promise<MigrationResult> {
 -  return withAdvisoryLock(client, SCHEMA_MIGRATION_LOCK_ID, () => applyMigrations(client, migrations, { contractGrant: opts.contractGrant ?? 'all' }), opts);
 +  return applyMigrations(client, migrations, { contractGrant: opts.contractGrant ?? 'all' });
  }

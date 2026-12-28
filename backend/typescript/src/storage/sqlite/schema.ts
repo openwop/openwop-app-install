@@ -1382,6 +1382,11 @@ export const MIGRATIONS: Record<number, (db: Database) => void> = {
         BEGIN SELECT RAISE(ABORT, 'CHECK constraint failed: messaging_routing_rules_target'); END;
     `);
   },
+  69: () => {
+    // No-op: the SQLite side of postgres mig 67 (MSG-2 VALIDATE). The mig 68
+    // triggers check every insert and update, and SQLite has no "validated" state
+    // for a trigger to reach. Kept so the two ladders stay in step (ADR 1215 D9).
+  },
 };
 
 /** Highest defined migration — DERIVED from MIGRATIONS, never a hand-bumped cap

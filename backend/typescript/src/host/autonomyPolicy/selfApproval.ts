@@ -17,6 +17,7 @@
  * issuer (`canonicalDecider`, an unresolvable one is treated as the requester —
  * fail closed), and a scheme-prefixed subject to its userId.
  */
+import { runCausesOf, runLimitsOf } from '../runLimits.js';
 import { canonicalDecider, isDelegatedSubject, issuerOfStoredKey } from '../delegatedSubject.js';
 import { isAnyOfThem, type DeciderIdentity } from '../approvalIdentity.js';
 import { canonicalReviewerUserId, resolveEligibleApprovers, type ApproverRefs } from '../approverResolution.js';
@@ -56,6 +57,13 @@ export async function isAutonomyRequester(
     const issuer = isDelegatedSubject(requester) ? await issuerOfStoredKey(run.tenantId, requester) : requester;
     if (issuer === null) return true;
     requesters.push(requester, issuer, await canonicalReviewerUserId(run.tenantId, issuer));
+  }
+  // A run bound by a key's limits acts as its first key. The people behind it, and whoever
+  // issued its other keys, asked for it too.
+  for (const cause of runCausesOf(runLimitsOf(metadata))) {
+    const person = isDelegatedSubject(cause) ? await issuerOfStoredKey(run.tenantId, cause) : cause;
+    if (person === null) return true;
+    requesters.push(cause, person, await canonicalReviewerUserId(run.tenantId, person));
   }
   for (const voter of voters) {
     if (!voter) continue;
@@ -128,7 +136,7 @@ export function isHumanSignInSubject(subject: RunSubjectV2 | undefined): boolean
 
 function requesterIdsOf(run: RunLike): string[] {
   const m = run.metadata ?? {};
-  return [m.actingUserId, m.orgScopeSubject].filter((v): v is string => typeof v === 'string' && v.trim() !== '');
+  return [m.actingUserId, m.orgScopeSubject, ...runCausesOf(runLimitsOf(m))].filter((v): v is string => typeof v === 'string' && v.trim() !== '');
 }
 
 /**

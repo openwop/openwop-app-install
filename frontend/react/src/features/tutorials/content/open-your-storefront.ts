@@ -21,7 +21,7 @@ export const openYourStorefront: TutorialData = {
   prerequisites: ['The E-Commerce feature enabled (Admin → Feature toggles)', 'Optional: a Stripe key for live card capture'],
   estimatedMinutes: 25,
   difficulty: 'beginner',
-  surfaces: ['/commerce'],
+  surfaces: ['/commerce', '/promotions'],
   phases: [
     {
       number: 1,

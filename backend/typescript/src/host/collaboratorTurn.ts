@@ -33,7 +33,7 @@ import type { ChatMessage } from '../providers/dispatch.js';
 import { OpenwopError } from '../types.js';
 import { auditCollaboratorToolCall, checkGrantUse, grantResourceKind, kindCollaborationOn, type GrantUse } from './externalCollaborators.js';
 import { clientScopeOf as scopeOf } from './grantScope.js';
-import { clientToolDef, clientToolsFor, withoutScopeKeys, type ClientProjectTool } from './clientProjectTools.js';
+import { clientToolDef, clientToolsFor, withoutScopeKeys, type ClientProjectTool, type ClientProposeTool } from './clientProjectTools.js';
 import { resolveOutsiderCredential, outsiderToolsRound, type OutsiderSpend } from './outsiderTurnCredential.js';
 import { runScopedToolTurn } from './scopedToolTurn.js';
 import { collabOwnerStamp } from './runOwner.js';
@@ -43,7 +43,7 @@ import { toolRoundResult } from '../aiProviders/aiProvidersHost.js';
 import { toolError, untrustedToolError } from './agentToolKit.js';
 import { TOOL_WIDE_REFUSALS } from './agentDispatch.js';
 import { sanitizeFreeText } from '../byok/textRedaction.js';
-import { holdProposals } from './collabProposals.js';
+import { holdProposals, type HeldProposals } from './collabProposals.js';
 import { appendTurnExchange, turnContext } from './collaboratorTurnMemory.js';
 import { attachmentsForTurn, viewOf, type CollabAttachment } from './collabAttachments.js';
 import type { ClientToolScope } from './clientProjectTools.js';
@@ -120,6 +120,26 @@ async function claimTurnCaps(use: GrantUse, day: string): Promise<{ refused: 'gr
   const g = await claimTurn(`grant:${use.grant.grantId}:${day}`, use.tenantId, perGrant);
   if (g !== 'claimed') return { refused: 'grant', claim: g };
   return null;
+}
+
+/**
+ * One propose call inside the grant's daily allowance, held for a member's review
+ * (D6). The ONE way in, for the agent's call and for a section's button (D12), so the
+ * two share one allowance. `'capped'`: the allowance is used up and nothing was held.
+ */
+export async function holdWithinDailyAllowance(use: GrantUse, tool: ClientProposeTool, scope: ClientToolScope, input: Record<string, unknown>, runId?: string): Promise<HeldProposals | 'capped'> {
+  const day = new Date().toISOString().slice(0, 10);
+  const limit = capFromEnv('OPENWOP_COLLAB_PROPOSE_CALLS_PER_GRANT_DAY', DEFAULT_PROPOSE_CALLS_PER_GRANT_DAY);
+  const proposeKey = `propose:${use.grant.grantId}:${day}`;
+  if ((await claimTurn(proposeKey, use.tenantId, limit)) !== 'claimed') return 'capped';
+  try {
+    return await holdProposals(use, tool, scope, withoutScopeKeys(input), runId);
+  } catch (err) {
+    // casavoga-c9 review — a call the tool refused (or that failed) held
+    // nothing, so it does not spend the day's allowance.
+    await releaseTurn(proposeKey);
+    throw err;
+  }
 }
 
 // ── the turn ──
@@ -251,21 +271,10 @@ export async function runCollaboratorTurn(rawInput: CollaboratorTurnInput): Prom
       try {
         if (tool.effect === 'propose') {
           // ADR 1099 D6 — nothing is written: each item is held for a member's review.
-          const day = new Date().toISOString().slice(0, 10);
-          const limit = capFromEnv('OPENWOP_COLLAB_PROPOSE_CALLS_PER_GRANT_DAY', DEFAULT_PROPOSE_CALLS_PER_GRANT_DAY);
-          const proposeKey = `propose:${live.grant.grantId}:${day}`;
-          if ((await claimTurn(proposeKey, live.tenantId, limit)) !== 'claimed') {
+          const held = await holdWithinDailyAllowance(live, tool, turnOf(live), call.input ?? {}, runId);
+          if (held === 'capped') {
             await audit(runId, tool.id, false, 'propose-capped');
             return toolError('proposals_capped', 'This person has sent as many proposals as they can today. Tell them the firm will review what they sent, and they can send more tomorrow.');
-          }
-          let held;
-          try {
-            held = await holdProposals(live, tool, turnOf(live), withoutScopeKeys(call.input ?? {}), runId);
-          } catch (err) {
-            // casavoga-c9 review — a call the tool refused (or that failed) held
-            // nothing, so it does not spend the day's allowance.
-            await releaseTurn(proposeKey);
-            throw err;
           }
           return { content: JSON.stringify({ status: 'pending_review', held: held.held, alreadySent: held.duplicates, message: 'These were sent to the firm for review and are NOT recorded yet. Tell the person the firm will review them.' }) };
         }

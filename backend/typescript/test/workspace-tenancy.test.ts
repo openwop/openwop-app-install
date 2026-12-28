@@ -283,8 +283,11 @@ describe('ADR 0015 — workspace-as-tenant', () => {
     expect(transfer.body.transferredTo).toBe(bMemberId);
     expect(transfer.body.steppedDown).toBeTruthy();
 
-    // B is now an owner; there is exactly one owner (the original stepped down).
-    const after = (await owner.get<{ members: MemberRow[] }>(orgMembers(ws))).body.members;
+    // B is now an owner; there is exactly one owner (the original stepped down). B reads the
+    // list: the original holds no role now, so the org is not theirs to read (issue 7849).
+    expect((await owner.get(orgMembers(ws))).status).toBe(404);
+    expect((await memberB.post(`${wsPath(ws)}/switch`)).status).toBe(200);
+    const after = (await memberB.get<{ members: MemberRow[] }>(orgMembers(ws))).body.members;
     expect(after.find((m) => m.memberId === bMemberId)!.roles).toContain('owner');
     expect(after.filter((m) => m.roles.includes('owner')).length).toBe(1);
   });

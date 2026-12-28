@@ -13,13 +13,15 @@ import { PageHeader } from '../../ui/PageHeader.js';
 import { Notice } from '../../ui/Notice.js';
 import { StateCard } from '../../ui/StateCard.js';
 import { SkeletonRows } from '../../ui/Skeleton.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
+import { TextField } from '../../ui/Field.js';
 import { DataTable, type DataColumn } from '../../ui/DataTable.js';
 import { confirm } from '../../ui/confirm.js';
 import { toast } from '../../ui/toast.js';
 import { useOrgSelection } from '../../ui/useOrgSelection.js';
 import { OrgSelectionState } from '../../ui/OrgSelectionState.js';
 import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
-import { GlobeIcon } from '../../ui/icons/index.js';
+import { GlobeIcon, PlusIcon } from '../../ui/icons/index.js';
 import { copyToClipboard } from '../../ui/copyToClipboard.js';
 import {
   listOrgs, listDomainPage, addDomain, verifyDomain, removeDomain, retryDomain, forceRemoveDomain, dnsRecordsFor,
@@ -67,7 +69,7 @@ export function DomainsPage(): JSX.Element {
   const [rowsFailed, setRowsFailed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hostname, setHostname] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
   // §4.5 collection kit — gated search + status facet feeding a separate memo
   // over the unfiltered rows.
   const [query, setQuery] = useState('');
@@ -89,10 +91,10 @@ export function DomainsPage(): JSX.Element {
 
   const add = useCallback(async () => {
     if (!orgId || !hostname.trim()) return;
-    setBusy(true);
-    try { await addDomain(orgId, hostname.trim()); setHostname(''); toast.success(t('domainAdded')); await load(orgId); }
-    catch (e) { toast.error(e instanceof Error ? e.message : t('addFailed')); }
-    finally { setBusy(false); }
+    await addDomain(orgId, hostname.trim());
+    setHostname('');
+    toast.success(t('domainAdded'));
+    await load(orgId);
   }, [orgId, hostname, load, t]);
 
   const verify = useCallback(async (d: CustomDomain) => {
@@ -212,9 +214,19 @@ export function DomainsPage(): JSX.Element {
     );
   }
 
+  const addButton = <Button variant="primary" size="sm" onClick={() => setAddOpen(true)}><PlusIcon size={13} /> {t('addDomain')}</Button>;
+
   return (
     <section className="u-grid u-gap-4" data-walkthrough="domains.page">
-      <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('lede')} />
+      {/* The organization picker scopes the list as well as the new domain, so it stays on the page. */}
+      <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('lede')} actions={orgId && !orgsFailed ? (
+        <>
+          <select className="u-w-auto" value={orgId} onChange={(e) => setOrgId(e.target.value)} aria-label={t('ui:orgPickerLabel')}>
+            {(orgs ?? []).map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
+          </select>
+          {addButton}
+        </>
+      ) : undefined} />
       {error ? <Notice variant="error">{error}</Notice> : null}
       {edge && !edge.ready ? (
         <Notice variant="warning">
@@ -224,35 +236,24 @@ export function DomainsPage(): JSX.Element {
       <Notice variant="info">{manual ? t('howItWorks') : t('howItWorksAuto')}</Notice>
 
       {/* HG-4 — the noun and the branch ORDER (failed → zero-orgs → children) are
-          `OrgSelectionState`'s, not this page's. It wraps the FORM as well as the
-          table because the form is what carried the false claim: its selector read
-          "No workspaces" whenever `orgs` was empty, which a failed read also
-          produced — and with no org there is nothing an "Add domain" submit could
-          write to anyway. Both org states stay above the loading sentinel: `orgId`
+          `OrgSelectionState`'s, not this page's. The picker and "Add domain" are in the
+          header, and only once an org is known: a failed read used to show a selector
+          reading "No workspaces", and with no org there is nothing to add a domain to. Both org states stay above the loading sentinel: `orgId`
           gates the rows read, so with none it never fires and the skeleton below
           would render forever. */}
       <OrgSelectionState orgs={orgs} orgsFailed={orgsFailed} retry={retryOrgs}
         emptyBody={t('orgsEmptyClause')} failedBody={t('orgsFailedClause')} icon={<GlobeIcon />}>
-      <form className="surface-card u-p-4 surface-form" onSubmit={(e) => { e.preventDefault(); void add(); }}>
-        <label className="u-grid u-gap-1">
-          <span className="u-label-sm">{t('ui:orgPickerLabel')}</span>
-          <select value={orgId} onChange={(e) => setOrgId(e.target.value)}>
-            {orgs === null ? <option value="">{t('ui:orgPickerLoading')}</option> : null}
-            {(orgs ?? []).map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
-          </select>
-        </label>
-        <label className="u-grid u-gap-1">
-          <span className="u-label-sm">{t('fieldHostname')}</span>
-          <input value={hostname} onChange={(e) => setHostname(e.target.value)} placeholder="pages.example.com" autoComplete="off" spellCheck={false} />
-        </label>
-        <Button variant="primary" type="submit" disabled={busy || !orgId || !hostname.trim()}>{t('addDomain')}</Button>
-      </form>
+      {addOpen ? (
+        <CreateDialog title={t('addDomain')} submitLabel={t('addDomain')} canSubmit={!!orgId && !!hostname.trim()} onSubmit={add} onClose={() => setAddOpen(false)} errorFallback={t('addFailed')}>
+          <TextField label={t('fieldHostname')} value={hostname} onChange={(e) => setHostname(e.target.value)} placeholder="pages.example.com" autoComplete="off" spellCheck={false} />
+        </CreateDialog>
+      ) : null}
 
       {rows === null ? <SkeletonRows rows={3} columns={["30%", "15%", "35%", "20%"]} /> : rowsFailed ? (
         <StateCard announce title={tc('loadFailedTitle')} body={tc('loadFailedBody')}
           action={<Button variant="secondary" size="sm" onClick={() => { if (orgId) void load(orgId); }}>{t('retry')}</Button>} />
       ) : rows.length === 0 ? (
-        <StateCard title={t('emptyTitle')} body={t('emptyBody')} />
+        <StateCard title={t('emptyTitle')} body={t('emptyBody')} action={addButton} />
       ) : (
         <>
           {rows.length > 3 ? (

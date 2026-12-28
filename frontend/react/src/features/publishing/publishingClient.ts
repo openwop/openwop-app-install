@@ -83,11 +83,11 @@ export async function getSeoEntry(orgId: string, pageId: string): Promise<{ seo:
 
 /** Save a page's whole SEO record. `version` is the `etag` of the record this edit was
  *  built from; `undefined` means there was none, and the save is refused if there is one now. */
-export async function putSeo(orgId: string, pageId: string, seo: PageSeo, version: string | undefined): Promise<PageSeo> {
+export async function putSeo(orgId: string, pageId: string, seo: PageSeo, version: string | undefined, expectedStatus?: PageStatus): Promise<PageSeo> {
   const res = await fetch(seoPath(orgId, pageId), fetchOpts({
     method: 'PUT',
     headers: { ...jsonHeaders(), ...(version !== undefined ? { 'If-Match': `"${version}"` } : { 'If-None-Match': '*' }) },
-    body: JSON.stringify(seo),
+    body: JSON.stringify({ ...seo, expectedStatus }),
   }));
   return (await asJson<{ seo: PageSeo }>(res, 'putSeo')).seo;
 }

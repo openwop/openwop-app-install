@@ -9,11 +9,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { confirm } from '../../ui/confirm.js';
 import { StateCard } from '../../ui/StateCard.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
 import { Skeleton } from '../../ui/Skeleton.js';
 import { toast } from '../../ui/toast.js';
 import { FileTextIcon, DownloadIcon } from '../../ui/icons/index.js';
-import { listSignRequests, requestSignature, voidSignRequest, type SignRequestView, type SignerStatus, type SignRequestStatus } from './signClient.js';
+import { listSignRequests, requestSignature, resendSignInvite, voidSignRequest, type SignRequestView, type SignerStatus, type SignRequestStatus } from './signClient.js';
 import { crmActionError, crudErr } from './crmUiHelpers.js';
+import { CrmRequestError } from './crmRequestError.js';
 import { formatDateTime } from '../../i18n/format.js';
 
 interface Props { orgId: string }
@@ -27,7 +29,7 @@ export function SignTab({ orgId }: Props): JSX.Element {
   // A failed read drew "No signature requests yet". Signature state is the kind of
   // thing an operator acts on — chasing a countersignature, or not chasing one.
   const [requestsFailed, setRequestsFailed] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
 
   const [targetKind, setTargetKind] = useState('document');
   const [targetId, setTargetId] = useState('');
@@ -72,15 +74,30 @@ export function SignTab({ orgId }: Props): JSX.Element {
   const create = async (): Promise<void> => {
     const clean = signers.map((s, i) => ({ email: s.email.trim(), ...(s.name.trim() ? { name: s.name.trim() } : {}), order: i })).filter((s) => s.email);
     if (!targetId.trim() || clean.length === 0) return;
-    setBusy(true);
+    let req: SignRequestView;
+    try { req = await requestSignature(orgId, { target: { kind: targetKind, id: targetId.trim() }, signers: clean }); }
+    catch (e) { throw new Error(crmActionError(e, 'actionFailed')); }
+    toast.success(t('signRequested'));
+    setTargetId('');
+    setSigners([newSignerRow()]);
+    setRequests((cur) => (cur ? [req, ...cur] : [req]));
+  };
+
+  const [resendingId, setResendingId] = useState<string | null>(null);
+  const doResend = async (req: SignRequestView): Promise<void> => {
+    setResendingId(req.signRequestId);
     try {
-      const req = await requestSignature(orgId, { target: { kind: targetKind, id: targetId.trim() }, signers: clean });
-      toast.success(t('signRequested'));
-      setTargetId('');
-      setSigners([newSignerRow()]);
-      setRequests((cur) => (cur ? [req, ...cur] : [req]));
-    } catch (e) { toast.error(crmActionError(e, 'actionFailed')); }
-    finally { setBusy(false); }
+      const { resentTo } = await resendSignInvite(orgId, req.signRequestId);
+      const to = req.signers.filter((s) => resentTo.includes(s.signerId)).map((s) => s.name ?? s.email).join(', ');
+      toast.success(t('signResent', { to }));
+    } catch (e) {
+      const status = e instanceof CrmRequestError ? e.status : 0;
+      const reason = (e as { reason?: string }).reason;
+      if (status === 429 && reason === 'invite_resend_daily') toast.error(t('signResendDaily'));
+      else if (reason === 'email_not_ready') toast.error(t('signResendNoEmail'));
+      else if (reason === 'invite_not_sent') toast.error(t('signResendNotSent'));
+      else { toast.error(crmActionError(e, 'actionFailed')); if (status === 409) void load(); }
+    } finally { setResendingId(null); }
   };
 
   const doVoid = (req: SignRequestView): void => {
@@ -97,11 +114,13 @@ export function SignTab({ orgId }: Props): JSX.Element {
   const signerChip = (status: SignerStatus): string =>
     status === 'signed' ? 'chip chip--success' : status === 'declined' ? 'chip chip--danger' : 'chip chip--muted';
 
+  const addButton = <Button variant="primary" size="sm" onClick={() => setAddOpen(true)}>{t('signNewTitle')}</Button>;
+
   return (
     <div className="u-grid u-gap-4">
-      {/* Request form */}
-      <form className="surface-card u-p-4 surface-form u-grid u-gap-3" onSubmit={(e) => { e.preventDefault(); void create(); }}>
-        <div className="u-flex u-items-center u-gap-2"><FileTextIcon size={16} /><strong>{t('signNewTitle')}</strong></div>
+      <div className="action-bar">{addButton}</div>
+      {addOpen ? (
+        <CreateDialog title={t('signNewTitle')} submitLabel={t('signRequest')} canSubmit={!!targetId.trim() && signers.some((s) => s.email.trim())} onSubmit={create} onClose={() => setAddOpen(false)} errorFallback={t('actionFailed')}>
         <div className="u-flex u-gap-3 u-flex-wrap">
           <label className="u-grid u-gap-1"><span className="u-label-sm">{t('signFieldTargetKind')}</span>
             <select value={targetKind} onChange={(e) => setTargetKind(e.target.value)} className="u-w-auto">
@@ -122,8 +141,8 @@ export function SignTab({ orgId }: Props): JSX.Element {
           ))}
           <div><Button variant="quiet" onClick={addSigner}>{t('signAddSigner')}</Button></div>
         </div>
-        <div><Button variant="primary" type="submit" disabled={busy || !targetId.trim() || !signers.some((s) => s.email.trim())}>{t('signRequest')}</Button></div>
-      </form>
+        </CreateDialog>
+      ) : null}
 
       {/* Tracker */}
       {requests === null ? <Skeleton /> : requestsFailed ? (
@@ -135,7 +154,7 @@ export function SignTab({ orgId }: Props): JSX.Element {
           action={<Button variant="secondary" onClick={() => void load()}>{tc('retry')}</Button>}
         />
       ) : requests.length === 0 ? (
-        <StateCard icon={<FileTextIcon />} title={t('signEmptyTitle')} body={t('signEmptyBody')} />
+        <StateCard icon={<FileTextIcon />} title={t('signEmptyTitle')} body={t('signEmptyBody')} action={addButton} />
       ) : (
         <ul className="u-grid u-gap-2 u-list-none u-p-0 u-m-0">
           {requests.map((req) => (
@@ -157,6 +176,9 @@ export function SignTab({ orgId }: Props): JSX.Element {
               <div className="action-bar">
                 {req.certificateUrl ? (
                   <a className="btn secondary" href={req.certificateUrl} target="_blank" rel="noreferrer"><DownloadIcon size={14} /> {t('signDownloadCert')}</a>
+                ) : null}
+                {req.status !== 'draft' && !TERMINAL.includes(req.status) ? (
+                  <Button variant="secondary" disabled={resendingId === req.signRequestId} onClick={() => void doResend(req)}>{t('signResend')}</Button>
                 ) : null}
                 {!TERMINAL.includes(req.status) ? <Button variant="quiet" onClick={() => doVoid(req)}>{t('signVoid')}</Button> : null}
               </div>

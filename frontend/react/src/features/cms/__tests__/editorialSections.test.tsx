@@ -43,7 +43,8 @@ describe('CMS editorial layouts', () => {
     const pause = screen.getByRole('button', { name: i18n.t('cms:runLogPause') });
     fireEvent.click(pause);
     expect(container.querySelector('.fp-run-loop.is-paused')).toBeTruthy();
-    expect(screen.getByRole('button', { name: i18n.t('cms:runLogPlay') }).getAttribute('aria-pressed')).toBe('true');
+    // The label carries the state, as the film buttons do: no aria-pressed as well, which would say it twice.
+    expect(screen.getByRole('button', { name: i18n.t('cms:runLogPlay') }).hasAttribute('aria-pressed')).toBe(false);
     fireEvent.click(screen.getByRole('button', { name: i18n.t('cms:runLogPlay') }));
     expect(container.querySelector('.fp-run-loop.is-paused')).toBeNull();
   });

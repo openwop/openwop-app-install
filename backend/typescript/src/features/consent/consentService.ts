@@ -22,6 +22,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { hashSubjectKey } from '../../host/subjectKeyHash.js';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { resolveToggle } from '../../host/featureToggles/service.js';
 import { currentErasureRequest, eraseSubject, registerSubjectEraser, type SubjectErasureResult, type SubjectEraseReport } from '../../host/subjectErasure.js';
@@ -1296,3 +1297,16 @@ export async function __resetConsentStore(): Promise<void> {
 // `consentSubjectEraser`). Idempotent: `erasure.ts` and `subjectData.ts` re-register.
 registerSubjectEraser(consentSubjectEraser);
 registerSubjectExporter(exportConsentSubject, { mirrors: ['consentSubjectEraser'] });
+
+/** ADR 1227 P5 (PRV-7) — the workspace's consent records and policy, for the
+ *  business export. Records are keyed `<tenantId>:<subjectKey>`, so a prefix read
+ *  also matches a longer tenant id that shares the prefix: each row's tenant is
+ *  re-checked. Erasure tombstones are left out: they record that a subject was
+ *  erased, not workspace data. */
+export async function exportConsentRecordsData(tenantId: string): Promise<FeatureDataSections> {
+  const policy = await policies.get(tenantId);
+  return {
+    records: (await records.listByPrefix(`${tenantId}:`)).filter((r) => r.tenantId === tenantId),
+    policy: policy && policy.tenantId === tenantId ? [policy] : [],
+  };
+}

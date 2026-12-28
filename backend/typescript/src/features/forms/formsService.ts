@@ -28,6 +28,7 @@ import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subje
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { reattributeSubjectActors, exportRowsNamingSubject, rewriteRowsWithCas } from '../../host/subjectActorReattribution.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 
 const log = createLogger('forms.capture');
 
@@ -374,6 +375,8 @@ declareCollection('forms:def', { // ADR 1169 P2
 const submissions = new DurableCollection<Submission>('forms:submission', (s) => s.submissionId, undefined, (s) => s.tenantId);
 declareCollection('forms:submission', { // ADR 1169 P2
   owner: 'forms', description: 'One captured form submission: the visitor answers, visitor meta, the CRM contact it created or attached, quarantine flag, opt-in snapshot and the releasing user', tenantKey: 'indexed', pii: ['values', 'meta', 'releasedBy'], erasure: 'eraser', eraser: 'eraseFormsSubject', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant confidential-pii retention policy, when set, purges rows older than it' }, references: [{ field: 'formId', target: 'forms:def', onDelete: 'cascade' }, { field: 'contactId', target: 'crm:contact', onDelete: 'unlink' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
+  // ADR 1220 D3 / P8a — the first declared index: one form's submissions (`listSubmissions`).
+  indexes: [{ name: 'by_form', fields: ['orgId', 'formId'] }],
 });
 
 // Grade-data FRMD-1 — submissions are captured third-party PII (a visitor's
@@ -1220,9 +1223,17 @@ export async function listSubmissions(tenantId: string, orgId: string, formId: s
   // Grade pass 2026-07-10 (FORMS-2): tenant-slice scan via the GOV-1 index —
   // the public submit path appends unboundedly, so a full `list()` here was a
   // cross-tenant scan that grew with EVERY tenant's lead volume.
-  const all = await submissions.listForTenantIndexed(tenantId);
+  // ADR 1220 D3 / P8a: through the declared `by_form` index once the reconciler
+  // built it (SQLite today); the same rows from the tenant slice until then.
+  const all: Submission[] = [];
+  let after: string | undefined;
+  do {
+    const page = await submissions.listByIndex('by_form', { tenantId, equals: [orgId, formId], limit: 500, ...(after ? { after } : {}) });
+    all.push(...page.items);
+    after = page.next;
+  } while (after);
   return all
-    .filter((s) => s.orgId === orgId && s.formId === formId && !s.removing)
+    .filter((s) => !s.removing)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
@@ -1750,3 +1761,11 @@ export async function exportFormDefinitionsSubject(tenantId: string, subjectKey:
   return { ...(out.length ? { formDefinitions: out } : {}), ...(alerted.length ? { formAlerts: alerted } : {}) };
 }
 registerSubjectExporter(exportFormDefinitionsSubject, { mirrors: ['eraseFormDefinitionsSubject'] });
+
+/** ADR 1227 P5 (ADR 0820 §7) — the workspace's form definitions and submissions, read only, for the portability door. */
+export async function exportFormsData(tenantId: string): Promise<FeatureDataSections> {
+  return {
+    forms: (await forms.listForTenantIndexed(tenantId)).filter((f) => f.tenantId === tenantId),
+    submissions: (await submissions.listForTenantIndexed(tenantId)).filter((s) => s.tenantId === tenantId),
+  };
+}

@@ -50,6 +50,7 @@ export type OrgsRefusalKey =
   | 'errorLastOwner'
   | 'errorIdentityLocked'
   | 'errorIdentityTaken'
+  | 'errorMemberDeactivated'
   | 'errorTransferToSelf'
   | 'errorForbiddenScope'
   | 'errorWorkspaceOnlySession';
@@ -65,6 +66,7 @@ export const refusalKeyOf = (err: unknown): OrgsRefusalKey | null => {
     case 'last_owner': return 'errorLastOwner';
     case 'identity_locked': return 'errorIdentityLocked';
     case 'identity_taken': return 'errorIdentityTaken';
+    case 'member_deactivated': return 'errorMemberDeactivated';
     default: break;
   }
   const code = (body as { error?: unknown } | undefined)?.error;

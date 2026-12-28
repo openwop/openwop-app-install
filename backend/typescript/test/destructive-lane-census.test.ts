@@ -77,6 +77,7 @@ type Consult =
   | { mode: 'exempt-unpinned'; reason: string }; // MUST start with 'GAP: ' — asserted in (d)
 
 const ACCOUNT_TEARDOWN = 'routes/account.ts#DELETE /host/openwop-app/account'; // ADR 0812 P3b: migrated
+const TENANT_WIPE = 'host/tenantWipe.ts#purgeTenantEverywhere'; // issue 7539: the account lane's steps, shared with the operator's tenant removal
 const USERS_ERASE = 'features/users/routes.ts#DELETE /host/openwop-app/users/users/:id';
 const HOSTEXT_PURGE = 'host/hostExtPersistence.ts#purgeTenantHostExt';
 const RETENTION_PURGE = 'host/retentionPurger.ts#purgeRetained';
@@ -90,7 +91,7 @@ const HOLD_CONSULT: Record<string, Consult> = {
   'host/kvAgeOut.ts#__runKvAgeOutOnce': { mode: 'asserts' }, // `listHeldTenantsFrom` — an explicit-storage read, see its docblock
   // The SPOLIATION lane: the hostext walk deletes the `retention-hold` row
   // itself, so it must never run except under a lane that already asserted.
-  [HOSTEXT_PURGE]: { mode: `inherits-from:${ACCOUNT_TEARDOWN}` },
+  [HOSTEXT_PURGE]: { mode: `inherits-from:${TENANT_WIPE}` },
 
   // ── ADR 0958 P5 — client-org teardown of external collaboration. The ONE
   // entry checks the hold (`getRetentionHold`, nothing deleted under one); the
@@ -104,24 +105,27 @@ const HOLD_CONSULT: Record<string, Consult> = {
   [USERS_ERASE]: { mode: 'asserts' },
 
   // ── whole-tenant teardown ────────────────────────────────────────────────
+  [TENANT_WIPE]: { mode: 'asserts' },
   [ACCOUNT_TEARDOWN]: { mode: 'asserts' },
+  'host/tenantRemoval.ts#startTenantRemoval': { mode: 'asserts' },
+  'host/tenantRemoval.ts#removeTenantNow': { mode: 'inherits-from:host/tenantRemoval.ts#startTenantRemoval' },
   'host/retentionSweepDaemon.ts#pruneAbandonedAnonTenants': { mode: 'asserts' },
   // ADR 1191 review H2 — the anon lane's steps, extracted so the sweep can also
   // re-run a failed or stalled teardown from its progress record. Called only
   // by `pruneAbandonedAnonTenants`, after its `getRetentionHold` check, on both
   // paths (the abandoned-tenant loop and the retry loop).
   'host/retentionSweepDaemon.ts#runAnonTeardownSteps': { mode: 'inherits-from:host/retentionSweepDaemon.ts#pruneAbandonedAnonTenants' },
-  'host/kanbanService.ts#purgeTenantKanban': { mode: `inherits-from:${ACCOUNT_TEARDOWN}` },
+  'host/kanbanService.ts#purgeTenantKanban': { mode: `inherits-from:${TENANT_WIPE}` },
   // ADR 1192 grade fix PQ-1 — a tenant purge hook (`registerTenantPurgeHook('analytics:
   // parquet-files', …)`, wrapped in an arrow so it is not a bare registrant), AND called
   // directly by two ungated doors: the anon→user fold (`routes/migrate.ts`) and the
   // orphan-prefix sweep. So it reads the hold itself (`listHeldTenantsFrom` /
   // `getRetentionHold`) and skips a held tenant.
   'host/analytics/analyticsExporter.ts#purgeTenantAnalyticsFiles': { mode: 'asserts' },
-  'host/workflowOwnership.ts#purgeTenantOwnedWorkflowDefs': { mode: `inherits-from:${ACCOUNT_TEARDOWN}` },
-  'host/durable/durableQueue.ts#purgeTenantDurableSurfaces': { mode: `inherits-from:${ACCOUNT_TEARDOWN}` },
-  'host/vector/vectorTenantPurge.ts#purgeTenantVectors': { mode: `inherits-from:${ACCOUNT_TEARDOWN}` },
-  'host/subjectExportLink.ts#purgeTenantSubjectExports': { mode: `inherits-from:${ACCOUNT_TEARDOWN}` }, // ADR 1170 P3 — stored access exports
+  'host/workflowOwnership.ts#purgeTenantOwnedWorkflowDefs': { mode: `inherits-from:${TENANT_WIPE}` },
+  'host/durable/durableQueue.ts#purgeTenantDurableSurfaces': { mode: `inherits-from:${TENANT_WIPE}` },
+  'host/vector/vectorTenantPurge.ts#purgeTenantVectors': { mode: `inherits-from:${TENANT_WIPE}` },
+  'host/subjectExportLink.ts#purgeTenantSubjectExports': { mode: `inherits-from:${TENANT_WIPE}` }, // ADR 1170 P3 — stored access exports
   // ADR 0664 D1 — reached from `deleteRosterMemberCascade` (`routes/roster.ts:288`).
   //
   // NOT `inherits-from:` anything: that mode requires the named lane to be an `asserts` row,
@@ -198,7 +202,7 @@ const HOLD_CONSULT: Record<string, Consult> = {
       + 'inside a deletion-completeness change — a hold gate on agent deletion is its own decision with its own callers '
       + '(three seeders call this cascade too, and a seeder blocked by a hold is a different conversation).',
   },
-  'host/featureToggles/service.ts#purgeTenantOverrides': { mode: `inherits-from:${ACCOUNT_TEARDOWN}` },
+  'host/featureToggles/service.ts#purgeTenantOverrides': { mode: `inherits-from:${TENANT_WIPE}` },
   // The `registerTenantPurgeHook` registrants (named functions) run INSIDE `purgeTenantHostExt`.
   // ADR 1190 grade ENV-2 — the secret-envelope quarantine rows of a torn-down tenant.
   'byok/secretResolver.ts#purgeTenantSecretQuarantine': { mode: `registrant-of:${HOSTEXT_PURGE}` },
@@ -304,6 +308,7 @@ const NAMED_LANES = [
   'host/retentionSweepDaemon.ts#startRetentionSweepDaemon',   // the idempotency prune (in the tick)
   'host/retentionSweepDaemon.ts#pruneAbandonedAnonTenants',   // anon-tenant teardown
   ACCOUNT_TEARDOWN,                                           // account teardown
+  TENANT_WIPE,                                                // the steps it shares with a tenant removal
   USERS_ERASE,                                                // the second DSAR door
   'host/subjectErasure.ts#eraseSubject',
 ];
@@ -333,6 +338,7 @@ const DESTRUCTIVE_NAME_RE = /^(sweepExpired\w*|__run\w+Once|purgeTenant\w*)$/;
 
 /** P3 — terminal-destruction primitives: storage-level deletes + the seam runners. */
 const PRIMITIVES = new Set([
+  'purgeTenantEverywhere',
   'deleteAllTenantData', 'pruneTerminalRuns', 'pruneWebhookDeliveries', 'pruneIdempotentResponses', 'pruneOnceByPrefix',
   'pruneDeliveryLog', // ADR 1043 RELAY-LOG-RETENTION-1
   'deleteNotificationsForRetention', // ADR 0566 notification retention

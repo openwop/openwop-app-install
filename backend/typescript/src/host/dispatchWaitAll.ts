@@ -22,6 +22,9 @@
  * Only the host may resolve it. Every human or token lane is refused in
  * `resolveAndResume` (`isDispatchWaitInterrupt`): its resume value becomes the
  * join, so a caller who could post one could forge which children "completed".
+ *
+ * ADR 0964 D3 — it also resumes a `core.subWorkflow` parent when its one child finishes
+ * (`joinFinishedChildren`), through the same subscriber and the same recovery sweep.
  */
 import type { Storage } from '../storage/storage.js';
 import type { InterruptRecord, RunRecord } from '../types.js';
@@ -31,6 +34,8 @@ import { createLogger } from '../observability/logger.js';
 import { hostExtStorage, isHostExtPersistenceInitialized } from './hostExtPersistence.js';
 import { createHash } from 'node:crypto';
 import { getEventLog } from '../executor/eventLog.js';
+import { SUBWORKFLOW_WAIT_KEY, subWorkflowChildOf } from './subWorkflowMirrorGuard.js';
+import { resolveRunDefinition } from './resolveRunDefinition.js';
 import { openInterruptsForSweep } from '../executor/openInterruptSweep.js';
 
 const log = createLogger('dispatchWaitAll');
@@ -144,11 +149,23 @@ export async function storedDispatchWave(tenantId: string, runId: string, nodeId
 /** The event sequence identifies the latest gate exactly, even when two gates
  *  share a millisecond timestamp. The ordinary node getter stays OPEN-only. */
 async function latestDispatchWait(storage: Storage, runId: string, nodeId: string): Promise<InterruptRecord | null> {
-  const event = await storage.findFirstEventByPayload(runId, 'node.suspended', 'kind', 'external-event', { nodeId, newestFirst: true });
+  const interrupt = await latestSuspension(storage, runId, nodeId, 'external-event');
+  return interrupt?.runId === runId && isDispatchWaitInterrupt(interrupt) ? interrupt : null;
+}
+
+/** The answered wait of a sub-workflow step whose resume has not run yet, or null. On a fork
+ *  the row can be the SOURCE's, which the copied log names: check its `runId`. */
+export async function answeredSubWorkflowWait(storage: Storage, runId: string, nodeId: string, kind: string): Promise<InterruptRecord | null> {
+  const interrupt = await latestSuspension(storage, runId, nodeId, kind);
+  return interrupt?.resolvedAt && subWorkflowChildOf(interrupt) ? interrupt : null;
+}
+
+async function latestSuspension(storage: Storage, runId: string, nodeId: string, kind: string): Promise<InterruptRecord | null> {
+  const event = await storage.findFirstEventByPayload(runId, 'node.suspended', 'kind', kind, { nodeId, newestFirst: true });
   const id = (event?.payload as { interruptId?: unknown } | undefined)?.interruptId;
   if (typeof id !== 'string') return null;
   const interrupt = await storage.getInterrupt(id);
-  return interrupt?.runId === runId && interrupt.nodeId === nodeId && isDispatchWaitInterrupt(interrupt) ? interrupt : null;
+  return interrupt?.nodeId === nodeId ? interrupt : null;
 }
 
 export function dispatchWaitStillParked(run: RunRecord, nodeId: string): boolean {
@@ -209,7 +226,7 @@ export async function claimDispatchWaitResume(storage: Storage, interrupt: Inter
 /** A stable event identity closes append/commit-ack loss without another
  *  completion receipt. Both the initial join and recovery use the same ID. */
 export async function appendDispatchWaitResolution(storage: Storage, interrupt: InterruptRecord): Promise<void> {
-  if (!interrupt.resolvedAt || !isDispatchWaitInterrupt(interrupt)) throw new Error('dispatch wait is not resolved');
+  if (!interrupt.resolvedAt || !(isDispatchWaitInterrupt(interrupt) || subWorkflowChildOf(interrupt))) throw new Error('dispatch wait is not resolved');
   const eventId = `dwjoin.${createHash('sha256').update(JSON.stringify([interrupt.runId, interrupt.interruptId])).digest('hex')}`;
   const existing = await storage.findFirstEventByPayload(interrupt.runId, 'interrupt.resolved', 'interruptId', interrupt.interruptId);
   const identityMatches = (event: typeof existing): boolean => event !== null && event.type === 'interrupt.resolved' && event.runId === interrupt.runId
@@ -282,6 +299,49 @@ export async function joinSettledWaves(
   return joined;
 }
 
+/** The outcome a finished child hands its waiting parent, read from storage. */
+export interface FinishedChild { childRunId: string; status: WaveChildStatus }
+
+/** Re-run the waiting step, which reads the finished child and applies its results. The
+ *  marker is added for a wait opened before it existed. */
+async function resumeWithChild(storage: Storage, hostSuite: HostAdapterSuite, interrupt: InterruptRecord): Promise<void> {
+  await appendDispatchWaitResolution(storage, interrupt);
+  const { dispatchGateResume } = await import('../routes/interrupts.js');
+  const data = { __resumeKey: SUBWORKFLOW_WAIT_KEY, ...(interrupt.data as Record<string, unknown>), __resumeStyle: 'reinvoke' };
+  await dispatchGateResume(storage, hostSuite, { ...interrupt, data }, interrupt.resolvedValue);
+}
+
+/**
+ * ADR 0964 D3 — resume `parentRunId`'s sub-workflow steps whose child has finished.
+ * Returns how many. Resolves the wait itself, past the routes that refuse it to people:
+ * the value is what storage says about the child, never what a caller sent. Idempotent:
+ * a second caller loses the resolve claim.
+ */
+export async function joinFinishedChildren(
+  storage: Storage,
+  hostSuite: HostAdapterSuite,
+  parentRunId: string,
+  selected?: readonly InterruptRecord[],
+): Promise<number> {
+  let joined = 0;
+  for (const interrupt of selected ?? await storage.listOpenInterrupts(parentRunId)) {
+    const childRunId = subWorkflowChildOf(interrupt);
+    if (!childRunId) continue;
+    const [parent, child] = [await storage.getRun(parentRunId), await storage.getRun(childRunId)];
+    if (!parent || !dispatchWaitStillParked(parent, interrupt.nodeId)) continue;
+    // Any step can put this shape in its data. Only a sub-workflow step reads the answer.
+    const steps = (await resolveRunDefinition(parent, hostSuite.workflowCatalog))?.definition.nodes;
+    if (steps?.find((s) => s.nodeId === interrupt.nodeId)?.typeId !== 'core.subWorkflow') continue;
+    if (!child || child.parentRunId !== parentRunId || child.tenantId !== parent.tenantId || !isTerminalStatus(child.status)) continue;
+    const resolvedValue: FinishedChild = { childRunId, status: asChildStatus(child.status) };
+    const resolvedAt = new Date().toISOString();
+    if (!(await storage.resolveInterrupt(interrupt.interruptId, resolvedValue, resolvedAt))) continue;
+    await resumeWithChild(storage, hostSuite, { ...interrupt, resolvedAt, resolvedValue });
+    joined += 1;
+  }
+  return joined;
+}
+
 type ParkedCursor = { before?: { createdAt: string; runId: string }; pendingRunId?: string; afterNode?: string };
 const recoveryCursors = new WeakMap<Storage, { statusIndex: number; pages: ParkedCursor[] }>();
 const PARKED_STATUSES = ['waiting-external', 'waiting-approval', 'waiting-input'] as const;
@@ -295,12 +355,12 @@ export async function reconcileDispatchWaits(storage: Storage, hostSuite: HostAd
   const open = await openInterruptsForSweep(storage, 'dispatch-wait-all', RECOVERY_BATCH);
   const parents = new Map<string, InterruptRecord[]>();
   for (const interrupt of open) {
-    if (!isDispatchWaitInterrupt(interrupt)) continue;
+    if (!isDispatchWaitInterrupt(interrupt) && !subWorkflowChildOf(interrupt)) continue;
     const list = parents.get(interrupt.runId) ?? [];
     list.push(interrupt); parents.set(interrupt.runId, list);
   }
   for (const [parent, waits] of parents) {
-    try { resumed += await joinSettledWaves(storage, hostSuite, parent, waits); }
+    try { resumed += await joinSettledWaves(storage, hostSuite, parent, waits) + await joinFinishedChildren(storage, hostSuite, parent, waits); }
     catch (err) { log.warn('dispatch_wait_open_recovery_failed', { parentRunId: parent, error: err instanceof Error ? err.message : String(err) }); }
   }
 
@@ -325,8 +385,10 @@ export async function reconcileDispatchWaits(storage: Storage, hostSuite: HostAd
   const { dispatchGateResume } = await import('../routes/interrupts.js');
   for (const run of rows) {
     let nodes: string[] = [];
+    let kinds = new Map<string, string>();
     try {
-      const snapshot = JSON.parse(run.schedulerSnapshot ?? '{}') as { nodeState?: unknown };
+      const snapshot = JSON.parse(run.schedulerSnapshot ?? '{}') as { nodeState?: unknown; suspendedKinds?: Array<[string, string]> };
+      kinds = new Map(snapshot.suspendedKinds ?? []);
       if (Array.isArray(snapshot.nodeState)) nodes = snapshot.nodeState
         .filter((entry: unknown): entry is [string, string] => Array.isArray(entry) && typeof entry[0] === 'string' && entry[1] === 'suspended')
         .map(([id]) => id).sort();
@@ -336,6 +398,12 @@ export async function reconcileDispatchWaits(storage: Storage, hostSuite: HostAd
     for (const nodeId of window) {
       try {
         if (!dispatchWaitStillParked(run, nodeId)) continue;
+        const answered = await answeredSubWorkflowWait(storage, run.runId, nodeId, kinds.get(nodeId) ?? 'approval');
+        if (answered?.runId === run.runId) {
+          await resumeWithChild(storage, hostSuite, answered);
+          resumed++;
+          continue;
+        }
         const interrupt = await latestDispatchWait(storage, run.runId, nodeId);
         if (!interrupt?.resolvedAt) continue;
         const wave = correlationOf(interrupt);
@@ -357,7 +425,7 @@ export async function reconcileDispatchWaits(storage: Storage, hostSuite: HostAd
   return resumed;
 }
 
-/** Boot wiring: a child that finishes may complete its parent's wave. */
+/** Boot wiring: a child that finishes may complete its parent's wave, or the step that waits for it. */
 export function registerDispatchWaitAll(storage: Storage, hostSuite: HostAdapterSuite): void {
   onAnyRunTerminal('dispatch-wait-all', async (runId) => {
     const run = await storage.getRun(runId);
@@ -365,5 +433,6 @@ export function registerDispatchWaitAll(storage: Storage, hostSuite: HostAdapter
     const parent = await storage.getRun(run.parentRunId);
     if (!parent || isTerminalStatus(parent.status)) return;
     await joinSettledWaves(storage, hostSuite, parent.runId);
+    await joinFinishedChildren(storage, hostSuite, parent.runId);
   });
 }

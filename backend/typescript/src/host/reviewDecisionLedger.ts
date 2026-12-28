@@ -95,7 +95,7 @@ export interface ReviewDecision {
 const keyOf = (d: ReviewDecision): string => `${d.gateId}:${d.keyRef ?? d.reviewerRef}`;
 const decisions = new DurableCollection<ReviewDecision>('review:decision', keyOf);
 declareCollection('review:decision', { // ADR 1169 P2
-  owner: 'host', description: 'One reviewer vote on one approval or interrupt gate: the reviewer, the delegate who cast it, outcome, party, reason and when', tenantKey: 'field', pii: ['reviewerRef', 'actedBy', 'reason', 'keyRef'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'approval audit trail; cleared when its gate is reset' }, references: [{ field: 'gateId', target: 'approval', onDelete: 'keep' }, { field: 'gateId', target: 'sql:interrupts', onDelete: 'keep' }],
+  owner: 'host', description: 'One reviewer vote on one approval or interrupt gate: the reviewer, the delegate who cast it, outcome, party, reason and when', tenantKey: 'field', pii: ['reviewerRef', 'actedBy', 'reason', 'keyRef'], erasure: 'eraser', eraser: 'eraseReviewDecisions', retention: { kind: 'permanent', reason: 'approval audit trail; cleared when its gate is reset' }, references: [{ field: 'gateId', target: 'approval', onDelete: 'keep' }, { field: 'gateId', target: 'sql:interrupts', onDelete: 'keep' }],
 });
 
 /** Record (or overwrite) one reviewer's decision for a gate. Overwrite-by-key is

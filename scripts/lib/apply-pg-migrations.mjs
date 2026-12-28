@@ -5,9 +5,11 @@
  *
  * The grant: MIGRATION_CONTRACT_GRANT (set by the guard), else
  * OPENWOP_PG_CONTRACT_GRANT, else 'all'. Under a grant the rehearsal applies the
- * SAME subset the new revision's boot will: it stops before the first ungranted
- * contract, and the expected version is the one below it (decision 2026-12-20).
- * With 'all' that is LATEST_SCHEMA_VERSION, as before.
+ * SAME subset the new revision's boot will: it skips each ungranted contract and
+ * the steps declared to run after it, and applies the rest (ADR 1374, correcting
+ * the 2026-12-20 "stop below it"). The recorded version must be the highest step
+ * that ran and the recorded skipped list must equal what the runner reported.
+ * With 'all' that is LATEST_SCHEMA_VERSION and an empty list, as before.
  *
  *   ( cd backend/typescript && node --import tsx ../../scripts/lib/apply-pg-migrations.mjs <postgres-url> )
  *
@@ -36,10 +38,14 @@ try {
   const { grant, invalid } = parseContractGrant(raw);
   if (invalid !== undefined) console.error(`apply-pg-migrations: grant "${invalid}" is not a number or 'all' — no contract will run (as at boot)`);
   const out = await applyMigrations(client, undefined, { contractGrant: grant });
-  const expected = out.deferred ? out.deferred.version - 1 : LATEST_SCHEMA_VERSION;
-  const v = (await client.query('SELECT version FROM __schema_version WHERE id = 1')).rows[0]?.version;
-  if (Number(v) !== expected) { console.error(`apply-pg-migrations: recorded version ${v} ≠ expected ${expected} (LATEST ${LATEST_SCHEMA_VERSION}, grant ${grant})`); process.exit(1); }
-  const note = out.deferred ? ` — contract ${out.deferred.version} NOT rehearsed: it is not granted, so the boot will not run it either (grant ${grant})` : '';
+  const pendingIds = out.pending.map((p) => p.version);
+  let expected = out.from;
+  for (let v = 1; v <= LATEST_SCHEMA_VERSION; v++) if (!pendingIds.includes(v) && v > expected) expected = v;
+  const row = (await client.query('SELECT version, deferred_versions FROM __schema_version WHERE id = 1')).rows[0];
+  const v = row?.version;
+  if (Number(v) !== expected) { console.error(`apply-pg-migrations: recorded version ${v} ≠ expected ${expected} (LATEST ${LATEST_SCHEMA_VERSION}, grant ${grant}, not run: ${pendingIds.join(',') || 'none'})`); process.exit(1); }
+  if (String(row?.deferred_versions ?? '') !== pendingIds.join(',')) { console.error(`apply-pg-migrations: recorded not-run list "${row?.deferred_versions}" ≠ the runner's "${pendingIds.join(',')}"`); process.exit(1); }
+  const note = out.pending.length ? ` — NOT rehearsed: ${out.pending.map((p) => `${p.version} (${p.reason === 'contract-not-granted' ? 'contract not granted' : `waits for ${p.waitsFor.join(',')}`})`).join(', ')}; the boot will not run them either (grant ${grant})` : '';
   console.log(`  migrated  ${dbName} to schema ${v} in ${((Date.now() - t0) / 1000).toFixed(1)}s${note}`);
 } finally {
   await client.end();

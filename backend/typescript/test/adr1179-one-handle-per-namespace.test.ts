@@ -22,8 +22,8 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { hostExtNamespacesWithSeveralHandles } from '../src/host/hostExtPersistence.js';
-import { collectFeatureRatchetDeclarations } from './helpers/featureRatchetDeclarations.js';
-import { mergeFeatureDeclarations, reasonlessDeclarations, staleDeclarations } from './helpers/featureRatchetSeams.js';
+import { collectFeatureRatchetDeclarations, featurePackageSources } from './helpers/featureRatchetDeclarations.js';
+import { buildsNamespace, mergeFeatureDeclarations, reasonlessDeclarations, staleDeclarations, unownedDeclarations } from './helpers/featureRatchetSeams.js';
 
 const FIXTURE = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'hostext-several-handles.json'), 'utf8')) as { several: string[]; indexDisagree: string[] };
 let actual: Array<{ namespace: string; handles: number; indexedAgree: boolean }> = [];
@@ -68,5 +68,9 @@ describe('ADR 1179 — one handle per namespace', () => {
     expect(FIXTURE.indexDisagree.filter((n) => !disagree.has(n)), 'delete these from "indexDisagree"').toEqual([]);
     expect(staleDeclarations(featureSeveral, (n) => several.has(n)), 'delete these from the feature\'s hostExtSeveralHandles').toEqual([]);
     expect(reasonlessDeclarations(featureSeveral)).toEqual([]);
+  });
+
+  it('4. a package declares only namespaces its own source builds a handle on (issue 6760)', async () => {
+    expect(unownedDeclarations(await collectFeatureRatchetDeclarations(), 'hostExtSeveralHandles', (dir, ns) => buildsNamespace(featurePackageSources(dir), ns))).toEqual([]);
   });
 });

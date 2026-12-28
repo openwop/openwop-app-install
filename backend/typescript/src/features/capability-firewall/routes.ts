@@ -43,6 +43,7 @@ function validateSimAction(v: unknown, where: string): SimAction {
   if (typeof o.egress === 'string' && SIM_EGRESS.has(o.egress)) return { egress: o.egress } as SimAction;
   if (typeof o.scope === 'string' && o.scope) return { scope: o.scope };
   if (o.kind === 'fan-out') return { kind: 'fan-out' };
+  if (o.effect === 'draft' || o.effect === 'send') return { effect: o.effect };
   throw new OpenwopError('validation_error', `${where} MUST be { toolName } or a valid capability class.`, 400);
 }
 

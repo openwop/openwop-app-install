@@ -16,6 +16,7 @@
  */
 import { assertNotErased, isErasureTombstoned } from './consentService.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
@@ -127,3 +128,8 @@ export async function __resetTopicOptOuts(): Promise<void> { await optOuts.__cle
 // leaves the consent FEATURE out, so its eraser must not wait for `feature.ts`.
 // Idempotent (the eraser/exporter by reference, the merge hook by key).
 registerTopicOptOutLifecycle();
+
+/** ADR 1227 P5 (PRV-7) — the workspace's topic opt-outs, for the business export. */
+export async function exportTopicOptOutsBusinessData(tenantId: string): Promise<FeatureDataSections> {
+  return { topicOptOuts: (await optOuts.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId) };
+}

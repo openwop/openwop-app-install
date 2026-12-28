@@ -30,6 +30,10 @@ import { registerSubjectData } from './subjectData.js';
 import { demoConsentSeeder } from './exampleData.js';
 import { buildConsentSurface } from './surface.js';
 import { registerVisitorConsentPort } from './visitorConsent.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportConsentRecordsData } from './consentService.js';
+import { exportClientChannelGrantsBusinessData } from './clientChannelConsent.js';
+import { exportTopicOptOutsBusinessData } from './topicOptOuts.js';
 
 // Core-shrink S10 (ADR 1241): composing the feature registers its answers on the host
 // consent seam (host/consentSeam.ts), which core publishing asks. Here, at this
@@ -40,6 +44,8 @@ registerVisitorConsentPort();
 export const consentFeature: BackendFeature = {
   id: 'consent',
   registerRoutes: (deps) => {
+    // ADR 1227 P5 — read-only workspace export.
+    registerFeatureDataExporter('consent', async (tenantId) => ({ ...await exportConsentRecordsData(tenantId), ...await exportClientChannelGrantsBusinessData(tenantId), ...await exportTopicOptOutsBusinessData(tenantId) }));
     registerConsentRoutes(deps);
     // ADR 0657 D1 / ADR 0905 D7 / ADR 0955 Q7 — the consent record, topic opt-out and
     // per-client grant erasers (+ exporters, merge hooks), toggle-independent. One

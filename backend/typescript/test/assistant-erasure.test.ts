@@ -187,6 +187,18 @@ describe('COS-1 — what erasure means, per store', () => {
     expect((await listCommitments(TENANT)).map((c) => c.commitmentId).sort()).toEqual([mine.commitmentId, theirs.commitmentId].sort());
   });
 
+  it("commitment: a member's own is redacted under either spelling of them, exported to them, and stays private", async () => {
+    const SUBJECT = 'user:0123456789abcdef0123456789abcdef';
+    const mine = await commit(TENANT, { owner: { kind: 'member', subject: SUBJECT }, description: 'Ask about my leave', source: src('m1') });
+    const theirs = await commit(TENANT, { owner: { kind: 'member', subject: 'user:other' }, description: 'Someone else', source: src('m1') });
+    expect(JSON.stringify(await exportAssistantSubject(TENANT, SUBJECT))).toContain('Ask about my leave');
+    expect(JSON.stringify(await exportAssistantSubject(TENANT, SUBJECT))).not.toContain('Someone else');
+    await eraseAssistantSubject(TENANT, SUBJECT);
+    // Still a member's row, so it does not become everyone's.
+    expect(await getCommitment(TENANT, mine.commitmentId)).toMatchObject({ owner: { kind: 'member', subject: ERASED_VALUE }, description: ERASED_VALUE });
+    expect((await getCommitment(TENANT, theirs.commitmentId))!.description).toBe('Someone else');
+  });
+
   it('decision: WHO is redacted, WHAT was decided survives (the org keeps its decision log)', async () => {
     const d = await logDecision(TENANT, {
       statement: 'We ship the EU region in Q3.',

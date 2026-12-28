@@ -144,11 +144,19 @@ export function BriefEditor({ brief, brands, brandsState, personas, personasRead
   // ADR 1020 D8 — a generated kernel saved only on approval: while one waits, say
   // so and link to its run, instead of inviting a second generation.
   const [pendingKernelRunId, setPendingKernelRunId] = useState<string | null>(null);
+  // Which revision that answer is for: until it arrives, a stored marker still counts.
+  const [pendingKernelCheckedAt, setPendingKernelCheckedAt] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
-    void getPendingKernelRun(brief.id).then((id) => { if (live) setPendingKernelRunId(id); }).catch(() => { if (live) setPendingKernelRunId(null); });
+    const at = brief.updatedAt;
+    void getPendingKernelRun(brief.id).then((id) => { if (live) { setPendingKernelRunId(id); setPendingKernelCheckedAt(at); } }).catch(() => { if (live) { setPendingKernelRunId(null); setPendingKernelCheckedAt(null); } });
     return () => { live = false; };
   }, [brief.id, brief.updatedAt]);
+  // CORRECTED (prod acceptance walk, 2026-12-27): `brief.kernelReview` is a marker
+  // nothing clears when the message is rejected, so it is not "a message waits".
+  // The server's answer (the run still at its gate) is; the marker counts only
+  // until that answer for this revision arrives, or when it could not be read.
+  const messageWaiting = !!brief.kernelReview && (pendingKernelCheckedAt !== brief.updatedAt || pendingKernelRunId !== null);
   useEffect(() => {
     let live = true;
     void findCampaignForBrief(brief.orgId, brief.id).then((c) => { if (live) setLinkedCampaign(c); }).catch(() => { /* absent chip, never a false claim */ });
@@ -414,12 +422,25 @@ export function BriefEditor({ brief, brands, brandsState, personas, personasRead
   // when the step's own rule is otherwise met: validated, with a current
   // approved kernel and no kernel waiting for approval, and no unsaved edits.
   // The existing update path pins the confirmed revision (snapshotBrief).
-  const confirmable = brief.status === 'validated' && !!brief.kernel && !brief.kernelStale && !brief.kernelReview && !dirty;
+  //
+  // CORRECTED (prod acceptance walk, 2026-12-26): the step's rule is "the brief
+  // validates and has a current message" (progress.ts briefStep), not "status is
+  // validated". A brief carried into a follow-up campaign keeps its message but
+  // starts as a draft, so the step said "Confirm the brief" and this page offered
+  // nothing (Validate does not change the status). A draft with a current message
+  // is offered too; confirming it asks the server to validate first and confirms
+  // only a brief that passes.
+  const confirmable = (brief.status === 'validated' || brief.status === 'draft') && !!brief.kernel && !brief.kernelStale && !messageWaiting && !dirty;
   const [confirming, setConfirming] = useState(false);
   const confirmBrief = async (): Promise<void> => {
     if (confirming || busy) return;
     setConfirming(true);
     try {
+      if (brief.status !== 'validated') {
+        const result = await validateBriefById(brief.id);
+        setValidation(result);
+        if (!result.valid) return;
+      }
       await updateBrief(brief.id, { status: 'confirmed' });
       await onChanged();
       toast.success(t('confirmedToast'));
@@ -628,7 +649,7 @@ export function BriefEditor({ brief, brands, brandsState, personas, personasRead
       {confirmable ? (
         <section className="surface-card u-mb-4" ref={sectionRefs.confirm} tabIndex={-1} aria-labelledby="brief-confirm-title">
           <h3 id="brief-confirm-title" className="u-mt-0 u-fs-16">{t('confirmBriefTitle')}</h3>
-          <p className="muted u-mt-0">{t('confirmBriefHint')}</p>
+          <p className="muted u-mt-0">{t(brief.status === 'draft' ? 'confirmBriefHintDraft' : 'confirmBriefHint')}</p>
           <Button variant="primary" size="sm" disabled={confirming || busy} onClick={() => void confirmBrief()}>
             {confirming ? t('confirmBriefBusy') : t('confirmBrief')}
           </Button>

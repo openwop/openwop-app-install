@@ -18,6 +18,7 @@ import { Link } from 'react-router-dom';
 import i18n from '../i18n/index.js';
 import { getFormatLocale } from '../i18n/format.js';
 import { BuildingIcon, DownloadIcon, EyeIcon, GlobeIcon, LogOutIcon, TrashIcon, UserIcon } from '../ui/icons/index.js';
+import { confirm } from '../ui/confirm.js';
 import { toast } from '../ui/toast.js';
 import { announce } from '../ui/announce.js';
 import { localeOptionCount } from '../i18n/LanguageSwitcher.js';
@@ -30,7 +31,7 @@ import {
   useHardSignOutReason,
 } from './hardSignOut.js';
 import { useAuth } from './useAuth.js';
-import { sweepPersonalStorage } from '../platform/storage.js';
+import { listPrefixed, STORAGE_PREFIXES, sweepPersonalStorage } from '../platform/storage.js';
 import { finalizeFirebaseSession } from './finalizeSession.js';
 import { reloadIntoSession } from './reloadIntoSession.js';
 import { beginInPageSignIn, isShellIdentity } from './shellIdentity.js';
@@ -449,6 +450,9 @@ export function SignInButton() {
             className="account-menu-item"
             role="menuitem"
             onClick={async () => {
+              // ADR 0873 D14 — the sweep below deletes writes still waiting to be sent.
+              const unsent = listPrefixed(STORAGE_PREFIXES.queuedWrites).length;
+              if (unsent > 0 && !(await confirm({ title: t('signOutUnsentTitle', { count: unsent }), body: t('signOutUnsentBody'), confirmLabel: t('signOut'), danger: true }))) return;
               // Clear BOTH sessions: Firebase (OIDC) + the backend cookie (password
               // or OIDC-bound). Either may be present.
               await signOut().catch(() => {});

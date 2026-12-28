@@ -145,7 +145,7 @@ import { ensureSystemSiteSeo } from '../host/systemSiteSeo.js';
 import { ensureSystemSiteDocs } from '../host/systemSiteDocs.js';
 import { ensureSystemSiteBlog } from '../host/systemSiteBlog.js';
 import { registerSharedRootShell } from '../host/siteShell.js';
-import { registerBackendFeatures } from '../features/index.js';
+import { mountFeatureMiddleware, registerBackendFeatures } from '../features/index.js';
 import { registerWidgetRoutes } from './widgets.js';
 
 const log = createLogger('routes.registerAll');
@@ -282,7 +282,7 @@ const ROUTE_MODULES: RouteModule[] = [
   { name: 'mcpInvokeSeam', register: ({ app, storage }) => registerMcpInvokeSeamRoutes(app, { storage }) },
   { name: 'ucpRefMerchant', register: ({ app }) => registerUcpRefMerchantRoutes(app) }, // ADR 0260 — dev/demo reference UCP merchant (off by default)
   { name: 'toolCatalog', register: ({ app, storage, hostSuite }) => registerToolCatalogRoutes(app, { storage, hostSuite }) },
-  { name: 'admin', register: ({ app }) => registerAdminRoutes(app) },
+  { name: 'admin', register: ({ app, storage }) => registerAdminRoutes(app, { storage }) },
   { name: 'adminVault', register: ({ app }) => registerAdminVaultRoutes(app) }, // ADR 0389 P2 — superadmin secrets-vault projection
   { name: 'breakGlass', register: ({ app }) => registerBreakGlassRoutes(app) }, // ADR 0389 P3 — default-OFF operator last resort
   { name: 'workflows', register: ({ app, hostSuite, storage }) => registerWorkflowRoutes(app, { hostSuite, storage }) },
@@ -533,6 +533,8 @@ export function registerAllRoutes(deps: RouteDeps): void {
   // ADR 0812 P3b — FIRST: a browser navigation on a shared root gets the SPA shell
   // before any protocol handler registered below can answer it with JSON.
   registerSharedRootShell(deps.app);
+  // Issue 5893 — a feature's request middleware sees every core route, so it goes before them.
+  mountFeatureMiddleware(deps);
   for (const m of ROUTE_MODULES) {
     m.register(deps);
   }

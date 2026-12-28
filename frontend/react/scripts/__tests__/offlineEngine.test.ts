@@ -137,6 +137,10 @@ describe('ADR 0873 D1 — the declaration shape is checked strictly', () => {
     [{ navigations: ['/books'], onlineOnly: ['../../chat/Panel'] }, 'with its extension'],
     [{ navigations: ['/books'], onlineOnly: ['../../chat/*.tsx'] }, 'relative to offline.ts'],
     [{ navigations: ['/books'], onlineOnly: ['./A.tsx', './A.tsx'] }, 'listed twice'],
+    [{ navigations: ['/books'], queue: [{ method: 'POST', route: '/host/openwop-app/books/:id/counts' }] }, 'queue needs entitlement'],
+    [{ navigations: ['/books'], entitlement: 'last-known', queue: [] }, 'non-empty array'],
+    [{ navigations: ['/books'], entitlement: 'last-known', queue: [{ method: 'DELETE', route: '/host/openwop-app/books/:id' }] }, 'must be POST, PUT or PATCH'],
+    [{ navigations: ['/books'], entitlement: 'last-known', queue: [{ method: 'POST', route: '/runs' }] }, 'must be a server route'],
   ])('refuses %j', (offline, message) => {
     expect(checkOfflineShape('f', offline).join('\n')).toContain(message);
   });
@@ -228,6 +232,21 @@ describe('ADR 0873 — prepareOfflineBuild reads only what the composed registry
     expect(ok.features[0]!.offline.onlineOnly).toEqual(['../../chat/Panel.tsx']);
     await expect(withOnlineOnly(['../../chat/Panel.tsx', '../../chat/Gone.tsx']))
       .rejects.toThrow(/books: onlineOnly \.\.\/\.\.\/chat\/Gone\.tsx does not exist/);
+  });
+
+  it('queue: a route the server marks replay-safe passes; an unmarked one, or one only in a comment, fails by name', async () => {
+    const { root, registryPath } = fixtureRepo(true);
+    const backendSrc = join(root, 'server');
+    mkdirSync(join(backendSrc, 'features'), { recursive: true });
+    writeFileSync(join(backendSrc, 'features', 'books.ts'), "/* replaySafe('POST /host/openwop-app/books/drafts', … */\n  // replaySafe('POST /host/openwop-app/books/drafts', …\nawait replaySafe('POST /host/openwop-app/books/:id/counts', storage, req, res, work);\n");
+    const withQueue = (route: string, src: string | undefined = backendSrc) => prepareOfflineBuild({
+      registrySource: "import { booksFeature } from './books/routes.js';\n", registryPath,
+      importModule: async () => ({ offline: { navigations: ['/books'], entitlement: 'last-known', queue: [{ method: 'POST', route }] } }),
+      hostingConfigPath: join(root, 'firebase.json'), startUrl: '/books', ...(src ? { backendSrc: src } : {}),
+    });
+    expect((await withQueue('/host/openwop-app/books/:id/counts')).features).toHaveLength(1);
+    await expect(withQueue('/host/openwop-app/books/drafts')).rejects.toThrow(/books: queue POST \/host\/openwop-app\/books\/drafts is not a replay-safe route/);
+    await expect(withQueue('/host/openwop-app/books/:id/counts', join(root, 'gone'))).rejects.toThrow(/not a replay-safe route/);
   });
 
   it('fails the build on the default start_url "/" once anything declares', async () => {

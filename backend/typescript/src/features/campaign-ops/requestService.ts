@@ -17,10 +17,13 @@ import { OpenwopError } from '../../types.js';
 import { assertCampaignRef } from '../../host/campaignRefs.js';
 import { contentHashOf } from './contentHash.js';
 import { getAsset } from './assetService.js';
+import { withRunCauses } from '../../host/runLimits.js';
 import { getClient } from './clientService.js';
 import type { Answer, ChangeRequest, Intent, Interpretation, RequestStatus } from './types.js';
 
 export interface StoredRequest extends ChangeRequest {
+  /** The people behind the run that made it, when that run acted as a key (ADR 0787). */
+  createdFor?: string[];
   previous: Array<{ version: number; text: string; status: RequestStatus; changeSetId?: string; createdAt: string }>;
 }
 
@@ -31,10 +34,10 @@ const requests = new DurableCollection<StoredRequest>(
   (r) => r.tenantId,
 );
 declareCollection('campaign-ops:request', { // ADR 1169 P2
-  owner: 'campaign-ops', description: 'A client change request: text, campaign and assets, answers, interpretation, status, duplicate override, change set, runs, earlier versions and the creating user', tenantKey: 'indexed', pii: ['createdBy', 'answers', 'duplicateOverride', 'text', 'previous'], erasure: 'eraser', eraser: 'eraseCampaignOpsSubject', retention: { kind: 'permanent', reason: 'never deleted outside the demo seed; an edit keeps up to 20 earlier versions in the row' },
+  owner: 'campaign-ops', description: 'A client change request: text, campaign and assets, answers, interpretation, status, duplicate override, change set, runs, earlier versions and the creating user', tenantKey: 'indexed', pii: ['createdBy', 'createdFor', 'answers', 'duplicateOverride', 'text', 'previous'], erasure: 'eraser', eraser: 'eraseCampaignOpsSubject', retention: { kind: 'permanent', reason: 'never deleted outside the demo seed; an edit keeps up to 20 earlier versions in the row' },
 });
 /** CHAN-F19 (ADR 0464 §9) — who made, answered and overrode a request. `eraseRequestActors` tombstones them. */
-declarePiiFields('campaign-ops:request', ['createdBy', 'answers', 'duplicateOverride'], { maskGloballyByFieldName: false });
+declarePiiFields('campaign-ops:request', ['createdBy', 'createdFor', 'answers', 'duplicateOverride'], { maskGloballyByFieldName: false });
 
 export const MAX_REQUEST_TEXT = 2000;
 export const MAX_ASSETS_PER_REQUEST = 10;
@@ -117,6 +120,8 @@ export async function createRequest(input: {
       LIVE.has(r.status) && Date.parse(r.createdAt) >= cutoff && normalizeText(r.text) === normalizeText(text));
     duplicateOf = twin?.requestId;
   }
+  // The people behind a run that acts as a key asked for this too, so they may not approve it.
+  const createdFor = withRunCauses(undefined);
   const row: StoredRequest = {
     tenantId: input.tenantId,
     orgId: input.orgId,
@@ -132,6 +137,7 @@ export async function createRequest(input: {
     runIds: [],
     previous: [],
     createdBy: input.createdBy,
+    ...(createdFor.length > 0 ? { createdFor } : {}),
     ...(input.via ? { via: input.via } : {}),
     createdAt: now,
     updatedAt: now,
@@ -261,7 +267,7 @@ export async function requestActorRows(tenantId: string, forms: ReadonlySet<stri
   const out: Awaited<ReturnType<typeof requestActorRows>> = [];
   for (const r of await requests.listForTenantIndexed(tenantId)) {
     if (r.tenantId !== tenantId) continue;
-    const created = forms.has(r.createdBy);
+    const created = forms.has(r.createdBy) || (r.createdFor ?? []).some((p) => forms.has(p));
     const answers = r.answers.filter((a) => forms.has(a.answeredBy)).map((a) => ({ questionId: a.questionId, value: a.value, answeredAt: a.answeredAt }));
     const o = r.duplicateOverride && forms.has(r.duplicateOverride.by) ? { reason: r.duplicateOverride.reason, at: r.duplicateOverride.at } : undefined;
     if (!created && !answers.length && !o) continue;
@@ -279,6 +285,7 @@ export async function requestActorRows(tenantId: string, forms: ReadonlySet<stri
  */
 export async function eraseRequestActors(tenantId: string, forms: ReadonlySet<string>, tombstone: string): Promise<number> {
   const names = (r: StoredRequest): boolean => forms.has(r.createdBy)
+    || (r.createdFor ?? []).some((p) => forms.has(p))
     || r.answers.some((a) => forms.has(a.answeredBy))
     || (r.duplicateOverride !== undefined && forms.has(r.duplicateOverride.by));
   let n = 0;
@@ -291,6 +298,7 @@ export async function eraseRequestActors(tenantId: string, forms: ReadonlySet<st
       const next: StoredRequest = {
         ...current,
         createdBy: forms.has(current.createdBy) ? tombstone : current.createdBy,
+        ...(current.createdFor ? { createdFor: current.createdFor.map((p) => (forms.has(p) ? tombstone : p)) } : {}),
         answers: current.answers.map((a) => (forms.has(a.answeredBy) ? { ...a, answeredBy: tombstone } : a)),
         ...(o ? { duplicateOverride: forms.has(o.by) ? { reason: '', by: tombstone, at: o.at } : o } : {}),
       };

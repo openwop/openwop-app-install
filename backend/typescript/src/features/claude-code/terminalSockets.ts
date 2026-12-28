@@ -167,7 +167,9 @@ async function handleDevice(req: IncomingMessage, socket: Duplex, head: Buffer):
   if (req.headers.origin) { denyUpgrade(socket, 403, 'Forbidden'); return; }
   const auth = req.headers.authorization ?? '';
   const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-  const key = token ? await verifyApiKey(token) : null;
+  const presented = token ? await verifyApiKey(token) : null;
+  // This lane names no org, so a key limited to some has no business here (ADR 0270).
+  const key = presented?.orgIds === undefined ? presented : null;
   // ADR 0795 D6 — this lane verifies the key itself, so it asks the same
   // question the auth middleware does: is whoever issued it still here?
   if (!key || (await apiKeyIssuerRefused(key.keyId, key.tenantId))) { denyUpgrade(socket, 401, 'Unauthorized'); return; }

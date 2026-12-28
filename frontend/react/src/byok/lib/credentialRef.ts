@@ -51,7 +51,7 @@ export function parseCredentialRef(ref: string, providers: readonly string[]): P
  *  counted and then shown nowhere. */
 export const WEB_SEARCH_REF = 'web-search';
 /** ADR 1031 P2 — plus the prefixes a feature's own card owns
- *  (`FrontendFeature.cardOwnedCredentialRefPrefixes`), passed by the caller. */
+ *  (`FeatureLazyExtensions.cardOwnedCredentialRefPrefixes`), passed by the caller. */
 export function isCardOwnedRef(ref: string, featurePrefixes: readonly string[] = []): boolean {
   return ref === WEB_SEARCH_REF || ref.startsWith('subscription:') || ref.startsWith('managed:') || featurePrefixes.some((p) => ref.startsWith(p));
 }

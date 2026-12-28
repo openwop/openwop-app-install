@@ -18,7 +18,7 @@
 
 import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
 import { resolveActionOrgScope, resolveReadOrgScope, str, toolEmpty, toolError, toolOk } from '../../host/agentToolKit.js';
-import { listThread, createComment, isResourceType, RESOURCE_TYPES, type ResourceType, COMMENT_WRITE_SCOPE } from './commentsService.js';
+import { listThread, createComment, isResourceType, commentableTypes, type ResourceType, COMMENT_WRITE_SCOPE } from './commentsService.js';
 import { emitCommentNotification } from './notifications.js';
 import { OpenwopError } from '../../types.js';
 
@@ -34,7 +34,8 @@ function project(o: object): Record<string, unknown> {
   return out;
 }
 
-const RESOURCE_ENUM = [...RESOURCE_TYPES];
+// Getters, not values: a feature registers its own types after these tools (issue 7215),
+// and the model must be told the set the service accepts.
 
 export function registerCommentsAgentTools(): void {
   registerFeatureAgentTool({
@@ -42,19 +43,18 @@ export function registerCommentsAgentTools(): void {
     effect: 'read',
     def: {
       name: COMMENTS_LIST_TOOL_ID,
-      description:
-        `Read a resource's existing comment thread (resourceType one of: ${RESOURCE_TYPES.join(', ')}) so you can avoid repeating a note already made. `
-        + 'Read-only. Read this BEFORE posting.',
-      inputSchema: {
+      get description() { return `Read a resource's existing comment thread (resourceType one of: ${commentableTypes().join(', ')}) so you can avoid repeating a note already made. `
+        + 'Read-only. Read this BEFORE posting.'; },
+      get inputSchema() { return {
         type: 'object',
         properties: {
-          resourceType: { type: 'string', enum: RESOURCE_ENUM, description: 'The kind of resource the thread hangs off.' },
+          resourceType: { type: 'string', enum: [...commentableTypes()], description: 'The kind of resource the thread hangs off.' },
           resourceId: { type: 'string', description: 'The resource id.' },
           orgId: { type: 'string', description: 'Organization id (optional when the workspace has one org).' },
         },
         required: ['resourceType', 'resourceId'],
         additionalProperties: false,
-      },
+      }; },
     },
     async run(input, scope) {
       // Read tool: no acting user ⇒ empty; feature off / ambiguous org ⇒ typed
@@ -63,7 +63,7 @@ export function registerCommentsAgentTools(): void {
       if (r.kind === 'empty') return toolEmpty({ comments: [], note: r.note });
       if (r.kind === 'error') return r.result;
       const rt = input.resourceType;
-      if (!isResourceType(rt)) return toolEmpty({ comments: [], note: `resourceType must be one of: ${RESOURCE_TYPES.join(', ')}.` });
+      if (!isResourceType(rt)) return toolEmpty({ comments: [], note: `resourceType must be one of: ${commentableTypes().join(', ')}.` });
       const resourceId = str(input.resourceId);
       if (!resourceId) return toolEmpty({ comments: [], note: 'resourceId is required.' });
       // ADR 0659 D1 — an app-state tool SHARES its route's access predicate and fails
@@ -81,13 +81,12 @@ export function registerCommentsAgentTools(): void {
     effect: 'write',
     def: {
       name: COMMENTS_POST_TOOL_ID,
-      description:
-        `Post a review comment (or a reply via \`parentId\`) on a resource (resourceType one of: ${RESOURCE_TYPES.join(', ')}) — this notifies the resource owner, or everyone in the thread for a reply, over the existing inbox. `
-        + 'One focused issue per comment. Read the thread first (comments.list) to avoid duplicates. It does NOT edit the resource.',
-      inputSchema: {
+      get description() { return `Post a review comment (or a reply via \`parentId\`) on a resource (resourceType one of: ${commentableTypes().join(', ')}) — this notifies the resource owner, or everyone in the thread for a reply, over the existing inbox. `
+        + 'One focused issue per comment. Read the thread first (comments.list) to avoid duplicates. It does NOT edit the resource.'; },
+      get inputSchema() { return {
         type: 'object',
         properties: {
-          resourceType: { type: 'string', enum: RESOURCE_ENUM, description: 'The kind of resource to comment on.' },
+          resourceType: { type: 'string', enum: [...commentableTypes()], description: 'The kind of resource to comment on.' },
           resourceId: { type: 'string', description: 'The resource id.' },
           body: { type: 'string', description: 'The comment text — what is wrong + a suggested fix.' },
           parentId: { type: 'string', description: 'Optional: the root comment id this is a reply to (same thread).' },
@@ -95,7 +94,7 @@ export function registerCommentsAgentTools(): void {
         },
         required: ['resourceType', 'resourceId', 'body'],
         additionalProperties: false,
-      },
+      }; },
     },
     async run(input, scope) {
       // Action tool: fail TYPED.

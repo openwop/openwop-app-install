@@ -21,6 +21,7 @@ import { selfApprovalBlockedCore, selfApprovalRefusal, selfApprovalVerdict } fro
 import { hostActorIdentity, isSamePerson, mintDeciderIdentity, registerOwnOidcIdLookup } from '../src/host/approvalIdentity.js';
 import { actor } from './helpers/deciderIdentity.js';
 import { durableUserIdForOidcSubject } from '../src/host/oidcSubjectHome.js';
+import { registerKeyIssuerLookup } from '../src/host/delegatedSubject.js';
 
 const base = { tenantId: 't1', approvalId: 'a1', logTag: 'test_review' };
 /** "Another approver exists" iff the pool holds someone outside {decider} ∪ exclude. */
@@ -45,6 +46,21 @@ describe('ADR 0905 P2a — selfApprovalBlockedCore', () => {
   });
   it('no recorded submitter ⇒ allowed', async () => {
     expect(await selfApprovalBlockedCore({ ...base, decider: actor('alice'), submitters: [], otherApproverExists: pool(['alice', 'bob']) })).toBe(false);
+  });
+  it('two keys that no longer work: their issuers are not each other\'s "someone else"', async () => {
+    const issuers: Record<string, string> = { k1: 'user:a', k2: 'user:b' };
+    registerKeyIssuerLookup(async (id) => (issuers[id] ? { issuer: issuers[id], tenantId: base.tenantId } : null));
+    try {
+      const submitters = ['apikey:k1', 'apikey:k2'];
+      const ask = (all: string[], who: string, by = submitters) => selfApprovalBlockedCore({ ...base, decider: actor(who), submitters: by, otherApproverExists: pool(all) });
+      expect([await ask(['user:a', 'user:b'], 'user:a'), await ask(['user:a', 'user:b'], 'user:b')]).toEqual([false, false]);
+      // A third approver decides instead.
+      expect([await ask(['user:a', 'user:b', 'user:c'], 'user:a'), await ask(['user:a', 'user:b', 'user:c'], 'user:c')]).toEqual([true, false]);
+      // A key nobody can trace could be anyone's: still refused.
+      expect(await ask(['user:a', 'user:b'], 'user:a', ['apikey:gone'])).toBe(true);
+    } finally {
+      registerKeyIssuerLookup(async () => null);
+    }
   });
   it('an unresolvable delegated decider is treated as the submitter (fail closed)', async () => {
     // A delegated-key subject whose delegation does not exist canonicalises to null.

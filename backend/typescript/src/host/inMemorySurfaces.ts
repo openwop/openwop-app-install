@@ -359,6 +359,9 @@ export interface BundleScope {
    *  conversation tool loop). The schedule-followup tool uses it as the ONLY
    *  delivery destination — unforgeable because it is never a tool input. */
   conversationId?: string;
+  /** Issue 7364 — `isPrivateTurn`: the acting person is the one asking, and only they can
+   *  read the conversation. Set by the chat and voice transports, never by a run. */
+  privateTurn?: true;
   /** The turn-scoped sink a tool records an ignited workflow run on, so the
    *  EXCHANGE (the one turnIndex allocator + the owner of the response)
    *  materializes the `workflow_run` bubble instead of the tool racing it

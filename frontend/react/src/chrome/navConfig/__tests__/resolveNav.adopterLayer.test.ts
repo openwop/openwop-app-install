@@ -25,7 +25,7 @@
  */
 import { createElement } from 'react';
 import { describe, expect, it } from 'vitest';
-import { FEATURES } from '../../features.js';
+import { FEATURES, navItemIsActive } from '../../features.js';
 import type { FeatureRoute, FeatureTier, IconCmp } from '../../featureTypes.js';
 import { navGroupTitle, navLabel, navHint } from '../../navText.js';
 import { ADOPTER_MENU_LAYER } from '../adopterMenu.js';
@@ -223,5 +223,24 @@ describe('adopter layer — the stock install has none', () => {
       const base = { features: FEATURES, access: allow, ...(authority ? { authority } : {}) };
       expect(resolveNav({ ...base, adopter: ADOPTER_MENU_LAYER })).toEqual(resolveNav(base));
     }
+  });
+});
+
+describe('issue 7256 — the adopter says which pages light an entry', () => {
+  const declared = features.map((f) => (f.path === '/a' ? { ...f, nav: { ...f.nav!, activeFor: ['/a-old'], notUnder: ['/a/new'] } } : f));
+  const itemA = (input: { adopter?: AdopterMenuConfig; tenant?: MenuConfig }) =>
+    resolveNav({ features: declared, access: allow, ...input }).workspace.flatMap((g) => g.items).find((i) => i.to === '/a')!;
+  const lit = (item: ReturnType<typeof itemA>) => ['/a', '/a-old', '/a/new', '/setup', '/setup/rooms', '/setup/old', '/setupx'].filter((p) => navItemIsActive(item, p));
+
+  it('adds to the feature\'s own lists, and notUnder wins', () => {
+    expect(lit(itemA({}))).toEqual(['/a', '/a-old']);
+    const adopter: AdopterMenuConfig = { items: { '/a': { activeFor: ['/setup'], notUnder: ['/setup/old'] } }, headers: [] };
+    expect(lit(itemA({ adopter }))).toEqual(['/a', '/a-old', '/setup', '/setup/rooms']);
+    expect(itemA({ adopter }).label).toBe('/a'); // the words are untouched
+  });
+
+  it('a stored layer cannot set them', () => {
+    const tenant = { items: { '/a': { activeFor: ['/setup'] } }, headers: [] } as MenuConfig;
+    expect(lit(itemA({ tenant }))).toEqual(['/a', '/a-old']);
   });
 });

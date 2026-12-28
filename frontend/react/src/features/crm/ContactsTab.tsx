@@ -11,6 +11,7 @@ import { useTranslation } from 'react-i18next';
 import { formatList, formatRelativeTime } from '../../i18n/format.js';
 import { confirm } from '../../ui/confirm.js';
 import { StateCard } from '../../ui/StateCard.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
 import { SkeletonRows } from '../../ui/Skeleton.js';
 import { DataTable, type DataColumn } from '../../ui/DataTable.js';
 import { ViewToggle, useViewMode } from '../../ui/ViewToggle.js';
@@ -44,7 +45,7 @@ import {
   type Segment,
 } from './crmClient.js';
 import { ContactCustomFieldInputs, customFieldInputId, missingRequired, toDraft, toWire, type CustomFieldDraft } from './ContactCustomFields.js';
-import { crmActionError, focusFirst, looksLikeEmail } from './crmUiHelpers.js';
+import { contactSourceLabel, crmActionError, focusFirst, looksLikeEmail } from './crmUiHelpers.js';
 import type { Org } from './crmOrgClient.js';
 import { AssignContactsBar } from './AssignContactsBar.js';
 
@@ -69,7 +70,7 @@ export function ContactsTab(): JSX.Element {
   const [title, setTitle] = useState('');
   const [phone, setPhone] = useState('');
   const [leadSource, setLeadSource] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
   // ADR 1256 — contacts per client. `canAssign` = workspace admin (may assign).
   // `canAddUnassigned` = a member of the workspace itself (may add a contact with
   // no client; a client's own people must name their client). `writableClients`
@@ -101,7 +102,7 @@ export function ContactsTab(): JSX.Element {
   const searchRef = useRef<HTMLInputElement>(null);
   const captionRef = useRef<HTMLTableCaptionElement>(null);
   const filterbarRef = useRef<HTMLDivElement>(null);
-  const nameRef = useRef<HTMLInputElement>(null);
+  const addButtonRef = useRef<HTMLButtonElement>(null);
   const segmentSelectRef = useRef<HTMLSelectElement>(null);
   // CRM-UX-15 — the email check the form's `noValidate` switched off, attached
   // to the field the same way the custom-field errors are.
@@ -179,7 +180,7 @@ export function ContactsTab(): JSX.Element {
   useEffect(() => {
     if (!pendingFocusRef.current) return;
     pendingFocusRef.current = false;
-    focusFirst(searchRef.current, captionRef.current, filterbarRef.current, nameRef.current);
+    focusFirst(searchRef.current, captionRef.current, filterbarRef.current, addButtonRef.current);
   }, [contacts]);
 
   const loadSegments = useCallback(() => {
@@ -286,15 +287,15 @@ export function ContactsTab(): JSX.Element {
   // (a member), else "No client" (an admin).
   const chosenOrgId = newOrgId ?? (canAddUnassigned ? '' : addableOrgs[0]?.orgId ?? '');
 
-  const add = useCallback(async () => {
-    if (!name.trim()) return;
+  const add = useCallback(async (): Promise<void | false> => {
+    if (!name.trim()) return false;
     // CRM-UX-15 — the form is `noValidate`, so this is the email check; it
     // attaches to the field (aria-invalid + aria-describedby) and focuses it.
     if (email.trim() && !looksLikeEmail(email.trim())) {
       setEmailError(t('emailInvalid'));
       emailRef.current?.focus();
       toast.error(t('emailInvalid'));
-      return;
+      return false;
     }
     setEmailError(null);
     // CRM-UX-7 — the server enforces `required` on CREATE with a 400; saying so
@@ -304,13 +305,12 @@ export function ContactsTab(): JSX.Element {
       setCustomErrors(Object.fromEntries(missing.map((d) => [d.key, t('customFieldRequiredField')])));
       document.getElementById(customFieldInputId('crm-new-contact', missing[0]!))?.focus();
       toast.error(t('customFieldRequiredMissing', { fields: missing.map((d) => d.label).join(', ') }));
-      return;
+      return false;
     }
     setCustomErrors({});
-    setBusy(true);
+    if (!chosenOrgId && !canAddUnassigned) throw new Error(t('contactClientRequired'));
+    const custom = toWire(defs, customDraft);
     try {
-      const custom = toWire(defs, customDraft);
-      if (!chosenOrgId && !canAddUnassigned) { toast.error(t('contactClientRequired')); return; }
       await createContact({
         ...(chosenOrgId ? { orgId: chosenOrgId } : {}),
         name: name.trim(), stage,
@@ -321,11 +321,11 @@ export function ContactsTab(): JSX.Element {
         ...(leadSource.trim() ? { leadSource: leadSource.trim() } : {}),
         ...(Object.keys(custom).length > 0 ? { customFields: custom } : {}),
       });
-      setName(''); setEmail(''); setCompany(''); setStage('lead'); setTitle(''); setPhone(''); setLeadSource('');
-      setCustomDraft(toDraft(defs));
-      load();
-      toast.success(t('contactAdded'));
-    } catch (err) { toast.error(crmActionError(err, 'addFailed')); } finally { setBusy(false); }
+    } catch (err) { throw new Error(crmActionError(err, 'addFailed')); }
+    setName(''); setEmail(''); setCompany(''); setStage('lead'); setTitle(''); setPhone(''); setLeadSource('');
+    setCustomDraft(toDraft(defs));
+    load();
+    toast.success(t('contactAdded'));
   }, [name, email, company, stage, title, phone, leadSource, defs, customDraft, load, t, chosenOrgId, canAddUnassigned]);
 
   const remove = useCallback(async (id: string, name: string) => {
@@ -495,7 +495,7 @@ export function ContactsTab(): JSX.Element {
     // Rule 13 — search + stage facet, layered over the segment (a saved filter).
     const q = query.trim().toLowerCase();
     list = list.filter((c) =>
-      (!q || c.name.toLowerCase().includes(q) || (c.title ?? '').toLowerCase().includes(q) || (c.company ?? '').toLowerCase().includes(q) || (c.email ?? '').toLowerCase().includes(q) || (c.leadSource ?? '').toLowerCase().includes(q))
+      (!q || c.name.toLowerCase().includes(q) || (c.title ?? '').toLowerCase().includes(q) || (c.company ?? '').toLowerCase().includes(q) || (c.email ?? '').toLowerCase().includes(q) || (c.leadSource ?? '').toLowerCase().includes(q) || contactSourceLabel(c.leadSource).toLowerCase().includes(q))
       && (!stageFilter || c.stage === stageFilter));
     if (!sortByTriage) return list;
     return [...list].sort((a, b) => (b.lastTriage?.at ?? '').localeCompare(a.lastTriage?.at ?? ''));
@@ -533,7 +533,7 @@ export function ContactsTab(): JSX.Element {
     { key: 'title', header: t('colTitle'), cellClassName: 'muted', render: (c) => c.title ?? '—' },
     { key: 'company', header: t('colCompany'), cellClassName: 'muted', render: (c) => c.company ?? '—' },
     { key: 'phone', header: t('colPhone'), cellClassName: 'muted', render: (c) => c.phone ?? '—' },
-    { key: 'leadSource', header: t('colLeadSource'), cellClassName: 'muted', render: (c) => c.leadSource ?? '—' },
+    { key: 'leadSource', header: t('colLeadSource'), cellClassName: 'muted', render: (c) => contactSourceLabel(c.leadSource) || '—' },
     { key: 'stage', header: t('colStage'), render: (c) => <span className="chip">{t(`stage_${c.stage}`)}</span>, sortValue: (c) => c.stage },
     { key: 'client', header: t('colClient'), render: (c) => (c.orgId ? orgName(c.orgId) : <span className="muted">{orgName(undefined)}</span>), sortValue: (c) => orgName(c.orgId) },
     { key: 'lastTriage', header: t('colLastTriage'), render: (c) => c.lastTriage ? (
@@ -571,6 +571,8 @@ export function ContactsTab(): JSX.Element {
     ) },
   ], [triage, remove, renderScore, defs, t, pendingRuns, failedRuns, orgName]);
 
+  const addButton = <Button variant="primary" size="sm" onClick={() => setAddOpen(true)}>{t('addContact')}</Button>;
+
   return (
     <div className="u-grid u-gap-4">
       {/* CRM-UX-4 — the canonical announced failed-read card (the SignTab.tsx
@@ -586,12 +588,18 @@ export function ContactsTab(): JSX.Element {
           action={<Button variant="secondary" onClick={load}>{tc('retry')}</Button>}
         />
       ) : null}
+      <div className="action-bar">
+        <Button ref={addButtonRef} variant="primary" size="sm" onClick={() => setAddOpen(true)}>{t('addContact')}</Button>
+        <CrmExportButton entity="contacts" />
+        <Link to="/crm/fields" className="u-fs-12">{t('contactFieldsLink')}</Link>
+      </div>
       {/* CRM-UX-15 — `noValidate`: the custom-field inputs carry `required`
           (so AT reads them as required), but the browser's native bubble would
           otherwise pre-empt `add()` — an unlocalized, un-themed message, and the
           app's own field-attached error below it would be unreachable. */}
-      <form className="surface-card u-p-4 surface-form" noValidate onSubmit={(e) => { e.preventDefault(); void add(); }}>
-        <label className="u-grid u-gap-1"><span className="u-label-sm">{t('fieldName')}</span><input ref={nameRef} value={name} onChange={(e) => setName(e.target.value)} placeholder={t('contactNamePlaceholder')} /></label>
+      {addOpen ? (
+        <CreateDialog title={t('addContact')} submitLabel={t('addContact')} canSubmit={!!name.trim() && !fieldDefsFailed} noValidate onSubmit={add} onClose={() => setAddOpen(false)} errorFallback={t('addFailed')}>
+        <label className="u-grid u-gap-1"><span className="u-label-sm">{t('fieldName')}</span><input value={name} onChange={(e) => setName(e.target.value)} placeholder={t('contactNamePlaceholder')} /></label>
         <TextField ref={emailRef} label={t('fieldEmail')} type="email" error={emailError} value={email} onChange={(e: React.ChangeEvent<HTMLInputElement>) => { setEmail(e.target.value); setEmailError(null); }} placeholder={t('contactEmailPlaceholder')} />
         <label className="u-grid u-gap-1"><span className="u-label-sm">{t('fieldCompany')}</span><input value={company} onChange={(e) => setCompany(e.target.value)} placeholder={t('contactCompanyPlaceholder')} /></label>
         <label className="u-grid u-gap-1"><span className="u-label-sm">{t('fieldTitle')}</span><input value={title} onChange={(e) => setTitle(e.target.value)} placeholder={t('contactTitlePlaceholder')} /></label>
@@ -616,22 +624,17 @@ export function ContactsTab(): JSX.Element {
             the form silently omits every custom input, so a REQUIRED field
             comes back as a server 400 the user cannot act on. Refuse here and
             name the consequence, exactly as the deals form does. */}
-        <Button variant="primary" type="submit" disabled={busy || !name.trim() || fieldDefsFailed}>{t('addContact')}</Button>
-        <CrmExportButton entity="contacts" />
-        <p className="muted u-fs-12 u-m-0 u-w-full">
-          {fieldDefsFailed ? (
-            <>
-              {/* NOT silence: without this the form looks like a tenant with no
-                  custom fields, and a required one would 400 on submit. */}
-              <span className="chip chip--danger">{t('contactFieldsLoadFailedChip')}</span>{' '}
-              {t('addContactBlockedNoFields')}{' '}
-              <Button variant="quiet" size="sm" onClick={loadFieldDefs}>{t('common:retry')}</Button>
-            </>
-          ) : (
-            <Link to="/crm/fields">{t('contactFieldsLink')}</Link>
-          )}
-        </p>
-      </form>
+        {fieldDefsFailed ? (
+          <p className="muted u-fs-12 u-m-0">
+            {/* NOT silence: without this the form looks like a tenant with no
+                custom fields, and a required one would 400 on submit. */}
+            <span className="chip chip--danger">{t('contactFieldsLoadFailedChip')}</span>{' '}
+            {t('addContactBlockedNoFields')}{' '}
+            <Button variant="quiet" size="sm" onClick={loadFieldDefs}>{t('common:retry')}</Button>
+          </p>
+        ) : null}
+        </CreateDialog>
+      ) : null}
       {/* One filterbar row (§4.5 rules 5+11+13): gated search + stage facet +
           the triage sort, with the shared grid⇄table toggle right-aligned. */}
       {contacts !== null && contacts.length > 0 ? (
@@ -730,7 +733,7 @@ export function ContactsTab(): JSX.Element {
           ) : selectedSegmentId && segmentMembers !== null ? (
             <StateCard icon={<UserIcon />} title={t('segmentEmptyTitle')} body={t('segmentEmptyBody')} />
           ) : (
-            <StateCard icon={<UserIcon />} title={t('noContactsTitle')} body={t('noContactsBody')} />
+            <StateCard icon={<UserIcon />} title={t('noContactsTitle')} body={t('noContactsBody')} action={addButton} />
           );
         if (viewMode === 'grid' && contacts !== null && contacts.length > 0) {
           return (visibleContacts ?? []).length === 0 ? emptyState : (
@@ -749,7 +752,7 @@ export function ContactsTab(): JSX.Element {
                     {c.email ? <a className="u-fs-12" href={`mailto:${encodeURIComponent(c.email)}`}>{c.email}</a> : <span className="muted u-fs-12">—</span>}
                     <Button variant="quiet" size="sm" onClick={() => setEmailEditing(c)} aria-label={t('emailEditLabel', { name: c.name })}>{t('common:edit')}</Button>
                   </span>
-                  {c.leadSource ? <span className="muted u-fs-12">{t('leadSourceLine', { source: c.leadSource })}</span> : null}
+                  {c.leadSource ? <span className="muted u-fs-12">{t('leadSourceLine', { source: contactSourceLabel(c.leadSource) })}</span> : null}
                   <span className="action-bar">
                     {renderScore(c.contactId)}
                     {/* … and the custom-fields edit, on the same "only once the

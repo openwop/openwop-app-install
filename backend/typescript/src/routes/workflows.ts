@@ -17,6 +17,7 @@
  * shared with the AI workflow-author feature (ADR 0072).
  */
 
+import { noteActor } from '../host/actorTrail.js';
 import type { Express, Request, Response } from 'express';
 import { OpenwopError } from '../types.js';
 import { validateWorkflowDefinition, WORKFLOW_ID_PATTERN } from '../host/workflowDefinitionValidation.js';
@@ -32,6 +33,8 @@ import { lifecycleOf, withLifecycle } from '../host/workflowLifecycle.js';
 import { registerWorkflowComposeTool, registerWorkflowProposeTool, registerComposedWorkflowDecisionHandler } from '../host/workflowComposeTool.js';
 import { registerRunDiagnoseTool } from '../host/runDiagnoseTool.js';
 import { getRegisteredWorkflowAsync, registerWorkflowDurable, readRegisteredWorkflowFresh, registerWorkflowIfUnchanged } from '../host/workflowsRegistry.js';
+import type { WorkflowWriter } from '../host/workflowWriter.js';
+import { isDelegatedSubject } from '../host/delegatedSubject.js';
 import { recordRevision, listRevisions, getRevision, revisionVisibleTo, markRevisionPublished, publishedVersionNumbers } from '../host/workflowRevisions.js';
 import { listEvalSets, listEvalResults } from '../host/workflowEvalSets.js';
 import { revisionHashOf } from '../host/definitionHash.js';
@@ -137,6 +140,13 @@ async function nodeIdsRecordedByRuns(
  */
 // `PUBLIC_WORKFLOW_ID` — single-sourced in host/workflowOwnership.ts (ADR 0788).
 
+/** The pack-name prefixes `OPENWOP_WORKFLOW_CHAIN_CATALOG_PACKS` names (comma-separated), or null when unset or
+ *  empty, which offers every host pack. Read per request, so an operator change needs no code path of its own. */
+export function catalogPackPrefixes(env: NodeJS.ProcessEnv = process.env): string[] | null {
+  const list = (env.OPENWOP_WORKFLOW_CHAIN_CATALOG_PACKS ?? '').split(',').map((p) => p.trim()).filter((p) => p.length > 0);
+  return list.length ? list : null;
+}
+
 /**
  * The M7 cross-tenant READ predicate for a workflow id (ADR 0440 P4). Returns
  * `true` when the caller must be refused a by-id READ: the id is owned by some
@@ -151,6 +161,7 @@ async function nodeIdsRecordedByRuns(
  * (It was a full-table scan and NOT infrequent: every conformance fixture read
  * is an un-owned read — EVID-1.)
  */
+
 export async function isForeignOwned(tenantId: string, principal: Request['principal'], workflowId: string): Promise<boolean> {
   if (principal?.tenants?.includes('*') === true) return false; // wildcard operator
   if (PUBLIC_WORKFLOW_ID.test(workflowId)) return false;         // shared template — public READ
@@ -278,6 +289,47 @@ async function summaryFromChainId(o: { workflowId: string; fromChainId?: string 
   return typeof chainId === 'string' && chainId.length > 0 ? chainId : undefined;
 }
 
+
+/** Whose change a workflow write is, for the limits its runs carry (`host/runLimits.ts`). */
+const writerOf = (req: Request): WorkflowWriter => ({ by: callerSubject(req) ?? 'anonymous' });
+
+/**
+ * Issue 5893 — the two ceilings on "Use template" copies. Unset, 0 or invalid: none.
+ * `live` (`OPENWOP_CHAIN_COPY_CAP`): unarchived copies one workspace may hold of one
+ * template. `perHour` (`OPENWOP_CHAIN_COPY_CAP_PER_HOUR`): copies of any template one
+ * workspace may make in an hour, so a burst spread across templates stops too.
+ * Counted on the rows that exist: deleting a copy gives its place back.
+ */
+export function chainCopyLimits(env: NodeJS.ProcessEnv = process.env): { live: number; perHour: number } {
+  const n = (name: string): number => { const v = Number((env[name] ?? '').trim()); return Number.isInteger(v) && v > 0 ? v : 0; };
+  return { live: n('OPENWOP_CHAIN_COPY_CAP'), perHour: n('OPENWOP_CHAIN_COPY_CAP_PER_HOUR') };
+}
+
+const HOUR_MS = 3_600_000;
+
+/** Refuses a template copy past either ceiling. Counted on the ownership rows, so every
+ *  instance sees the same number; two requests at the same moment can pass one over. */
+async function assertChainCopyAllowed(tenantId: string, chainId: string): Promise<number | null> {
+  const { live: liveCap, perHour } = chainCopyLimits();
+  if (liveCap === 0 && perHour === 0) return null;
+  const copies = (await listOwned(tenantId)).filter((o) => workflowIdOrigin(o.workflowId) === 'copy');
+  if (perHour > 0) {
+    const now = Date.now();
+    const recent = copies.map((o) => Date.parse(o.createdAt)).filter((t) => t > now - HOUR_MS).sort((a, b) => a - b);
+    // The copy that must age out before the count drops below the ceiling.
+    const blocking = recent[recent.length - perHour];
+    if (blocking !== undefined) return Math.max(1, Math.ceil((blocking + HOUR_MS - now) / 1000));
+  }
+  if (liveCap > 0) {
+    let live = 0;
+    for (const o of copies) if (!o.archivedAt && await summaryFromChainId(o) === chainId) live += 1;
+    if (live >= liveCap) {
+      // No ids and no count: some copies may be for a client this caller cannot see (ADR 1132 D2).
+      throw new OpenwopError('conflict', `This workspace may hold ${liveCap} active copies of this template at a time. Archive one before making another.`, 409, { reason: 'copy_limit', chainId, limit: liveCap });
+    }
+  }
+  return null;
+}
 
 export function registerWorkflowRoutes(app: Express, deps: { hostSuite: HostAdapterSuite; storage: Storage }): void {
   // ADR 0369 §6 — the compose-and-run agent tool registers here because this
@@ -470,6 +522,7 @@ export function registerWorkflowRoutes(app: Express, deps: { hostSuite: HostAdap
           return;
         }
         const fork = await forkSharedWorkflow(tenantOf(req), merged.definition, {
+          writer: writerOf(req),
           ...(req.userId ? { createdBy: req.userId } : {}),
           ...(contract ? { declaredFields: [...contract] } : {}),
         });
@@ -560,6 +613,7 @@ export function registerWorkflowRoutes(app: Express, deps: { hostSuite: HostAdap
       const defToPersist = preservation.definition;
 
       // ADR 0770 D2 — answer only once the definition is durable.
+      let stored: WorkflowDefinition | null = null; // as written, with its writer recorded
       if (fresh) {
         // A lost swap is a conflict only if the CONTENT moved. The raw string
         // also changes on a lifecycle verb (archive/promote re-register the head
@@ -567,21 +621,21 @@ export function registerWorkflowRoutes(app: Express, deps: { hostSuite: HostAdap
         // saved" (grade-code WBCD-9) — re-read and retry against the new raw.
         let expectedRaw = fresh.raw;
         for (let attempt = 0; ; attempt += 1) {
-          if (await registerWorkflowIfUnchanged(defToPersist, expectedRaw)) break;
+          if ((stored = await registerWorkflowIfUnchanged(defToPersist, expectedRaw, writerOf(req)))) break;
           const now = await readRegisteredWorkflowFresh(def.workflowId);
           const nowRevision = now.def ? revisionHashOf(now.def) : undefined;
           if (nowRevision !== expectedRevision || attempt >= 2) throw headMovedConflict(res, def.workflowId, nowRevision);
           expectedRaw = now.raw;
         }
       } else {
-        await registerWorkflowDurable(defToPersist);
+        stored = await registerWorkflowDurable(defToPersist, writerOf(req));
       }
       // ADR 0474 — append the content revision beside ownership (history).
       // MUST be `defToPersist`: the revision store is content-addressed, so
       // recording the pre-merge `def` would hash content that was never the
       // head — and rollback would then offer a revision that restores the very
       // strip this guard just undid.
-      await recordRevision(tenantOf(req), defToPersist, {
+      await recordRevision(tenantOf(req), stored ?? defToPersist, {
         ...(req.userId ? { createdBy: req.userId } : {}),
         // ADR 0524 Phase E — stamp WHAT THE WRITER DECLARED, so a later repair
         // can tell a head an old bundle stripped from one a user deliberately
@@ -759,7 +813,12 @@ export function registerWorkflowRoutes(app: Express, deps: { hostSuite: HostAdap
         // ownership row (which the scoped list, the builder and the `/` picker
         // render from) carries it, and the shared row is never re-registered.
         const sharedDef = isSharedWorkflowId(id);
-        if (!sharedDef) await registerWorkflowDurable(patched); // ADR 0770 D2
+        // A key that publishes chooses what every schedule and trigger runs from now on, so
+        // publishing counts as its change. A person's publish keeps whoever wrote the content.
+        const publisher = verb === 'promote' ? callerSubject(req) : undefined;
+        const publishedByKey = !sharedDef && isDelegatedSubject(publisher);
+        if (!sharedDef) patched = await registerWorkflowDurable(patched, publishedByKey ? { by: publisher } : 'unchanged'); // ADR 0770 D2
+        if (publishedByKey) await recordRevision(tenantId, patched);
         const lc = lifecycleOf(patched);
         const name = typeof patched.metadata?.name === 'string' ? patched.metadata.name : undefined;
         await recordOwnership(tenantId, id, {
@@ -1135,15 +1194,15 @@ export function registerWorkflowRoutes(app: Express, deps: { hostSuite: HostAdap
           res.json({ workflowId: id, restoredRevision: revisionHash, revision: revisionHashOf(current) });
           return;
         }
-        const fork = await forkSharedWorkflow(tenantId, def, { ...(req.userId ? { createdBy: req.userId } : {}) });
+        const fork = await forkSharedWorkflow(tenantId, def, { writer: writerOf(req), ...(req.userId ? { createdBy: req.userId } : {}) });
         res.json({
           workflowId: fork.workflowId, forkedFrom: fork.forkedFrom, restoredRevision: revisionHash, revision: fork.revision,
           ...(fork.repointFailed.length > 0 ? { repointFailed: fork.repointFailed } : {}),
         });
         return;
       }
-      await registerWorkflowDurable(def); // ADR 0770 D2
-      await recordRevision(tenantId, def, { ...(req.userId ? { createdBy: req.userId } : {}) });
+      const stored = await registerWorkflowDurable(def, writerOf(req)); // ADR 0770 D2
+      await recordRevision(tenantId, stored, { ...(req.userId ? { createdBy: req.userId } : {}) });
       const name = typeof def.metadata?.name === 'string' ? def.metadata.name : undefined;
       const lc = lifecycleOf(def);
       await recordOwnership(tenantId, id, {
@@ -1177,7 +1236,13 @@ export function registerWorkflowRoutes(app: Express, deps: { hostSuite: HostAdap
       // resolvable, composable, and from-chain-instantiable by id (presentational only).
       // ADR 1033 D5 — plus the chains of packs this tenant installed by applying a proposal.
       const tenantChains = (await listTenantInstalledChains(tenantOf(req))).map((e) => ({ ...e, category: undefined }));
-      const chains = [...listChains(), ...tenantChains].filter(({ chain }) => chain.internal !== true && !RETIRED_CHAIN_ALIASES.has(chain.chainId)).map(({ packName, chain, category }) => ({
+      // `OPENWOP_WORKFLOW_CHAIN_CATALOG_PACKS`: a distribution that ships its own catalogue lists which host packs
+      // its `/` picker and `/builder` gallery offer, as pack-name prefixes. Presentational only, like `internal`
+      // above: every chain stays loaded, resolvable and instantiable by id. A tenant's own installed packs are
+      // always offered. Unset, every host pack is offered, as before.
+      const offered = catalogPackPrefixes();
+      const host = offered ? listChains().filter(({ packName }) => offered.some((p) => packName === p || packName.startsWith(p))) : listChains();
+      const chains = [...host, ...tenantChains].filter(({ chain }) => chain.internal !== true && !RETIRED_CHAIN_ALIASES.has(chain.chainId)).map(({ packName, chain, category }) => ({
         chainId: chain.chainId,
         packName,
         label: chain.label,
@@ -1240,6 +1305,11 @@ export function registerWorkflowRoutes(app: Express, deps: { hostSuite: HostAdap
       if (!found) {
         throw new OpenwopError('not_found', 'workflow chain not found', 404, { chainId: body.chainId });
       }
+      const retryAfter = await assertChainCopyAllowed(tenantOf(req), found.chain.chainId);
+      if (retryAfter !== null) {
+        res.setHeader('Retry-After', String(retryAfter));
+        throw new OpenwopError('rate_limited', 'This workspace made as many template copies as it may in one hour. Wait, or open an existing copy.', 429, { reason: 'copy_rate', limit: chainCopyLimits().perHour, windowSeconds: 3600 });
+      }
       const params = (body.params ?? {}) as Record<string, unknown>;
       // RFC 0013 Path A (default): supplied params are FROZEN into the expanded
       // definition — the persisted workflow carries no `{{params.*}}` tokens, so it
@@ -1269,6 +1339,7 @@ export function registerWorkflowRoutes(app: Express, deps: { hostSuite: HostAdap
         // ADR 1033 P2 — a tenant chain's sub-chains resolve in its own installed pack.
         ...(hostChain ? {} : { resolve: await installedChainResolution(tenantOf(req), found.packName) }),
         ...(req.userId ? { createdBy: req.userId } : {}),
+        writer: writerOf(req),
         ...(subject ? { subject } : {}),
       });
       // R6 — surface node types not installed on this host (best-effort heads-up).
@@ -1297,6 +1368,7 @@ export function registerWorkflowRoutes(app: Express, deps: { hostSuite: HostAdap
       // `incompleteNodes` empty and every run of it then failed naming an
       // internal node. Additive field, same "tell the client" intent.
       const unfilledParams = [...new Set(findUnfilledExpansionParams(def).map((u) => u.param))].sort();
+      noteActor(req, { kind: 'workflow.copy', tenantId: tenantOf(req), target: { workflowId } });
       res.status(201).json({
         workflowId,
         nodeCount: def.nodes.length,

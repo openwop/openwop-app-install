@@ -15,6 +15,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, render, screen, cleanup, waitFor, fireEvent, within } from '@testing-library/react';
+import { createSubmit, openCreate } from '../__testing__/createDialog.js';
 // Type-only (erased at runtime, so it does not race `vi.mock`).
 import type * as CrmClient from '../crmClient.js';
 import { MemoryRouter } from 'react-router-dom';
@@ -66,11 +67,12 @@ const view = (): void => { render(<MemoryRouter><ContactsTab /></MemoryRouter>);
 describe('CRM-UX-7 — custom-field values on the contact form', () => {
   it('renders one control per tenant-defined field and sends the typed values', async () => {
     view();
+    await openCreate('Add contact');
     await screen.findByLabelText('Tier');
     fireEvent.change(screen.getByPlaceholderText('Jane Doe'), { target: { value: 'Grace Hopper' } });
     fireEvent.change(screen.getByLabelText('Tier'), { target: { value: 'Bronze' } });
     fireEvent.change(screen.getByLabelText('Seats (required)'), { target: { value: '9' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Add contact' }));
+    fireEvent.click(createSubmit('Add contact'));
     await waitFor(() => expect(api.createContact).toHaveBeenCalled());
     expect(api.createContact.mock.calls[0]![0].customFields).toEqual({ tier: 'Bronze', seats: 9 });
   });
@@ -82,11 +84,12 @@ describe('CRM-UX-7 — custom-field values on the contact form', () => {
     // `contactCustomFields.test.tsx`. Asserting the toast here would have been
     // a test of unreachable code (the probability-clamp lesson, again).
     view();
+    await openCreate('Add contact');
     const seats = await screen.findByLabelText('Seats (required)') as HTMLInputElement;
     expect(seats.required).toBe(true);
     expect((screen.getByLabelText('Tier') as HTMLSelectElement).required).toBe(false);
     fireEvent.change(screen.getByPlaceholderText('Jane Doe'), { target: { value: 'Grace Hopper' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Add contact' }));
+    fireEvent.click(createSubmit('Add contact'));
     // Drain instead of the old `waitFor(seats.required)` (already true, so it
     // waited for nothing): a submit that DID go through reaches `createContact`
     // only after a few microtasks. DOUBLE GUARD, recorded: jsdom's constraint
@@ -117,6 +120,7 @@ describe('CRM-UX-7 — custom-field values on the contact form', () => {
     // REQUIRED one would then 400 on submit with no explanation on screen.
     api.listContactFields.mockRejectedValue(new Error('fields_500'));
     view();
+    await openCreate('Add contact');
     expect(await screen.findByText('Contact fields didn’t load')).toBeTruthy();
     expect(screen.queryByLabelText('Tier')).toBeNull();
     const before = api.listContactFields.mock.calls.length;

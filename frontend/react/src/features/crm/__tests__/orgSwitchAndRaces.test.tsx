@@ -20,6 +20,8 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, fireEvent, cleanup, waitFor, act } from '@testing-library/react';
 import i18n from '../../../i18n/index.js';
+import { toast } from '../../../ui/toast.js';
+import { CrmRequestError } from '../crmRequestError.js';
 import type { BookingLink, Booking } from '../bookingClient.js';
 import type { SignRequestView } from '../signClient.js';
 
@@ -41,8 +43,10 @@ vi.mock('../bookingClient.js', async (importOriginal) => ({
 }));
 
 const listSignRequests = vi.fn<SignApi['listSignRequests']>();
+const resendSignInvite = vi.fn<SignApi['resendSignInvite']>();
 vi.mock('../signClient.js', async (importOriginal) => ({
   ...(await importOriginal<SignApi>()),
+  resendSignInvite: (...a: Parameters<SignApi['resendSignInvite']>) => resendSignInvite(...a),
   listSignRequests: (...a: Parameters<SignApi['listSignRequests']>) => listSignRequests(...a),
 }));
 
@@ -148,3 +152,25 @@ describe('CC-SP-13 (review F1) — a LATE previous-org response must not resurre
   });
 });
 
+describe('SignTab — sending the invite again (issue 7219)', () => {
+  const waiting: SignRequestView = { ...signRequest('r1', 'Kitchen contract'), status: 'partially_signed', signers: [
+    { signerId: 's0', email: 'ann@x.io', name: 'Ann', status: 'signed' }, { signerId: 's1', email: 'bob@x.io', name: 'Bob', status: 'pending' },
+  ] };
+
+  it('names who it went to, and says when today’s was already sent', async () => {
+    const said = vi.spyOn(toast, 'success'); const refused = vi.spyOn(toast, 'error');
+    listSignRequests.mockResolvedValue([waiting, { ...signRequest('r2', 'Closed one'), status: 'completed' }]);
+    resendSignInvite.mockResolvedValueOnce({ status: 'partially_signed', resentTo: ['s1'] });
+    render(<SignTab orgId="org:A" />);
+    // One button: a closed request has nobody to remind.
+    const button = await screen.findByRole('button', { name: i18n.t('crm:signResend') });
+    fireEvent.click(button);
+    await waitFor(() => expect(said).toHaveBeenCalledWith(i18n.t('crm:signResent', { to: 'Bob' })));
+    expect(resendSignInvite).toHaveBeenCalledWith('org:A', 'r1');
+
+    resendSignInvite.mockRejectedValueOnce(Object.assign(new CrmRequestError('wire text', 429), { reason: 'invite_resend_daily' }));
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(button);
+    await waitFor(() => expect(refused).toHaveBeenCalledWith(i18n.t('crm:signResendDaily')));
+  });
+});

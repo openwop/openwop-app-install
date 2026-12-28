@@ -94,6 +94,10 @@ export interface ToolApprovalRecord {
    *  every other decision, and gone with the row when the call is run or the conversation is
    *  deleted. Never returned by the routes. */
   sealedInput?: string;
+  /** Issue 7221 — {@link askedTurnDigest} of the message that raised the latest ask, set
+   *  only when that message was the owner's own. The approved call may read the files of
+   *  the stored message with this digest (ADR 1195 D6), and of no other. */
+  askedTurnDigest?: string;
 }
 
 /** ADR 1156 D3 — one line of a tool's description of a held call. `group` lets a tool
@@ -238,6 +242,13 @@ export function toolInputDigest(input: Record<string, unknown> | undefined): str
   return createHmac('sha256', readSessionSecret()).update(`toolapproval:v1:${canonicalize(input ?? {})}`).digest('base64url');
 }
 
+/** Issue 7221 — a keyed digest of a message's stored content. A turn that times out after
+ *  raising an ask is never stored, and the next message, perhaps another person's, takes
+ *  its index: so the asking message is known by its content, not its place. */
+export function askedTurnDigest(storedContent: unknown): string {
+  return createHmac('sha256', readSessionSecret()).update(`toolapproval:turn:v1:${canonicalize({ content: storedContent })}`).digest('base64url');
+}
+
 /** The display copy of a held call's arguments, and whether the approver sees all of
  *  them: false when the copy was cut at the cap, when a secret-shaped value was masked
  *  (the approver sees a placeholder, not the value the call carries), or when the input
@@ -279,7 +290,7 @@ export async function recordToolApprovalRequested(
   tenantId: string,
   conversationId: string,
   toolName: string,
-  ask: { origin?: ApprovalOrigin; input?: Record<string, unknown>; lane?: ToolApprovalLane; askId?: string; lines?: ApprovalLine[] } = {},
+  ask: { origin?: ApprovalOrigin; input?: Record<string, unknown>; lane?: ToolApprovalLane; askId?: string; lines?: ApprovalLine[]; askedTurnDigest?: string } = {},
 ): Promise<RecordToolApprovalResult> {
   const origin: ApprovalOrigin = ask.origin ?? 'baseline';
   const display = displayInput(ask.input);
@@ -297,6 +308,7 @@ export async function recordToolApprovalRequested(
     lane: ask.lane ?? 'app',
     ...(ask.askId ? { askId: ask.askId } : {}),
     ...(lines ? { requestedLines: lines } : {}),
+    ...(ask.askedTurnDigest ? { askedTurnDigest: ask.askedTurnDigest } : {}),
   };
   for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
     const existing = await ledger.get(key(tenantId, conversationId, toolName));
@@ -309,7 +321,7 @@ export async function recordToolApprovalRequested(
     if (!existing || isExpiredAsk(existing)) next = fresh();
     else if (existing.status === 'pending') {
       const raised: ApprovalOrigin = rank(existing.origin) >= rank(origin) ? (existing.origin ?? 'baseline') : origin;
-      const { inputTruncated: _t, inputDigest: _d, lane: _l, askId: _a, ...rest } = withoutInput(existing);
+      const { inputTruncated: _t, inputDigest: _d, lane: _l, askId: _a, askedTurnDigest: _o, ...rest } = withoutInput(existing);
       next = { ...rest, origin: raised, requestedAt: now(), ...shown };
     } else if (existing.status === 'approved' && rank(existing.origin) < rank(origin)) next = fresh();
     // FW2-D1 — a one-call approval covers the arguments it was shown, nothing else: an ask

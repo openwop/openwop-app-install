@@ -14,6 +14,7 @@ import type {
   Group,
   Organization,
   OrgMember,
+  DeactivatedMember,
   Team,
 } from '../client/accessClient.js';
 import { Notice } from '../ui/Notice.js';
@@ -69,6 +70,10 @@ export interface OrgDetailPanelProps {
   startEdit: (m: OrgMember) => void;
   onDeleteMember: (m: OrgMember) => void;
   onSaveRoles: (m: OrgMember) => void;
+  onDeactivateMember: (m: OrgMember) => void;
+  deactivated: DeactivatedMember[];
+  onReactivateMember: (m: DeactivatedMember) => void;
+  onRemoveDeactivated: (m: DeactivatedMember) => void;
 
   // Groups.
   groupName: string;
@@ -136,6 +141,10 @@ export function OrgDetailPanel(props: OrgDetailPanelProps): JSX.Element {
     startEdit,
     onDeleteMember,
     onSaveRoles,
+    onDeactivateMember,
+    deactivated,
+    onReactivateMember,
+    onRemoveDeactivated,
     groupName,
     setGroupName,
     groupRoles,
@@ -245,6 +254,10 @@ export function OrgDetailPanel(props: OrgDetailPanelProps): JSX.Element {
             startEdit={startEdit}
             onDeleteMember={onDeleteMember}
             onSaveRoles={onSaveRoles}
+            onDeactivateMember={onDeactivateMember}
+            deactivated={deactivated}
+            onReactivateMember={onReactivateMember}
+            onRemoveDeactivated={onRemoveDeactivated}
             can={can}
             roleLabel={roleLabel}
             toggleStr={toggleStr}

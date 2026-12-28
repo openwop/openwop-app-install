@@ -298,7 +298,7 @@ test.describe('CMS site studio', () => {
     const s = await studio(page.request, 'sizes', ['cms-inline-editing']);
     const id = await s.make('Wide', 'One page, three sizes');
     await page.goto(`/cms/p/${s.org}/${id}`);
-    await page.getByRole('combobox', { name: 'Viewport' }).selectOption('all', { timeout: 60_000 });
+    await page.getByRole('group', { name: 'Viewport' }).getByRole('button', { name: 'All sizes' }).click({ timeout: 60_000 });
     for (const [device, width] of [['mobile', 390], ['tablet', 834], ['desktop', 1280]] as const) {
       const heading = page.frameLocator(`[data-size="${device}"] iframe`).locator('h1');
       await expect(heading).toHaveText('One page, three sizes');

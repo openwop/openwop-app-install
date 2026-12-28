@@ -74,6 +74,25 @@ describe('loadBoardForView', () => {
   });
 });
 
+// #7224 — the host applies a due range on a paged read only, so a small board that is
+// normally read whole must page when a range is set, or the range is ignored.
+describe('a due-date range', () => {
+  it('pages even a small board, and every page and Show more carries the range', async () => {
+    api.getBoard.mockImplementation(async (_id: string, page?: { limit: number; column?: string }): Promise<KanbanBoardRead> => {
+      if (!page) throw new Error('a ranged board must not be read whole');
+      return { board: BOARD, cards: page.column === 'todo' ? [card('due', 'todo')] : [], workItems: [], total: page.column === 'done' ? 0 : 1 };
+    });
+    const due = { dueFrom: '2027-01-01', dueTo: '2027-01-14' };
+    const loaded = await loadBoardForView('b1', {}, due);
+    expect(loaded.cards.map((c) => c.id)).toEqual(['due']);
+    expect(api.getBoard.mock.calls.filter(([, page]) => page?.column).map(([, page]) => page)).toEqual([
+      { limit: BOARD_PAGE_SIZE, column: 'todo', ...due }, { limit: BOARD_PAGE_SIZE, column: 'done', ...due },
+    ]);
+    await loadMoreInColumn('b1', 'todo', 'c1', due);
+    expect(api.getBoard).toHaveBeenLastCalledWith('b1', { limit: BOARD_PAGE_SIZE, column: 'todo', ...due, cursor: 'c1' });
+  });
+});
+
 describe('ColumnShowMore', () => {
   it('shows how much is loaded, loads more on click, and hides once complete', () => {
     const onMore = vi.fn();

@@ -25,6 +25,11 @@ export interface BoundSite {
   /** ADR 1370 D5 — the language the address names (`pt` in `/pt/p/about`), as written.
    *  Not checked yet: the page route decides whether the site has it. */
   language?: string;
+  /** This request is for a page of the site, not one of its files or calls. */
+  document?: boolean;
+  /** One of the site's own files, or a statistics or consent call. The app-wide limiter
+   *  counts these per IP in buckets of their own, apart from pages and forms. */
+  siteCall?: 'file' | 'beacon';
 }
 const BOUND = Symbol.for('openwop.boundCustomDomain');
 

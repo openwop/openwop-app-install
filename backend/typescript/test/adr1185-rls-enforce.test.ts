@@ -335,6 +335,28 @@ describe('the storage wrapper', () => {
     expect(rlsCensusSnapshot().denials.runs ?? []).toEqual([]);
   });
 
+  it('a call admitted with a tenant keeps it when the response ends while it waits for a connection', async () => {
+    const seen: Array<ReturnType<typeof resolveTxScope>> = [];
+    let ended = false;
+    const impl: Storage = Object.assign(Object.create(null), {
+      // Like the Postgres adapter: wait for a connection, then resolve the scope for BEGIN.
+      getRun: async (): Promise<null> => {
+        await Promise.resolve();
+        ended = true;
+        seen.push(resolveTxScope());
+        return null;
+      },
+    });
+    const storage = scopeStorageMethods(impl);
+    setRlsRuntimeTables({ bind: ['runs'], enforced: ['runs'] });
+    await runUnderContract(2, async () => {
+      await storage.getRun('r1');
+      // The NEXT call starts after the response: refused loudly, never "no rows".
+      await expect(storage.getRun('r1')).rejects.toBeInstanceOf(TenantScopeMissingError);
+    }, { tenantOf: () => 'org:a', ended: () => ended });
+    expect(seen).toEqual([{ tenantId: 'org:a' }]);
+  });
+
   it('a method on tables that are not bound, or one the map does not name, is left alone', async () => {
     const { storage, seen } = fakeStorage();
     setRlsRuntimeTables({ bind: ['runs'], enforced: ['runs'] });

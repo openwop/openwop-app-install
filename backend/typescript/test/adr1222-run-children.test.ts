@@ -265,7 +265,13 @@ describe.each(backends)('ADR 1222 D1 — %s: every run-destroying site removes e
     const { doomed, decoy, tenant, other } = ids();
     await seedRun(s, raw, doomed, tenant);
     await seedRun(s, raw, decoy, other);
-    await s.deleteAllTenantData(tenant);
+    // Issue 7539 — the preview counts exactly this tenant's rows, and nothing once they are gone.
+    const preview = (await s.countTenantData(tenant)).rows;
+    expect(preview).toEqual({ runs: 1, ...Object.fromEntries(raw.tables.map((t) => [t, 1])) });
+    expect((await s.countTenantData(tenant)).rows, 'counting changes nothing').toEqual(preview);
+    const removed = await s.deleteAllTenantData(tenant);
+    expect({ runs: removed.runs, events: removed.events, interrupts: removed.interrupts }).toEqual({ runs: preview.runs, events: preview.events, interrupts: preview.interrupts });
+    expect((await s.countTenantData(tenant)).rows).toEqual({});
     expect(await leftovers(s, raw, doomed, tenant)).toEqual([]);
     expect((await leftovers(s, raw, decoy, other)).length).toBe(raw.tables.length + kvRowsOf(decoy, other).length);
   });

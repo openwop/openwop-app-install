@@ -19,6 +19,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { emitHostEvent } from '../../host/hostEventDispatcher.js';
@@ -779,4 +780,17 @@ function emitPromoted(tenantId: string, toEnv: string, hash: string, noop: boole
 }
 function emitApplied(tenantId: string, hash: string): void {
   void emitHostEvent({ type: 'host.environments.applied', tenantId, payload: { snapshotHash: hash } });
+}
+
+/** ADR 1227 P5 (PRV-7) — the workspace's environments, config snapshots,
+ *  promotions and settings, for the business export. Snapshots hold no secret
+ *  values (ADR 0387: a config domain never copies one). */
+export async function exportEnvironmentsData(tenantId: string): Promise<FeatureDataSections> {
+  const own = <T extends { tenantId: string }>(rows: T[]): T[] => rows.filter((r) => r.tenantId === tenantId);
+  return {
+    environments: own(await environments.listForTenantIndexed(tenantId)),
+    snapshots: own(await snapshots.listForTenantIndexed(tenantId)),
+    promotions: own(await promotions.listForTenantIndexed(tenantId)),
+    settings: own(await settingsStore.listForTenantIndexed(tenantId)),
+  };
 }

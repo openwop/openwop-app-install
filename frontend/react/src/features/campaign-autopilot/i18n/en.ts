@@ -36,6 +36,7 @@ export const messages = {
   launchForbidden: "You need edit access to this client to launch its campaign.",
   viewOnly: "You can see this checklist; launching needs edit access to this client.",
   "item_ad-account": "The client's ad account is connected",
+  missing_choose_ad_account: "choose one on the Plan step",
   missing_reconnect_meta: "reconnect Meta",
   missing_reconnect_google: "reconnect Google Ads",
   missing_reconnect_tiktok: "reconnect TikTok",

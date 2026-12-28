@@ -46,6 +46,7 @@ import { registerSubjectExporter, type SubjectExportSections } from './subjectEx
 import { agentStorageId } from '../executor/agentIdAliases.js';
 import { ERASED, subjectKeyForms } from './subjectErasureRedaction.js';
 import { isDelegatedSubject, registerIssuerRemovedHandler } from './delegatedSubject.js';
+import { currentRunLimits, joinRunLimits, type RunLimits } from './runLimits.js';
 import { pausesWithCauser } from './scheduledJobFireGates.js';
 import { membershipDefinesPresence } from './accessControlService.js';
 import { isSessionAuthorityRegistered, resolveSessionSubject, resolveSessionSubjectByPersonalTenant } from './sessionAuthority.js';
@@ -151,6 +152,9 @@ export interface ScheduledJob {
   pausedBy?: 'person' | 'feature';
   /** Free-form attribution carried onto a schedule-fired run's metadata. */
   metadata?: Record<string, unknown>;
+  /** ADR 0787 (note of 2026-12-26) — the limits of the run that set this schedule up, for
+   *  every run it fires. Taken from that run here; no caller and no client can pass them. */
+  runLimits?: RunLimits;
   /** Run-level `configurable` for fired runs — e.g. `connections: ['google']`,
    *  the ADR 0024 §4 / Option C credential opt-in the assistant loops use. */
   configurable?: Record<string, unknown>;
@@ -356,7 +360,7 @@ async function bumpJobsGeneration(): Promise<void> {
 
 const jobs = new DurableCollection<ScheduledJob>('scheduler:job', (j) => j.jobId);
 declareCollection('scheduler:job', { // ADR 1169 P2
-  owner: 'host', description: 'One scheduled job of a tenant: cron or interval, the workflow it fires, its owning roster member, user or subject, enabled state, fire bookkeeping, metadata (including who it acts as), configurable and per-fire inputs', tenantKey: 'field', pii: ['ownerUserId', 'ownerSubject', 'metadata', 'inputs'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the job, its roster member or its owning project is deleted' }, references: [{ field: 'rosterId', target: 'roster', onDelete: 'cascade' }, { field: 'ownerSubject.id', target: 'projects:project', onDelete: 'cascade', when: { field: 'ownerSubject.kind', in: ['project'] } }, { field: 'ownerSubject.id', target: 'roster', onDelete: 'keep', when: { field: 'ownerSubject.kind', in: ['agent'] } }, { field: 'workflowId', target: 'wfreg', onDelete: 'refuse' }],
+  owner: 'host', description: 'One scheduled job of a tenant: cron or interval, the workflow it fires, its owning roster member, user or subject, enabled state, fire bookkeeping, metadata (including who it acts as), configurable and per-fire inputs', tenantKey: 'field', pii: ['ownerUserId', 'ownerSubject', 'metadata', 'runLimits', 'inputs'], erasure: 'eraser', eraser: 'eraseSubjectSchedules', retention: { kind: 'permanent', reason: 'kept until the job, its roster member or its owning project is deleted' }, references: [{ field: 'rosterId', target: 'roster', onDelete: 'cascade' }, { field: 'ownerSubject.id', target: 'projects:project', onDelete: 'cascade', when: { field: 'ownerSubject.kind', in: ['project'] } }, { field: 'ownerSubject.id', target: 'roster', onDelete: 'keep', when: { field: 'ownerSubject.kind', in: ['agent'] } }, { field: 'workflowId', target: 'wfreg', onDelete: 'refuse' }],
   // ADR 1222 D9 — `refuse`, not `keep`: deleteTenantWorkflow refuses (`workflow_scheduled`)
   // while a job names the workflow (RI-9), so a delete path that skips that guard
   // shows as `refuse-violated` instead of passing as a kept reference.
@@ -486,11 +490,12 @@ function jobActors(job: ScheduledJob): string[] {
   return out;
 }
 
-/** ADR 0908 D2 — the people a job STOPS with: its actors and, for a feature that says so,
- *  the person who caused it. That person is not an actor: nothing is granted from here. */
+/** ADR 0908 D2 — the people a job STOPS with: its actors, the people behind the limited run
+ *  that set it up and, for a feature that says so, the person who caused it. Those are not
+ *  actors: nothing is granted from here. */
 function jobPeople(job: ScheduledJob): string[] {
   const causer = job.metadata?.orgScopeSubject;
-  return typeof causer === 'string' && pausesWithCauser(job) ? [...jobActors(job), causer] : jobActors(job);
+  return [...jobActors(job), ...(job.runLimits?.people ?? []), ...(typeof causer === 'string' && pausesWithCauser(job) ? [causer] : [])];
 }
 
 /** Does `job` stop with `subject`, in any of the forms a store spells it
@@ -714,6 +719,7 @@ export async function registerJob(
   // for the Schedules tab + cancel). Grade-pass fix GC-R2: the sentinel is
   // OPT-IN — a typo'd cadence must not become a surprise one-shot (and since
   // ADR 0787 D6 an enabled typo is refused outright).
+  const limits = currentRunLimits();
   const build = (timezone: string | undefined, nextFireAt: number | null): ScheduledJob => ({
     jobId: input.jobId,
     tenantId: input.tenantId,
@@ -727,6 +733,7 @@ export async function registerJob(
     ...(input.ownerSubject !== undefined ? { ownerSubject: input.ownerSubject } : {}),
     ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
     ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+    ...(limits ? { runLimits: limits } : {}),
     ...(input.configurable !== undefined ? { configurable: input.configurable } : {}),
     ...(input.inputs !== undefined ? { inputs: input.inputs } : {}),
     ...(input.featureId !== undefined ? { featureId: input.featureId } : {}),
@@ -771,6 +778,11 @@ export async function registerJob(
     // workspace, as that same actor. The pause survives unless the new row acts
     // as someone else entirely.
     let next = job;
+    // A feature that saves its own job again, outside the run that made it, still names
+    // that run's key as the actor: the people behind it stay too.
+    if (!limits && prior?.runLimits && prior.metadata?.actingUserId === job.metadata?.actingUserId) {
+      next = { ...next, runLimits: prior.runLimits };
+    }
     // A replace that names no owner keeps the project (or board) the job belongs
     // to. Dropping it moved a private project's schedule out from under the
     // project's own access check, so the whole workspace could read it.
@@ -889,7 +901,8 @@ export function isErasedJob(job: ScheduledJob): boolean {
     // ADR 0985 D1 (architect H3) — the person who CAUSED an actorless job (a
     // scheduled chat's creator) is erased too: the host eraser disables such a
     // job, and this makes that terminal at every door, the claim fence included.
-    || job.metadata?.orgScopeSubject === ERASED;
+    || job.metadata?.orgScopeSubject === ERASED
+    || (job.runLimits?.people.includes(ERASED) ?? false);
 }
 
 /** Enable/disable a job. Returns the updated job, or null when not found.
@@ -934,6 +947,7 @@ export async function updateJob(
   requestedPatch: ScheduledJobPatch | ((job: Readonly<ScheduledJob>) => ScheduledJobPatch | null),
 ): Promise<ScheduledJob | null> {
   const nowMs = Date.now();
+  const limits = currentRunLimits();
   return mutateJob(jobId, (job) => {
     const patch = typeof requestedPatch === 'function' ? requestedPatch(job) : requestedPatch;
     if (patch === null) return null;
@@ -947,6 +961,13 @@ export async function updateJob(
     if (patch.actingUserId !== undefined) {
       const { personalTenant: _previousActors, ...rest } = job.metadata ?? {};
       job.metadata = { ...rest, actingUserId: patch.actingUserId, ...(patch.personalTenant !== undefined ? { personalTenant: patch.personalTenant } : {}) };
+    }
+    // A new actor answers for the job as it now is. Without one, a limited run that chose
+    // what the job does adds its limits to those already there.
+    if (patch.actingUserId !== undefined) {
+      if (limits) job.runLimits = limits; else delete job.runLimits;
+    } else if (limits && (patch.workflowId !== undefined || patch.inputs !== undefined)) {
+      job.runLimits = joinRunLimits(job.runLimits, limits)!;
     }
     // A new workflow chosen without naming who chose it (the project door) is not known
     // to be the stored person's choice, so their own-workspace stamp does not carry over.
@@ -1249,7 +1270,7 @@ export async function eraseSubjectSchedules(tenantId: string, subjectKey: string
       // ADR 0879 D7 — a feature job that fires FOR a person (a scheduled chat's
       // creator, `metadata.orgScopeSubject`) is theirs for DSAR too.
       const firesForErasedUser = typeof job.metadata?.orgScopeSubject === 'string' && forms.has(job.metadata.orgScopeSubject);
-      const ownedByUser = (s?.kind === 'user' && forms.has(s.id)) || (job.ownerUserId !== undefined && forms.has(job.ownerUserId)) || actsAsErasedUser || firesForErasedUser;
+      const ownedByUser = (s?.kind === 'user' && forms.has(s.id)) || (job.ownerUserId !== undefined && forms.has(job.ownerUserId)) || actsAsErasedUser || firesForErasedUser || (job.runLimits?.people.some((p) => forms.has(p)) ?? false);
       if (!ownedByUser) return null;
       job.enabled = false;
       delete job.planPause; // ADR 0820 §7 — an erased person's job never auto-resumes
@@ -1266,6 +1287,7 @@ export async function eraseSubjectSchedules(tenantId: string, subjectKey: string
       if (job.metadata && typeof job.metadata.orgScopeSubject === 'string' && forms.has(job.metadata.orgScopeSubject)) {
         job.metadata = { ...job.metadata, orgScopeSubject: ERASED };
       }
+      if (job.runLimits) job.runLimits = { ...job.runLimits, people: job.runLimits.people.map((p) => (forms.has(p) ? ERASED : p)) };
       return job;
     });
   }
@@ -1358,7 +1380,7 @@ export async function exportSubjectSchedules(tenantId: string, subjectKey: strin
     const s = scheduleSubject(job);
     const acting = typeof job.metadata?.actingUserId === 'string' && forms.has(job.metadata.actingUserId);
     const firesFor = typeof job.metadata?.orgScopeSubject === 'string' && forms.has(job.metadata.orgScopeSubject);
-    const owned = (s?.kind === 'user' && forms.has(s.id)) || (job.ownerUserId !== undefined && forms.has(job.ownerUserId)) || acting || firesFor;
+    const owned = (s?.kind === 'user' && forms.has(s.id)) || (job.ownerUserId !== undefined && forms.has(job.ownerUserId)) || acting || firesFor || (job.runLimits?.people.some((p) => forms.has(p)) ?? false);
     if (!owned) continue;
     const metadata = job.metadata ? { ...job.metadata } : undefined;
     if (metadata) {
@@ -1371,6 +1393,7 @@ export async function exportSubjectSchedules(tenantId: string, subjectKey: strin
       ...(job.ownerUserId !== undefined ? { ownerUserId: mask(job.ownerUserId) } : {}),
       ...(job.ownerSubject?.kind === 'user' ? { ownerSubject: { kind: 'user', id: mask(job.ownerSubject.id) } } : {}),
       ...(metadata ? { metadata } : {}),
+      ...(job.runLimits ? { runLimits: { ...job.runLimits, people: job.runLimits.people.map(mask) } } : {}),
     });
   }
   return rows.length ? { scheduledJobs: rows } : {};

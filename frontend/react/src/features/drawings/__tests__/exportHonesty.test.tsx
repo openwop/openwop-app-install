@@ -15,9 +15,9 @@ import { render, cleanup, fireEvent, act, screen } from '@testing-library/react'
 import { InteractiveDrawing } from '../InteractiveDrawing.js';
 import type { DrawingDoc } from '../definition.js';
 
-const { toastWarning, toastError, toastInfo, copyPngToClipboard, svgStringToPngBlob, inlineSvgImageHrefs, downloadBlob } = vi.hoisted(() => ({
+const { toastWarning, toastError, toastInfo, copyPngToClipboard, svgStringToPngBlob, svgPagesToPdfBlob, inlineSvgImageHrefs, downloadBlob } = vi.hoisted(() => ({
   toastWarning: vi.fn(), toastError: vi.fn(), toastInfo: vi.fn(),
-  copyPngToClipboard: vi.fn(), svgStringToPngBlob: vi.fn(), inlineSvgImageHrefs: vi.fn(),
+  copyPngToClipboard: vi.fn(), svgStringToPngBlob: vi.fn(), svgPagesToPdfBlob: vi.fn(), inlineSvgImageHrefs: vi.fn(),
   downloadBlob: vi.fn(),
 }));
 
@@ -27,7 +27,7 @@ vi.mock('../../../ui/toast.js', async (orig) => {
 });
 vi.mock('../../../canvas/exportUtils.js', async (orig) => ({
   ...(await orig<typeof import('../../../canvas/exportUtils.js')>()),
-  inlineSvgImageHrefs, svgStringToPngBlob, copyPngToClipboard, downloadBlob,
+  inlineSvgImageHrefs, svgStringToPngBlob, svgPagesToPdfBlob, copyPngToClipboard, downloadBlob,
 }));
 
 const DOC: DrawingDoc = { title: 'Plan', shapes: [{ kind: 'rect', x: 40, y: 40, width: 120, height: 80 }], width: 360, height: 360 };
@@ -50,7 +50,7 @@ const mount = (): void => {
 
 /** Exact accessible names ("Export PNG" vs "Copy PNG" — a /PNG/ match only
  *  worked by DOM order). */
-const clickExport = async (name: 'Export SVG' | 'Export PNG' | 'Copy PNG'): Promise<void> => {
+const clickExport = async (name: 'Export SVG' | 'Export PNG' | 'Export PDF' | 'Copy PNG'): Promise<void> => {
   const btn = screen.getByRole('button', { name });
   await act(async () => { fireEvent.click(btn); });
 };
@@ -80,6 +80,18 @@ describe('DRAW-G3 — the export says what it could not embed', () => {
     await clickExport('Export PNG');
     expect(toastWarning).toHaveBeenCalledWith('1 image(s) could not be embedded and are missing from the exported file.');
     expect(downloadBlob).toHaveBeenCalledWith(expect.any(Blob), 'Plan.png');
+  });
+
+  it('the PDF is one page the size of the drawing, in dark ink, and says when it could not be made', async () => {
+    svgPagesToPdfBlob.mockResolvedValueOnce(new Blob(['%PDF'])).mockResolvedValueOnce(null);
+    mount();
+    await clickExport('Export PDF');
+    expect(String(inlineSvgImageHrefs.mock.calls[0]![0])).toContain('color: black');
+    expect(svgPagesToPdfBlob).toHaveBeenCalledWith([{ svg: '<svg/>', width: 360, height: 360 }]);
+    expect(downloadBlob).toHaveBeenCalledWith(expect.any(Blob), 'Plan.pdf');
+    await clickExport('Export PDF');
+    expect(downloadBlob).toHaveBeenCalledTimes(1);
+    expect(toastError).toHaveBeenCalledWith('Export failed');
   });
 
   it('stays quiet when everything embedded', async () => {

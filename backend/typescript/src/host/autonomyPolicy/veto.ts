@@ -46,7 +46,7 @@ export interface VetoRecord {
 
 const vetoes = new DurableCollection<VetoRecord>('autonomy:veto', (r) => r.key, undefined, (r) => r.tenantId);
 declareCollection('autonomy:veto', { // ADR 1169 P2
-  owner: 'host', description: 'The veto window of one campaign step: run, gate, action class, rule, frozen notify spec, deadline, status, and who vetoed it and why', tenantKey: 'indexed', pii: ['vetoedBy', 'reason', 'notify'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept as the record of the gate while its campaign exists; deleted with the campaign (ADR 1169 RI-9), and a campaign-less window only by tenant teardown' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
+  owner: 'host', description: 'The veto window of one campaign step: run, gate, action class, rule, frozen notify spec, deadline, status, and who vetoed it and why', tenantKey: 'indexed', pii: ['vetoedBy', 'reason', 'notify'], erasure: 'eraser', eraser: 'eraseAutonomyPolicySubject', retention: { kind: 'permanent', reason: 'kept as the record of the gate while its campaign exists; deleted with the campaign (ADR 1169 RI-9), and a campaign-less window only by tenant teardown' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
 });
 
 export const vetoIdFor = (tenantId: string, runId: string, gateKey: string): string =>

@@ -27,7 +27,7 @@
 
 import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
-import { hasAssistantWriteAuthority } from '../../host/actionQueue/writeAuthority.js';
+import { hasAssistantReadAuthority, hasAssistantWriteAuthority } from '../../host/actionQueue/writeAuthority.js';
 import { buildAssistantSurface } from './surface.js';
 import { PRIORITY_PROFILES } from './prioritization.js';
 import { ENQUEUEABLE_ACTION_KINDS } from './assistantService.js';
@@ -61,6 +61,15 @@ function surfaceFor(scope: BundleScope): ReturnType<typeof buildAssistantSurface
   return buildAssistantSurface({ tenantId: scope.tenantId });
 }
 
+/**
+ * The surface for the commitment reads and writes. It is the acting person's only in a turn
+ * they asked for in a conversation nobody else reads (`isPrivateTurn`). Anywhere else, a
+ * shared room or an agent step inside a workflow, it stays on the workspace's shared ones.
+ */
+function personSurfaceFor(scope: BundleScope): ReturnType<typeof buildAssistantSurface> {
+  return buildAssistantSurface({ tenantId: scope.tenantId, ...(scope.actingUserId ? { actingUserId: scope.actingUserId } : {}) }, scope.privateTurn ? { asPerson: true } : {});
+}
+
 export function registerAssistantAgentTools(): void {
   // ── Reads (grounding; fail EMPTY without an acting user) ──────────────
 
@@ -70,7 +79,7 @@ export function registerAssistantAgentTools(): void {
     def: {
       name: ASSISTANT_LIST_COMMITMENTS_TOOL_ID,
       description:
-        "List the workspace memory graph's commitments (owner, description, due date, status, extraction confidence, "
+        "List the commitments this person may see: their own and the workspace's shared ones (owner, description, due date, status, extraction confidence, "
         + 'and the source they were extracted from). Read this BEFORE upserting or projecting a commitment so you do not '
         + 'duplicate or contradict what is already tracked. Read-only.',
       inputSchema: {
@@ -84,10 +93,12 @@ export function registerAssistantAgentTools(): void {
     },
     async run(input, scope) {
       if (!scope.actingUserId) return { content: JSON.stringify({ commitments: [] }) };
+      // #7214 — the route's access (`wrapRead` → workspace:read). Fails EMPTY.
+      if (!(await hasAssistantReadAuthority(scope.tenantId, scope.actingUserId))) return { content: JSON.stringify({ commitments: [] }) };
       // Core-shrink Wave 2 (ADR 1106 D3.5) — the access the routes ask (toggle + plan).
       const access = await resolveFeatureAccess(ASSISTANT_TOGGLE, scope);
       if (access?.enabled !== true) return featureUnavailable(access, ASSISTANT_LABEL);
-      const out = await surfaceFor(scope).listCommitments!({
+      const out = await personSurfaceFor(scope).listCommitments!({
         ...(str(input.status) ? { status: str(input.status) } : {}),
         ...(str(input.projectId) ? { projectId: str(input.projectId) } : {}),
       });
@@ -111,6 +122,9 @@ export function registerAssistantAgentTools(): void {
     },
     async run(input, scope) {
       if (!scope.actingUserId) return { content: JSON.stringify({ pendingActions: [] }) };
+      // #7214 — the route's access (`wrapWrite` → workspace:write): the queue
+      // holds drafted bodies and recipient addresses. Fails EMPTY.
+      if (!(await hasAssistantWriteAuthority(scope.tenantId, scope.actingUserId))) return { content: JSON.stringify({ pendingActions: [] }) };
       // Core-shrink Wave 2 (ADR 1106 D3.5) — the access the routes ask (toggle + plan).
       const access = await resolveFeatureAccess(ASSISTANT_TOGGLE, scope);
       if (access?.enabled !== true) return featureUnavailable(access, ASSISTANT_LABEL);
@@ -154,10 +168,12 @@ export function registerAssistantAgentTools(): void {
     },
     async run(input, scope) {
       if (!scope.actingUserId) return { content: JSON.stringify({ brief: null, note: 'A briefing reads the principal\'s graph — available only on a human-initiated turn.' }) };
+      // #7214 — the route's access (`wrapRead` → workspace:read). Fails EMPTY.
+      if (!(await hasAssistantReadAuthority(scope.tenantId, scope.actingUserId))) return { content: JSON.stringify({ brief: null, note: 'A briefing reads the workspace\'s graph — this person has no read access to it.' }) };
       // Core-shrink Wave 2 (ADR 1106 D3.5) — the access the routes ask (toggle + plan).
       const access = await resolveFeatureAccess(ASSISTANT_TOGGLE, scope);
       if (access?.enabled !== true) return featureUnavailable(access, ASSISTANT_LABEL);
-      const out = await surfaceFor(scope).composeBriefing!({
+      const out = await personSurfaceFor(scope).composeBriefing!({
         ...(str(input.profile) ? { profile: str(input.profile) } : {}),
       });
       return { content: JSON.stringify(out) };
@@ -182,7 +198,7 @@ export function registerAssistantAgentTools(): void {
           description: { type: 'string', minLength: 1, description: 'The commitment, as one imperative line.' },
           owner: {
             type: 'object',
-            description: "Who owes it: {kind:'self'} for the principal, {kind:'crm-contact', orgId, contactId}, or {kind:'email', address}.",
+            description: "Who owes it: {kind:'self'} for the person you are talking to (the default). It is private to them only when they ask in a conversation of their own, and only if the workspace does not already share it. `owner.kind` in the result says which: `member` is private, `self` is shared), {kind:'crm-contact', orgId, contactId}, or {kind:'email', address}.",
             additionalProperties: true,
           },
           source: {
@@ -208,7 +224,7 @@ export function registerAssistantAgentTools(): void {
       }
       const description = str(input.description);
       if (!description) return toolError('validation_error', '`description` is required.');
-      const out = await surfaceFor(scope).upsertCommitment!({
+      const out = await personSurfaceFor(scope).upsertCommitment!({
         description,
         ...(input.owner && typeof input.owner === 'object' ? { owner: input.owner } : {}),
         ...(input.source && typeof input.source === 'object' ? { source: input.source } : {}),
@@ -229,13 +245,14 @@ export function registerAssistantAgentTools(): void {
         "Project a tracked commitment onto the owner's kanban board (through the kanban owner) so the work is visible and "
         + 'actionable. Idempotent by back-reference: an already-projected commitment returns its existing card; a '
         + 'human-dismissed card is NOT recreated. Read the commitments first (openwop:assistant.list-commitments) to get '
-        + 'the commitmentId. Writes internal state only.',
+        + 'the commitmentId. Anyone in the workspace can open a board, so this shows the text of a private commitment '
+        + 'to everyone: do that only when its owner asks. Writes internal state only.',
       inputSchema: {
         type: 'object',
         properties: {
           commitmentId: { type: 'string', minLength: 1, description: 'The commitment to project (from list-commitments).' },
-          boardId: { type: 'string', description: "Optional target board id (defaults to the owner's board)." },
-          ownerUserId: { type: 'string', description: "Optional board-owner user id (defaults to the commitment's owner)." },
+          boardId: { type: 'string', description: "The board to put it on. Give this or ownerUserId; no board is assumed." },
+          ownerUserId: { type: 'string', description: 'Put it on this user\'s personal board instead of naming a board.' },
         },
         required: ['commitmentId'],
         additionalProperties: false,
@@ -251,7 +268,8 @@ export function registerAssistantAgentTools(): void {
       }
       const commitmentId = str(input.commitmentId);
       if (!commitmentId) return toolError('validation_error', '`commitmentId` is required.');
-      const out = await surfaceFor(scope).projectToBoard!({
+      if (!str(input.boardId) && !str(input.ownerUserId)) return toolError('validation_error', 'Name the board: `boardId`, or `ownerUserId` for a personal board.');
+      const out = await personSurfaceFor(scope).projectToBoard!({
         commitmentId,
         ...(str(input.boardId) ? { boardId: str(input.boardId) } : {}),
         ...(str(input.ownerUserId) ? { ownerUserId: str(input.ownerUserId) } : {}),
@@ -263,6 +281,7 @@ export function registerAssistantAgentTools(): void {
   registerFeatureAgentTool({
     contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
+    outboundMessage: 'draft',
     def: {
       name: ASSISTANT_ENQUEUE_ACTION_TOOL_ID,
       description:

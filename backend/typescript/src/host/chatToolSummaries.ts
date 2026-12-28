@@ -69,7 +69,7 @@ const keyOf = (r: Pick<ToolSummaryRow, 'tenantId' | 'conversationRunId' | 'turnM
 // Literal names: the ADR 0464 coverage tripwire reads DurableCollection literals.
 const rows = new DurableCollection<ToolSummaryRow>('chat:tool-summary', keyOf);
 declareCollection('chat:tool-summary', { // ADR 1169 P2
-  owner: 'host', description: 'The plain-text display summary of one chat tool call on one turn, with the tool name and the user the tools acted for', tenantKey: 'id-prefix', pii: ['actingUserId', 'summary'], erasure: 'eraser', retention: { kind: 'operational', days: 90 }, references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
+  owner: 'host', description: 'The plain-text display summary of one chat tool call on one turn, with the tool name and the user the tools acted for', tenantKey: 'id-prefix', pii: ['actingUserId', 'summary'], erasure: 'eraser', eraser: 'eraseSubjectToolSummaries', retention: { kind: 'operational', days: 90 }, references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
 });
 /** The conversation-keyed index: `${tenant}:${conversationId}:${primary key}`. */
 interface ToolSummaryIndexRow { tenantId: string; conversationId: string; key: string; createdAt: string }

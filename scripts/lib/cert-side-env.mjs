@@ -64,7 +64,34 @@ export const BENIGN = new Set(['OPENWOP_EMAIL_TEST_SEND_PER_HOUR']);
 /** The shape the grep uses, so a name nobody has classified is refused too. */
 export const SEAM_SHAPE = /MOCK|ALLOW_PRIVATE|^OPENWOP_TEST_/;
 
-export function deriveEnv(prodService, serviceName) {
+/** The entry shape of OPENWOP_UI_PLUGIN_OPERATOR_TRUST (features/ui-plugins/operatorTrustedPacks.ts). */
+const TRUST_KEYS = ['pack', 'publicKey', 'signature', 'tenant'];
+
+/**
+ * The side service's UI-plugin operator trust: prod's entries with ONLY `tenant`
+ * rewritten to the side's operator tenant. Prod names `conformance-prod`, the tenant
+ * its own cuts run as; the side's operator key is bound elsewhere, so the RFC 0238
+ * fixture artifact was never seeded for the caller and both ui-plugin rows failed
+ * their control read (MEASURED 2026-12-26, the fourth attempt). The operator's
+ * signature covers {entries, manifestSha256, pack, version}, not `tenant`, so every
+ * other field stays the same string and verification is unchanged. Anything that
+ * is not an array of exactly that shape is refused, never passed through.
+ */
+export function sideOperatorTrust(raw, operatorTenant) {
+  if (typeof operatorTenant !== 'string' || !/^[A-Za-z0-9._-]+$/.test(operatorTenant)) throw new Error('refusing: no valid operator tenant for OPENWOP_UI_PLUGIN_OPERATOR_TRUST');
+  let entries;
+  try { entries = JSON.parse(raw); } catch { throw new Error('refusing: OPENWOP_UI_PLUGIN_OPERATOR_TRUST does not parse'); }
+  if (!Array.isArray(entries)) throw new Error('refusing: OPENWOP_UI_PLUGIN_OPERATOR_TRUST is not an array');
+  return JSON.stringify(entries.map((e, i) => {
+    const keys = e && typeof e === 'object' && !Array.isArray(e) ? Object.keys(e).sort() : [];
+    if (keys.join(',') !== TRUST_KEYS.join(',') || TRUST_KEYS.some((k) => typeof e[k] !== 'string')) {
+      throw new Error(`refusing: OPENWOP_UI_PLUGIN_OPERATOR_TRUST entry ${i} is not {pack, tenant, publicKey, signature}`);
+    }
+    return { ...e, tenant: operatorTenant };
+  }));
+}
+
+export function deriveEnv(prodService, serviceName, operatorTenant) {
   const env = prodService?.spec?.template?.spec?.containers?.[0]?.env ?? [];
   const out = {};
   for (const e of env) {
@@ -72,6 +99,7 @@ export function deriveEnv(prodService, serviceName) {
     if (DROP.has(e.name) || DROP_PREFIXES.some((p) => e.name.startsWith(p))) continue;
     out[e.name] = String(e.value ?? '');
   }
+  if (out.OPENWOP_UI_PLUGIN_OPERATOR_TRUST !== undefined) out.OPENWOP_UI_PLUGIN_OPERATOR_TRUST = sideOperatorTrust(out.OPENWOP_UI_PLUGIN_OPERATOR_TRUST, operatorTenant);
   for (const [k, v] of Object.entries(SET)) out[k] = v ?? serviceName;
   const bad = Object.keys(out).filter((k) => NEVER_NAMES.has(k)
     || (SEAM_SHAPE.test(k) && !BENIGN.has(k) && !Object.prototype.hasOwnProperty.call(SET, k)));
@@ -87,11 +115,12 @@ if (isEntryModule(import.meta.url)) {
   const a = process.argv.slice(2);
   const prodPath = a[a.indexOf('--prod') + 1];
   const service = a[a.indexOf('--service') + 1];
-  if (!prodPath || !service || a.indexOf('--prod') < 0 || a.indexOf('--service') < 0) {
-    process.stderr.write('usage: cert-side-env.mjs --prod <json> --service <name>\n'); process.exit(2);
+  const tenant = a.indexOf('--operator-tenant') >= 0 ? a[a.indexOf('--operator-tenant') + 1] : undefined;
+  if (!prodPath || !service || !tenant || a.indexOf('--prod') < 0 || a.indexOf('--service') < 0) {
+    process.stderr.write('usage: cert-side-env.mjs --prod <json> --service <name> --operator-tenant <tenant>\n'); process.exit(2);
   }
   try {
-    const env = deriveEnv(JSON.parse(readFileSync(prodPath, 'utf8')), service);
+    const env = deriveEnv(JSON.parse(readFileSync(prodPath, 'utf8')), service, tenant);
     process.stdout.write(Object.entries(env).map(([k, v]) => `${k}: ${yamlQuote(v)}`).join('\n') + '\n');
   } catch (e) { process.stderr.write(`cert-side-env: ${e.message}\n`); process.exit(1); }
 }

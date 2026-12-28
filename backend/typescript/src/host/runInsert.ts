@@ -23,6 +23,7 @@
  * what makes that possible to state once rather than per route.
  */
 
+import { applyRunLimits } from './runLimits.js';
 import { CURRENT_ENGINE_VERSION } from '../storage/eventEra.js';
 import { AdmissionRefusedError, type InsertRunOptions, type Storage } from '../storage/storage.js';
 import type { RunRecord } from '../types.js';
@@ -253,6 +254,8 @@ export async function insertRunWithStartContext(
      * it would be re-dispatched against the wrong definition.
      */
     enqueueDispatch?: boolean;
+    /** Keys that started this run without being its actor (`host/runLimits.ts`). */
+    limitKeys?: readonly string[];
     /**
      * ADR 0549 H56 — the caller holds an HTTP `Idempotency-Key` claim for this
      * run: commit it `completed` in the SAME storage transaction as the run
@@ -268,6 +271,8 @@ export async function insertRunWithStartContext(
     admission: RunAdmissionPolicy;
   },
 ): Promise<void> {
+  // First: everything below reads who the run acts for.
+  applyRunLimits(run, ctx.definition, ctx.limitKeys);
   if (ctx.definition && (run.metadata as Record<string, unknown> | undefined)?.definitionRevision === undefined) {
     run.metadata = { ...(run.metadata ?? {}), definitionRevision: revisionHashOf(ctx.definition) };
   }

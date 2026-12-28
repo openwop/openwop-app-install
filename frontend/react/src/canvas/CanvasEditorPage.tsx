@@ -81,7 +81,7 @@ import { CanvasWorkbench, CanvasWorkbenchStatus } from './CanvasWorkbench.js';
 import { appHomeHref } from '../chrome/appHome.js';
 import type { FrameBase } from './frameOps.js';
 import type { TreeNodeBase } from './treeOps.js';
-import type { CanvasPropDef, CanvasSelectionInfo, CanvasTypeDefinition, ElementActions, ElementsCollectionDef, FramesTraitDef, TreeTraitDef } from './types.js';
+import type { CanvasFrameRef, CanvasPropDef, CanvasSelectionInfo, CanvasTypeDefinition, ElementActions, ElementsCollectionDef, FramesTraitDef, TreeTraitDef } from './types.js';
 
 const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 
@@ -812,14 +812,19 @@ export function CanvasEditorPage<
     clearSel();
   }, [shortcutsOpen, activeTool, clearSel, history, t, setAnnounce, setShortcutsOpen]);
 
-  const addElementOf = useCallback((col: ElementsCollectionDef, adder: { id: string; label?: string; make: () => Record<string, unknown> }) => {
+  /** A frame as a type's slots see it. */
+  const frameRef = useCallback((f: { id: string; name: string }): CanvasFrameRef => (
+    { id: f.id, name: f.name, saved: collab.enabled || savedFrameIds.has(f.id) }
+  ), [collab.enabled, savedFrameIds]);
+
+  const addElementOf = useCallback((col: ElementsCollectionDef, adder: { id: string; label?: string; make: ElementsCollectionDef['adders'][number]['make'] }) => {
     let idx = -1;
     // Style memory (ADR 0333 Phase 2): the last style used for this kind rides
     // over the adder's defaults — tldraw's "style follows you" convention.
-    const el = { ...adder.make(), ...(col.styleKeys ? recallStyle(def.canvasTypeId, col.key, adder.id) : {}) };
+    const el = { ...adder.make({ orgId: orgId ?? '', canvasId: canvasId ?? '', activeFrame: frame ? frameRef(frame) : null }), ...(col.styleKeys ? recallStyle(def.canvasTypeId, col.key, adder.id) : {}) };
     editDoc((d) => { idx = addElement(d, col.key, el, col.max); });
     if (idx >= 0) { selectEl(col.key, idx); setAnnounce(t('annAdded', { type: adder.label ?? ttFn(`add_${adder.id}`) })); }
-  }, [editDoc, t, ttFn, selectEl, def.canvasTypeId, setAnnounce]);
+  }, [editDoc, t, ttFn, selectEl, def.canvasTypeId, setAnnounce, orgId, canvasId, frame, frameRef]);
 
   const moveElementSel = useCallback((dir: -1 | 1) => {
     if (!selEl) return;
@@ -1665,6 +1670,9 @@ export function CanvasEditorPage<
   const onFrameMenu = useCallback((i: number): MenuEntry[] => {
     if (!doc || !framesDef || !frameOps) return [];
     const s = frames[i];
+    const typeItems = s && orgId && canvasId
+      ? def.frameMenuItems?.({ orgId, canvasId, docName, dirty, frame: frameRef(s), writeAccess, t: ttFn }) ?? []
+      : [];
     return [
       { id: 'rename', label: tt('renameFrame'), onSelect: () => { setRenameVal(s?.name ?? ''); setRenamingIdx(i); } },
       { id: 'duplicate', label: tt('duplicateFrame'), disabled: frames.length >= framesDef.max, onSelect: () => {
@@ -1697,6 +1705,7 @@ export function CanvasEditorPage<
         editDoc((d) => { idx = frameOps.addFrameFromTemplate(d, { name: clip.name || tt('frameDefaultName', { n: frames.length + 1 }), content: clip.content }); });
         if (idx >= 0) { setFrameIdx(idx); setSelPath(null); setAnnounce(t('annFramePasted')); }
       } },
+      ...(typeItems.length ? [{ id: 'sepType', separator: true } satisfies MenuEntry, ...typeItems.map((it): MenuEntry => ({ ...it, id: `type:${it.id}` }))] : []),
       { id: 'sep2', separator: true },
       { id: 'delete', label: tt('deleteFrame'), disabled: frames.length <= 1, onSelect: () => {
         void (async () => {
@@ -1709,7 +1718,7 @@ export function CanvasEditorPage<
         })();
       } },
     ];
-  }, [doc, frames, framesDef, homeFlag, isHome, editDoc, frameOps, t, tt, def.canvasTypeId, setAnnounce]);
+  }, [doc, frames, framesDef, homeFlag, isHome, editDoc, frameOps, t, tt, ttFn, def, orgId, canvasId, docName, dirty, writeAccess, frameRef, setAnnounce]);
 
   const onFrameTabDrop = useCallback((e: React.DragEvent, toIdx: number) => {
     if (!frameOps) return;
@@ -1877,6 +1886,7 @@ export function CanvasEditorPage<
   const selIdx = selPath?.[selPath.length - 1] ?? -1;
   const selSiblings = selPath ? siblingCount(selPath) : 0;
   const ToolbarExtras = def.ToolbarExtras;
+  const activeFrame = frame ? frameRef(frame) : null;
   const RailSection = def.RailSection;
   const PreviewPanel = def.PreviewPanel;
   const InteractivePreview = def.InteractivePreview;
@@ -1886,6 +1896,107 @@ export function CanvasEditorPage<
   // (drawings/cad) re-serialized the whole doc every render for nothing.
   const needsPreviewContent = !(InteractivePreview && elementsDef && !PreviewPanel && !(graphDef && graphView));
   const previewContent = needsPreviewContent ? JSON.stringify(framesKey ? { ...doc, [framesKey]: frame ? [frame] : [] } : doc) : '';
+
+  // Drawn under the canvas, or in the right rail when the type asks (`elementListPlacement`).
+  const elementList = elementsDef ? (
+    <div role="region" className="cv-editor__outline" aria-label={t('outline')} ref={outlineRef} tabIndex={-1}>
+      {elementsDef.map((col) => {
+        const list = readElements(doc, col.key);
+        // The active roving tab-stop: the primary selection in this
+        // collection, else the first row. Arrow moves focus; Space
+        // toggles membership; Enter/click selects one; Shift extends —
+        // the WCAG-canonical keyboard multi-select (ADR 0317).
+        const primary = multiSel && multiSel.col === col.key ? multiSel.idxs[0]! : -1;
+        const rove = primary >= 0 ? primary : 0;
+        const onKey = (e: React.KeyboardEvent<HTMLDivElement>, i: number): void => {
+          const opts = Array.from(e.currentTarget.parentElement?.querySelectorAll<HTMLElement>('[role="option"]') ?? []);
+          const focusAt = (j: number): void => { const el = opts[Math.max(0, Math.min(opts.length - 1, j))]; el?.focus(); };
+          if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+            e.preventDefault();
+            const j = e.key === 'ArrowDown' ? i + 1 : e.key === 'ArrowUp' ? i - 1 : e.key === 'Home' ? 0 : opts.length - 1;
+            focusAt(j);
+            if (e.shiftKey) toggleEl(col.key, Math.max(0, Math.min(list.length - 1, j))); // extend
+          } else if (e.key === ' ') { e.preventDefault(); toggleEl(col.key, i); }
+          else if (e.key === 'Enter') { e.preventDefault(); selectEl(col.key, i); }
+        };
+        return (
+          <div key={col.key}>
+            <h2 className="cv-editor__panel-title">{col.label ?? tt(`col_${col.key}`)}</h2>
+            {list.length === 0 ? (
+              <p className="cv-editor__empty">{t('emptyCollection')}</p>
+            ) : (
+              // issue 7813: a listbox may own ONLY options, and each row also
+              // carries the lock/hide buttons. So the role sits on an
+              // empty element that takes the options through aria-owns;
+              // the <ul> is layout only.
+              <>
+              <span
+                className="sr-only"
+                role="listbox"
+                aria-multiselectable="true"
+                aria-label={col.label ?? tt(`col_${col.key}`)}
+                aria-owns={list.map((_, i) => `cv-el-${col.key}-${i}`).join(' ')}
+              />
+              <ul className="cv-editor__tree" role="none">
+                {list.map((el, i) => (
+                  <li key={i} role="none" className={col.chrome ? 'cv-editor__el-li' : undefined}>
+                    <div
+                      role="option"
+                      id={`cv-el-${col.key}-${i}`}
+                      tabIndex={i === rove ? 0 : -1}
+                      aria-selected={isSelected(col.key, i)}
+                      className={`cv-editor__tree-row${isSelected(col.key, i) ? ' is-sel' : ''}${el.hidden === true ? ' is-hidden-el' : ''}`}
+                      onClick={(e) => (e.shiftKey ? toggleEl(col.key, i) : selectEl(col.key, i))}
+                      onKeyDown={(e) => onKey(e, i)}
+                    >
+                      {typeof el.name === 'string' && el.name ? el.name : col.labelFor(el, ttFn)}
+                      {/* ADR 0359 D5 — who has this element selected. */}
+                      {peersOnElement(col.key, i).length > 0 ? (
+                        <span className="cv-presence__rowmark" title={peersOnElement(col.key, i).map((p) => p.name).join(', ')}>
+                          {peersOnElement(col.key, i).slice(0, 3).map((p) => (
+                            <Avatar key={p.clientId} name={p.name} hueKey={p.name} size={14} alt={t('selectedBy', { name: p.name })} />
+                          ))}
+                        </span>
+                      ) : null}
+                    </div>
+                    {/* ADR 0333 Phase 3 — element chrome: lock/hide
+                        toggles live on the LIST (the management
+                        surface; the gesture seams enforce locked). */}
+                    {col.chrome ? (
+                      // Pointer sugar — the property panel is the
+                      // canonical (keyboard/AT) chrome surface. Stable
+                      // accessible names; state rides aria-pressed.
+                      <span className="cv-editor__el-chrome">
+                        <Button
+                          variant="quiet" size="sm"
+                          aria-pressed={el.locked === true}
+                          onClick={() => editDoc((d) => { const t2 = readElements(d, col.key)[i]; if (t2) { if (t2.locked === true) delete t2.locked; else t2.locked = true; } })}
+                          title={el.locked === true ? t('unlockElement') : t('lockElement')}
+                          aria-label={t('lockElement')}
+                        >
+                          {el.locked === true ? <LockIcon size={12} /> : <UnlockIcon size={12} />}
+                        </Button>
+                        <Button
+                          variant="quiet" size="sm"
+                          aria-pressed={el.hidden === true}
+                          onClick={() => editDoc((d) => { const t2 = readElements(d, col.key)[i]; if (t2) { if (t2.hidden === true) delete t2.hidden; else t2.hidden = true; } })}
+                          title={el.hidden === true ? t('showElement') : t('hideElement')}
+                          aria-label={t('hideElement')}
+                        >
+                          {el.hidden === true ? <EyeOffIcon size={12} /> : <EyeIcon size={12} />}
+                        </Button>
+                      </span>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+              </>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  ) : null;
 
   const touchLevel = def.touchSupport ?? 'view';
   const workspaceModes = [
@@ -2086,7 +2197,7 @@ export function CanvasEditorPage<
         </Button>
         ) : null}
         {ToolbarExtras && orgId && canvasId ? (
-          <ToolbarExtras orgId={orgId} canvasId={canvasId} docName={docName} dirty={dirty} activeFrame={frame ? { id: frame.id, name: frame.name, saved: collab.enabled || savedFrameIds.has(frame.id) } : null} selectFrame={selectFrame} writeAccess={writeAccess} />
+          <ToolbarExtras orgId={orgId} canvasId={canvasId} docName={docName} dirty={dirty} activeFrame={activeFrame} selectFrame={selectFrame} writeAccess={writeAccess} />
         ) : null}
         {/* Grade pass UX-CV-7: the destructive Delete lives at the FAR END,
             separated (`cv-editor__delete-sep` pushes it clear of the neutral
@@ -2264,7 +2375,7 @@ export function CanvasEditorPage<
           {/* ADR 1196 D1 — the type's own section, first in the rail, every mode. */}
           {RailSection && orgId && canvasId ? (
             <div className="cv-editor__rail-section">
-              <RailSection orgId={orgId} canvasId={canvasId} docName={docName} dirty={dirty} activeFrame={frame ? { id: frame.id, name: frame.name, saved: collab.enabled || savedFrameIds.has(frame.id) } : null} selectFrame={selectFrame} />
+              <RailSection orgId={orgId} canvasId={canvasId} docName={docName} dirty={dirty} activeFrame={activeFrame} selectFrame={selectFrame} />
             </div>
           ) : null}
           {/* ADR 0337 — the Screens rail: in the graph-first board view the left
@@ -2441,11 +2552,25 @@ export function CanvasEditorPage<
         ) : null}
 
         {/* Center — frame manager + live preview (click-select + drop target) + outline. */}
-        <main className="cv-editor__center">
+        {/* A <div>, not <main>: the app shell already renders the page's one
+            <main id="main-content"> around this editor (issue 7639). */}
+        <div className="cv-editor__center">
           {/* Grade pass UX F7: real tablist semantics — the strip is the doc's
-              central object. Arrow keys rove; the tab keeps its drag + menu roles. */}
+              central object. Arrow keys rove; the tab keeps its drag + menu roles.
+              issue 7813: a tablist may own ONLY tabs, and this strip also holds the
+              rename input, the frame menu and the add button. So the role sits on
+              an empty element that takes the tabs through aria-owns, and the
+              other controls stay plain children of the <nav>. */}
           {framesDef ? (
-          <nav className="cv-editor__screens" role="tablist" aria-label={tt('frames')} ref={framesNavRef} tabIndex={-1}>
+          <nav className="cv-editor__screens" aria-label={tt('frames')} ref={framesNavRef} tabIndex={-1}>
+            {frames.some((_, i) => renamingIdx !== i) ? (
+              <span
+                className="sr-only"
+                role="tablist"
+                aria-label={tt('frames')}
+                aria-owns={frames.filter((_, i) => renamingIdx !== i).map((s) => `cv-tab-${s.id}`).join(' ')}
+              />
+            ) : null}
             {frames.map((s, i) => (
               <span key={s.id} className="cv-editor__screen-cell">
                 {renamingIdx === i ? (
@@ -2482,7 +2607,7 @@ export function CanvasEditorPage<
                       else return;
                       e.preventDefault();
                       setFrameIdx(next); setSelPath(null);
-                      (e.currentTarget.closest('[role="tablist"]')?.querySelectorAll('[role="tab"]')[next] as HTMLElement | undefined)?.focus();
+                      (e.currentTarget.closest('.cv-editor__screens')?.querySelectorAll('[role="tab"]')[next] as HTMLElement | undefined)?.focus();
                     }}
                     draggable
                     onDragStart={(e) => { e.dataTransfer.setData(MIME_FRAME, String(i)); e.dataTransfer.effectAllowed = 'move'; }}
@@ -2620,6 +2745,9 @@ export function CanvasEditorPage<
               // type renders its scene interactively (click-select + drag),
               // reporting gestures through the chassis history via patchElement.
               <InteractivePreview
+                orgId={orgId ?? ''}
+                canvasId={canvasId ?? ''}
+                activeFrame={activeFrame}
                 doc={doc}
                 selection={selEl}
                 onSelect={(col, idx) => selectEl(col, idx)}
@@ -2680,92 +2808,8 @@ export function CanvasEditorPage<
           })() : null}
           {/* Elements mode (ADR 0310 Phase C): one selectable flat list per
               collection — the keyboard path for selection, like outline rows. */}
-          {elementsDef ? (
-            <div role="region" className="cv-editor__outline" aria-label={t('outline')} ref={outlineRef} tabIndex={-1}>
-              {elementsDef.map((col) => {
-                const list = readElements(doc, col.key);
-                // The active roving tab-stop: the primary selection in this
-                // collection, else the first row. Arrow moves focus; Space
-                // toggles membership; Enter/click selects one; Shift extends —
-                // the WCAG-canonical keyboard multi-select (ADR 0317).
-                const primary = multiSel && multiSel.col === col.key ? multiSel.idxs[0]! : -1;
-                const rove = primary >= 0 ? primary : 0;
-                const onKey = (e: React.KeyboardEvent<HTMLDivElement>, i: number): void => {
-                  const opts = Array.from(e.currentTarget.parentElement?.querySelectorAll<HTMLElement>('[role="option"]') ?? []);
-                  const focusAt = (j: number): void => { const el = opts[Math.max(0, Math.min(opts.length - 1, j))]; el?.focus(); };
-                  if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
-                    e.preventDefault();
-                    const j = e.key === 'ArrowDown' ? i + 1 : e.key === 'ArrowUp' ? i - 1 : e.key === 'Home' ? 0 : opts.length - 1;
-                    focusAt(j);
-                    if (e.shiftKey) toggleEl(col.key, Math.max(0, Math.min(list.length - 1, j))); // extend
-                  } else if (e.key === ' ') { e.preventDefault(); toggleEl(col.key, i); }
-                  else if (e.key === 'Enter') { e.preventDefault(); selectEl(col.key, i); }
-                };
-                return (
-                  <div key={col.key}>
-                    <h2 className="cv-editor__panel-title">{col.label ?? tt(`col_${col.key}`)}</h2>
-                    {list.length === 0 ? (
-                      <p className="cv-editor__empty">{t('emptyCollection')}</p>
-                    ) : (
-                      <ul className="cv-editor__tree" role="listbox" aria-multiselectable="true" aria-label={col.label ?? tt(`col_${col.key}`)}>
-                        {list.map((el, i) => (
-                          <li key={i} role="none" className={col.chrome ? 'cv-editor__el-li' : undefined}>
-                            <div
-                              role="option"
-                              tabIndex={i === rove ? 0 : -1}
-                              aria-selected={isSelected(col.key, i)}
-                              className={`cv-editor__tree-row${isSelected(col.key, i) ? ' is-sel' : ''}${el.hidden === true ? ' is-hidden-el' : ''}`}
-                              onClick={(e) => (e.shiftKey ? toggleEl(col.key, i) : selectEl(col.key, i))}
-                              onKeyDown={(e) => onKey(e, i)}
-                            >
-                              {typeof el.name === 'string' && el.name ? el.name : col.labelFor(el, ttFn)}
-                              {/* ADR 0359 D5 — who has this element selected. */}
-                              {peersOnElement(col.key, i).length > 0 ? (
-                                <span className="cv-presence__rowmark" title={peersOnElement(col.key, i).map((p) => p.name).join(', ')}>
-                                  {peersOnElement(col.key, i).slice(0, 3).map((p) => (
-                                    <Avatar key={p.clientId} name={p.name} hueKey={p.name} size={14} alt={t('selectedBy', { name: p.name })} />
-                                  ))}
-                                </span>
-                              ) : null}
-                            </div>
-                            {/* ADR 0333 Phase 3 — element chrome: lock/hide
-                                toggles live on the LIST (the management
-                                surface; the gesture seams enforce locked). */}
-                            {col.chrome ? (
-                              // Pointer sugar — the property panel is the
-                              // canonical (keyboard/AT) chrome surface. Stable
-                              // accessible names; state rides aria-pressed.
-                              <span className="cv-editor__el-chrome">
-                                <Button
-                                  variant="quiet" size="sm"
-                                  aria-pressed={el.locked === true}
-                                  onClick={() => editDoc((d) => { const t2 = readElements(d, col.key)[i]; if (t2) { if (t2.locked === true) delete t2.locked; else t2.locked = true; } })}
-                                  title={el.locked === true ? t('unlockElement') : t('lockElement')}
-                                  aria-label={t('lockElement')}
-                                >
-                                  {el.locked === true ? <LockIcon size={12} /> : <UnlockIcon size={12} />}
-                                </Button>
-                                <Button
-                                  variant="quiet" size="sm"
-                                  aria-pressed={el.hidden === true}
-                                  onClick={() => editDoc((d) => { const t2 = readElements(d, col.key)[i]; if (t2) { if (t2.hidden === true) delete t2.hidden; else t2.hidden = true; } })}
-                                  title={el.hidden === true ? t('showElement') : t('hideElement')}
-                                  aria-label={t('hideElement')}
-                                >
-                                  {el.hidden === true ? <EyeOffIcon size={12} /> : <EyeIcon size={12} />}
-                                </Button>
-                              </span>
-                            ) : null}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          ) : null}
-        </main>
+          {def.elementListPlacement !== 'rail' ? elementList : null}
+        </div>
 
         {/* Right — the property panel: catalog-driven for the selected tree
             node, the ACTIVE FRAME's own fields (fixed-schema frames types,
@@ -2972,6 +3016,7 @@ export function CanvasEditorPage<
               ) : null}
             </div>
           )}
+          {def.elementListPlacement === 'rail' ? elementList : null}
         </RailAside>
       </div>
       {/* §7.2.5 / CV-12 — the speaker-notes drawer (trait-gated: frames +

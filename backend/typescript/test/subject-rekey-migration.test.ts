@@ -15,6 +15,7 @@ import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import {
   __resetAccessStores,
   createMember,
+  deactivateMember,
   ensurePersonalWorkspace,
   isWorkspaceMember,
   listTenantMembers,
@@ -98,6 +99,18 @@ describe('ADR 0003 Phase 4d — rekeyLegacyMemberSubjects', () => {
     expect(second.rekeyed).toBe(0);
     expect(second.scanned).toBe(3);
     expect(second.skipped).toBe(3);
+  });
+});
+
+describe('ADR 0815 D7 — a person whose only membership is deactivated', () => {
+  it('moves with the others, so the new spelling cannot join again', async () => {
+    const T = 'tenant-d7-rekey';
+    const user = await createUser({ tenantId: T, principalId: 'saml:gone', source: 'manual' });
+    await createMember({ orgId: T, tenantId: T, subject: 'user:keeper', displayName: 'K', roles: ['owner'] });
+    const m = await createMember({ orgId: T, tenantId: T, subject: 'saml:gone', displayName: 'G', roles: ['editor'] });
+    await deactivateMember(m.memberId);
+    expect(await rekeyLegacyMemberSubjects(T)).toMatchObject({ scanned: 2, rekeyed: 1 });
+    await expect(createMember({ orgId: T, tenantId: T, subject: user.userId, displayName: 'G' })).rejects.toMatchObject({ details: { reason: 'member_deactivated' } });
   });
 });
 

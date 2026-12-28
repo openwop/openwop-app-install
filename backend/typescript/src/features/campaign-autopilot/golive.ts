@@ -25,6 +25,7 @@ import { listCampaignDispatchRecords, type AdPlatform } from '../../host/adsAdap
 import { createLogger } from '../../observability/logger.js';
 import { OpenwopError } from '../../types.js';
 import { CAMPAIGN_RUN_TAG_KEY, listCampaignRuns, stampCampaignRun } from '../campaign-orchestration/campaignRunTag.js';
+import { withRejectedChannels } from '../campaign-orchestration/channelRejection.js';
 import { stopOf, type ChannelOutcomeState, type MarketingCampaign } from '../campaign-orchestration/types.js';
 import { LAUNCH_CHAIN_ID } from './ids.js';
 import { runPreflight, type PreflightItemId } from '../campaign-orchestration/preflight.js';
@@ -83,8 +84,10 @@ export async function launchPlan(tenantId: string, campaign: MarketingCampaign, 
     if (LAUNCH_PREFLIGHT_ITEMS.has(item.id) && item.status !== 'ok') blockers.push({ reason: 'preflight', item: item.id, ...(item.missing?.length ? { missing: item.missing } : {}) });
   }
   const handoffs: LaunchPlan['handoffs'] = [];
+  // A draft rejected before rejections were recorded still reads as rejected here.
+  const { channelState } = await withRejectedChannels(campaign, 0);
   for (const channel of campaign.channels ?? []) {
-    const state = campaign.channelState?.[channel]?.state;
+    const state = channelState?.[channel]?.state;
     if (state && NOT_APPROVED.has(state)) blockers.push({ reason: 'channel-not-approved', channel, state });
     else if (channel !== 'ad_variants') handoffs.push({ channel, state: state ?? 'unknown' });
   }
@@ -99,7 +102,7 @@ export async function launchPlan(tenantId: string, campaign: MarketingCampaign, 
     ads.push({ platform: r.platform, adAccountId: r.adAccountId, platformCampaignId: r.platformCampaignId });
   }
   // With no platform campaign, the ad copy went to a document (no ad account): a handoff too.
-  const adState = campaign.channelState?.ad_variants?.state;
+  const adState = channelState?.ad_variants?.state;
   if ((campaign.channels ?? []).includes('ad_variants') && ads.length === 0 && !(adState && NOT_APPROVED.has(adState))) {
     handoffs.push({ channel: 'ad_variants', state: adState ?? 'unknown' });
   }

@@ -536,6 +536,7 @@ export const EXPECTED_SUBJECT_ERASERS: ReadonlySet<string> = new Set([
   'eraseSubjectEvalRows',
   'eraseSubjectEvalSuites',      // ADR 0889 — agent eval suites (createdBy)
   'eraseSubjectToolBoundary',    // ADR 0889 D9 — captured tool-boundary rows
+  'eraseSubjectActorTrail',      // ADR 1381 — where a copy, run start or answer came from
   'eraseSubjectFeedback',
   'eraseSubjectFollowUps',
   'eraseSubjectKanban',
@@ -639,6 +640,42 @@ export const EXPECTED_SUBJECT_ERASERS: ReadonlySet<string> = new Set([
   // funnel, keyed by consent subject and holding the visitor key: deleted.
   // Registered in features/funnels/funnelVisits.ts.
   'eraseFunnelVisitSubject',
+]);
+
+/**
+ * ADR 1182 P4b (the derivation) — the manifest erasers that NO catalog declaration
+ * names, each with the reason. `test/subject-eraser-manifest.test.ts` holds
+ * `EXPECTED_SUBJECT_ERASERS` equal to (the erasers catalog declarations name) ∪ (these),
+ * so the hand list above can no longer drift from the catalog in either direction:
+ * an eraser a declaration names must be listed, and a listed eraser no declaration
+ * names must be here with its reason.
+ *
+ * Why the runtime list stays literal and is not computed from the catalog: a
+ * declaration is registered by the same module that registers its eraser. A module
+ * that was never imported would drop both, and a computed list would then expect
+ * nothing it could miss, which is the WF-CONS-2 defect (LAYERS 2 and 3 above) this
+ * file exists to prevent. So the catalog CHECKS the list; it does not replace it.
+ *
+ * Nine erase stores that are not catalog collections (SQL tables, object storage,
+ * entity-kernel records); three are second erasers over declared stores whose
+ * declarations name another eraser or none. When a store here gains a declaration that
+ * names its eraser, the test reds until the entry is removed. The test does NOT stop a
+ * new residual being added together with a new manifest entry: review each addition.
+ * Read 2026-12-26 on `origin/main`.
+ */
+export const RESIDUAL_SUBJECT_ERASERS: ReadonlyMap<string, string> = new Map([
+  ['eraseAnalyticsFilesSubject', 'rewrites exported analytics Parquet files in object storage (analyticsExporter.ts), which are files, not a catalog collection'],
+  ['eraseAnalyticsOutboxSubject', 'deletes rows of the SQL table analytics_event_outbox, which is not a KV collection and has no catalog declaration'],
+  ['eraseCliLoginSubject', 'deletes approved CLI sign-ins early from devkey:cli-login (declared tenant-only) and devkey:cli-login-usercode (not-subject-keyed): 24-hour scratch stores whose declarations do not name an eraser'],
+  ['eraseLeadIntelSubject', 'a second eraser over crm:lead-profile, crm:lead-profile-of and crm:lead-grade, whose declarations name the CRM erasers; it covers a lead subject that is no CRM contact of the tenant'],
+  ['eraseNotificationSubject', 'deletes rows of the SQL table notifications, which is not a KV collection and has no catalog declaration'],
+  ['eraseProfileKnowledge', 'deletes a Team Portfolio document in kb:document, whose declaration names eraseKbSubject'],
+  ['eraseRelayDeliveryLogSubject', 'deletes rows of the SQL table messaging_delivery_log, which is not a KV collection and has no catalog declaration'],
+  ['eraseSubjectApplications', 'deletes the subject\'s job-search deals as entity-kernel crm.deal records, which have no catalog declaration (the legacy crm:deal store is tenant-only)'],
+  ['eraseSubjectChatPosts', 'redacts the author of rows in the SQL table chat_messages, which is not a KV collection and has no catalog declaration'],
+  ['eraseSubjectExportLinks', 'deletes stored subject-export blobs under subject-export/ in object storage, which is not a catalog collection'],
+  ['eraseSubjectManagedUsage', 'deletes the per-subject buckets in the SQL tables managed_provider_usage and media_provider_usage, which have no catalog declaration'],
+  ['eraseSubjectTickets', 'rewrites entity-kernel ticket records, which have no catalog declaration (the only declared ticket namespace, service-desk:legacy-none, is always empty)'],
 ]);
 
 /** ADR 1031 P2 — the host manifest plus every composed feature's declared

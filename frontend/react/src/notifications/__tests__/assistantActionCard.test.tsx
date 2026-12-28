@@ -222,3 +222,52 @@ describe('D3 — familiar field formatting preserves the complete sent value', (
     });
   }
 });
+
+const invite = (n: number) => ({
+  approvalId: `ap-${n}`,
+  rosterId: 'r-cos', persona: 'Iris', workflowId: '',
+  kind: 'assistant-action',
+  actionId: `act:${n}`,
+  proposal: `calendar.invite: "Review ${n}"`,
+  status: 'pending',
+  createdAt: '2026-10-07T00:00:00Z',
+  action: {
+    actionId: `act:${n}`,
+    kind: 'calendar.invite',
+    draft: `Invite Dana to review ${n}.`,
+    status: 'pending',
+    contentHash: `hash-${n}`,
+    payload: {
+      to: ['dana@example.com'],
+      event: { summary: `Review ${n}`, start: { dateTime: '2026-10-09T15:00:00Z' }, end: { dateTime: '2026-10-09T15:30:00Z' } },
+    },
+  },
+}) satisfies PendingApproval;
+
+// WCAG 2.4.3 — the decided card leaves the list on the re-read and its focused button unmounts with it, so focus fell
+// to <body> (CasaVoga live audit INB-10). Sabotage-witnessed: drop the `focusAfterDecide` call → both cases red.
+describe('Needs you — focus after a decision (WCAG 2.4.3)', () => {
+  it('Approve hands focus to the card that takes the decided card\'s place', async () => {
+    listApprovals.mockResolvedValueOnce([invite(1), invite(2)]).mockResolvedValue([invite(2)]);
+    claimApproval.mockResolvedValue({ actionId: 'act:1', status: 'approved' });
+    render(<MemoryRouter><main><h1>Inbox</h1><NeedsYouInbox /></main></MemoryRouter>);
+    await screen.findByText('Review 1');
+    const approve = screen.getAllByRole('button', { name: /^approve$/i })[0]!;
+    approve.focus();
+    fireEvent.click(approve);
+    await waitFor(() => expect(screen.queryByText('Review 1')).toBeNull());
+    await waitFor(() => expect(document.activeElement?.id).toBe('approval-card-ap-2'));
+  });
+
+  it('Reject on the last card hands focus to the page heading, not <body>', async () => {
+    listApprovals.mockResolvedValueOnce([invite(1)]).mockResolvedValue([]);
+    rejectApproval.mockResolvedValue({ status: 'rejected' });
+    render(<MemoryRouter><main><h1>Inbox</h1><NeedsYouInbox /></main></MemoryRouter>);
+    await screen.findByText('Review 1');
+    const reject = screen.getByRole('button', { name: /^reject$/i });
+    reject.focus();
+    fireEvent.click(reject);
+    await waitFor(() => expect(document.activeElement?.tagName).toBe('H1'));
+    expect(document.activeElement).not.toBe(document.body);
+  });
+});

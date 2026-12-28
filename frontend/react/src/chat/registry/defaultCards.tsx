@@ -7,7 +7,7 @@
  */
 
 import { Button } from '../../ui/Button.js';
-import { useEffect, useId, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { resolveByRun } from '../../client/interruptsClient.js';
 import { registerCard } from './CardRegistry.js';
@@ -22,6 +22,7 @@ import { Notice } from '../../ui/index.js';
 import { useReviewStatusByRunNode } from '../reviews/reviewStatusStore.js';
 import { confirm } from '../../ui/confirm.js';
 import i18n from '../../i18n/index.js';
+import { gateEditTarget, plainGateActions } from '../reviews/gateEditTarget.js';
 import { approvalResumeValue } from '../../interrupts/approvalResumeValue.js';
 
 interface ApprovalOption {
@@ -95,6 +96,8 @@ const ACTION_LABEL_KEYS: Record<string, string> = {
   escalate: 'interrupts:actionEscalate',
 };
 
+const GateEdit = lazy(() => import('../reviews/GateEdit.js').then((m) => ({ default: m.GateEdit })));
+
 function ApprovalCard({ payload, onAction, isLoading, context, autoFocus }: CardProps): JSX.Element {
   const { t } = useTranslation('chat');
   const data = (payload as InterruptPayload).data ?? {};
@@ -109,7 +112,8 @@ function ApprovalCard({ payload, onAction, isLoading, context, autoFocus }: Card
   // its (lazy) namespace is loaded first and the card re-renders when it lands.
   useGateWordingNamespaces(data);
   const prompt = gatePrompt(t, data, data.prompt ?? t('pleaseApprove'));
-  const actions = (data.actions ?? ['approve', 'reject', 'request-changes', 'defer', 'escalate']);
+  const actions = plainGateActions(data.actions ?? ['approve', 'reject', 'request-changes', 'defer', 'escalate']);
+  const editTarget = gateEditTarget(data);
   const options = data.options ?? [];
   // Picker only makes sense when there are ≥2 alternatives to choose
   // between. A single string input on the approval node falls through
@@ -168,6 +172,11 @@ function ApprovalCard({ payload, onAction, isLoading, context, autoFocus }: Card
           PICKER below stays here: it chooses a resume VALUE, which only this
           card can carry. */}
       {showInlinePreview ? <GateEvidence data={data} title={prompt} /> : null}
+      {editTarget ? (
+        <Suspense fallback={null}>
+          <GateEdit key={`${editTarget.artifactId}:${editTarget.revisionId}`} {...editTarget} disabled={disabled} onSend={(editedArtifactData) => { void onAction('resolve', { ...approvalResumeValue('edit-accept', comment), editedArtifactData }); }} />
+        </Suspense>
+      ) : null}
 
       {hasOptions && (
         <div className="defcards-options">

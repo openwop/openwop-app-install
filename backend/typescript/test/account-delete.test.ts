@@ -25,7 +25,7 @@
  * reply or the audit (`storedExportsFailed`).
  */
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import express, { type Express } from 'express';
 import http from 'node:http';
 import { createSign, generateKeyPairSync, randomBytes, type KeyObject } from 'node:crypto';
@@ -35,8 +35,11 @@ import { join } from 'node:path';
 
 import { authMiddleware, _resetOidcVerifier } from '../src/middleware/auth.js';
 import { registerPersonalTenantSessionAuthority, registerSessionAuthority } from '../src/host/sessionAuthority.js';
-import { usersPersonalTenantSessionAuthority, usersSessionAuthority } from '../src/features/users/feature.js';
+import { usersPersonalTenantSessionAuthority, usersSessionAuthority, usersTenantAccounts } from '../src/features/users/feature.js';
 import { registerAccountRoutes } from '../src/routes/account.js';
+import { registerAdminRoutes } from '../src/routes/admin.js';
+import { registerTenantAccounts } from '../src/host/tenantRemoval.js';
+import type { TenantRemovalPreview } from '../src/host/tenantRemovalPreview.js';
 import { openStorage } from '../src/storage/index.js';
 import { initHostExtPersistence, __resetHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import {
@@ -102,6 +105,7 @@ beforeAll(async () => {
   // so register the users feature's real reads.
   registerSessionAuthority(usersSessionAuthority);
   registerPersonalTenantSessionAuthority(usersPersonalTenantSessionAuthority);
+  registerTenantAccounts(usersTenantAccounts);
   _resetOidcVerifier();
 
   storage = await openStorage('memory://');
@@ -114,6 +118,7 @@ beforeAll(async () => {
   app.use(express.json());
   app.use(authMiddleware());
   registerAccountRoutes(app, { storage });
+  registerAdminRoutes(app, { storage });
   app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     if (err instanceof OpenwopError) {
       res.status(err.httpStatus).json({ error: err.code, message: err.message, ...(err.details ? { details: err.details } : {}) });
@@ -307,6 +312,152 @@ describe('P3.6.5 account hard-delete', () => {
     const after = await callDelete(mintToken(sub));
     expect(after.status).toBe(200);
     expect(await storage.getRun('r-held-1')).toBeNull();
+  });
+
+  it('issue 7539: the removal preview counts what a delete then removes, deletes nothing, and names what blocks it', async () => {
+    const { setRetentionHold, clearRetentionHold } = await import('../src/host/retentionHold.js');
+    const sub = 'firebase-uid-preview';
+    const tenantId = await personalTenantOfSub(sub);
+    const other = await personalTenantOfSub('firebase-uid-preview-other');
+    const now = new Date().toISOString();
+    for (const [runId, t] of [['r-prev-1', tenantId], ['r-prev-2', tenantId], ['r-prev-other', other]] as const) {
+      await storage.insertRun({ runId, workflowId: 'wf', tenantId: t, status: 'completed', inputs: null, metadata: {}, configurable: {}, createdAt: now, updatedAt: now });
+    }
+    await ensurePersonalWorkspace({ tenantId, ownerSubject: 'user:preview-person' });
+    await setRetentionHold(tenantId, 'audit');
+    process.env.OPENWOP_ADMIN_TOKEN = 'p'.repeat(32);
+    const preview = async (token: string): Promise<Response> => fetch(`http://127.0.0.1:${appPort}/host/openwop-app/admin/tenants/${encodeURIComponent(tenantId)}/removal-preview`, { headers: { authorization: `Bearer ${token}` } });
+    try {
+      expect((await preview('x'.repeat(32))).status, 'needs the admin token').toBe(401);
+      expect((await preview(mintToken(sub))).status, 'the tenant\'s own person is refused').toBe(401);
+      const rowsBefore = JSON.stringify(await storage.kvList('hostext'));
+      const res = await preview('p'.repeat(32));
+      expect(res.status).toBe(200);
+      const body = await res.json() as TenantRemovalPreview;
+      expect(body).toMatchObject({ tenantId, dryRun: true, members: 1, blockers: ['legal_hold', 'active_members'] });
+      expect(body.tables.find((t) => t.store === 'sql:runs'), 'this tenant\'s runs only').toEqual({ store: 'sql:runs', rows: 2 });
+      expect(body.stores.map((s) => s.store)).toEqual(expect.arrayContaining(['access-members', 'retention-hold']));
+      expect(body.totalRows).toBe([...body.tables, ...body.stores].reduce((n, s) => n + s.rows, 0));
+      expect(body.notCounted).toEqual(expect.arrayContaining(['stored files', 'external:media-blobs']));
+      expect(body.found).toBe(true);
+      // A store that is not read in full and a complete answer cannot both be claimed.
+      if (body.stores.some((s) => s.atLeast)) expect(body.complete).toBe(false);
+      expect(JSON.stringify(await storage.kvList('hostext')), 'it writes nothing, index markers included').toBe(rowsBefore);
+      expect(await (await preview('p'.repeat(32))).json(), 'nothing was deleted').toEqual(body);
+
+      await clearRetentionHold(tenantId);
+      const deleted = await callDelete(mintToken(sub));
+      expect(deleted.status).toBe(200);
+      const after = await (await preview('p'.repeat(32))).json() as TenantRemovalPreview;
+      expect(after).toMatchObject({ blockers: [], members: 0, totalRows: 0, found: false });
+      expect(await storage.getRun('r-prev-other'), 'another tenant is untouched').not.toBeNull();
+    } finally { delete process.env.OPENWOP_ADMIN_TOKEN; }
+  });
+
+  it('issue 7539: a table or a member list the preview could not read is said, never counted as empty', async () => {
+    const { previewTenantRemoval } = await import('../src/host/tenantRemovalPreview.js');
+    const slow: Storage = Object.create(storage, { countTenantData: { value: async () => ({ rows: { runs: 2 }, unread: ['webhook_deliveries'] }) } });
+    const cut = await previewTenantRemoval(slow, 'user:preview-unread');
+    expect(cut.tables).toEqual([{ store: 'sql:runs', rows: 2 }, { store: 'sql:webhook_deliveries', rows: 0, atLeast: true }]);
+    expect(cut.complete).toBe(false);
+    // Out of budget before the member store: no members were found, and that is not "none".
+    const none = await previewTenantRemoval(storage, 'user:preview-unread', { maxReads: 0 });
+    expect(none).toMatchObject({ members: 0, blockers: ['members_unread'], complete: false, found: false });
+    // A retry while one is running is refused, not stacked; the next one runs.
+    const first = previewTenantRemoval(storage, 'user:preview-unread');
+    await expect(previewTenantRemoval(storage, 'user:preview-unread')).rejects.toMatchObject({ code: 'conflict' });
+    expect((await first).dryRun).toBe(true);
+  });
+
+  it('issue 7539: an operator removes a whole tenant, only once every refusal is past', async () => {
+    const { setRetentionHold, clearRetentionHold } = await import('../src/host/retentionHold.js');
+    const { createUser, getUser } = await import('../src/features/users/usersService.js');
+    const { __drainTenantRemovals } = await import('../src/host/tenantRemoval.js');
+    const { registerAccountDeletionHook, __unregisterAccountDeletionHookForTests } = await import('../src/host/accountDeletion.js');
+    const audited: { action: string; outcome: string; payload?: unknown }[] = [];
+    const appendAudit = vi.spyOn(storage, 'appendAudit').mockImplementation(async (row) => { audited.push(row as typeof audited[number]); });
+    const firm = await createWorkspace({ name: 'Leaving firm', ownerSubject: 'user:joined-from-elsewhere' });
+    const elsewhere = await createWorkspace({ name: 'Another firm', ownerSubject: 'user:other-owner' });
+    const own = await createUser({ tenantId: firm.tenantId, principalId: 'saml:staff-7539', source: 'saml', email: 'staff@firm.test' });
+    await createMember({ tenantId: elsewhere.tenantId, orgId: elsewhere.orgId, subject: `user:${own.userId}`, displayName: 'Staff', roles: ['viewer'] });
+    const now = new Date().toISOString();
+    for (const [runId, t] of [['r-firm', firm.tenantId], ['r-elsewhere', elsewhere.tenantId]] as const) {
+      await storage.insertRun({ runId, workflowId: 'wf', tenantId: t, status: 'completed', inputs: null, metadata: {}, configurable: {}, createdAt: now, updatedAt: now });
+    }
+    const token = 'p'.repeat(32);
+    process.env.OPENWOP_ADMIN_TOKEN = token;
+    const url = (t: string): string => `http://127.0.0.1:${appPort}/host/openwop-app/admin/tenants/${encodeURIComponent(t)}/removal`;
+    const remove = (t: string, body: Record<string, unknown>, bearer = token): Promise<Response> => fetch(url(t), { method: 'POST', headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const ask = { confirm: firm.tenantId, requestedBy: 'Sam, support' };
+    const reason = async (r: Response): Promise<unknown> => { const b = await r.json() as { error: string; details?: { reason?: string } }; return [r.status, b.error === 'conflict' ? b.details?.reason : b.error]; };
+    try {
+      expect((await remove(firm.tenantId, { ...ask, force: true }, 'x'.repeat(32))).status).toBe(401);
+      expect((await remove(firm.tenantId, { ...ask, confirm: 'ws:other' })).status, 'the id must be repeated').toBe(400);
+      expect((await remove(firm.tenantId, { confirm: firm.tenantId })).status, 'someone must be named').toBe(400);
+      expect((await remove('user:someone', { ...ask, confirm: 'user:someone', force: true })).status, 'a person\'s own workspace').toBe(400);
+      expect(await reason(await remove('ws:mistyped', { ...ask, confirm: 'ws:mistyped' }))).toEqual([404, 'not_found']);
+      expect(await reason(await remove(firm.tenantId, ask))).toEqual([409, 'active_members']);
+      await setRetentionHold(firm.tenantId, 'audit');
+      expect(await reason(await remove(firm.tenantId, { ...ask, force: true })), 'force never passes a legal hold').toEqual([409, 'legal_hold']);
+      await clearRetentionHold(firm.tenantId);
+      process.env.OPENWOP_SUPERADMIN_TENANTS = firm.tenantId;
+      expect(await reason(await remove(firm.tenantId, { ...ask, force: true })), 'nor the operator\'s own tenant').toEqual([409, 'operator_tenant']);
+      delete process.env.OPENWOP_SUPERADMIN_TENANTS;
+      registerAccountDeletionHook({ id: 'test-billing', order: 0, beforeDelete: async () => { throw new OpenwopError('service_unavailable', 'Billing is down.', 503); } });
+      expect((await remove(firm.tenantId, { ...ask, force: true })).status, 'billing could not be ended').toBe(503);
+      __unregisterAccountDeletionHookForTests('test-billing');
+      expect(await storage.getRun('r-firm'), 'no refusal deleted anything').not.toBeNull();
+      expect((await getUser(own.userId))?.status).toBe('active');
+
+      let letGo!: () => void;
+      const wipeSql = storage.deleteAllTenantData.bind(storage);
+      const held = new Promise<void>((r) => { letGo = r; });
+      const slow = vi.spyOn(storage, 'deleteAllTenantData').mockImplementationOnce(async (t) => { await held; return wipeSql(t); });
+      const started = await remove(firm.tenantId, { ...ask, force: true });
+      expect(started.status).toBe(202);
+      expect(await reason(await remove(firm.tenantId, { ...ask, force: true })), 'one at a time').toEqual([409, 'removal_running']);
+      letGo();
+      await __drainTenantRemovals();
+      slow.mockRestore();
+      expect(await (await fetch(url(firm.tenantId), { headers: { authorization: `Bearer ${token}` } })).json()).toEqual({ tenantId: firm.tenantId, state: 'none' });
+      expect(await storage.getRun('r-firm')).toBeNull();
+      expect(await listMembers(firm.tenantId, firm.orgId)).toEqual([]);
+      expect(await getUser(own.userId), 'the firm\'s own account goes with it').toBeNull();
+      expect((await listMembers(elsewhere.tenantId, elsewhere.orgId)).map((m) => m.subject), 'and leaves the other workspace').toEqual(['user:other-owner']);
+      expect(await storage.getRun('r-elsewhere'), 'another tenant keeps its data').not.toBeNull();
+      expect(audited.filter((a) => a.action.startsWith('tenant.remove')).slice(-2)).toMatchObject([
+        { action: 'tenant.remove.start', outcome: 'success', payload: { requestedBy: 'Sam, support', force: true, members: 1 } },
+        { action: 'tenant.remove.finish', outcome: 'success', payload: { requestedBy: 'Sam, support', accounts: 1, membershipsElsewhereRemoved: 1, incomplete: [] } },
+      ]);
+    } finally {
+      delete process.env.OPENWOP_ADMIN_TOKEN; delete process.env.OPENWOP_SUPERADMIN_TENANTS;
+      __unregisterAccountDeletionHookForTests('test-billing');
+      appendAudit.mockRestore();
+    }
+  });
+
+  it('issue 7539: a removal that broke half-way says so and can be started again', async () => {
+    const { startTenantRemoval, tenantRemovalStatus, __drainTenantRemovals } = await import('../src/host/tenantRemoval.js');
+    const now = new Date().toISOString();
+    const tenantId = 'ws:broken-removal';
+    await storage.insertRun({ runId: 'r-broken', workflowId: 'wf', tenantId, status: 'completed', inputs: null, metadata: {}, configurable: {}, createdAt: now, updatedAt: now });
+    const req = { tenantId, requestedBy: 'Sam', force: false };
+    const accounts = registerTenantAccounts(undefined);
+    try {
+      await expect(startTenantRemoval(storage, req), 'nobody can say whose accounts to end').rejects.toMatchObject({ code: 'host_capability_missing' });
+    } finally { registerTenantAccounts(accounts); }
+    expect(await tenantRemovalStatus(storage, tenantId)).toEqual({ tenantId, state: 'none' });
+    expect(await storage.getRun('r-broken'), 'and nothing was deleted').not.toBeNull();
+    const broken = vi.spyOn(storage, 'deleteAllTenantData').mockRejectedValueOnce(new Error('connection lost'));
+    await startTenantRemoval(storage, req);
+    await __drainTenantRemovals();
+    broken.mockRestore();
+    expect(await tenantRemovalStatus(storage, tenantId)).toMatchObject({ state: 'failed', lastStep: 'usage-buckets' });
+    expect(await storage.getRun('r-broken')).not.toBeNull();
+    await startTenantRemoval(storage, req);
+    await __drainTenantRemovals();
+    expect(await tenantRemovalStatus(storage, tenantId)).toEqual({ tenantId, state: 'none' });
+    expect(await storage.getRun('r-broken')).toBeNull();
   });
 
   // Atomic ≥1-owner guard: concurrent removal of a workspace's last two owners

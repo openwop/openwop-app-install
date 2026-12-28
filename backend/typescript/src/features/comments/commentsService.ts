@@ -14,6 +14,7 @@ import { randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../types.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
+import { getToggleDefault } from '../../host/featureToggles/registry.js';
 import { type SubjectCaller, subjectReadAllowed } from '../../host/subjectAccess.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
@@ -49,8 +50,13 @@ declarePiiFields('comments.comment', ['body']);
 // messageId is the opaque UI anchor. v1 is INTRA-TENANT (a chat session is
 // tenant-private, unlike the org-shared cms/kb resources); cross-tenant comments on
 // a SHARED session (RFC 0122 share grant) are a follow-up (see ADR).
-export type ResourceType = 'cms_page' | 'kb_collection' | 'chat_message' | 'priority_idea' | 'canvas_document' | 'creative_brief' | 'canvas_slides' | 'media_asset';
-export const RESOURCE_TYPES: readonly ResourceType[] = ['cms_page', 'kb_collection', 'chat_message', 'priority_idea', 'canvas_document', 'creative_brief', 'canvas_slides', 'media_asset'];
+type BuiltinResourceType = 'cms_page' | 'kb_collection' | 'chat_message' | 'priority_idea' | 'canvas_document' | 'creative_brief' | 'canvas_slides' | 'media_asset';
+/** Issue 7215 — a type another feature registered, `<featureId>.<name>`. The dot keeps it
+ *  apart from every built-in. */
+export type RegisteredResourceType = `${string}.${string}`;
+export type ResourceType = BuiltinResourceType | RegisteredResourceType;
+/** The built-in types. `commentableTypes()` adds the registered ones. */
+export const RESOURCE_TYPES: readonly BuiltinResourceType[] = ['cms_page', 'kb_collection', 'chat_message', 'priority_idea', 'canvas_document', 'creative_brief', 'canvas_slides', 'media_asset'];
 
 export type CommentStatus = 'open' | 'resolved';
 
@@ -228,6 +234,10 @@ function recipientCaller(userId: string): CommentCaller {
  *  read-only target that refuses new comments. */
 export interface ResolvedTarget {
   title: string; ownerId: string; restricted: boolean; archived?: boolean;
+  /** Issue 7215 — where a notification about this thread opens, as an app path
+   *  (`/projects/p1?tab=decisions`). Absent: the Comments page, which shows only
+   *  built-in types. */
+  path?: string;
   /** ADR 0947 D2 — present only on targets that accept an anchor: checks one
    *  against the subject as it is now, throwing a 400 when it does not fit. */
   checkAnchor?: (anchor: CommentAnchor) => void;
@@ -236,7 +246,7 @@ export interface ResolvedTarget {
 /** A commentable resource: validate it is in (tenant, org) and visible to the caller,
  *  and yield the title + owner used for the notification emit. Returns null when not
  *  (the caller maps that to a uniform 404 — no existence leak). */
-interface CommentTarget {
+export interface CommentTarget {
   /** ADR 0881 D2 — the feature that OWNS this resource type. Its entitlement (toggle +
    *  plan) is checked in ONE place, `resolveCommentTarget`, before `validate` runs.
    *  `null` = always on: `cms` and `kb` have no toggle (ALWAYS-ON, ADR 0027) and chat is
@@ -245,7 +255,16 @@ interface CommentTarget {
   validate(tenantId: string, orgId: string, resourceId: string, caller: CommentCaller): Promise<ResolvedTarget | null>;
 }
 
-const TARGETS: Record<ResourceType, CommentTarget> = {
+/** ADR 1160 D3 — THE canvas read predicate (org, owner, user-owner rule) and the canvas's
+ *  own org, as the editor's `loadCanvas` decides it. One helper for every canvas target. */
+async function readableCanvas(tenantId: string, orgId: string, canvasId: string, canvasTypeId: string, caller: CommentCaller) {
+  const c = await getCanvasForTenant(tenantId, canvasId);
+  if (!c || c.canvasTypeId !== canvasTypeId) return null;
+  if ((c.orgId && c.orgId !== orgId) || !(await canvasReadAllowed(tenantId, c, caller))) return null;
+  return c;
+}
+
+const TARGETS: Record<BuiltinResourceType, CommentTarget> = {
   // ADR 0353 P4 — threaded review comments on a creative brief.
   creative_brief: {
     featureId: 'creative-briefs',
@@ -350,11 +369,8 @@ const TARGETS: Record<ResourceType, CommentTarget> = {
     featureId: 'document-editor',
     async validate(tenantId, orgId, resourceId, caller) {
       const canvasId = resourceId.split('#')[0] ?? '';
-      const c = await getCanvasForTenant(tenantId, canvasId);
-      if (!c || c.canvasTypeId !== 'canvas.document') return null;
-      // ADR 1160 D3 — THE canvas read predicate (org, owner, user-owner rule) and
-      // the canvas's own org, as the editor's `loadCanvas` decides it.
-      if ((c.orgId && c.orgId !== orgId) || !(await canvasReadAllowed(tenantId, c, caller))) return null;
+      const c = await readableCanvas(tenantId, orgId, canvasId, 'canvas.document', caller);
+      if (!c) return null;
       const st = c.state && typeof c.state === 'object' && !Array.isArray(c.state) ? (c.state as Record<string, unknown>) : {};
       const title = typeof st.title === 'string' && st.title ? st.title : (c.name || 'Document');
       return { title, ownerId: '', restricted: Boolean(c.ownerSubject) };
@@ -373,10 +389,8 @@ const TARGETS: Record<ResourceType, CommentTarget> = {
       const parts = resourceId.split('#');
       if (parts.length > 2) return null;
       const [canvasId = '', slideId] = parts;
-      const c = await getCanvasForTenant(tenantId, canvasId);
-      if (!c || c.canvasTypeId !== 'canvas.slides') return null;
-      // ADR 1160 D3 — as `canvas_document`.
-      if ((c.orgId && c.orgId !== orgId) || !(await canvasReadAllowed(tenantId, c, caller))) return null;
+      const c = await readableCanvas(tenantId, orgId, canvasId, 'canvas.slides', caller);
+      if (!c) return null;
       const st = c.state && typeof c.state === 'object' && !Array.isArray(c.state) ? (c.state as Record<string, unknown>) : {};
       const deckTitle = typeof st.title === 'string' && st.title ? st.title : (c.name || 'Slide deck');
       let title = deckTitle;
@@ -392,8 +406,99 @@ const TARGETS: Record<ResourceType, CommentTarget> = {
 };
 
 /** Test-only: the owning feature each target declares (the drift guard reads the SAME values the gate reads). */
-export function __targetFeatureIds(): Record<ResourceType, string | null> {
-  return Object.fromEntries(RESOURCE_TYPES.map((t) => [t, TARGETS[t].featureId])) as Record<ResourceType, string | null>;
+export function __targetFeatureIds(): Record<BuiltinResourceType, string | null> {
+  return Object.fromEntries(RESOURCE_TYPES.map((t) => [t, TARGETS[t].featureId])) as Record<BuiltinResourceType, string | null>;
+}
+
+const registeredTargets = new Map<RegisteredResourceType, CommentTarget & { featureId: string }>();
+
+/**
+ * Issue 7215 (ADR 0881 D11) — let a feature's own record carry a comment thread. Call it
+ * from the feature's `registerRoutes`.
+ *
+ * `resourceType` is `<featureId>.<name>`, and `featureId` is that feature's toggle: it is
+ * checked, with the plan, before `validate` runs. `validate` is the feature's whole share
+ * of the access rule: answer null unless the record is in this (tenant, org) AND `caller`
+ * may see it. It is asked again for each person before they are told of a comment. Set
+ * `restricted` when fewer people than the org may see the record. When a record is
+ * deleted, call `pruneThreadsForDeletedResources` for it.
+ */
+export function registerCommentTarget(resourceType: RegisteredResourceType, target: CommentTarget & { featureId: string }): void {
+  const name = resourceType.startsWith(`${target.featureId}.`) ? resourceType.slice(target.featureId.length + 1) : '';
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name)) {
+    throw new Error(`comment target '${resourceType}' must be named '${target.featureId}.<name>' (lower-case letters, digits, '-', '_')`);
+  }
+  if (!getToggleDefault(target.featureId)) throw new Error(`comment target '${resourceType}': '${target.featureId}' is not a registered feature toggle`);
+  registeredTargets.set(resourceType, target); // a second boot in one process registers again
+}
+
+/** Which registered type holds a canvas type's threads, for the canvas-deleted cleanup. */
+const canvasThreadTypes = new Map<string, RegisteredResourceType>();
+
+export interface CanvasComments {
+  /** `<featureId>.<name>`, as `registerCommentTarget` requires. */
+  resourceType: RegisteredResourceType;
+  featureId: string;
+  /** The canvas type whose canvases take comments, e.g. `canvas.moodboard`. */
+  canvasTypeId: string;
+  /** The ids of everything on the canvas a comment may be pinned to, from the stored state. */
+  elementIds(state: Record<string, unknown>): readonly string[];
+  /** Where a notification about the thread opens, as an app path. */
+  path(canvas: { canvasId: string; projectId?: string }): string;
+}
+
+/**
+ * ADR 0881 D12 (issue 5924) — comments on any canvas type, pinned to an element or to a
+ * point on the canvas. One thread list per canvas: `resourceId` is the canvas id, and the
+ * pin rides the comment's `anchor`. The host owns who may read and write (the canvas's
+ * own rule) and deletes the threads with the canvas; the feature says what its elements
+ * are. Call it from the feature's `registerRoutes`.
+ *
+ * A pin may name an OLDER version of the canvas, as on a page: a canvas saves itself
+ * while people talk. The element must be on the canvas now. If it is removed later the
+ * comment stays, and the feature's `pinLabel` says so.
+ */
+export function registerCanvasComments(c: CanvasComments): void {
+  registerCommentTarget(c.resourceType, {
+    featureId: c.featureId,
+    async validate(tenantId, orgId, resourceId, caller) {
+      const canvas = await readableCanvas(tenantId, orgId, resourceId, c.canvasTypeId, caller);
+      if (!canvas) return null;
+      const state = canvas.state && typeof canvas.state === 'object' && !Array.isArray(canvas.state) ? (canvas.state as Record<string, unknown>) : {};
+      return {
+        title: canvas.name || (typeof state.title === 'string' && state.title) || 'Canvas',
+        ownerId: '', restricted: Boolean(canvas.ownerSubject),
+        path: c.path({ canvasId: canvas.canvasId, ...(canvas.projectId ? { projectId: canvas.projectId } : {}) }),
+        checkAnchor: (anchor) => {
+          if (!/^[1-9]\d{0,14}$/.test(anchor.subjectVersion) || Number(anchor.subjectVersion) > canvas.version) {
+            throw anchorError('`anchor.subjectVersion` is not a version of this canvas.', 'unknown_subject_version');
+          }
+          if (anchor.target.kind === 'point') return;
+          if (anchor.target.kind !== 'element') throw anchorError('A canvas takes `element` or `point` anchors.', 'kind_not_allowed');
+          if (!c.elementIds(state).includes(anchor.target.sectionId)) throw anchorError('`anchor.target.sectionId` is not on this canvas.', 'unknown_section');
+        },
+      };
+    },
+  });
+  canvasThreadTypes.set(c.canvasTypeId, c.resourceType);
+}
+
+/** The comment type a canvas type's threads are stored under, or null when it takes none. */
+export function canvasThreadType(canvasTypeId: string): ResourceType | null {
+  if (canvasTypeId === 'canvas.document') return 'canvas_document';
+  if (canvasTypeId === 'canvas.slides') return 'canvas_slides'; // ADR 0886 D5 — per-slide threads
+  return canvasThreadTypes.get(canvasTypeId) ?? null;
+}
+
+/** Test-only. */
+export function __resetCommentTargets(): void { registeredTargets.clear(); canvasThreadTypes.clear(); }
+
+/** Every type a comment can hang off, built-in then registered. Read it when asked, not
+ *  at import: features register at boot. */
+export function commentableTypes(): readonly ResourceType[] { return [...RESOURCE_TYPES, ...registeredTargets.keys()]; }
+
+function targetOf(resourceType: ResourceType): CommentTarget | undefined {
+  return Object.hasOwn(TARGETS, resourceType) ? TARGETS[resourceType as BuiltinResourceType] : registeredTargets.get(resourceType as RegisteredResourceType);
 }
 
 // GOV-1: `tenantOf` arms the tenant secondary index (bounded retention-purge scan).
@@ -414,7 +519,7 @@ declareCollection('comments:thread', { // ADR 1169 P2
 });
 
 export function isResourceType(v: unknown): v is ResourceType {
-  return typeof v === 'string' && (RESOURCE_TYPES as readonly string[]).includes(v);
+  return typeof v === 'string' && (commentableTypes() as readonly string[]).includes(v);
 }
 
 // ── reads ──
@@ -458,7 +563,8 @@ async function rowsForTenant(tenantId: string): Promise<Comment[]> {
 async function resolveCommentTarget(
   tenantId: string, orgId: string, resourceType: ResourceType, resourceId: string, caller: CommentCaller,
 ): Promise<ResolvedTarget | null> {
-  const target = TARGETS[resourceType];
+  const target = targetOf(resourceType);
+  if (!target) return null; // a stored row whose feature is no longer installed
   if (!(await ownerEntitled(tenantId, target.featureId, caller))) return null;
   return target.validate(tenantId, orgId, resourceId, caller);
 }
@@ -530,6 +636,8 @@ export interface CommentRecipient { userId: string; type: CommentNotifyType }
 /** What a write needs delivered: the target's title + who, already filtered. */
 export interface CommentNotifyPlan {
   resourceTitle: string;
+  /** The target's own page (`ResolvedTarget.path`), when it has one. */
+  resourcePath?: string;
   recipients: CommentRecipient[];
   /** Who DID the thing — the author for a new comment, the resolver for a resolution
    *  (`CM2CD-7`: it used to be the comment's author on a "resolved" notification). */
@@ -613,6 +721,11 @@ async function splitMentions(
   return { notified, unnotified };
 }
 
+/** An in-app path only: anything else is dropped, so a notification never links out. */
+function pathOf(target: ResolvedTarget): { resourcePath?: string } {
+  return target.path && /^\/(?![/\\])/.test(target.path) ? { resourcePath: target.path } : {};
+}
+
 /** ADR 0881 D8 — a comment host event, ids only. Never for a RESTRICTED target: a
  *  private conversation, a bound corpus, an owned canvas or list — the webhook fan-out is
  *  tenant-wide and a binding's run acts for nobody, so the activity is itself the leak. */
@@ -653,7 +766,7 @@ export async function createComment(input: {
   mayShare?: boolean;
 }): Promise<{ comment: Comment; notify: CommentNotifyPlan; unnotifiedMentions: string[] }> {
   if (!isResourceType(input.resourceType)) {
-    throw new OpenwopError('validation_error', `\`resourceType\` MUST be one of: ${RESOURCE_TYPES.join(', ')}.`, 400, { field: 'resourceType' });
+    throw new OpenwopError('validation_error', `\`resourceType\` MUST be one of: ${commentableTypes().join(', ')}.`, 400, { field: 'resourceType' });
   }
   const resourceType = input.resourceType;
   const resourceId = typeof input.resourceId === 'string' ? input.resourceId.trim() : '';
@@ -743,7 +856,7 @@ export async function createComment(input: {
     ? await deliverable(input.tenantId, input.orgId, resourceType, resourceId, candidates, actors, members, new Set(mentioned.notified))
     : [];
   await emitCommentEvent('created', comment, target, input.origin);
-  return { comment, notify: { resourceTitle: target.title, recipients, actorId: input.authorId }, unnotifiedMentions: mentioned.unnotified };
+  return { comment, notify: { resourceTitle: target.title, ...pathOf(target), recipients, actorId: input.authorId }, unnotifiedMentions: mentioned.unnotified };
 }
 
 /** The outcome of an update: the row, plus what to deliver (ADR 0881 D5/D6). */
@@ -820,7 +933,7 @@ export async function updateComment(
     ? await deliverable(tenantId, orgId, existing.resourceType, existing.resourceId, candidates, actors, members ?? await orgMemberSubjects(tenantId, orgId), verified)
     : [];
   if (resolvedNow) await emitCommentEvent('resolved', next, target, origin);
-  return { comment: next, notify: { resourceTitle: target.title, recipients, actorId: actor.id }, unnotifiedMentions };
+  return { comment: next, notify: { resourceTitle: target.title, ...pathOf(target), recipients, actorId: actor.id }, unnotifiedMentions };
 }
 
 /**

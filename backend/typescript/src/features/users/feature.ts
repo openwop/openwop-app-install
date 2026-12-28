@@ -24,13 +24,14 @@
 import type { BackendFeature } from '../types.js';
 import { registerUsersRoutes } from './routes.js';
 import { registerUsersAuthRoutes } from './authRoutes.js';
-import { getUser, getUserByPrincipal, liveRevokedFamilies, ownOidcIdOf, resolveCanonicalUserReadOnly, sessionEpochOf } from './usersService.js';
+import { bumpSessionEpoch, getUser, getUserByPrincipal, listUsers, liveRevokedFamilies, ownOidcIdOf, resolveCanonicalUserReadOnly, sessionEpochOf } from './usersService.js';
 import { setOperatorDisplayResolver, setUserDisplayResolver } from '../../host/subjectDisplay.js';
 import { listedSuperadminTenants } from '../../host/superadmin.js';
 import { isPersonalTenantId } from '../../host/requestSubject.js';
 import { registerOwnOidcIdLookup } from '../../host/approvalIdentity.js';
 import { registerSubjectToUserIdResolver } from '../../host/approverResolution.js';
 import { registerPersonalTenantSessionAuthority, registerSessionAuthority, type PersonalTenantSessionAuthority, type SessionAuthority } from '../../host/sessionAuthority.js';
+import { registerTenantAccounts, type TenantAccounts } from '../../host/tenantRemoval.js';
 import { buildUsersSurface } from './surface.js';
 import { personalTenantForSubject } from '../../host/oidcSubjectHome.js';
 
@@ -68,6 +69,12 @@ export const usersPersonalTenantSessionAuthority: PersonalTenantSessionAuthority
     revokedFamilies: liveRevokedFamilies(hit.user),
     userId: hit.user.userId,
   };
+};
+
+/** Issue 7539 — the accounts a tenant owns, for its removal. */
+export const usersTenantAccounts: TenantAccounts = {
+  list: listUsers,
+  disable: async (userId) => { await bumpSessionEpoch(userId, (row) => ({ ...row, status: 'disabled' })); },
 };
 
 export const usersFeature: BackendFeature = {
@@ -111,6 +118,8 @@ export const usersFeature: BackendFeature = {
       }
       return null;
     });
+    // Issue 7539 — removing a whole tenant ends the accounts it owns.
+    registerTenantAccounts(usersTenantAccounts);
     // ADR 1355 — one key per person when votes are counted or a submitter is refused.
     registerOwnOidcIdLookup(async (userId) => ownOidcIdOf(await getUser(userId)));
     // ADR 0192 D2 — the users feature is the `user:*` display-identity owner

@@ -6,6 +6,8 @@
  */
 import { canLinkContact, type ContactViewer } from '../crm/contactVisibility.js';
 import { getCompany, getDeal } from '../crm/crmEntitiesService.js';
+import { resolveSubjectAccess } from '../../host/subjectAccess.js';
+import { resolveSubjectOrg } from '../../host/subjectOrgScope.js';
 import { OpenwopError } from '../../types.js';
 import { cleanIds, type PriceList } from './pricing.js';
 
@@ -13,6 +15,15 @@ export async function assertOrderContact(viewer: () => Promise<ContactViewer>, t
   if (!(await canLinkContact(viewer, tenantId, orgId, contactId))) {
     throw new OpenwopError('validation_error', 'contactId does not reference a contact in this tenant.', 400, { field: 'contactId' });
   }
+}
+
+/** Issue 7217 — the project a quote or an order is for: one of this store's own org that the
+ *  caller can open. A private project they are not in gets the answer a missing one gets. */
+export async function assertProjectLink(tenantId: string, orgId: string, projectId: string, callerSubject: string | undefined): Promise<void> {
+  const project = { kind: 'project' as const, id: projectId };
+  const ok = projectId.length <= 200 && (await resolveSubjectOrg(tenantId, project)) === orgId
+    && ['read', 'write'].includes((await resolveSubjectAccess(tenantId, project, callerSubject)) ?? 'none');
+  if (!ok) throw new OpenwopError('validation_error', 'projectId does not reference a project in this org.', 400, { field: 'projectId' });
 }
 
 async function assertCompany(tenantId: string, orgId: string, companyId: string, field: string): Promise<void> {

@@ -107,13 +107,37 @@ function containsOnBoundary(lower: string, form: string): boolean {
   return false;
 }
 
-/** Does `value` (a string, or any JSON value, searched as its JSON text)
+/** Does `value` (a string, or any JSON value: every string and every key in it)
  *  contain one of `mentionForms` on a token boundary? Case-insensitive, so an
- *  email typed with capitals is still found. Pass `freeTextMentionForms`. */
+ *  email typed with capitals is still found. Pass `freeTextMentionForms`. Never
+ *  searched as JSON text: there a line break is a backslash and an `n`, and the
+ *  `n` would read as part of an address that starts the next line. */
 export function mentionsSubject(value: unknown, mentionForms: readonly string[]): boolean {
   if (value === undefined || value === null || mentionForms.length === 0) return false;
-  const text = typeof value === 'string' ? value : JSON.stringify(value);
-  if (typeof text !== 'string') return false;
-  const lower = text.toLowerCase();
+  if (typeof value === 'object') {
+    return Array.isArray(value)
+      ? value.some((x) => mentionsSubject(x, mentionForms))
+      : Object.entries(value).some(([k, x]) => mentionsSubject(k, mentionForms) || mentionsSubject(x, mentionForms));
+  }
+  if (typeof value !== 'string') return false;
+  const lower = value.toLowerCase();
   return mentionForms.some((f) => containsOnBoundary(lower, f.toLowerCase()));
+}
+
+/** Deep copy of `v` with every string, and every key, that mentions the subject set to `[erased]`
+ *  (a second such key in one object: `[erased] 2`). Finds what `mentionsSubject` finds. */
+export function redactMentioningStrings(v: unknown, mention: readonly string[]): unknown {
+  if (typeof v === 'string') return mentionsSubject(v, mention) ? ERASED : v;
+  if (v === null || typeof v !== 'object') return v;
+  if (Array.isArray(v)) return v.map((x) => redactMentioningStrings(x, mention));
+  const taken = new Set(Object.keys(v));
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => {
+    let key = k;
+    if (mentionsSubject(k, mention)) {
+      key = ERASED;
+      for (let n = 2; taken.has(key); n += 1) key = `${ERASED} ${n}`;
+      taken.add(key);
+    }
+    return [key, redactMentioningStrings(x, mention)];
+  }));
 }

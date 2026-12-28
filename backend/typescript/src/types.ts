@@ -48,7 +48,7 @@ export type PrincipalAuth =
   /** A self-service ADR 0270 `owk_` key: a DELEGATION. `issuer` is the RBAC
    *  subject that minted it (`ApiKeyRecord.createdBy`) and `scopes` are the
    *  key's own declared scopes — empty meaning "undeclared", not "none". */
-  | { kind: 'api-key'; issuer: string; scopes: readonly string[] }
+  | { kind: 'api-key'; issuer: string; scopes: readonly string[]; /** ADR 0270 — the only orgs it works in; absent = no limit. */ orgIds?: readonly string[] }
   /** The `OPENWOP_TEST_SEAM_ENABLED` conformance principal. Deliberately carries
    *  no authority of its own. */
   | { kind: 'test-seam' };

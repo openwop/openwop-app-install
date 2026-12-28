@@ -86,6 +86,9 @@ export const messages = {
   typeAppBuilderCanvas: 'Diseño de aplicación',
 
   typeSlidesCanvas: "Presentaci\u00f3n",
+  typeCanvas: 'Lienzo',
+  publicNoViewerTitle: 'Este lienzo no se puede mostrar aquí',
+  publicNoViewerBody: 'El enlace funciona, pero esta aplicación no tiene un visor para este tipo de lienzo. Pida un archivo a quien lo compartió.',
 
   // Visor público de solo lectura (ADR 0122 Phase 6)
   publicReadOnly: 'Vista compartida de solo lectura',

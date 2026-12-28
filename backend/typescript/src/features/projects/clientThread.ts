@@ -29,6 +29,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { getCollaborator, registerCollaboratorEraseHook, registerCollaboratorPurgeHook } from '../../host/externalCollaborators.js';
@@ -221,4 +222,9 @@ export async function exportClientThreadSubject(tenantId: string, subjectKey: st
       author: e.author.kind === 'member' ? e.author.userId : 'other-participant', text: e.text, createdAt: e.createdAt,
     }));
   return out.length ? { projectClientThreadReplies: out } : {};
+}
+
+/** ADR 1227 P5 (PRV-7) — the workspace's client thread entries, for the business export. */
+export async function exportClientThreadEntries(tenantId: string): Promise<FeatureDataSections> {
+  return { clientThread: (await entries.listForTenantIndexed(tenantId)).filter((e) => e.tenantId === tenantId) };
 }

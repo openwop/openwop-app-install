@@ -195,6 +195,9 @@ describe('nav registry — category + position ordering', () => {
     // The 'Workspace' label now fronts the authoring section (formerly "Create"):
     // Workflows · Forms · Documents · Comments. Chat/Inbox/Agents moved to 'Pinned'.
     expect(ws).toEqual(expect.arrayContaining(['Workflows', 'Forms', 'Documents', 'Comments']));
+    // Tutorials is in the main menu (2026-12-26), not the admin one: every learner
+    // must be able to find it, and only admins see the admin menu.
+    expect(ws).toContain('Tutorials');
     expect(ws).not.toContain('Chat');
     const crm = NAV.find((g) => g.label === 'CRM')?.items.map((i) => navLabel(i)) ?? [];
     expect(crm).toContain('CRM');
@@ -242,7 +245,8 @@ describe('admin information architecture', () => {
     expect(groupFor('/metrics')).toBe('Analytics & usage');
     expect(groupFor('/appearance')).toBe('Deployment & customization');
     expect(groupFor('/cli')).toBe('Developer');
-    expect(groupFor('/tutorials')).toBe('Learning & support');
+    expect(groupFor('/walkthroughs')).toBe('Learning & support');
+    expect(groupFor('/tutorials'), 'tutorials moved to the main menu').toBeUndefined();
     expect(ADMIN_NAV_GROUPS.map((group) => group.id)).not.toContain('Platform');
     expect(ADMIN_NAV_GROUPS.map((group) => group.id)).not.toContain('Business');
   });

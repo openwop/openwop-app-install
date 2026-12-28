@@ -45,6 +45,18 @@ it('actual gallery only gives the no-account chip to the explicit none template'
     expect(within(card).getByRole('button', { name: `Use template: ${name}` })).toBeTruthy();
   }
 });
+it('#7812: a gallery row shows how many questions it asks, never the pack id', async () => {
+  const asks: ChainTemplate = { ...chain('Readiness check', 'none'), packName: 'vendor.acme.workflows.acceptance-readiness',
+    parameters: { type: 'object', properties: { a: { type: 'string' }, b: { type: 'string' } }, required: ['a', 'b'] } };
+  listTemplates.mockResolvedValue([asks, chain('No questions', 'none')]);
+  render(<MemoryRouter><WorkflowsDashboard /></MemoryRouter>);
+  const card = (await screen.findByRole('heading', { name: 'Readiness check' })).closest('.workflow-template-card') as HTMLElement;
+  expect(within(card).getByText('Asks 2 questions')).toBeTruthy();
+  expect(card.textContent).not.toContain('vendor.acme.workflows');
+  // A template that asks nothing renders no meta line at all (no stray separator).
+  const plain = (await screen.findByRole('heading', { name: 'No questions' })).closest('.workflow-template-card') as HTMLElement;
+  expect(plain.querySelector('.workflow-card-meta')).toBeNull();
+});
 it.each(['uses', 'unknown', undefined] as const)('actual preflight gives honest setup guidance for %s and remains copyable', async (usage) => {
   const onConfirm = vi.fn();
   render(<MemoryRouter><TemplatePreflightModal chain={chain('Metrics sync', usage)} busy={false} error={null} onConfirm={onConfirm} onClose={() => {}} /></MemoryRouter>);

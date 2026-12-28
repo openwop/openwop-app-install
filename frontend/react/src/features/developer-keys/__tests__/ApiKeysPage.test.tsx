@@ -18,7 +18,7 @@
  * each turn a case below red.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor, cleanup, fireEvent, act } from '@testing-library/react';
+import { render, screen, waitFor, cleanup, fireEvent, act, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { ApiError } from '../../../client/requestJson.js';
 
@@ -42,6 +42,12 @@ vi.mock('../apiKeysClient.js', async (orig) => ({
   getCliLoginRequest: vi.fn(),
   decideCliLogin: vi.fn(),
   publicApiBaseUrl: vi.fn(() => 'https://app.example/api'),
+}));
+
+const orgList = vi.hoisted(() => ({ value: [] as Array<{ orgId: string; name: string }>, fails: false }));
+vi.mock('../../../client/accessClient.js', async (orig) => ({
+  ...(await orig<Record<string, unknown>>()),
+  listOrgs: async () => { if (orgList.fails) throw new Error('offline'); return orgList.value; },
 }));
 
 const session = vi.hoisted(() => ({ workspaceOnly: false }));
@@ -83,6 +89,15 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
+/** Issue 5921 — the form opens from a button; `submit` presses the dialog's own. */
+async function openForm(): Promise<void> {
+  const open = await screen.findByRole('button', { name: 'Create key' });
+  expect(screen.queryByLabelText('Name this key'), 'no form sits above the list').toBeNull();
+  fireEvent.click(open);
+  await screen.findByRole('dialog', { name: 'Create key' });
+}
+const submit = (): void => { fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Create key' })); };
+
 describe('ApiKeysPage', () => {
   it('a signed-out caller is offered sign-in, not an error', async () => {
     mList.mockImplementationOnce(async () => { throw new ApiError({ status: 401, statusText: 'Unauthorized', url: 'developer keys', body: {}, message: 'no' }); });
@@ -117,8 +132,9 @@ describe('ApiKeysPage', () => {
 
   it('the default preset mints a key that can READ the run it creates', async () => {
     renderPage();
-    fireEvent.change(await screen.findByLabelText('Name this key'), { target: { value: 'Laptop' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Create key' }));
+    await openForm();
+    fireEvent.change(screen.getByLabelText('Name this key'), { target: { value: 'Laptop' } });
+    submit();
     await waitFor(() => expect(mCreate).toHaveBeenCalledTimes(1));
     const [name, scopes, lifetimeDays] = mCreate.mock.calls[0]!;
     expect(name).toBe('Laptop');
@@ -131,20 +147,55 @@ describe('ApiKeysPage', () => {
 
   it('the chosen preset is the one minted', async () => {
     renderPage();
-    fireEvent.change(await screen.findByLabelText('Name this key'), { target: { value: 'Reader' } });
+    await openForm();
+    fireEvent.change(screen.getByLabelText('Name this key'), { target: { value: 'Reader' } });
     fireEvent.click(screen.getByRole('radio', { name: /Read only/ }));
-    fireEvent.click(screen.getByRole('button', { name: 'Create key' }));
+    submit();
     await waitFor(() => expect(mCreate).toHaveBeenCalledTimes(1));
     expect(mCreate.mock.calls[0]![1]).toEqual(['runs:read', 'artifacts:read']);
   });
 
+  it('a key can be limited to organizations: it then offers only what such a key can do, and the list names them (issue 7227)', async () => {
+    orgList.value = [{ orgId: 'o1', name: 'North Studio' }, { orgId: 'o2', name: 'South Studio' }];
+    try {
+      mList.mockImplementation(async () => [key({ orgIds: ['o2', 'gone'], scopes: ['workspace:read'] })]);
+      mCreate.mockResolvedValue({ token: 'owk_x', key: key() });
+      renderPage();
+      expect(await screen.findByText('Only in South Studio and an organization you cannot see')).toBeTruthy();
+      await openForm();
+      fireEvent.click(await screen.findByRole('checkbox', { name: 'North Studio' }));
+      expect(screen.queryByRole('radio', { name: /Run workflows/ })).toBeNull();
+      fireEvent.click(screen.getByRole('radio', { name: /Read and change/ }));
+      fireEvent.change(screen.getByLabelText('Name this key'), { target: { value: 'Films' } });
+      submit();
+      await waitFor(() => expect(mCreate).toHaveBeenCalledWith('Films', ['workspace:read', 'workspace:write'], 90, ['o1']));
+    } finally { orgList.value = []; }
+  });
+
+  // Sabotage: hide the choice when the organizations cannot be read.
+  it('organizations that cannot be read are said, with what a key made now would reach, and can be read again', async () => {
+    orgList.fails = true;
+    try {
+      renderPage();
+      await openForm();
+      expect((await screen.findByRole('dialog')).textContent).toContain('A key made now works in every organization you can use');
+      orgList.fails = false;
+      orgList.value = [{ orgId: 'o1', name: 'North Studio' }, { orgId: 'o2', name: 'South Studio' }];
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /again|retry/i }));
+      expect(await screen.findByRole('checkbox', { name: 'North Studio' })).toBeTruthy();
+    } finally { orgList.fails = false; orgList.value = []; }
+  });
+
   it('shows the bare key once, with the two lines the CLI needs, and Done removes both', async () => {
     renderPage();
-    fireEvent.change(await screen.findByLabelText('Name this key'), { target: { value: 'Laptop' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Create key' }));
+    await openForm();
+    fireEvent.change(screen.getByLabelText('Name this key'), { target: { value: 'Laptop' } });
+    submit();
     const region = await screen.findByRole('region', { name: 'Your new key' });
     expect(region.textContent).toContain('owk_secret_once');
     expect(region.textContent).toContain('export OPENWOP_BASE_URL=https://app.example/api');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.activeElement, 'the keyboard goes to the once-only key, not back to the opener').toBe(within(region).getByRole('button', { name: /Copy key/ }));
     expect(region.textContent).toContain('export OPENWOP_API_KEY=owk_secret_once');
     fireEvent.click(screen.getByRole('button', { name: 'Done' }));
     expect(screen.queryByText(/owk_secret_once/)).toBeNull();
@@ -154,7 +205,8 @@ describe('ApiKeysPage', () => {
 
   it('a blank name is refused in place; nothing is minted', async () => {
     renderPage();
-    fireEvent.click(await screen.findByRole('button', { name: 'Create key' }));
+    await openForm();
+    submit();
     expect((await screen.findByRole('alert')).textContent).toContain('Give the key a name so you can tell your keys apart.');
     expect(mCreate).not.toHaveBeenCalled();
   });
@@ -162,8 +214,9 @@ describe('ApiKeysPage', () => {
   it('a refused create says why and shows no key', async () => {
     mCreate.mockImplementationOnce(async () => { throw new ApiError({ status: 400, statusText: 'Bad Request', url: 'developer key issue', body: { message: 'at most 100 keys.' }, message: 'at most 100 keys.' }); });
     renderPage();
-    fireEvent.change(await screen.findByLabelText('Name this key'), { target: { value: 'One too many' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Create key' }));
+    await openForm();
+    fireEvent.change(screen.getByLabelText('Name this key'), { target: { value: 'One too many' } });
+    submit();
     expect(await screen.findByText('at most 100 keys.')).toBeTruthy();
     expect(screen.queryByRole('region', { name: 'Your new key' })).toBeNull();
   });
@@ -204,8 +257,9 @@ describe('ApiKeysPage', () => {
   it('revoking the key that was just issued removes it from the page', async () => {
     mList.mockImplementation(async () => (mCreate.mock.calls.length ? [key({ keyId: 'dk:new', name: 'Laptop' })] : []));
     renderPage();
-    fireEvent.change(await screen.findByLabelText('Name this key'), { target: { value: 'Laptop' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Create key' }));
+    await openForm();
+    fireEvent.change(screen.getByLabelText('Name this key'), { target: { value: 'Laptop' } });
+    submit();
     expect(await screen.findByRole('region', { name: 'Your new key' })).toBeTruthy();
     fireEvent.click(await screen.findByRole('button', { name: 'Revoke key Laptop' }));
     await waitFor(() => expect(mRevoke).toHaveBeenCalledWith('dk:new'));
@@ -216,9 +270,10 @@ describe('ApiKeysPage', () => {
 
   it('a list refresh that fails after a create keeps the once-only key on the page', async () => {
     renderPage();
-    fireEvent.change(await screen.findByLabelText('Name this key'), { target: { value: 'Laptop' } });
+    await openForm();
+    fireEvent.change(screen.getByLabelText('Name this key'), { target: { value: 'Laptop' } });
     mList.mockImplementationOnce(async () => { throw new TypeError('Failed to fetch'); });
-    fireEvent.click(screen.getByRole('button', { name: 'Create key' }));
+    submit();
     const region = await screen.findByRole('region', { name: 'Your new key' });
     await waitFor(() => expect(mListRaw).toHaveBeenCalledTimes(2));
     expect(region.textContent).toContain('owk_secret_once');
@@ -241,28 +296,28 @@ describe('ApiKeysPage', () => {
 describe('ApiKeysPage — lifetime (ADR 0795 D4)', () => {
   it('offers the lifetimes the deployment will issue and sends the one chosen', async () => {
     renderPage();
-    const select = (await screen.findByLabelText('Expires after')) as HTMLSelectElement;
+    const select = (await openForm(), screen.getByLabelText('Expires after')) as HTMLSelectElement;
     expect([...select.options].map((o) => o.value)).toEqual(['30', '90', '180', '366']);
     expect(select.value).toBe('90');
     fireEvent.change(select, { target: { value: '30' } });
     fireEvent.change(screen.getByLabelText('Name this key'), { target: { value: 'Short' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Create key' }));
+    submit();
     await waitFor(() => expect(mCreate).toHaveBeenCalledTimes(1));
     expect(mCreate.mock.calls[0]![2]).toBe(30);
   });
 
   it('"Never" appears only where the operator allows it, and is sent as null', async () => {
     renderPage();
-    const first = (await screen.findByLabelText('Expires after')) as HTMLSelectElement;
+    const first = (await openForm(), screen.getByLabelText('Expires after')) as HTMLSelectElement;
     expect([...first.options].some((o) => o.value === 'never')).toBe(false);
     cleanup();
     mListRaw.mockImplementation(async () => ({ keys: [], policy: { defaultLifetimeDays: 90, maxLifetimeDays: 90, allowNoExpiry: true } }));
     renderPage();
-    const select = (await screen.findByLabelText('Expires after')) as HTMLSelectElement;
+    const select = (await openForm(), screen.getByLabelText('Expires after')) as HTMLSelectElement;
     expect([...select.options].map((o) => o.value)).toEqual(['30', '90', 'never']);
     fireEvent.change(select, { target: { value: 'never' } });
     fireEvent.change(screen.getByLabelText('Name this key'), { target: { value: 'Forever' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Create key' }));
+    submit();
     await waitFor(() => expect(mCreate).toHaveBeenCalledTimes(1));
     expect(mCreate.mock.calls[0]![2]).toBeNull();
   });
@@ -330,7 +385,7 @@ describe('ApiKeysPage — hint, rotation, workspace rules (ADR 0798)', () => {
 
   it('the rules card is offered only to someone who manages the workspace', async () => {
     renderPage();
-    await screen.findByLabelText('Name this key');
+    await screen.findByRole('button', { name: 'Create key' });
     expect(screen.queryByText('Workspace rules for API keys')).toBeNull();
     cleanup();
     canManage.value = true;

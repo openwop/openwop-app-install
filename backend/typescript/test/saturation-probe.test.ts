@@ -21,6 +21,12 @@
  * worst stall not kept (`-sat-worst`) or not reset (`-sat-worstreset`), CPU
  * mis-scaled (`-sat-cpu`), active time dropped (`-sat-active`), and the lag
  * not recorded (`-sat-lagrecord`).
+ *
+ * Correction 2026-12-26 (ADR 1242 D5 correction): a connect that only STARTED
+ * while the pool was full is no longer a wait. The cases under "a wait is
+ * TIMED" pin the new rule; witnessed red with the probe reverted to the
+ * pre-correction `saturationProbe.ts` (every full-pool connect counted, any
+ * sampled queue pressured), then green restored.
  */
 import os from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -61,7 +67,7 @@ describe('pool pressure window', () => {
     w.sample({ totalCount: 4, idleCount: 0, waitingCount: 3 });
     w.sample({ totalCount: 4, idleCount: 0, waitingCount: 7 });
     w.sample({ totalCount: 4, idleCount: 2, waitingCount: 0 });
-    expect(w.flush()).toEqual({ poolMax: 4, maxWaiting: 7, samplesWaiting: 2, samples: 4, maxInUse: 4 });
+    expect(w.flush()).toEqual({ poolMax: 4, maxWaiting: 7, samplesWaiting: 2, samples: 4, maxInUse: 4, maxWaitMs: 0, waitThresholdMs: 100 });
     expect(w.flush()).toBeNull(); // the next window starts clean
   });
 });
@@ -140,9 +146,9 @@ describe('pool pressure — WHO asked while the pool was full', () => {
 
   it('a window reports its top callers, most frequent first, and a bounded map', () => {
     const w = createPoolPressureWindow(4);
-    for (let i = 0; i < 7; i += 1) w.callerWaited('a < b');
-    for (let i = 0; i < 3; i += 1) w.callerWaited('c < d');
-    for (let i = 0; i < 100; i += 1) w.callerWaited(`unique-${i}`); // overflows into '(other)'
+    for (let i = 0; i < 7; i += 1) w.connectSettled('a < b', 150);
+    for (let i = 0; i < 3; i += 1) w.connectSettled('c < d', 150);
+    for (let i = 0; i < 100; i += 1) w.connectSettled(`unique-${i}`, 150); // overflows into '(other)'
     const line = w.flush();
     // 64 distinct call sites are kept (a < b, c < d, unique-0..61); the other 38
     // share '(other)'. Most frequent first; ties keep first-seen order; five kept.
@@ -157,26 +163,29 @@ describe('pool pressure — WHO asked while the pool was full', () => {
   });
 
   it('the wrapped connect records a caller ONLY while every connection is busy, and stop() restores it', async () => {
-    vi.useFakeTimers({ toFake: [...POOL_TIMERS.toFake] });
+    vi.useFakeTimers({ toFake: [...POOL_TIMERS.toFake, 'Date'] });
     const cap = captureLogs();
     const calls: number[] = [];
-    const original = (..._a: never[]): unknown => { calls.push(1); return 'conn'; };
+    // Hands out a connection 150 ms later: over the 100 ms wait threshold.
+    const original = (..._a: never[]): unknown => { calls.push(1); return new Promise((r) => setTimeout(() => r('conn'), 150)); };
     const pool = { totalCount: 4, idleCount: 1, waitingCount: 0, connect: original };
     // The sampler never ticks inside this case (1 s), so only the wrapped connect can
     // make a window pressured.
-    const probe = startPoolPressureProbe(pool, 4, { sampleMs: 1000, reportMs: 40 });
+    const probe = startPoolPressureProbe(pool, 4, { sampleMs: 1000, reportMs: 400, now: () => Date.now() });
     try {
-      expect(pool.connect()).toBe('conn'); // a free connection: nothing recorded
-      vi.advanceTimersByTime(40);
+      const free = pool.connect() as Promise<unknown>; // a free connection: nothing recorded
+      await vi.advanceTimersByTimeAsync(400);
+      await expect(free).resolves.toBe('conn');
       expect(cap.lines().filter((l) => l.msg === 'pg_pool_pressure')).toHaveLength(0);
       pool.idleCount = 0;
       function busyCaller(): unknown { return pool.connect(); }
-      busyCaller(); busyCaller();
-      vi.advanceTimersByTime(40);
+      const got = [busyCaller(), busyCaller()] as Array<Promise<unknown>>;
+      await vi.advanceTimersByTimeAsync(400);
+      await expect(Promise.all(got)).resolves.toEqual(['conn', 'conn']); // the caller's own promise, untouched
       const lines = cap.lines().filter((l) => l.msg === 'pg_pool_pressure');
       cap.restore();
       expect(lines).toHaveLength(1);
-      expect(lines[0]).toMatchObject({ poolMax: 4, maxWaiting: 0, samplesWaiting: 0, samples: 0, maxInUse: 0 });
+      expect(lines[0]).toMatchObject({ poolMax: 4, maxWaiting: 0, samplesWaiting: 0, samples: 0, maxInUse: 0, maxWaitMs: 150, waitThresholdMs: 100 });
       const top = lines[0]!.topCallers as Array<{ caller: string; waits: number }>;
       expect(top).toHaveLength(1);
       expect(top[0]!.waits).toBe(2);
@@ -184,6 +193,110 @@ describe('pool pressure — WHO asked while the pool was full', () => {
       expect(calls).toHaveLength(3); // every call still reached the real connect
     } finally { probe.stop(); cap.restore(); }
     expect(pool.connect).toBe(original);
+  });
+});
+
+describe('pool pressure — a wait is TIMED, not inferred from a full pool (ADR 1242 D5 correction 2026-12-26)', () => {
+  /** A pool whose connect settles after `delayMs` (fake timers), in either form. */
+  function fakePool(delayMs: () => number, outcome: 'resolve' | 'reject' = 'resolve') {
+    const pool = {
+      totalCount: 4, idleCount: 0, waitingCount: 0,
+      connect(this: unknown, ...a: unknown[]): unknown {
+        const cb = typeof a[a.length - 1] === 'function' ? a[a.length - 1] as (e: unknown, c?: unknown) => void : undefined;
+        const ms = delayMs();
+        if (cb) { setTimeout(() => (outcome === 'resolve' ? cb(undefined, 'conn') : cb(new Error('timeout'))), ms); return undefined; }
+        return new Promise((res, rej) => setTimeout(() => (outcome === 'resolve' ? res('conn') : rej(new Error('timeout'))), ms));
+      },
+    };
+    return pool as typeof pool & { connect: (...a: never[]) => unknown };
+  }
+  const pressureLines = (cap: ReturnType<typeof captureLogs>) => cap.lines().filter((l) => l.msg === 'pg_pool_pressure');
+
+  it('a full-pool connect handed a connection within the threshold is NOT a wait: the window stays quiet', async () => {
+    // The prod shape (2026-12-26): every window had a connect start while all 4 were
+    // busy, and 262 of 379 never saw a queue. A release a few ms later is a handoff.
+    vi.useFakeTimers({ toFake: [...POOL_TIMERS.toFake, 'Date'] });
+    const cap = captureLogs();
+    const pool = fakePool(() => 5);
+    const probe = startPoolPressureProbe(pool, 4, { sampleMs: 1000, reportMs: 400, now: () => Date.now() });
+    try {
+      for (let i = 0; i < 50; i += 1) { void pool.connect(); pool.connect(((() => {}) as unknown) as never); }
+      await vi.advanceTimersByTimeAsync(800);
+      expect(pressureLines(cap)).toEqual([]);
+    } finally { probe.stop(); cap.restore(); }
+  });
+
+  it('the callback form is timed too, and the callback gets the original arguments', async () => {
+    vi.useFakeTimers({ toFake: [...POOL_TIMERS.toFake, 'Date'] });
+    const cap = captureLogs();
+    const pool = fakePool(() => 250);
+    const probe = startPoolPressureProbe(pool, 4, { sampleMs: 1000, reportMs: 400, now: () => Date.now() });
+    try {
+      const got: unknown[][] = [];
+      function viaQuery(): unknown { return pool.connect(((...a: unknown[]) => { got.push(a); }) as never); }
+      expect(viaQuery()).toBeUndefined(); // the callback form's own return value
+      await vi.advanceTimersByTimeAsync(400);
+      expect(got).toEqual([[undefined, 'conn']]);
+      const lines = pressureLines(cap);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatchObject({ maxWaitMs: 250, topCallers: [{ waits: 1 }] });
+      expect((lines[0]!.topCallers as Array<{ caller: string }>)[0]!.caller).toContain('viaQuery');
+    } finally { probe.stop(); cap.restore(); }
+  });
+
+  it('a long wait that ends in a connect error still counts, and the caller still sees the rejection', async () => {
+    vi.useFakeTimers({ toFake: [...POOL_TIMERS.toFake, 'Date'] });
+    const cap = captureLogs();
+    const pool = fakePool(() => 300, 'reject');
+    const probe = startPoolPressureProbe(pool, 4, { sampleMs: 1000, reportMs: 400, now: () => Date.now() });
+    try {
+      const p = pool.connect() as Promise<unknown>;
+      const seen = p.then(() => 'resolved', (e: Error) => e.message);
+      await vi.advanceTimersByTimeAsync(400);
+      await expect(seen).resolves.toBe('timeout');
+      expect(pressureLines(cap)).toHaveLength(1);
+      expect(pressureLines(cap)[0]).toMatchObject({ maxWaitMs: 300 });
+    } finally { probe.stop(); cap.restore(); }
+  });
+
+  it('with connect timed, a sample that lands on a queue nobody waited behind is not pressure; a real burst is', async () => {
+    vi.useFakeTimers({ toFake: [...POOL_TIMERS.toFake, 'Date'] });
+    const cap = captureLogs();
+    let delay = 5;
+    const pool = fakePool(() => delay);
+    const probe = startPoolPressureProbe(pool, 4, { sampleMs: 10, reportMs: 400, now: () => Date.now() });
+    try {
+      // Window 1: one sample sees 1 queued (the 117-of-379 prod shape), and the
+      // queued connects are handed a connection in 5 ms. Quiet.
+      pool.waitingCount = 1; void pool.connect();
+      await vi.advanceTimersByTimeAsync(10);
+      pool.waitingCount = 0;
+      await vi.advanceTimersByTimeAsync(390);
+      expect(pressureLines(cap)).toEqual([]);
+      // Window 2: the :40 burst shape — a deep queue and callers waiting seconds.
+      delay = 2_000;
+      pool.waitingCount = 526;
+      for (let i = 0; i < 10; i += 1) void pool.connect();
+      await vi.advanceTimersByTimeAsync(100);
+      pool.waitingCount = 0;
+      await vi.advanceTimersByTimeAsync(2_300); // settles in window 6; reported there
+      const lines = pressureLines(cap);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatchObject({ maxWaitMs: 2_000, topCallers: [{ waits: 10 }] });
+    } finally { probe.stop(); cap.restore(); }
+  });
+
+  it('the window: the threshold is inclusive, a fast connect only raises maxWaitMs, and the sampler rule follows the option', () => {
+    const timed = createPoolPressureWindow(4, { sampledQueueCounts: false });
+    timed.connectSettled('fast', 99);
+    timed.sample({ totalCount: 4, idleCount: 0, waitingCount: 2 });
+    expect(timed.flush()).toBeNull();
+    timed.connectSettled('slow', 100);
+    expect(timed.flush()).toMatchObject({ maxWaitMs: 100, waitThresholdMs: 100, topCallers: [{ caller: 'slow', waits: 1 }] });
+    // Uninstrumented (no connect to time): the sampler is the only evidence.
+    const sampled = createPoolPressureWindow(4);
+    sampled.sample({ totalCount: 4, idleCount: 0, waitingCount: 2 });
+    expect(sampled.flush()).toMatchObject({ maxWaiting: 2, maxWaitMs: 0 });
   });
 });
 

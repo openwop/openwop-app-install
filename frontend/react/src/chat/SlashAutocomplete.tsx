@@ -277,7 +277,7 @@ function SlashPicker({ text, onPick, onDismiss, combobox, onTemplateIntent, gate
         return (
           <SlashRowItem key={key} subhead={subhead}>
             {row.kind === 'command' ? <CommandRow {...common} cmd={row.cmd} />
-              : row.kind === 'workflow' ? <WorkflowRow {...common} wf={row.wf} />
+              : row.kind === 'workflow' ? <WorkflowRow {...common} wf={row.wf} templateDescription={row.wf.fromChainId ? catalog.find((c) => c.chainId === row.wf.fromChainId)?.description : undefined} />
                 : row.kind === 'template' ? <TemplateRow {...common} tpl={row.tpl} />
                   : <BrowseTemplatesRow {...common} disabled={row.disabled} />}
           </SlashRowItem>
@@ -345,12 +345,16 @@ function CommandRow({
 function WorkflowRow({
   id,
   wf,
+  templateDescription,
   selected,
   onClick,
   onHover,
 }: {
   id: string;
   wf: WorkflowMentionEntry;
+  /** The chain template this workflow was made from, when the picker has the catalog: its description says what
+   *  the workflow does, where the ownership index only knows a step count ("2 nodes"). */
+  templateDescription?: string | undefined;
   selected: boolean;
   onClick: () => void;
   onHover: () => void;
@@ -374,7 +378,7 @@ function WorkflowRow({
         {wf.draft ? <span className="chip chip--muted u-fs-10">{t('workflowDraftChip')}</span> : null}
         {wf.fromChainId ? <span className="chip chip--muted u-fs-10">{t('workflowFromTemplateChip')}</span> : null}
       </div>
-      <div className="muted u-fs-11">{wf.description}</div>
+      <div className="muted u-fs-11">{templateDescription || wf.description}</div>
     </div>
   );
 }

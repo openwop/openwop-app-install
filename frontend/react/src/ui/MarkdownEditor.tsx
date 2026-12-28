@@ -72,9 +72,15 @@ export interface MarkdownEditorProps {
   /** Soft maximum — flagged in the count + an inline notice, not hard-enforced. */
   maxLength?: number | undefined;
   monospace?: boolean | undefined;
-  /** localStorage key. When set, in-progress text is autosaved and offered
-   *  for recovery on mount if a newer draft exists. */
+  /** localStorage key. A draft outlives a sign-out, so the key must name the person
+   *  (`auth/useDraftOwner.ts`); pass none when nobody is known. When
+   *  set, in-progress text is autosaved and offered for recovery on mount if a newer
+   *  draft exists. */
   autosaveKey?: string | undefined;
+  /** Asked right before each draft write, the delayed one and the one on leaving. False
+   *  skips the write: a sign-out has started, or someone else is signed in now
+   *  (`useDraftOwner().mayWrite`). Without it every write goes ahead. */
+  mayWriteDraft?: (() => boolean) | undefined;
   /** Fewer toolbar buttons + no Preview tab (e.g. small board-card fields). */
   compact?: boolean | undefined;
   ariaLabel?: string | undefined;
@@ -85,6 +91,15 @@ export interface MarkdownEditorProps {
   lang?: string | undefined;
 }
 
+/** Draft writes still waiting for a pause in typing, by `autosaveKey`. */
+const waitingDrafts = new Map<string, () => void>();
+
+/** The text was saved: remove its draft, and the write that may still be waiting for it. */
+export function dropDraft(autosaveKey: string): void {
+  waitingDrafts.delete(autosaveKey);
+  try { window.localStorage.removeItem(autosaveKey); } catch { /* storage unavailable */ }
+}
+
 export function MarkdownEditor({
   value,
   onChange,
@@ -93,6 +108,7 @@ export function MarkdownEditor({
   maxLength,
   monospace = false,
   autosaveKey,
+  mayWriteDraft,
   compact = false,
   ariaLabel,
   lang,
@@ -121,10 +137,20 @@ export function MarkdownEditor({
     }
   }, [autosaveKey, value]);
 
-  // Debounced autosave of in-progress text.
+  // Debounced autosave of in-progress text. An older draft still on offer is not
+  // replaced by the text the editor opened with.
+  const openedWith = useRef(value);
+  const typed = useRef(false);
+  // Read when the write runs, not when it was scheduled: a sign-out can start in between.
+  const mayWriteRef = useRef(mayWriteDraft);
+  mayWriteRef.current = mayWriteDraft;
   useEffect(() => {
     if (!autosaveKey) return;
-    const t = setTimeout(() => {
+    waitingDrafts.delete(autosaveKey);
+    if (recoverable !== null && value === openedWith.current) return;
+    const write = () => {
+      waitingDrafts.delete(autosaveKey);
+      if (mayWriteRef.current && !mayWriteRef.current()) return;
       try {
         if (value.trim()) {
           window.localStorage.setItem(autosaveKey, value);
@@ -136,9 +162,28 @@ export function MarkdownEditor({
       } catch {
         /* ignore quota / private-mode errors */
       }
-    }, 600);
+    };
+    waitingDrafts.set(autosaveKey, write);
+    if (value !== openedWith.current) typed.current = true;
+    const t = setTimeout(() => { if (waitingDrafts.get(autosaveKey) === write) write(); }, 600);
     return () => clearTimeout(t);
-  }, [value, autosaveKey]);
+  }, [value, autosaveKey, recoverable]);
+
+  // Leaving, closing the tab, or moving to another draft before the pause ends still keeps the last
+  // typing, under the key it was typed for. The text the editor opened with is not typing.
+  useEffect(() => {
+    if (!autosaveKey) return;
+    const flush = (): void => {
+      const write = waitingDrafts.get(autosaveKey);
+      waitingDrafts.delete(autosaveKey);
+      if (typed.current) write?.();
+    };
+    window.addEventListener('pagehide', flush);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      flush();
+    };
+  }, [autosaveKey]);
 
   const apply = useCallback(
     (action: ToolbarAction) => {

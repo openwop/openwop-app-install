@@ -607,3 +607,33 @@ wire touchpoint rides Accepted RFCs (0046/0047/0051/0052/0064/0079/0081/0093).
 > server** + OAuth read/write scopes (ADR 0024 Phases B/C). Those steps require live
 > Google credentials + a deploy and cannot be exercised in the sandbox, so they are
 > sequenced as the next deploy, not coded blind here.
+
+> **ADDED 2026-12-26 (issue 7364, asked for by CasaVoga) — a commitment can belong to one member.**
+> The graph was tenant-wide: anyone who could read the assistant's list saw everyone's.
+>
+> - **Owner.** `PersonRef` gains `{ kind: 'member', subject }`. When someone asks the
+>   assistant to keep a commitment, in a shared workspace and in a conversation of their
+>   own, it is theirs. The host takes the person from who is acting; a model cannot name
+>   another member.
+> - **Reads.** A member's commitment is seen by them and by anyone with
+>   `host:members:manage`. To others it does not exist (404, and absent from lists and the
+>   briefing).
+> - **Only a private turn is private** (`isPrivateTurn`, `host/conversationVisibility.ts`):
+>   whoever asks is the person the tools act as, and nobody else can read the conversation.
+>   Others can post into someone's conversation, and everyone in a room reads the reply, so
+>   a channel, a project room or a chat with another member uses shared commitments only.
+> - **Workflow runs read and write shared ones only,** even a run started for a person,
+>   and an agent step inside one. The ingest loops and the morning briefing serve the whole workspace, and other members can
+>   open a run's output.
+> - **Writes.** Only the owner changes or deletes one, or puts it on a board. A member
+>   manager may mark it done or dropped.
+> - **Unchanged.** `{ kind: 'self' }` still means the workspace's shared record. Existing
+>   rows, a personal workspace and the ingest loops keep it.
+> - **Boards.** Anyone in a workspace can open its boards, personal ones included. Putting a
+>   private commitment on one shows its text, so only its owner can, and no board is assumed.
+> - **Identity.** A member's row has the person in its id, so two people who owe the same
+>   thing from the same source hold two rows. If a shared row already records it and the
+>   person has none, the shared row is updated and stays shared.
+> - **Known gap.** A commitment kept while someone's session still used their provider id is
+>   listed on the page after they bind their account, but not in chat, which knows one id.
+> - Decisions, meetings and stakeholders are still tenant-wide.

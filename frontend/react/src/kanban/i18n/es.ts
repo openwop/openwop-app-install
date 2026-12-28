@@ -177,6 +177,11 @@ export const messages = {
   laneColumn: '{{column}} en {{lane}}',
   groupByLabel: 'Agrupar por',
   groupByNone: 'Sin agrupar',
+  dueRangeLabel: 'Fecha de vencimiento',
+  dueFromLabel: 'Vence desde',
+  dueToLabel: 'Vence hasta',
+  dueRangeNote: 'Solo se muestran las tarjetas que vencen en estas fechas. Los totales y límites de las columnas cuentan solo estas tarjetas.',
+  dueRangeClear: 'Quitar fechas',
   // Card sources
   sourceHuman: 'De una persona',
   sourceDiscord: 'Discord simulado',

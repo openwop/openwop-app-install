@@ -109,12 +109,14 @@ describe('a failed resource read does not leave a silently inert form', () => {
   it('says the resource list could not be read', async () => {
     listResources.mockRejectedValue(new Error('503'));
     await mount();
+    fireEvent.click(screen.getByRole('button', { name: /create link/i }));
     expect(document.body.textContent).toContain('Could not load resources');
   });
 
   it('says nothing when the resources load', async () => {
     // The failure mode of this fix: warning on every healthy page load.
     await mount();
+    fireEvent.click(screen.getByRole('button', { name: /create link/i }));
     expect(document.body.textContent).not.toContain('Could not load resources');
     expect(document.body.textContent).toContain('Q3 deck');
   });

@@ -82,7 +82,7 @@ export const messages = {
   notEnabledTitle: 'Los dominios personalizados no están habilitados',
   notEnabledBody: 'Pide a un administrador que active la función en Admin → Conmutadores de funciones.',
   emptyTitle: 'Aún no hay dominios',
-  emptyBody: 'Añade un hostname arriba para iniciar la verificación.',
+  emptyBody: 'Añada un hostname para iniciar la verificación.',
   loadFailed: 'No se pudieron cargar los dominios.',
   addFailed: 'No se pudo añadir el dominio.',
   verifyFailed: 'Falló la solicitud de verificación.',

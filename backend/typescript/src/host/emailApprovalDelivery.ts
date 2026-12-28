@@ -30,7 +30,7 @@ import { subjectKeyForms } from './subjectErasureRedaction.js';
 import { signVoterBinding } from './interruptVoterBinding.js';
 import { listTenantMembers } from './accessControlService.js';
 import { vendorPublicBase } from '../features/featureRoute.js';
-import { renderTransactional } from './transactionalEmail.js';
+import { renderTransactionalMail } from './transactionalEmail.js';
 import { APPROVAL_NOTICE_KIND, type ApprovalNoticeData } from './approvalNoticeTemplates.js';
 import { FORM_RESPONSE_NOTICE_KIND, FORM_ALERT_EMAILS_PER_HOUR, type FormResponseNoticeData } from './formResponseNoticeTemplates.js';
 
@@ -55,7 +55,7 @@ const prefs = new DurableCollection<EmailApprovalPref>(
   (p) => p.tenantId,
 );
 declareCollection('notify:email-approval-pref', { // ADR 1169 P2
-  owner: 'host', description: 'Whether one person gets approval requests by email, and the address to use', tenantKey: 'indexed', pii: ['userId', 'email'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a setting; kept until changed or the person is erased' },
+  owner: 'host', description: 'Whether one person gets approval requests by email, and the address to use', tenantKey: 'indexed', pii: ['userId', 'email'], erasure: 'eraser', eraser: 'eraseSubjectEmailPrefs', retention: { kind: 'permanent', reason: 'a setting; kept until changed or the person is erased' },
 });
 
 
@@ -217,8 +217,8 @@ export async function deliverApprovalEmail(storage: Storage, input: ApprovalEmai
       };
     }
     const notice = input.formResponse
-      ? renderTransactional<FormResponseNoticeData>(FORM_RESPONSE_NOTICE_KIND, { formTitle: input.formResponse.formTitle, formUrl: `${base}${input.formResponse.formPath}`, ...(input.formResponse.lastMax ? { last: { max: input.formResponse.lastMax } } : {}) })
-      : renderTransactional<ApprovalNoticeData>(APPROVAL_NOTICE_KIND, { title: input.title, message: input.message, inboxUrl, ...(links ?? {}) });
+      ? await renderTransactionalMail<FormResponseNoticeData>(FORM_RESPONSE_NOTICE_KIND, { formTitle: input.formResponse.formTitle, formUrl: `${base}${input.formResponse.formPath}`, ...(input.formResponse.lastMax ? { last: { max: input.formResponse.lastMax } } : {}) })
+      : await renderTransactionalMail<ApprovalNoticeData>(APPROVAL_NOTICE_KIND, { title: input.title, message: input.message, inboxUrl, ...(links ?? {}) });
     const text = notice.text;
 
     // ADR 0655 D1 (review B1) — this was the FOURTH egress path, calling
@@ -233,6 +233,7 @@ export async function deliverApprovalEmail(storage: Storage, input: ApprovalEmai
     const provider = (await resolveEmailProvider({ tenantId: input.tenantId, purpose: 'transactional' })) ?? 'smtp';
     const result = await makeEmailAdapter({ storage, tenantId: input.tenantId, runId: `notify:${input.notificationId}` }).send({
       from, to: pref.email, subject: notice.subject, text,
+      ...(notice.html !== undefined ? { html: notice.html } : {}),
       provider, purpose: 'transactional',
       idempotencyKey: `notify-email:${input.notificationId}:${input.recipientUserId}`,
     });

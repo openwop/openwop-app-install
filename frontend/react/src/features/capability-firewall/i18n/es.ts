@@ -45,6 +45,9 @@ export const messages = {
   withLegend: '…y una herramienta luego intenta…',
   groupAction: 'hacer esto:',
   groupData: 'con datos:',
+  groupMessages: 'mensajes a personas ajenas al espacio de trabajo:',
+  effectDraft: 'redactar un mensaje',
+  effectSend: 'enviar un mensaje',
   verdictLabel: 'entonces',
   reasonPlaceholder: 'Motivo mostrado al usuario (opcional)',
   addRule: 'Agregar regla',
@@ -70,7 +73,7 @@ export const messages = {
   exprLabel: 'Expresión',
   exprPlaceholder: 'p. ej. seen.read && next.egress:host-mediated',
   exprHelpTitle: 'Datos disponibles',
-  exprHelpBody: 'seen.<clase> y next.<clase> son verdadero/falso; count.<clase> es un número. Combínalos con && || ! y comparaciones (>= <= > < == !=). Las clases son como read, egress:host-mediated, scope:workspace:write o kind:fan-out.',
+  exprHelpBody: 'seen.<clase> y next.<clase> son verdadero/falso; count.<clase> es un número. Combínalos con && || ! y comparaciones (>= <= > < == !=). Las clases son como read, egress:host-mediated, scope:workspace:write, kind:fan-out o effect:send.',
   needExpression: 'Escribe una expresión.',
   sentExpression: 'Cuando esta expresión es verdadera:',
 

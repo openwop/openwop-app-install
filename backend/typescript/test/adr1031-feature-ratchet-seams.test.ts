@@ -6,7 +6,9 @@
  * shared helpers synthetic ones and proves each rule goes red.
  */
 import { describe, expect, it } from 'vitest';
-import { mergeFeatureDeclarations, reasonlessDeclarations, staleDeclarations } from './helpers/featureRatchetSeams.js';
+import express from 'express';
+import type { BackendFeature } from '../src/features/types.js';
+import { buildsNamespace, mergeFeatureDeclarations, reasonlessDeclarations, recordRegisteredRoutes, staleDeclarations, unownedDeclarations } from './helpers/featureRatchetSeams.js';
 
 const feat = (srcRel: string, declarations: object) => ({ srcRel, declarations });
 
@@ -49,6 +51,29 @@ describe('ADR 1031 P2 — feature-declared ratchet seams', () => {
   it('a stale declaration (nothing live matches it) is reported', () => {
     const declared = { 'GET /gone/:id': 'route removed since', 'GET /here/:id': 'still registered' };
     expect(staleDeclarations(declared, (k) => k === 'GET /here/:id')).toEqual(['GET /gone/:id']);
+  });
+
+  it('issue 6760: declaring another package\'s or the host\'s route is reported, whatever its path looks like', () => {
+    const app = express();
+    const routesOf = (a: express.Express): string[] => ((Reflect.get(a, '_router') as { stack: Array<{ route?: { path: string } }> } | undefined)?.stack ?? []).flatMap((l) => (l.route ? [`GET ${l.route.path}`] : []));
+    const mounts = (path: string): Pick<BackendFeature, 'registerRoutes'> => ({ registerRoutes: (d) => { d.app.get(path, (_q, r) => { r.end(); }); } });
+    const features = [mounts('/shared/a/:id'), mounts('/shared/b/:id')];
+    const originals = features.map((f) => f.registerRoutes);
+    const recorded = recordRegisteredRoutes(features, ['a', 'b'], routesOf);
+    app.get('/shared/host/:id', (_q, r) => { r.end(); });
+    for (const f of features) f.registerRoutes({ app } as never);
+    recorded.restore();
+    expect(features.map((f) => f.registerRoutes)).toEqual(originals);
+    const why = 'a reason that says something';
+    const collected = [feat('adopter/features/a', { crossTenantUncoveredRoutes: { 'GET /shared/a/:id': why, 'GET /shared/b/:id': why, 'GET /shared/host/:id': why } })];
+    expect(unownedDeclarations(collected, 'crossTenantUncoveredRoutes', recorded.ownsRoute)).toEqual(['adopter/features/a: GET /shared/b/:id', 'adopter/features/a: GET /shared/host/:id']);
+  });
+
+  it('issue 6760: declaring a namespace the package never builds a handle on is reported', () => {
+    const sources = ["const a = new DurableCollection<Row>('a:rows', key);", "export const NS = 'host:idem';\nconst b = new DurableCollection(NS, key);", "// only read here\nread('b:rows');"];
+    const why = 'a reason that says something';
+    const collected = [feat('adopter/features/a', { hostExtSeveralHandles: { 'a:rows': why, 'host:idem': why, 'b:rows': why } })];
+    expect(unownedDeclarations(collected, 'hostExtSeveralHandles', (_dir, ns) => buildsNamespace(sources, ns))).toEqual(['adopter/features/a: b:rows']);
   });
 
   it('a declaration without a real reason is reported, for string and [count, why] values', () => {

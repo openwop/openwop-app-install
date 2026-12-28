@@ -462,3 +462,21 @@ This is phase P1 of ADR-1337.
 - **The cancellation's MIME type names its method over SMTP only.** SendGrid refuses a `;`
   in an attachment type and Postmark documents bare types, so there `METHOD:CANCEL` is only
   inside the file, and some calendar apps will not remove the event by themselves.
+
+## Addition: send a signer's invite again (2026-12-26, issue 7219)
+
+`POST …/sign-requests/:signRequestId/resend` emails a fresh link to each signer whose turn
+it is. Before this, a lost email meant voiding the request and collecting every signature
+again.
+
+- **Same gate as void.** `workspace:write` and the CRM plan. Audited, and emitted as
+  `host.crm.sign-request.invite-resent`.
+- **Signatures and the content hash stay.** Nothing is re-hashed; a document edited since
+  the request still refuses at signing.
+- **The old link dies only when the new email is accepted.** With no sender address or
+  email connection the resend is refused (409 `email_not_ready`); a send the provider
+  refuses is 502 `invite_not_sent`. In both, the signer's present link keeps working.
+- **One a day per signer** (429 `invite_resend_daily`). The slot is claimed by
+  compare-and-swap before the send, and given back if the send fails.
+- **Nobody to remind is a refusal**: a completed, declined or voided request (409
+  `terminal`), or a signer whose address was erased (409 `no_signer_waiting`).

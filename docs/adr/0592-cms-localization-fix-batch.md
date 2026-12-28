@@ -313,3 +313,31 @@ person to another device, and a teammate can see them); undo history across
 sessions; a browser test of edit, save and publish; removing kept copies on
 sign-out (a shared computer keeps them for seven days).
 
+
+### Correction: a kept copy belongs to one person — 2026-12-27
+
+The copy was filed under organization and page only, so the next person who signed in on
+the same browser and opened that page was offered the first one's words as their own. Now
+the key and the value name the person (`userId` of the backend session, which covers every
+kind of sign-in). `anonymous` takes two answers: the session has no user and the auth layer
+says nobody is signed in. A returning person whose session lapsed has the first without the
+second until it is bound again; the editor then asks `/me` again when a page is opened and
+when editing starts. (If the sign-in service stays silent for five seconds the auth layer
+settles on nobody; the browser then holds no credential, and the server opens no page of that
+person's organization.) Nothing is read or kept before the person is known, and nobody else is offered a copy, whatever key it sits under. The person is fixed when the
+page is opened: if somebody else signs in while it is open, what is on screen is not kept
+as theirs. Copies from before the stamp cannot be offered to anyone and are removed the
+next time the editor opens a page, as is any copy past its seven days. A sign-out still
+keeps the copy (no server copy exists), so on a shared computer it stays in the browser's
+storage until then; the prefix is declared in `platform/storage.ts` with that reason.
+
+### Correction: the version pin cannot see a page go live — 2026-12-27
+
+Publishing, submitting and archiving change `status` and leave `version` alone. So a
+draft's autosave matched the version and went into the page a colleague had just published
+(or answered 403, or made the review stale). A save may now send **`expectedStatus`** (page
+PATCH, search settings PUT). Another status answers 409 `conflict`, `details.reason:
+"status_changed"`, on the same read as the version and before the permission check. The
+editor always sends the status it shows; when refused it shows the real one, stops saving
+by itself, keeps the words and offers a draft, a save on purpose, or discarding. A client
+that sends nothing behaves as before.

@@ -46,6 +46,7 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { registerReplyTransport, type ChannelReply } from '../src/features/connections/messagingOutbound.js';
 import { handleConversationResolve } from '../src/host/conversationExchange.js';
+import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import { OpenwopError } from '../src/types.js';
 import {
   channelIngressStores, createThreadOnce, exchangeKeyOf, getPendingReply, getThread, putThread, recordThreadRun, type ChannelThread,
@@ -179,6 +180,35 @@ describe('(c) a detached turn is not lost on failure', () => {
     await waitFor(async () => ((await getPendingReply(key)) === null ? true : undefined));
     expect(callsFor(key)).toBe(3);
     expect(sent.filter((r) => r.chatId === '902')).toEqual([]);
+  });
+
+  it('a turn whose clean-up fails too is logged, never an unhandled rejection that stops the server', async () => {
+    const id = await connectionWithSender('905');
+    const key = keyOf(id, 905, 96);
+    const unhandled: unknown[] = [];
+    const seen = (reason: unknown): void => { unhandled.push(reason); };
+    process.on('unhandledRejection', seen);
+    const real = DurableCollection.prototype.delete;
+    let refused = 0;
+    const spy = vi.spyOn(DurableCollection.prototype, 'delete').mockImplementation(function (this: DurableCollection<unknown>, rowId: string) {
+      if (rowId === key) { refused += 1; return Promise.reject(new Error('database went away')); }
+      return real.call(this, rowId);
+    });
+    try {
+      resolveSpy.mockRejectedValueOnce(new Error('x')).mockRejectedValueOnce(new Error('x')).mockRejectedValueOnce(new Error('x'));
+      expect(await deliver(id, tg(96, 905, 'hello?'))).toBe(202);
+      await waitFor(() => (refused > 0 ? true : undefined));
+      await new Promise((r) => setTimeout(r, 50));
+      expect(unhandled).toEqual([]);
+    } finally {
+      spy.mockRestore();
+      process.off('unhandledRejection', seen);
+    }
+    // The next message on the same thread is answered.
+    resetMockPrograms();
+    programMock('', [{ content: 'back again' }]);
+    expect(await deliver(id, tg(97, 905, 'still there?'))).toBe(202);
+    expect((await waitFor(() => sent.find((r) => r.chatId === '905'))).text).toBe('back again');
   });
 
   it('an exchange another instance holds (in_progress) is not retried', async () => {

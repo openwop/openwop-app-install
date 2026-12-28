@@ -240,11 +240,14 @@ export function fenceChannelMessage(text: string, channel: string, senderId: str
     + wrapForLLMPrompt({ payload: text, contentTrust: 'untrusted', source: 'channel', eventType: 'message', attributes: { channel, sender: senderId } });
 }
 
-/** One thread's turns run in arrival order (in-process; a second instance can race — ADR 1042 D7). */
+/** One thread's turns run in arrival order (in-process; a second instance can race — ADR 1042 D7).
+ *  Nobody awaits a turn, so its failure ends here: left unhandled, it would stop the server. */
 const threadChains = new Map<string, Promise<void>>();
 function onThreadChain(threadKey: string, work: () => Promise<void>): void {
   const prior = threadChains.get(threadKey) ?? Promise.resolve();
-  const next: Promise<void> = prior.then(work, work).finally(() => { if (threadChains.get(threadKey) === next) threadChains.delete(threadKey); });
+  const next: Promise<void> = prior.then(work).catch((err: unknown) => {
+    log.error('channel turn failed', { threadKey, error: err instanceof Error ? err.message : String(err) });
+  }).finally(() => { if (threadChains.get(threadKey) === next) threadChains.delete(threadKey); });
   threadChains.set(threadKey, next);
 }
 

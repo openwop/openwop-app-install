@@ -31,7 +31,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import { generate, checkBundleCatalog } from '../../../scripts/gen-distribution.mjs';
+import { generate, checkBundleCatalog, featureBuildDeps } from '../../../scripts/gen-distribution.mjs';
 import { createApp } from '../src/index.js';
 import { createAgentToolProvider } from '../src/host/agentToolProvider.js';
 import { buildFeatureSurfaces } from '../src/host/featureSurfaces.js';
@@ -41,6 +41,7 @@ import { isSellableBundleFeature, bundleOfFeature } from '../src/host/featureBun
 import { __resetBilling, resolveEntitlements } from '../src/features/billing/billingService.js';
 import { EXAMPLE_DATA_SEEDERS } from '../src/host/exampleDataSeeders.js';
 import { tutorialsFeature } from '../src/features/tutorials/feature.js';
+import { SEED_TUTORIALS } from '../src/features/tutorials/seedTutorials.js';
 import { TUTORIALS_CATALOG_TOOL_ID } from '../src/features/tutorials/agentTools.js';
 import { CATALOG_WALK_TIMEOUT_MS } from './helpers/catalogWalkTimeout.js';
 import { expectStockDefault, firstPartySources, proofManifest } from './helpers/forkAware.js';
@@ -133,6 +134,20 @@ describe('core-shrink W1d — tutorials: catalog and build scope', () => {
     expect(r.generated).toBe(true);
     expect(r.excludedBackend).not.toContain(ID);
     expect(r.backendSource).toContain("from './tutorials/feature.js'");
+  });
+
+  it('a build that ships Campaign Studio must ship it: the console and the campaign page require it at build scope', () => {
+    // The per-page Campaign Studio tutorials are this feature's seeds. Without the
+    // edge an include manifest naming the marketing bundle ships the pages with no
+    // tutorials. gen-distribution refuses a manifest that breaks a build dep
+    // (witnessed for `buildRequires` in core-shrink-w2-w2d1).
+    for (const id of ['campaigns', 'campaign-orchestration']) {
+      const src = readFileSync(join(REPO, 'backend/typescript/src/features', id, 'feature.ts'), 'utf8');
+      expect(featureBuildDeps(src), id).toContain(ID);
+      // Build scope only: a dependsOn would lock the tutorials toggle on.
+      expect(src, `${id}: not a runtime dependency`).not.toMatch(/\n {2}dependsOn: \[[^\]]*'tutorials'/);
+    }
+    expect(SEED_TUTORIALS.filter((t) => t.id.startsWith('campaign-studio-')).length, 'the Campaign Studio tutorials are seeded').toBeGreaterThanOrEqual(18);
   });
 });
 

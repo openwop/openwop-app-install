@@ -105,7 +105,7 @@ const EMITTED: readonly string[] = [
     pipeline: ['created', 'updated', 'deleted'],
     fielddef: ['created', 'deleted'],
     'booking-link': ['created'],
-    'sign-request': ['created', 'signed', 'completed', 'declined', 'voided'],
+    'sign-request': ['created', 'signed', 'completed', 'declined', 'voided', 'invite-resent'],
   }),
   // features/kb/emit.ts — closed-world `KB_EVENT_VERBS`.
   ...family('host.kb', { document: ['ingested', 'updated', 'deleted'], reindex: ['started', 'completed', 'failed'] }),
@@ -140,6 +140,7 @@ const EMITTED: readonly string[] = [
   // features/orgs/emit.ts + host/memberLifecycleEvents.ts
   'host.orgs.invitation.created', 'host.orgs.invitation.accepted', 'host.orgs.invitation.revoked', 'host.orgs.invitation.declined',
   'host.orgs.member.added', 'host.orgs.member.roles-changed', 'host.orgs.member.removed',
+  'host.orgs.member.deactivated', 'host.orgs.member.reactivated',
   // features/profiles/emit.ts
   'host.profiles.endorsement.given', 'host.profiles.endorsement.removed', 'host.profiles.profile.updated',
   'host.profiles.completeness.crossed',

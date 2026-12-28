@@ -139,8 +139,8 @@ export async function seedDemoWalkthroughs(tenantId: string): Promise<{ created:
     if (forked.has(def.workflowId)) continue;
     try {
       const registered = getRegisteredWorkflow(def.workflowId);
-      if (!registered) registerWorkflow(def);
-      else if (lifecycleOf(registered).archivedAt) registerWorkflow(withLifecycle(registered, { archivedAt: undefined }));
+      if (!registered) registerWorkflow(def, 'host');
+      else if (lifecycleOf(registered).archivedAt) registerWorkflow(withLifecycle(registered, { archivedAt: undefined }), 'unchanged');
       const live = getRegisteredWorkflow(def.workflowId) ?? def;
       const prior = await getOwned(tenantId, def.workflowId);
       const wasLive = Boolean(prior) && !prior?.archivedAt;

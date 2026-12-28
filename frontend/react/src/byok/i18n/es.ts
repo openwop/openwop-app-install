@@ -171,6 +171,8 @@ export const messages = {
   unscopedKeysChip: 'Claves sin ámbito',
   speechKeysHeading: 'Claves de voz y narración',
   speechKeysLede: 'Claves de proveedores que solo hacen voz, usadas por las voces de los agentes y la narración.',
+  featureKeysHeading: 'Claves para otras funciones',
+  featureKeysLede: 'Claves de proveedores que el chat no usa.',
   speechProvidersFailed: 'No se pudieron cargar los proveedores de voz, así que las claves solo de voz (como ElevenLabs) pueden aparecer abajo como sin ámbito. Es una lectura fallida, no un proveedor que falte.',
   unscopedKeysNoticeBefore: 'Estas credenciales no llevan un prefijo',
   unscopedKeysNoticeAfter: '. Siguen funcionando, pero el selector por nodo no puede filtrarlas por proveedor. Elimínelas y vuelva a añadirlas para asignarles un ámbito.',

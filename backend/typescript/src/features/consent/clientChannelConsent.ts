@@ -17,6 +17,7 @@
  * grant cannot be written (ADR 0657 D10).
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
@@ -110,3 +111,8 @@ export function registerClientChannelConsentLifecycle(): void {
 // leaves the consent FEATURE out, so its eraser must not wait for `feature.ts`.
 // Idempotent (the eraser/exporter by reference, the merge hook by key).
 registerClientChannelConsentLifecycle();
+
+/** ADR 1227 P5 (PRV-7) — the workspace's client channel grants, for the business export. */
+export async function exportClientChannelGrantsBusinessData(tenantId: string): Promise<FeatureDataSections> {
+  return { clientChannelGrants: (await grants.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId) };
+}

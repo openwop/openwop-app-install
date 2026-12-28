@@ -46,6 +46,7 @@ import { registerFeatureAgentTool } from './agentToolProvider.js';
 import { validateWorkflowDefinition, WORKFLOW_ID_PATTERN } from './workflowDefinitionValidation.js';
 import { capabilityGatedTypeIdRefusal } from '../routes/runs.js';
 import { registerWorkflow, registerWorkflowDurable, getRegisteredWorkflowAsync } from './workflowsRegistry.js';
+import { writerOfScope } from './workflowWriter.js';
 import { withLifecycle, withHostLifecycle, lifecycleOf } from './workflowLifecycle.js';
 import { recordOwnership, listOwned, isSharedWorkflowId } from './workflowOwnership.js';
 import { startWorkflowRun, type StartRunDeps } from './runStarter.js';
@@ -136,6 +137,7 @@ interface ComposeScope {
   tenantId: string;
   agentProfileId?: string;
   actingUserId?: string;
+  orgScopeSubject?: string;
   conversationId?: string;
 }
 
@@ -301,9 +303,9 @@ async function registerTransientDraft(def: WorkflowDefinition, scope: ComposeSco
   // Grade-data D5 — AWAIT the durable def write: ownership + the approval hold
   // persist durably below, and a lost def write would strand them over a draft
   // other instances can't resolve.
-  await registerWorkflowDurable(stamped);
+  const stored = await registerWorkflowDurable(stamped, writerOfScope(scope));
   // ADR 0474 — the agent's draft is the first revision (attributed to the agent).
-  await recordRevision(scope.tenantId, stamped, { createdBy: generatedBy });
+  await recordRevision(scope.tenantId, stored, { createdBy: generatedBy });
   const name = typeof stamped.metadata?.name === 'string' ? stamped.metadata.name : undefined;
   await recordOwnership(scope.tenantId, def.workflowId, {
     ...(name !== undefined ? { name } : {}),
@@ -590,7 +592,7 @@ async function archiveProposalDraft(tenantId: string, workflowId: string): Promi
     return;
   }
   const archived = withLifecycle(def, { archivedAt: new Date().toISOString() });
-  registerWorkflow(archived);
+  registerWorkflow(archived, 'unchanged');
   const lc = lifecycleOf(archived);
   const name = typeof archived.metadata?.name === 'string' ? archived.metadata.name : undefined;
   await recordOwnership(tenantId, workflowId, {

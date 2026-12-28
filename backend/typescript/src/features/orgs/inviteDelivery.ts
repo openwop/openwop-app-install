@@ -24,7 +24,7 @@ import { openOrgTransactionalMail, orgSenderAddress } from '../../host/orgMailPo
 import { createLogger } from '../../observability/logger.js';
 import { getOrg } from '../../host/accessControlService.js';
 import type { OrgInvitation } from './invitationsService.js';
-import { renderTransactional } from '../../host/transactionalEmail.js';
+import { renderTransactionalMail } from '../../host/transactionalEmail.js';
 import { ORG_INVITATION_KIND, type OrgInvitationData } from './inviteTemplates.js';
 
 const log = createLogger('features.orgs.inviteDelivery');
@@ -75,7 +75,7 @@ export async function deliverInviteEmail(input: DeliverInviteInput): Promise<Inv
     const inviter = invite.createdByName && !invite.createdByName.includes('@') ? invite.createdByName : undefined;
     // ADR 0905 D6 — the copy is a registered kind (4 locales, host default locale; the
     // invite carries no recipient locale). The registry strips header-breaking characters.
-    const message = renderTransactional<OrgInvitationData>(ORG_INVITATION_KIND, {
+    const message = await renderTransactionalMail<OrgInvitationData>(ORG_INVITATION_KIND, {
       ...(inviter ? { inviter } : {}), orgName: org?.name ?? 'an organization', role: invite.role, acceptUrl, expiresDay: invite.expiresAt.slice(0, 10),
     });
     await provider.send({
@@ -83,6 +83,7 @@ export async function deliverInviteEmail(input: DeliverInviteInput): Promise<Inv
       to: invite.email,
       subject: message.subject,
       body: message.text,
+      ...(message.html !== undefined ? { html: message.html } : {}),
       // Send-once: deterministic per invite — a route retry (same inviteId)
       // dedups in the adapter's sent-ledger; a NEW invite gets a new key.
       idempotencyKey: `org-invite:${invite.inviteId}`,

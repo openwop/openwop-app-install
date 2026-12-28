@@ -10,7 +10,8 @@
  * by showing where claims came from, not asserting them.
  */
 
-import { listCommitments, listMeetings, type Commitment, type SourceRef } from './assistantService.js';
+import { listCommitmentsFor, type CommitmentViewer } from './commitmentAccess.js';
+import { listMeetings, type Commitment, type SourceRef } from './assistantService.js';
 import { listPendingActions } from '../../host/actionQueue/store.js';
 import { priorityScore, deadlineProximityOf, PRIORITY_PROFILES, type PriorityProfile } from './prioritization.js';
 
@@ -88,12 +89,13 @@ function itemOf(c: Commitment, nowMs: number, profile: PriorityProfileKey): Brie
 
 export async function composeBriefing(
   tenantId: string,
-  opts: { nowMs?: number; profile?: PriorityProfileKey } = {},
+  opts: { nowMs?: number; profile?: PriorityProfileKey; viewer?: CommitmentViewer | null } = {},
 ): Promise<Briefing> {
   const nowMs = opts.nowMs ?? Date.now();
   const profile = opts.profile ?? 'balanced';
   const [open, meetings, pending] = await Promise.all([
-    listCommitments(tenantId, { status: 'open' }),
+    // Without a viewer (the scheduled briefing) only shared commitments are read.
+    listCommitmentsFor(tenantId, opts.viewer ?? null, { status: 'open' }),
     listMeetings(tenantId),
     listPendingActions(tenantId, 'pending'),
   ]);

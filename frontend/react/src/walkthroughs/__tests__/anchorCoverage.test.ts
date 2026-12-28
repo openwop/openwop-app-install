@@ -92,7 +92,35 @@ function resolveSpec(fromFile: string, spec: string): string | null {
   return null;
 }
 
-interface NavScreen { path: string; component: string; file: string | null }
+interface NavScreen {
+  path: string; component: string; file: string | null;
+  /** #6095 — the OTHER branches of a conditional `element:` (`X ? <A /> : <B />`).
+   *  The route is covered only when every branch is. */
+  others: { component: string; file: string | null }[];
+}
+
+/**
+ * The components a route's `element:` can render (#6095).
+ *
+ * `element: <Page />` names one. An adopter that swaps a page writes
+ * `element: X ? <Theirs /> : <Page />`, and the old `element:\s*<(\w+)` match
+ * found nothing there, so the route left the count without a word. Every
+ * `<Component` up to the route's next field is a branch; redirects are not
+ * screens. An element that names no component at all (`element: someVar`)
+ * returns `null`: the caller must REPORT it, never drop it.
+ */
+function elementComponents(routeSrc: string): string[] | null {
+  const at = routeSrc.search(/\belement:/);
+  if (at < 0) return null;
+  const rest = routeSrc.slice(at + 'element:'.length);
+  const end = rest.search(/[,\n]\s*(?:path|tier|archetype|chrome|nav|featureId|children|index|handle|loader)\s*:/);
+  const expr = end < 0 ? rest : rest.slice(0, end);
+  const names = [...expr.matchAll(/<([A-Z]\w*)/g)].map((m) => m[1]!).filter((n) => n !== 'Suspense');
+  return names.length ? [...new Set(names)] : null;
+}
+const isRedirect = (component: string): boolean => component === 'Navigate' || /Redirect$/.test(component);
+/** Nav routes whose `element:` names no component the scanner can read. */
+const unreadableElements: string[] = [];
 
 /** Every nav-entry screen, with the source file that renders it. Redirect-only
  *  routes (`<Navigate/>`, `*Redirect`) are NOT screens and are excluded. */
@@ -110,10 +138,12 @@ function navScreens(): NavScreen[] {
       const path = mm[1];
       if (!path) continue;
       const seg = src.slice(mm.index, mm.index + 800);
-      const component = seg.match(/element:\s*<(\w+)/)?.[1];
-      if (!component) continue;
-      if (component === 'Navigate' || /Redirect$/.test(component)) continue;
-      found.push({ path, component, file: resolveSpec(f, imap.get(component) ?? '') });
+      const all = elementComponents(seg);
+      if (!all) { if (!unreadableElements.includes(path)) unreadableElements.push(path); continue; }
+      const [component, ...rest] = all.filter((c) => !isRedirect(c));
+      if (!component) continue; // every branch redirects: not a screen
+      const fileOf = (c: string): string | null => resolveSpec(f, imap.get(c) ?? '');
+      found.push({ path, component, file: fileOf(component), others: rest.map((c) => ({ component: c, file: fileOf(c) })) });
     }
   }
   return found;
@@ -148,15 +178,20 @@ function carriesAnchor(src: string): boolean {
   return /data-walkthrough=["{]/.test(stripComments(src));
 }
 
-function hasAnchor(screen: NavScreen): boolean {
-  if (!screen.file) return false;
-  const src = readFileSync(screen.file, 'utf8');
+function fileHasAnchor(file: string | null): boolean {
+  if (!file) return false;
+  const src = readFileSync(file, 'utf8');
   if (carriesAnchor(src)) return true;
   for (const mm of src.matchAll(/from\s*'(\.[^']+)'|import\(\s*'(\.[^']+)'/g)) {
-    const child = resolveSpec(screen.file, mm[1] ?? mm[2] ?? '');
+    const child = resolveSpec(file, mm[1] ?? mm[2] ?? '');
     if (child && carriesAnchor(readFileSync(child, 'utf8'))) return true;
   }
   return false;
+}
+
+/** Every branch of the route's element must carry an anchor (#6095). */
+function hasAnchor(screen: NavScreen): boolean {
+  return fileHasAnchor(screen.file) && screen.others.every((o) => fileHasAnchor(o.file));
 }
 
 /**
@@ -205,6 +240,27 @@ describe('ADR 0489 D3 — walkthrough anchor coverage ratchet', () => {
     expect(screens.length).toBeGreaterThanOrEqual(99);
     expect(new Set(screens.map((s) => s.path)).size, 'one screen per nav path').toBe(screens.length);
     expect(screens.filter((s) => s.file === null)).toEqual([]);
+    expect(screens.flatMap((s) => s.others.filter((o) => o.file === null).map((o) => `${s.path} → ${o.component}`))).toEqual([]);
+    // #6095 — a nav route whose element the scanner cannot read is REPORTED here.
+    // It used to be skipped, so coverage shrank without a word.
+    expect(
+      unreadableElements,
+      'These nav routes have an `element:` that names no component (a variable or a call). '
+      + 'Write the JSX in the route (a conditional `X ? <A /> : <B />` is read, both branches).',
+    ).toEqual([]);
+  });
+
+  it('#6095: reads both branches of a conditional element, and reports one it cannot read', () => {
+    const route = (element: string): string => `{ path: '/x', element: ${element}, tier: 'workspace', nav: { label: 'x' } }`;
+    expect(elementComponents(route('<Page />'))).toEqual(['Page']);
+    expect(elementComponents(route('ADOPTER ? <TheirPage /> : <Page />'))).toEqual(['TheirPage', 'Page']);
+    expect(elementComponents(route('flag\n      ? <Suspense fallback={null}><TheirPage /></Suspense>\n      : <Page mode="a" />'))).toEqual(['TheirPage', 'Page']);
+    // The next route's element is never read as this route's branch.
+    expect(elementComponents(`${route('<Page />')}, ${route('<Other />')}`)).toEqual(['Page']);
+    expect(elementComponents(route('pageElement'))).toBeNull();
+    expect(elementComponents(route('renderPage()'))).toBeNull();
+    // A redirect branch is not a screen; a route that only redirects is none.
+    expect(['Navigate', 'LegacyRedirect', 'Page'].filter((c) => !isRedirect(c))).toEqual(['Page']);
   });
 
   it('every nav-entry screen carries a data-walkthrough anchor, or is explicitly exempt', () => {

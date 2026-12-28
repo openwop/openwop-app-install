@@ -164,6 +164,16 @@ describe('ADR 1154 D8 — the launch plan', () => {
     expect((await getCampaign(TENANT, c.id))?.status).toBe('draft');
   });
 
+  it('a rejected draft blocks as rejected, not as waiting for review', async () => {
+    const c = await campaignWith(['email_sequence']);
+    const now = new Date().toISOString();
+    const runId = `r-rej-${randomBytes(4).toString('hex')}`;
+    await storage.insertRun({ runId, workflowId: 'campaign-studio.channel.email-sequence', tenantId: TENANT, status: 'failed', inputs: {}, metadata: {}, configurable: {}, error: { code: 'approval_rejected', message: 'Rejected.' }, createdAt: now, updatedAt: now });
+    await recordChannelOutcome(TENANT, c.id, 'email_sequence', { runId, state: 'awaiting-review' });
+    const plan = await launchPlan(TENANT, (await getCampaign(TENANT, c.id))!, ON);
+    expect(plan.blockers).toEqual([{ reason: 'channel-not-approved', channel: 'email_sequence', state: 'rejected' }]);
+  });
+
   it('with no platform campaign, approved ad copy is a handoff; a channel no run recorded reads unknown', async () => {
     const c = await campaignWith(['ad_variants', 'landing_page']);
     await recordChannelOutcome(TENANT, c.id, 'ad_variants', { runId: 'r-ads', state: 'approved' });

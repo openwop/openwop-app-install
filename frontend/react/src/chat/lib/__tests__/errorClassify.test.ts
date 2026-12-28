@@ -26,6 +26,14 @@ describe('classifyChatError', () => {
     }
   });
 
+  it('a failed tool turn that carries the provider failure as its reason gets that card, not a generic one', () => {
+    const turn = (reason: string) => classifyChatError({ code: 'internal_error', message: 'Agent tool turn failed: Provider rate-limited. (google/gemini)', reason });
+    expect(turn('provider_rate_limited')).toEqual(classifyChatError({ code: 'provider_rate_limited', message: '' }));
+    expect(turn('provider_rate_limited').detail).toBe('The AI provider is limiting requests on this key. Wait a minute, then try again.');
+    expect([turn('provider_unavailable').title, turn('provider_timed_out').title]).toEqual(['Provider unavailable', 'Provider timed out']);
+    expect(turn('something_else').title).toBe('Something went wrong');
+  });
+
   it('extracts the provider HTTP status from an internal_error preamble', () => {
     expect(classifyChatError({ code: 'internal_error', message: 'anthropic_429: slow down' }).title).toBe('Rate limited');
     expect(classifyChatError({ code: 'internal_error', message: 'openai_401: bad key' }).action?.kind).toBe('reconfigure-byok');

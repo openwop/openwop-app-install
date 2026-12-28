@@ -270,6 +270,8 @@ A′, accepted by the user on 2026-11-11.
 | D8 | The erasure scope in answer 8. |
 | D9 | The portal UI reuses `chat/ConversationView` through a pluggable transport. |
 | D10 | (Added 2026-11-26, P4, asked for by CasaVoga CV-0245 P4b.) A feature may add READ-ONLY **sections** to a collaborator's view of a granted resource: a server reader (`registerGrantViewSection`) plus a display component (`FeatureLazyExtensions.portalSections`). The scope comes from the grant only. The list and every read pass the per-use check and the kind's switch. Output is closed and bounded. |
+| D11 | (Added 2026-12-26, issue 7216, asked for by CasaVoga CV-0121 P2.) A section may name library files (`assets(scope)`); the host serves those, and only those, on the grant. |
+| D12 | (Added 2026-12-26, issue 7218, asked for by CasaVoga CV-0245 D4.) A section may have buttons. A button runs one registered propose tool on typed input, without the model; the firm still approves. |
 
 ## Phases and the witness each needs
 
@@ -528,3 +530,32 @@ phase is the other two.
   `chat` is false; only listed and registered sections, in order; the least view
   rendered by the host; one failing section not hiding the others.
 
+### Implementation record: D11 and D12 (2026-12-26, issues 7216 and 7218)
+
+- **D11, files.** `GET /host/openwop-app/collab/grants/:grantId/sections/:sectionId/assets/:assetId`.
+  - The order of checks: the per-use grant check and the kind's switch, the section's
+    `enabledFor`, the id is in `assets(scope)` now, then the library lookup. Every
+    failure is the uniform 404.
+  - The lookup (`readAssetForGrant`, media) takes a file of the grant's org that
+    belongs to the granted project or needs no person to read. **Stricter than the
+    issue asked:** another PRIVATE project's file is refused even when a section names
+    it, the rule ADR 1211 has for a reader with no person.
+  - The browser never gets the file's serve token. It can be passed on, and ending the
+    grant would not stop it. So the bytes are streamed, `no-store`, with
+    `assetServeHeaders` (no inline HTML or SVG).
+  - 300 reads per grant per minute, apart from the section budget and failing open for
+    the same reason. Each read is audited as `collab-asset.read`, ids only.
+- **D12, buttons.** `registerGrantViewSectionAction({ kind, sectionId, actionId, toolId, inputSchema })`
+  and `POST …/sections/:sectionId/actions/:actionId` with `{ input }`.
+  - Registration refuses a tool that is not a propose tool, one of another kind or
+    feature, and a schema that names a scope key or does not compile. Register the
+    section and the tool first.
+  - A press and the agent's call share ONE way in (`holdWithinDailyAllowance`), so they
+    share the daily allowance; a press the tool refuses does not spend it.
+  - The section list names only the buttons the grant's actions allow. The answer is
+    `{ status: 'pending_review', held, alreadySent }`: say "sent for review".
+  - Audited as `collab-section.action`, ids and outcome only. Such a proposal has no
+    `runId`, because no turn made it.
+- **Frontend.** `PortalSectionProps` gains optional `actions`, `onAction` and `assetUrl`.
+  The section is read again after a press.
+- **Witness:** `adr1099-p4-sections.test.ts` and `projectPortal.test.tsx`.

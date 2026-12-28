@@ -86,3 +86,63 @@ export function hostExtIndexDropDdl(dialect: 'postgres' | 'sqlite', name: string
   if (!HOSTEXT_INDEX_NAME_RE.test(name)) throw new Error(`host_ext_kv index: refusing to drop "${name}", not a declared-index name`);
   return dialect === 'postgres' ? `DROP INDEX CONCURRENTLY IF EXISTS ${name}` : `DROP INDEX IF EXISTS ${name}`;
 }
+
+/** Where the reconciler records each index's status. Here, in the pure module, so
+ *  `hostExtPersistence` can read it without importing the reconciler (a cycle
+ *  through the catalog). `host/hostExtIndexes.ts` re-exports it. */
+export const HOSTEXT_INDEX_STATE_KEY = 'hostext-index:state';
+
+/** ADR 1220 D3 / P8a — one page of an indexed read, closed-world. */
+export interface HostExtIndexQuery {
+  /** The row's tenant; `null` only for a host-global index. */
+  tenantId: string | null;
+  /** One string per declared equality field, in order. */
+  equals: readonly string[];
+  /** On the declared `order` field only: `gte` inclusive, `lt` exclusive. */
+  range?: { gte?: string; lt?: string };
+  /** Keyset: return keys strictly after this one. */
+  afterKey?: string;
+  /** 1 to 500. */
+  limit: number;
+}
+
+export const HOSTEXT_INDEX_MAX_LIMIT = 500;
+
+/** Throws when the query does not fit the spec. Both backends and the fallback call it. */
+export function checkHostExtIndexQuery(spec: HostExtIndexSpec, q: HostExtIndexQuery): void {
+  check(spec);
+  const where = `host_ext_kv index ${spec.ns}/${spec.name}`;
+  if (q.equals.length !== spec.fields.length || q.equals.some((v) => typeof v !== 'string')) {
+    throw new Error(`${where}: one string per declared field (${spec.fields.join(', ')})`);
+  }
+  if (spec.hostGlobal ? q.tenantId !== null : typeof q.tenantId !== 'string' || q.tenantId === '') {
+    throw new Error(`${where}: ${spec.hostGlobal ? 'a host-global index takes no tenant' : 'a tenant is required'}`);
+  }
+  if (q.range && (spec.order === undefined || [q.range.gte, q.range.lt].some((v) => v !== undefined && typeof v !== 'string'))) {
+    throw new Error(`${where}: a range needs a declared order field and string bounds`);
+  }
+  if (!Number.isInteger(q.limit) || q.limit < 1 || q.limit > HOSTEXT_INDEX_MAX_LIMIT) {
+    throw new Error(`${where}: limit must be 1 to ${HOSTEXT_INDEX_MAX_LIMIT}`);
+  }
+}
+
+/**
+ * The SQLite read for one declared index. The namespace is a literal (a bound one
+ * cannot prove the partial index's predicate) and the index is NAMED: SQLite's
+ * planner prefers `host_ext_kv_ns_tenant` on its own (P7a), and an `INDEXED BY` it
+ * cannot use is an error, never a silent table scan. Each expression is the
+ * index's own, character for character, or SQLite will not match it.
+ */
+export function sqliteHostExtIndexRead(spec: HostExtIndexSpec, q: HostExtIndexQuery): { where: string; params: unknown[]; indexName: string } {
+  checkHostExtIndexQuery(spec, q);
+  const expr = (p: string): string => `(CASE WHEN json_valid(v) THEN json_extract(v, '$.${p}') END)`;
+  const parts: string[] = [`ns = '${spec.ns}'`];
+  const params: unknown[] = [];
+  if (!spec.hostGlobal) { parts.push('tenant_id = ?'); params.push(q.tenantId); }
+  spec.fields.forEach((f, i) => { parts.push(`${expr(f)} = ?`); params.push(q.equals[i]); });
+  if (q.range?.gte !== undefined) { parts.push(`${expr(spec.order!)} >= ?`); params.push(q.range.gte); }
+  if (q.range?.lt !== undefined) { parts.push(`${expr(spec.order!)} < ?`); params.push(q.range.lt); }
+  parts.push('k > ?'); params.push(q.afterKey ?? '');
+  params.push(q.limit);
+  return { where: parts.join(' AND '), params, indexName: hostExtIndexName(spec) };
+}

@@ -338,6 +338,14 @@ can break:**
 - **Release notes:** a MINOR under ADR 0052, with an "Upgrading from" line saying the
   moved features stay on.
 
+> **Added 2026-12-26 (issue 7256): the adopter layer may say which pages light an entry.**
+> An `items` entry takes `activeFor` and `notUnder`, added to the feature's own lists, so
+> an adopter's setup pages can light "Projects". Adopter layer only, like the words: a
+> stored layer carrying them is ignored. Highlight only: no page is opened or hidden. The
+> closed-world check refuses anything but a list of paths, and refuses `/` (it matches the
+> chat page alone, not every page); `adopterMenu.test.ts` refuses a path with no page at or
+> under it. `superadminOnly` is still PR 2.
+
 ## 5. RFC verdict
 
 **Host extension; no wire change; no RFC.** Confirmed per surface:

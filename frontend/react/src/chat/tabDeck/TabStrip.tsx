@@ -4,7 +4,7 @@
  * deck is the single mutation path, which P6 persist + P7 sidebar-open rely on).
  *
  * a11y contract (the binding part of Decision 5):
- *  - container `role="tablist"`; each tab `role="tab"` + `aria-selected`; the deck's
+ *  - a `role="tablist"` element that owns the tabs through `aria-owns`; each tab `role="tab"` + `aria-selected`; the deck's
  *    panels are `role="tabpanel"` wired via `aria-controls`/`aria-labelledby` using the
  *    {@link tabButtonId}/{@link tabPanelId} scheme (derived from the stable sessionId so
  *    it survives reload — P6).
@@ -234,16 +234,24 @@ export function TabStrip({
             onClick={() => scrollToBlocked('right')}
           />
         )}
-        {/* DECK-1: the tablist role sits on the element whose children ARE the
-            tabs — the rail launcher / new-chat / blocked-cue buttons are siblings,
-            not tablist members (APG). */}
+        {/* DECK-1 / issue 7639: a tablist may own ONLY tabs, and each tab cell here
+            also holds pin / pop-out / close buttons and the rename input. So the
+            role sits on an empty element that takes the tab buttons through
+            aria-owns; the cell's other controls stay plain children of the
+            scroller. Key handling stays on the scroller, which holds them all. */}
         <div
           ref={scrollRef}
           className="tabdeck-strip__scroll"
-          role="tablist"
-          aria-label={t('multiTabTablistAria')}
           onKeyDown={onKeyDown}
         >
+          {tabs.some((tab) => renamingId !== tab.sessionId) ? (
+            <span
+              className="sr-only"
+              role="tablist"
+              aria-label={t('multiTabTablistAria')}
+              aria-owns={tabs.filter((tab) => renamingId !== tab.sessionId).map((tab) => tabButtonId(tab.sessionId)).join(' ')}
+            />
+          ) : null}
       {tabs.map((tab) => {
         const sid = tab.sessionId;
         const isActive = sid === activeSessionId;

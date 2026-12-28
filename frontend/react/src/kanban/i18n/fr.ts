@@ -177,6 +177,11 @@ export const messages = {
   laneColumn: '{{column}} dans {{lane}}',
   groupByLabel: 'Grouper par',
   groupByNone: 'Aucun regroupement',
+  dueRangeLabel: 'Date d’échéance',
+  dueFromLabel: 'Échéance du',
+  dueToLabel: 'Échéance au',
+  dueRangeNote: 'Seules les cartes à échéance entre ces dates sont affichées. Les totaux et limites des colonnes ne comptent que ces cartes.',
+  dueRangeClear: 'Effacer les dates',
   // Card sources
   sourceHuman: 'D’un humain',
   sourceDiscord: 'Discord simulé',

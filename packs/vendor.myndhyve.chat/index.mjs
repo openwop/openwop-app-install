@@ -404,7 +404,11 @@ export async function approvalGate(ctx) {
   });
 
   // Resume payload shape: { action | decision, approved?, feedback?,
-  //                          editedArtifact?, decidedBy?, decidedAt?, timedOut? }
+  //                          editedArtifactData?, decidedBy?, decidedAt?, timedOut? }
+  // `editedArtifactData` is RFC 0183 §A.2's name, the one the host REQUIRES on an
+  // `edit-accept`. This node read only the older `editedArtifact`, so an edit sent the
+  // documented way was recorded and then dropped: the original artifact went on.
+  const edited = resumePayload?.editedArtifactData ?? (resumePayload?.editedArtifact || undefined);
   if (resumePayload?.timedOut === true) {
     return {
       status: 'success',
@@ -451,7 +455,7 @@ export async function approvalGate(ctx) {
   // `decision: 'refine'` and release its forward edges. Refuse it typed instead.
   if (loopback) {
     const PROTOCOL = new Set(['accept', 'approve', 'edit-accept', 'reject', 'refine', 'ask']);
-    if (rawVerb === undefined ? resumePayload?.approved !== true && !resumePayload?.editedArtifact : !PROTOCOL.has(rawVerb)) {
+    if (rawVerb === undefined ? resumePayload?.approved !== true && edited === undefined : !PROTOCOL.has(rawVerb)) {
       return {
         status: 'failure',
         error: {
@@ -467,10 +471,10 @@ export async function approvalGate(ctx) {
   // a payload carrying both a verb and a contradicting flag must honour the
   // verb the reviewer actually clicked.
   let action;
-  if (mapped === 'accept' && resumePayload?.editedArtifact) action = 'edit-accept';
+  if (mapped === 'accept' && edited !== undefined) action = 'edit-accept';
   else if (mapped !== undefined) action = mapped;
   else if (resumePayload?.approved === true) action = 'accept';
-  else if (resumePayload?.editedArtifact) action = 'edit-accept';
+  else if (edited !== undefined) action = 'edit-accept';
   // Any other/unknown verb (incl. the card's `defer` / `escalate`, which the
   // union has no member for) stays a non-approving `refine` — unchanged.
   else action = 'refine';
@@ -516,7 +520,7 @@ export async function approvalGate(ctx) {
   // node, and that unconditional sibling edge alone satisfies `all_success`
   // (MEASURED — scheduler.ts `anyCompleted`), so the effect fires on a
   // REJECTION and the conditioned edge is decorative.
-  const approvedArtifact = resumePayload?.editedArtifact ?? inputs.artifact;
+  const approvedArtifact = edited ?? inputs.artifact;
 
   return {
     status: 'success',
@@ -525,7 +529,7 @@ export async function approvalGate(ctx) {
       approved,
       ...(resumePayload?.feedback ? { feedback: resumePayload.feedback } : {}),
       ...(approvedArtifact !== undefined ? { artifact: approvedArtifact } : {}),
-      ...(resumePayload?.editedArtifact ? { editedArtifact: resumePayload.editedArtifact } : {}),
+      ...(edited !== undefined ? { editedArtifact: edited } : {}),
       ...(resumePayload?.decidedBy ? { decidedBy: resumePayload.decidedBy } : {}),
       decidedAt: resumePayload?.decidedAt ?? new Date().toISOString(),
     },

@@ -51,7 +51,7 @@ const reactions = new DurableCollection<MessageReaction>(
   (r) => `${r.tenantId}:${r.conversationId}:${r.messageId}:${r.subjectRef}:${r.emoji}`,
 );
 declareCollection('chat:message-reactions', { // ADR 1169 P2
-  owner: 'host', description: 'One emoji reaction by one person on one chat message', tenantKey: 'id-prefix', pii: ['subjectRef'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept with the conversation; removed when the reactor is erased' },
+  owner: 'host', description: 'One emoji reaction by one person on one chat message', tenantKey: 'id-prefix', pii: ['subjectRef'], erasure: 'eraser', eraser: 'eraseSubjectReactions', retention: { kind: 'permanent', reason: 'kept with the conversation; removed when the reactor is erased' },
   references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
 });
 

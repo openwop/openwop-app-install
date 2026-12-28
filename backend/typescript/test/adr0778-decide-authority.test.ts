@@ -73,6 +73,9 @@ import { createContact } from '../src/features/crm/contactsService.js';
 import { createStrategy } from '../src/features/strategy/strategyService.js';
 import type { Storage } from '../src/storage/storage.js';
 import { issueApiKey } from '../src/features/developer-keys/apiKeyService.js';
+import { classCoverage } from '../src/host/retentionClassConfirm.js';
+import { stateKey } from '../src/host/backfill/backfillRunner.js';
+import { EXPIRY_STAMP_CONVERSION_ID, runRetentionClassSweepOnce } from '../src/host/retentionClassSweep.js';
 import { bareRunId } from './support/bareRunId.js';
 
 // proofline-kit: asserts who may decide, over HTTP and through claimApproval; a host adapter suite here is only that call's input, and no registry fact is read.
@@ -371,6 +374,130 @@ describe('ADR 0778 D10 correction — a typed review is answerable on the card',
     expect((await owner.get<FormReview>(`${H}/reviews/interrupt:${cancel}`)).body.answerForm).toEqual({ reason: 'Budget cut' });
     const ext = await typedRun(owner, 'external-event', { question: 'not a human ask' });
     expect((await owner.get<FormReview>(`${H}/reviews/interrupt:${ext}`)).body.answerForm).toBeUndefined();
+  });
+});
+
+describe('issue 5893 (ADR 1381) — where a run and its answers came from', () => {
+  interface Entry { kind: string; target: string; nodeId?: string; subject?: string; name?: string; signIn: string; session?: string; ip: string; userAgent: string; at: string }
+  const trailOf = (c: Client, runId: string): Promise<Res<{ enabled: boolean; entries: Entry[] }>> => c.get(`${H}/runs/${bareRunId(runId)}/actor-trail`);
+  afterAll(() => { delete process.env.OPENWOP_ACTOR_TRAIL; });
+
+  it('keeps nothing until the operator turns it on', async () => {
+    const { owner } = await sharedWorkspace('trail-off');
+    const { runId } = await gateRun(owner, APPROVAL);
+    expect((await trailOf(owner, runId)).body).toEqual({ enabled: false, entries: [] });
+  });
+
+  it('shows an administrator who started the run and who answered it, and no one else', async () => {
+    process.env.OPENWOP_ACTOR_TRAIL = 'true';
+    const { ws, owner, viewer } = await sharedWorkspace('trail');
+    const { runId, interruptId } = await gateRun(owner, APPROVAL);
+    expect((await owner.post(`${H}/reviews/interrupt:${interruptId}/actions/approve`, {})).status).toBe(200);
+    const linked = await gateRun(owner, APPROVAL);
+    expect((await fetch(`${BASE}/interrupts/${linked.token}`, { method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': 'MailApp/1' }, body: JSON.stringify({ resumeValue: { action: 'approve' } }) })).status).toBe(200);
+
+    await vi.waitFor(async () => expect((await trailOf(owner, runId)).body.entries).toHaveLength(2));
+    const { entries } = (await trailOf(owner, runId)).body;
+    expect(entries.map((e) => [e.kind, e.nodeId])).toEqual([['run.start', undefined], ['interrupt.answer', 'gate']]);
+    for (const e of entries) {
+      expect(e.subject).toMatch(/^(user|oidc):/);
+      expect(e.ip).toBe('127.0.0.1');
+      expect(e.session, 'a hash, never the session').toMatch(/^[0-9a-f]{16}$/);
+      expect(e, 'whose admins may read it stays inside').not.toHaveProperty('orgIds');
+    }
+    expect(entries[0]!.session).toBe(entries[1]!.session);
+    const member = (await listMembers(ws, ws)).find((m) => m.subject === entries[0]!.subject);
+    expect(entries[0]!.name, 'a name for the page, not an id').toBe(member!.displayName);
+
+    // An emailed link proves possession, not who holds it, so nobody is named.
+    await vi.waitFor(async () => expect((await trailOf(owner, linked.runId)).body.entries).toHaveLength(2));
+    const byLink = (await trailOf(owner, linked.runId)).body.entries[1]!;
+    expect(byLink).toMatchObject({ kind: 'interrupt.answer', signIn: 'link', userAgent: 'MailApp/1' });
+    expect(byLink).not.toHaveProperty('subject');
+    expect(byLink).not.toHaveProperty('session');
+
+    expect((await trailOf(viewer, runId)).status, 'a viewer can read the run, not this').toBe(403);
+    const stranger = await sharedWorkspace('trail-stranger');
+    expect((await trailOf(stranger.owner, runId)).status).toBe(404);
+    // The run itself and its events carry none of it.
+    expect(JSON.stringify((await owner.get(`/runs/${runId}`)).body)).not.toContain(entries[0]!.session);
+
+    const { eraseSubjectActorTrail, exportSubjectActorTrail } = await import('../src/host/actorTrail.js');
+    const person = entries[0]!.subject!;
+    expect((await exportSubjectActorTrail(ws, person)).actorTrail).toHaveLength(3);
+    await eraseSubjectActorTrail(ws, person);
+    expect((await trailOf(owner, runId)).body.entries).toEqual([]);
+    expect((await trailOf(owner, linked.runId)).body.entries, 'the link row names no one').toHaveLength(1);
+  });
+
+  it('an administrator of one organization sees only what its own people did', async () => {
+    const { actorTrailOfRun, noteActor } = await import('../src/host/actorTrail.js');
+    process.env.OPENWOP_ACTOR_TRAIL = 'true';
+    const tenantId = `ws:trail-orgs-${Date.now()}`;
+    const [a, b] = [await createOrg({ tenantId, createdBy: 'user:a', name: 'A', ownerSubject: 'user:a' }), await createOrg({ tenantId, createdBy: 'user:b', name: 'B', ownerSubject: 'user:b' })];
+    expect(a.orgId).not.toBe(b.orgId);
+    const as = (subject: string): Parameters<typeof noteActor>[0] => ({ principal: { principalId: subject }, userId: subject, get: () => 'UA', header: () => undefined, headers: {}, socket: { remoteAddress: '127.0.0.1' } }) as unknown as Parameters<typeof noteActor>[0];
+    const run = { runId: 'r-orgs', workflowId: 'wf-orgs', tenantId };
+    noteActor(as('user:a'), { kind: 'workflow.copy', tenantId, target: { workflowId: 'wf-orgs' } });
+    noteActor(as('user:b'), { kind: 'run.start', tenantId, target: { runId: 'r-orgs' } });
+    await vi.waitFor(async () => expect(await actorTrailOfRun(run, { all: true })).toHaveLength(2));
+    expect((await actorTrailOfRun(run, { subject: 'user:a' }))?.map((e) => e.kind)).toEqual(['workflow.copy']);
+    expect((await actorTrailOfRun(run, { subject: 'user:b' }))?.map((e) => e.kind)).toEqual(['run.start']);
+    expect(await actorTrailOfRun(run, { subject: 'user:nobody' })).toBeNull();
+  });
+
+  // Red when: the key's issuer is not kept on the entry (their address outlives their erasure).
+  it('what someone did with their API key is theirs: it carries their name, and leaves with them', async () => {
+    process.env.OPENWOP_ACTOR_TRAIL = 'true';
+    const { ws, owner } = await sharedWorkspace('trail-key');
+    const { runId, interruptId } = await gateRun(owner, APPROVAL);
+    await vi.waitFor(async () => expect((await trailOf(owner, runId)).body.entries).toHaveLength(1));
+    const person = (await trailOf(owner, runId)).body.entries[0]!.subject!;
+    const { token } = await issueApiKey({ tenantId: ws, name: 'trail-key', createdBy: person, scopes: ['runs:read', 'approvals:respond'] });
+    const answered = await client(token).post(`${H}/reviews/interrupt:${interruptId}/actions/approve`, {});
+    expect(answered.status, JSON.stringify(answered.body)).toBe(200);
+    await vi.waitFor(async () => expect((await trailOf(owner, runId)).body.entries).toHaveLength(2));
+    const [start, byKey] = (await trailOf(owner, runId)).body.entries;
+    expect(byKey).toMatchObject({ kind: 'interrupt.answer', signIn: 'api-key', name: start!.name });
+    expect(byKey!.subject).toMatch(/^apikey:/);
+    expect(byKey).not.toHaveProperty('person');
+
+    const { eraseSubjectActorTrail, exportSubjectActorTrail } = await import('../src/host/actorTrail.js');
+    expect((await exportSubjectActorTrail(ws, person)).actorTrail).toHaveLength(2);
+    await eraseSubjectActorTrail(ws, person);
+    expect((await trailOf(owner, runId)).body.entries).toEqual([]);
+  });
+
+  it('a fork and a bulk redrive name who started them', async () => {
+    process.env.OPENWOP_ACTOR_TRAIL = 'true';
+    const { owner } = await sharedWorkspace('trail-fork');
+    const { runId } = await gateRun(owner, APPROVAL);
+    const fork = await owner.post<{ runId: string }>(`/runs/${runId}:fork`, { fromSeq: 0, mode: 'replay' });
+    expect(fork.status, JSON.stringify(fork.body)).toBe(201);
+    await vi.waitFor(async () => expect((await trailOf(owner, fork.body.runId)).body.entries.map((e) => e.kind)).toEqual(['run.start']));
+    // Only a run that ended badly can be redriven.
+    await storage.updateRun(bareRunId(runId), { status: 'failed' });
+    const redrive = await owner.post<{ results: Array<{ redriveRunId?: string }> }>(`${H}/runs/redrive`, { runIds: [bareRunId(runId)] });
+    const again = redrive.body.results?.[0]?.redriveRunId;
+    expect(again, JSON.stringify(redrive.body)).toBeTruthy();
+    await vi.waitFor(async () => expect((await trailOf(owner, again!)).body.entries.map((e) => e.kind)).toEqual(['run.start']));
+  });
+
+  // Red when: the store is not in the hourly sweep (entries were hidden after 30 days, never deleted).
+  it('the hourly sweep deletes an entry after 30 days, a link answer too, and not before', async () => {
+    const { recordActor } = await import('../src/host/actorTrail.js');
+    const tenantId = `ws:trail-age-${Date.now()}`;
+    await recordActor({ tenantId, kind: 'run.start', target: 'run:r-age', subject: 'user:a', signIn: 'cookie', ip: '203.0.113.7', userAgent: 'UA' });
+    await recordActor({ tenantId, kind: 'interrupt.answer', target: 'run:r-age', signIn: 'link', ip: '203.0.113.8', userAgent: 'UA' });
+    await storage.setAppMeta(stateKey(EXPIRY_STAMP_CONVERSION_ID), JSON.stringify({ status: 'done' }));
+    const left = async (days: number): Promise<number> => {
+      const now = Date.now() + days * 86_400_000;
+      const coverage = await classCoverage(storage, now); // the real one: nothing was confirmed by hand
+      await runRetentionClassSweepOnce({ storage, now, env: { OPENWOP_RETENTION_CLASS_BATCH_DELAY_MS: '0' } as NodeJS.ProcessEnv, covered: (ns, w) => ns === 'host:actor-trail' && coverage(ns, w), ignoreLease: true });
+      return (await storage.kvList(`hostext:host:actor-trail:${tenantId}:`)).length;
+    };
+    expect(await left(29)).toBe(2);
+    expect(await left(31)).toBe(0);
   });
 });
 

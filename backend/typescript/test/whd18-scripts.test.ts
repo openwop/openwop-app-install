@@ -422,7 +422,9 @@ describe('ADR 1372 — the cert side service: teardown rail, env derivation, sig
     expect(src).toMatch(/OUT_DIR="\$\{OPENWOP_CERT_OUT_DIR:-\$HOME\//);
   });
 
-  describe('teardown behaviour, with gcloud and curl stubbed on PATH', () => {
+  // Each case spawns `cert-side.sh` (a dozen node and stub processes) with a 60 s spawn
+  // timeout; the 15 s default timed out five cases at load 70 on a run that passes alone.
+  describe('teardown behaviour, with gcloud and curl stubbed on PATH', { timeout: 150_000 }, () => {
     const stub = (): { dir: string; env: NodeJS.ProcessEnv; log: () => string } => {
       const dir = mkdtempSync(join(work, 'stub-'));
       const bin = join(dir, 'bin'); const state = join(dir, 'state');
@@ -441,7 +443,7 @@ case "$*" in
   "auth print-access-token"*) echo TOKEN-SECRET-123;;
   "secrets versions access"*) cat "$DIR/signing.pem";;
   "run services describe openwop-app-backend"*"value(status.url)"*) echo https://prod.example;;
-  "run services describe openwop-app-backend"*) printf '%s' '{"spec":{"template":{"spec":{"containers":[{"image":"gcr.io/x/y@sha256:NEWEST-AT-ZERO"}]}}},"status":{"traffic":[{"revisionName":"r-new","percent":0},{"revisionName":"r-serving","percent":100}]}}';;
+  "run services describe openwop-app-backend"*) [ -n "$SPLIT" ] && { printf '%s' '{"status":{"traffic":[{"revisionName":"r-a","percent":90},{"revisionName":"r-b","percent":10}]}}'; exit 0; }; printf '%s' '{"spec":{"template":{"spec":{"containers":[{"image":"gcr.io/x/y@sha256:NEWEST-AT-ZERO"}]}}},"status":{"traffic":[{"revisionName":"r-new","percent":0},{"revisionName":"r-serving","percent":100}]}}';;
   "run revisions describe r-serving"*) printf '%s' '{"metadata":{"name":"r-serving"},"spec":{"containers":[{"image":"gcr.io/x/y@sha256:SERVING","env":[{"name":"OPENWOP_BUNDLE_SIGNING_KEYS","value":"[{}]"},{"name":"OPENWOP_OIDC_ISSUER","value":"https://i"}]}]}}';;
   "run services describe openwop-app-cert-side"*) [ -f "$STATE/run" ] && echo https://side.example || exit 1;;
   "run deploy openwop-app-cert-side"*) touch "$STATE/run";;
@@ -466,9 +468,9 @@ out() { if [ -n "$o" ]; then printf '%s' "$1" > "$o"; else printf '%s' "$1"; fi;
 case "$*" in
   # The browser key: refused (403) without the SPA's Referer, as Google does.
   *accounts:signInWithPassword*)
-    if [ -n "$ref" ]; then out '{"error":{"code":400,"message":"INVALID_LOGIN_CREDENTIALS"}}'; printf 400
+    if [ -n "$ref" ] && [ -z "$SIGNIN_403" ]; then out '{"error":{"code":400,"message":"INVALID_LOGIN_CREDENTIALS"}}'; printf 400
     else out '{"error":{"code":403,"message":"Permission denied on the service."}}'; printf 403; fi;;
-  */.well-known/openwop*) cat "$DIR/\${DISCOVERY:-discovery.json}";;
+  */.well-known/openwop*) [ -n "$DISCOVERY_FAIL" ] && exit 22; cat "$DIR/\${DISCOVERY:-discovery.json}";;
   *accounts:lookup*) if [ -n "$w" ]; then printf 200; else echo '{"users":[{"localId":"L1"}]}'; fi;;
   *accounts:update*) [ -n "$FAIL_ACCT" ] && exit 7; echo '{}';;
   */readiness*)
@@ -541,6 +543,57 @@ exit 0
       expect(r.stderr).not.toMatch(/tearing down/);
     });
 
+    const nothingCreated = (t: { log: () => string }, r: { stderr: string }): void => {
+      expect(t.log()).not.toContain('gcloud iam service-accounts create');
+      expect(t.log()).not.toContain('gcloud sql instances create');
+      expect(r.stderr).not.toMatch(/tearing down/);
+    };
+
+    it('up refuses split prod traffic before creating anything (no serving digest to copy)', () => {
+      const t = stub();
+      const r = run({ ...t.env, SPLIT: '1' }, 'up');
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/prod is not serving 100% from one revision/);
+      expect(r.stderr).toMatch(/traffic is split/);
+      nothingCreated(t, r);
+    });
+
+    it('preflight: more than one suite worker is refused before anything is created (a pinned receiver port needs one)', () => {
+      const t = stub();
+      const r = run({ ...t.env, OPENWOP_CERT_MAX_WORKERS: '2' }, 'up');
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/OPENWOP_CERT_MAX_WORKERS=2 .* must run one worker/);
+      nothingCreated(t, r);
+      expect(readFileSync(SH, 'utf8')).toContain('--max-workers "${OPENWOP_CERT_MAX_WORKERS:-1}"');
+    });
+
+    it('preflight: an Identity Toolkit origin that is not loopback is refused before any token is sent', () => {
+      const t = stub();
+      for (const bad of ['https://evil.example', 'http://127.0.0.1@evil.example', 'http://127.0.0.1:80.evil.example']) {
+        const r = run({ ...t.env, OPENWOP_CERT_IDT_ORIGIN: bad }, 'up');
+        expect(r.status, bad).not.toBe(0);
+        expect(r.stderr).toMatch(/OPENWOP_CERT_IDT_ORIGIN must be Google's origin or loopback/);
+        nothingCreated(t, r);
+      }
+      expect(t.log()).not.toContain('evil.example');
+    });
+
+    it('preflight: a 403 on the web-key sign-in alone stops up before anything is created', () => {
+      const t = stub();
+      const r = run({ ...t.env, SIGNIN_403: '1' }, 'up');
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/preflight: the web-key sign-in answered 403/);
+      nothingCreated(t, r);
+    });
+
+    it('preflight: prod\'s discovery unreachable stops up before anything is created', () => {
+      const t = stub();
+      const r = run({ ...t.env, DISCOVERY_FAIL: '1' }, 'up');
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/preflight: could not read prod's discovery/);
+      nothingCreated(t, r);
+    });
+
     it('a down whose account step fails at the network level (curl exit 7) still deletes everything that bills', () => {
       const t = stub();
       writeFileSync(join(t.env.STATE!, 'sql'), ''); writeFileSync(join(t.env.STATE!, 'sa'), '');
@@ -574,6 +627,22 @@ exit 0
     for (const bad of [...m.NEVER_NAMES, 'OPENWOP_TEST_SOMETHING_NEW', 'OPENWOP_FOO_MOCK']) {
       expect(() => m.deriveEnv(prod({ [bad]: 'true' }), 'openwop-app-cert-side'), bad).toThrow(/refusing/);
     }
+    // RFC 0238 fixture: ONLY `tenant` moves, to the side's operator tenant (prod's cuts run as
+    // conformance-prod; the side's operator key is bound elsewhere, so the fixture artifact was
+    // never seeded and both ui-plugin rows failed in attempt 4). Every other field is byte-identical.
+    const entry = { pack: 'core.openwop.conformance.ui-plugin-narrow', tenant: 'conformance-prod', publicKey: '-----BEGIN PUBLIC KEY-----\nAAA=\n-----END PUBLIC KEY-----\n', signature: 'c2ln+/=' };
+    const md = m as unknown as { deriveEnv(s: unknown, n: string, t?: string): Record<string, string> };
+    const side = JSON.parse(md.deriveEnv(prod({ OPENWOP_UI_PLUGIN_OPERATOR_TRUST: JSON.stringify([entry]) }), 'openwop-app-cert-side', 'side-op').OPENWOP_UI_PLUGIN_OPERATOR_TRUST) as Array<Record<string, string>>;
+    expect(side).toEqual([{ ...entry, tenant: 'side-op' }]);
+    for (const bad of ['not json', '{}', JSON.stringify([{ ...entry, extra: 'x' }]), JSON.stringify([{ pack: entry.pack, tenant: 't', publicKey: 'k' }]), JSON.stringify([{ ...entry, signature: 7 }])]) {
+      expect(() => md.deriveEnv(prod({ OPENWOP_UI_PLUGIN_OPERATOR_TRUST: bad }), 'openwop-app-cert-side', 'side-op'), bad).toThrow(/refusing/);
+    }
+    expect(() => md.deriveEnv(prod({ OPENWOP_UI_PLUGIN_OPERATOR_TRUST: JSON.stringify([entry]) }), 'openwop-app-cert-side'), 'no tenant').toThrow(/refusing/);
+    // …and the operator tenant has ONE source in cert-side.sh: the api-key binding, the env and the driver all read it.
+    const shSrc = readFileSync(SH, 'utf8');
+    expect(shSrc).toContain('put_secret openwop-cert-api-keys "$keyA:$OPERATOR_TENANT,$keyB:$TENANT_B"');
+    expect(shSrc).toContain('--operator-tenant "$OPERATOR_TENANT" > "$WORK/env.yaml"');
+    expect(shSrc).toMatch(/cert-side-driver\.mjs" --base "\$url" --out "\$WORK\/bound-\$tag\.env" --operator-tenant "\$OPERATOR_TENANT"/);
     // NEVER is built from the backend: every seam-shaped env name the source reads is
     // classified (never carried, a deliberate seam the side service sets, or benign).
     const found = new Set<string>();
@@ -633,7 +702,7 @@ exit 0
     try {
       const { code, stdout, stderr } = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
         const c = spawn('node', [join(ROOT, 'scripts', 'cert-side-driver.mjs'), '--base', origin, '--firebase-api-key', 'web-key',
-          '--emails', 'cert-approver@openwop-cert.invalid,cert-second@openwop-cert.invalid', '--out', out,
+          '--emails', 'cert-approver@openwop-cert.invalid,cert-second@openwop-cert.invalid', '--out', out, '--operator-tenant', 'default',
           '--set-passwords', 'p-test', '--admin-token-cmd', 'echo admin-token'],
         { env: { ...process.env, OPENWOP_CERT_OPERATOR_KEY: 'op-key', OPENWOP_CERT_IDT_ORIGIN: origin } });
         let so = ''; let se = '';
@@ -652,6 +721,31 @@ exit 0
     } finally {
       server.close();
     }
+  });
+
+  it('driver: an Identity Toolkit origin that is not loopback is refused before the admin token is fetched', () => {
+    const marker = join(work, `token-cmd-ran-${Math.random()}`);
+    const r = spawnSync('node', [join(ROOT, 'scripts', 'cert-side-driver.mjs'), '--base', 'http://127.0.0.1:9', '--firebase-api-key', 'k',
+      '--emails', 'a@x.invalid,b@x.invalid', '--out', join(work, 'never.env'), '--operator-tenant', 'default', '--set-passwords', 'p', '--admin-token-cmd', `touch ${marker}`],
+    { encoding: 'utf8', env: { ...process.env, OPENWOP_CERT_OPERATOR_KEY: 'op', OPENWOP_CERT_IDT_ORIGIN: 'https://evil.example' }, timeout: 30_000 });
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toMatch(/OPENWOP_CERT_IDT_ORIGIN must be Google's origin or loopback; refusing https:\/\/evil\.example/);
+    expect(() => readFileSync(marker)).toThrow();
+  });
+
+  it('durability: the observation ceiling is the host\'s longest declared recovery bound plus margin, and an unreadable bound is refused', async () => {
+    const m = await import(lib('cert-side-durability.mjs')) as { observationCeilingMs(b: unknown): number | null; MARGIN_MS: number; SUITE_DEFAULT_CEILING_MS: number };
+    // The host's real shape (routes/durabilitySeam.ts): the top level names ONE class, the other sits beside it.
+    const host = { class: 'leased', bound: 750_000, terms: [], classes: { unleased: { bound: 65_000, terms: [] }, leased: { bound: 750_000, terms: [] } } };
+    expect(m.observationCeilingMs(host)).toBe(750_000 + m.MARGIN_MS);
+    // The longest class governs even when the top level names the shorter one.
+    expect(m.observationCeilingMs({ ...host, class: 'unleased', bound: 65_000, classes: { unleased: { bound: 65_000 }, leased: { bound: 900_000 } } })).toBe(900_000 + m.MARGIN_MS);
+    expect(m.observationCeilingMs({ classes: [{ class: 'a', bound: 10_000 }] })).toBe(m.SUITE_DEFAULT_CEILING_MS);
+    for (const bad of [null, {}, { bound: 'x' }, { classes: {} }, { bound: -1 }]) expect(m.observationCeilingMs(bad), JSON.stringify(bad)).toBeNull();
+    // …and the cut derives it from the side service and hands it to the suite.
+    const src = readFileSync(SH, 'utf8');
+    expect(src).toMatch(/\/host\/durability\/bound" > "\$WORK\/bound\.json" \\\n\s+\|\| die/);
+    expect(src).toContain('OPENWOP_DURABILITY_OBSERVATION_CEILING_MS="${DURABILITY_CEILING_MS:?derived in cmd_cut}"');
   });
 
   describe('readiness: a 503 is accepted only as the keyless managed tier (allow-list)', () => {

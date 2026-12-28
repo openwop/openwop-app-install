@@ -324,7 +324,7 @@ describe('SHARE-1 — the structural guards', () => {
     // the full feature registry — booted by this describe's `beforeAll`.
     const ids = __resolverToggleIds();
     const unregistered = Object.entries(ids)
-      .filter(([, toggleId]) => toggleId !== null && getToggleDefault(toggleId) === null)
+      .filter(([, toggleId]) => toggleId !== null && getToggleDefault(toggleId!) === null)
       .map(([type, toggleId]) => `${type} → '${toggleId}'`);
     expect(unregistered, 'a resolver names a toggle no feature declares — the public lane for that type would fail closed forever').toEqual([]);
   });

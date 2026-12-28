@@ -16,6 +16,7 @@
  * The toggle case restores the registry default in `finally` (saveConfig is
  * global, not per-tenant).
  */
+import { declaredPathList } from './helpers/featureRatchetTables.js';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -178,7 +179,7 @@ function walk(dir: string): string[] {
 const usesLapse = (text: string): boolean => /\b(ownerPublicRuntimeLapsed|checkOwnerPublicAccess|ownerLapseVerdict)\(/.test(text);
 
 /** Every public runtime the gating audit named (G9). Removing one is a reviewed diff. */
-const LAPSE_LANES = [
+const HOST_LAPSE_LANES = [
   'features/campaign-connectors/adTags.ts', // ADR 1289 D3 — ad tags and the pixel route's offer follow the connectors' owner lapse
   'features/campaign-connectors/catalogFeed.ts', // ADR 0952 INTWF-1 — the product feed + catalog push follow the store's own commerce predicate
   'features/campaign-connectors/routes.ts', // pixels + conversions relay
@@ -195,7 +196,10 @@ const LAPSE_LANES = [
   'host/pagesHost.ts',                      // ADR 1349 — a workspace's page address on the pages host: none for a lapsed owner
   'host/publicDocsLane.ts',                 // ADR 1057 — docs site, llms.txt, /docs doors, sitemap
   'middleware/customDomain.ts',             // custom-domain serving
-].sort();
+];
+/** #6097 — plus each feature package's own lanes (`ratchetTables.json`, `publicLapse.lanes`),
+ *  so an adopter's public runtime is listed without editing this file. */
+const LAPSE_LANES = [...HOST_LAPSE_LANES, ...declaredPathList('publicLapse.lanes')].sort();
 
 /** Data-subject-rights lanes: reachable whatever the owner's plan. NEVER lapsed. */
 const NEVER_LAPSED = [

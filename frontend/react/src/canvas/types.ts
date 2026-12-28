@@ -141,7 +141,35 @@ export interface ElementActions {
  *  research §5.5) — an ELEMENTS-trait type MAY render its scene interactively
  *  (click-select + drag on the canvas) instead of the read-only Renderer. The
  *  chassis owns selection + history; the preview only reports gestures. */
+/** A frame as a type's slots see it. */
+export interface CanvasFrameRef { id: string; name: string; /** In the SAVED doc (not added since the last save). */ saved?: boolean }
+
+/** Issue 5924 — where a new element is being added. `activeFrame` is null when the type
+ *  has no frames. */
+export interface CanvasAdderContext { orgId: string; canvasId: string; activeFrame: CanvasFrameRef | null }
+
+/** Issue 5924 — what a type's own frame-menu items are built from. */
+export interface FrameMenuContext {
+  orgId: string;
+  canvasId: string;
+  docName: string;
+  dirty: boolean;
+  /** The frame whose menu is open. It is not always the active one. */
+  frame: CanvasFrameRef;
+  /** As on `ToolbarExtrasProps`. */
+  writeAccess?: ToolbarExtrasProps['writeAccess'];
+  /** The type's own i18n namespace. */
+  t: (key: string, opts?: Record<string, unknown>) => string;
+}
+
+export interface FrameMenuItem { id: string; label: string; onSelect: () => void; disabled?: boolean }
+
 export interface InteractivePreviewProps<Doc extends object = Record<string, unknown>> {
+  /** Issue 5924 — the org and canvas being edited, and the selected frame (null when the
+   *  type has no frames). The editor always passes all three. */
+  orgId?: string;
+  canvasId?: string;
+  activeFrame?: CanvasFrameRef | null;
   /** The live edited document. */
   doc: Doc;
   /** The chassis's current element selection (drives the outline/handles). */
@@ -290,7 +318,7 @@ export interface ToolbarExtrasProps {
   dirty: boolean;
   /** ADR 0886 D5 — the frame the editor has selected (frames-trait types only),
    *  so a slot can act on "this slide" (slides' per-slide comment thread). */
-  activeFrame?: { id: string; name: string; /** In the SAVED doc (not added since the last save). */ saved?: boolean } | null;
+  activeFrame?: CanvasFrameRef | null;
   /** ADR 1196 D2 — select a frame by id (frames-trait types only), exactly as
    *  clicking its tab does. `false` when no frame has that id. The supported way
    *  for a type to open a remembered or linked frame; never click `cv-tab-<id>`. */
@@ -351,7 +379,7 @@ export interface ElementsCollectionDef {
   min?: number;
   /** The add menu: one entry per element kind, with its default fields.
    *  `label` as data for pack types; typed types localize via `add_<id>`. */
-  adders: { id: string; label?: string; make: () => Record<string, unknown> }[];
+  adders: { id: string; label?: string; /** Issue 5924 — `ctx` says which frame is open, so a new element can land on it. */ make: (ctx?: CanvasAdderContext) => Record<string, unknown> }[];
   /** Row label for the element list (receives the TYPE-namespace t). */
   labelFor: (el: Record<string, unknown>, t: (k: string, o?: Record<string, unknown>) => string) => string;
   /** Per-element property fields (may follow a `kind` discriminator). */
@@ -644,6 +672,12 @@ export interface CanvasTypeDefinition<
    *  see `canvas/shortcuts.ts`). `labelKey` for `group:'type'` entries
    *  resolves in the TYPE namespace. */
   shortcuts?: import('./shortcuts.js').ShortcutDef[];
+  /** Issue 5924 — where the element list goes: under the canvas ('center', the default) or
+   *  below the properties in the right rail ('rail'). */
+  elementListPlacement?: 'center' | 'rail';
+  /** Issue 5924 — the type's own items in a frame's "…" menu, placed above Delete. Frames
+   *  trait only. Called while rendering, so it must not have side effects. */
+  frameMenuItems?: (ctx: FrameMenuContext) => FrameMenuItem[];
   /** ADR 0333 Phase 3 — undo depth override (default 30). Stroke-heavy types
    *  want more (drawings: 200); memory stays bounded (snapshot per GESTURE,
    *  not per event). */

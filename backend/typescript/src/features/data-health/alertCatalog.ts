@@ -387,7 +387,12 @@ const CATALOG = [
     name: 'data.pool.pressure', owner: 'data-health', scope: 'instance',
     source: { kind: 'log', msg: 'pg_pool_pressure', window: '15m' },
     severity: T(null, 'ticket', 'ticket'),
-    threshold: { value: 3, unit: 'windows', chosen: true, source: 'chosen (ADR 1242 D5): at least 3 windows of 30 s in 15 min; one is normal in a deploy overlap (ADR 0802)' },
+    // Correction 2026-12-26 (ADR 1242 D5): was 3 windows with fireAfter 2. A
+    // window now means a caller waited ≥ 100 ms (saturationProbe.ts), and prod's
+    // real bursts (maxWaiting 179–526) each filled ONE window, ~30 min apart, so
+    // neither 3 windows nor two consecutive 15-min passes would ever see one.
+    fireAfter: 1,
+    threshold: { value: 1, unit: 'windows', chosen: true, source: 'chosen (ADR 1242 D5, corrected 2026-12-26): at least 1 window of 30 s in 15 min in which a caller waited at least 100 ms for a connection; a real burst fills one window' },
     runbook: 'data pool pressure',
   },
   {

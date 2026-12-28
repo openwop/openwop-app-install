@@ -305,4 +305,51 @@ describe('publish-ad-variants — real dispatch branch (ADR 0167) vs document fa
     expect(adsCalled).toBe(false); // no account targeted → never dispatched
     expect(outObj(out, 'document').documentId).toBe('d');
   });
+
+  // ADR 0167 (addition 2026-12-26). Sabotage: skipping `campaignAdTarget` reds the first;
+  // letting its refusals read as "none chosen" reds the last.
+  const TARGET = { platform: 'google', adAccountId: '123-456-7890', landingUrl: 'https://acme.test/x', dailyBudgetMinor: 2500, currency: 'USD', euPoliticalAdvertising: 'does_not_contain' };
+  const withTarget = async (adTarget: () => Promise<unknown>, inputs: Captured = {}) => {
+    let sent: Captured | null = null;
+    let documents = 0;
+    const out = await publishAd({
+      features: {
+        documents: { createDraftDocument: async () => { documents += 1; return { document: { documentId: 'd' }, version: { version: 1 } }; } },
+        'campaign-brief': briefSurface('o1'), 'campaign-orchestration': { adTarget },
+      },
+      ads: { publishAd: async (a: Captured) => { sent = a; return published; } },
+      inputs: { draft: adWithMeta, ...inputs }, runId: 'r1', nodeId: 'n1',
+    });
+    return { out, sent: sent as Captured | null, documents };
+  };
+
+  it('with no account input, sends the ad to the account chosen on the campaign', async () => {
+    const r = await withTarget(async () => ({ found: true, target: TARGET }));
+    expect(r.out.status).toBe('success');
+    expect(r.documents).toBe(0);
+    expect(r.sent).toMatchObject({ platform: 'google', adAccountId: '123-456-7890', dailyBudgetMinor: 2500, euPoliticalAdvertising: 'does_not_contain' });
+    expect(String(r.sent?.landingUrl)).toContain('https://acme.test/x');
+  });
+
+  it('an account given to the step wins, and the campaign is not asked', async () => {
+    let asked = false;
+    const r = await withTarget(async () => { asked = true; return { found: true, target: TARGET }; }, { adAccountId: '12345' });
+    expect(asked).toBe(false);
+    expect(r.sent).toMatchObject({ platform: 'meta', adAccountId: '12345' });
+  });
+
+  it('none chosen, no campaign, or orchestration off is the document handoff; any other refusal publishes nothing', async () => {
+    for (const answer of [
+      async () => ({ found: true, target: null }),
+      async () => ({ found: false, error: { code: 'not_a_campaign_run', message: 'x' } }),
+      async () => { throw Object.assign(new Error('off'), { code: 'host_capability_disabled' }); },
+    ]) {
+      const r = await withTarget(answer);
+      expect([r.out.status, r.sent, r.documents]).toEqual(['success', null, 1]);
+    }
+    const gone = await withTarget(async () => ({ found: false, error: { code: 'campaign_not_found', message: 'gone' } }));
+    expect([gone.out.error?.code, gone.sent, gone.documents]).toEqual(['campaign_not_found', null, 0]);
+    const broken = await withTarget(async () => { throw new Error('storage down'); });
+    expect([broken.out.error?.code, broken.sent, broken.documents]).toEqual(['ad_target_unreadable', null, 0]);
+  });
 });

@@ -18,6 +18,7 @@ import { assertNoRetentionHold } from '../../host/retentionHold.js';
 import { purgeNamespaceVectors } from '../../host/vector/vectorTenantPurge.js';
 import { createLogger } from '../../observability/logger.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { onWorkflowForked } from '../../host/workflowsRegistry.js';
 import { casRepoint, repointList } from '../../host/forkRepoint.js';
@@ -41,6 +42,8 @@ import { registerSubjectEraser, subjectEraserRowGuard } from '../../host/subject
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { purgeSubjectDependents } from '../../host/subjectDependents.js';
 import { subjectKeyForms, ERASED_USER_REF, ERASED, mentionsSubject, freeTextMentionForms } from '../../host/subjectErasureRedaction.js';
+import { onCrmRecordDeleted, onCrmRecordMerged, onCrmRecordUnmerged } from '../../host/crmRecordLifecycle.js';
+import { mergedCrmLink, parseCrmLink, sameCrmLink, unmergedCrmLink, type CrmLink } from '../../host/crmLinks.js';
 import { invalidatePrivateProjects } from '../../host/runProjectAccess.js';
 
 
@@ -100,10 +103,17 @@ export interface Project {
    *  cadence (the chat is a plain group conversation). */
   moderatorRosterId?: string;
   turnPolicy?: TurnPolicy;
+  /** Issue 7217 — the contacts, companies and deals this project is for. Each belongs to
+   *  the project's org (or is a contact no client owns); a deleted record is dropped and a
+   *  merged one follows the merge. */
+  related?: CrmLink[];
   /** ADR 0839 D5 — who created it (the acting user's id, or a seeder's actor).
    *  Absent on rows created before the field existed. Personal data: the DSAR
    *  eraser redacts it. */
   createdBy?: string;
+  /** ADR 1382 — another feature's own fields, by feature id. Ids, numbers and yes/no
+   *  only, written through `setProjectFields`. Everyone who can open the project sees them. */
+  ext?: Record<string, ProjectFields>;
   createdAt: string;
   updatedAt: string;
 }
@@ -162,6 +172,7 @@ export function orderProjectAgentCohort(
  *  MAX_WORKFLOWS = 50; id length matches the scheduler's `workflowId` bound). */
 const MAX_ASSIGNED_WORKFLOWS = 50;
 const MAX_WORKFLOW_ID_LENGTH = 200;
+const MAX_RELATED = 50;
 
 const STATUSES: ProjectStatus[] = ['planning', 'active', 'paused', 'done', 'archived'];
 const HEALTHS: ProjectHealth[] = ['on-track', 'at-risk', 'off-track'];
@@ -220,7 +231,7 @@ export function parseCharter(input: unknown): ProjectCharter {
 // FULL raw scan (a compliance miss is a permanent orphan; completeness wins).
 const store = new DurableCollection<Project>('projects:project', (p) => p.id, undefined, (p) => p.tenantId);
 declareCollection('projects:project', { // ADR 1169 P2
-  owner: 'projects', description: 'A project of an org: name, facet, notebook collection, workflows, charter with goal, brief and milestones, people and agent members, visibility, group chat moderator and turn policy, and the creating user', tenantKey: 'indexed', pii: ['members', 'createdBy', 'charter'], erasure: 'eraser', eraser: 'eraseSubjectProjects', retention: { kind: 'permanent', reason: 'kept until a user deletes the project' }, references: [{ field: 'notebookCollectionId', target: 'kb:collection', onDelete: 'keep' }, { field: 'moderatorRosterId', target: 'roster', onDelete: 'keep' }, { field: 'members.ref', target: 'roster', onDelete: 'keep' }],
+  owner: 'projects', description: 'A project of an org: name, facet, notebook collection, workflows, charter with goal, brief and milestones, people and agent members, visibility, group chat moderator and turn policy, and the creating user', tenantKey: 'indexed', pii: ['members', 'createdBy', 'charter'], erasure: 'eraser', eraser: 'eraseSubjectProjects', retention: { kind: 'permanent', reason: 'kept until a user deletes the project' }, references: [{ field: 'notebookCollectionId', target: 'kb:collection', onDelete: 'keep' }, { field: 'moderatorRosterId', target: 'roster', onDelete: 'keep' }, { field: 'members.ref', target: 'roster', onDelete: 'keep' }, { field: 'related.id', target: 'crm:contact', onDelete: 'unlink', when: { field: 'related.kind', in: ['contact'] } }, { field: 'related.id', target: 'crm:company', onDelete: 'unlink', when: { field: 'related.kind', in: ['company'] } }, { field: 'related.id', target: 'crm:deal', onDelete: 'unlink', when: { field: 'related.kind', in: ['deal'] } }],
 });
 const PROJECT_CAP = 200;
 
@@ -315,6 +326,52 @@ export async function mutateProject(tenantId: string, id: string, fn: (current: 
   throw new OpenwopError('conflict', 'The project changed while saving — try again.', 409, { id, contended: true });
 }
 
+/** ADR 1382 — one feature's fields on a project. */
+export type ProjectFields = Record<string, string | number | boolean>;
+const MAX_FIELDS = 20;
+const projectFieldNames = new Map<string, ReadonlySet<string>>();
+
+/** ADR 1382 — declare the fields `featureId` keeps on a project. Call it from the
+ *  feature's `registerRoutes`. */
+export function registerProjectFields(featureId: string, names: readonly string[]): void {
+  if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(featureId)) throw new Error(`project fields: '${featureId}' is not a feature id`);
+  if (names.length === 0 || names.length > MAX_FIELDS) throw new Error(`project fields of '${featureId}': name 1 to ${MAX_FIELDS} fields`);
+  const bad = names.find((n) => !/^[a-z][A-Za-z0-9]{0,63}$/.test(n));
+  if (bad !== undefined) throw new Error(`project fields of '${featureId}': '${bad}' is not a camelCase name`);
+  projectFieldNames.set(featureId, new Set(names)); // a second boot in one process registers again
+}
+
+/**
+ * ADR 1382 — replace `featureId`'s fields on a project; `null` removes them. The other
+ * features' fields and the rest of the project are untouched, also when both are written at
+ * once. The caller has already checked that the person may do this (`requireProjectWrite`
+ * or its own rule). They go with the project when it is deleted.
+ */
+export async function setProjectFields(tenantId: string, id: string, featureId: string, fields: ProjectFields | null): Promise<Project> {
+  const names = projectFieldNames.get(featureId);
+  if (!names) throw new Error(`project fields: '${featureId}' registered none`);
+  const refuse = (field: string, why: string): never => {
+    throw new OpenwopError('validation_error', `Project field \`${field}\` ${why}.`, 400, { field, featureId });
+  };
+  const clean: ProjectFields = {};
+  for (const [k, v] of Object.entries(fields ?? {})) {
+    if (!names.has(k)) refuse(k, 'is not one this feature registered');
+    if (typeof v === 'string') {
+      // An id, not text: text would need a person's erasure to search inside it.
+      if (!v || cleanOpaqueToken(v, 200) !== v) refuse(k, 'must be an id (letters, digits, `.`, `_`, `:`, `-`; at most 200)');
+      if (/^(user|oidc|session|anon):/.test(v)) refuse(k, 'must not name a person; add them as a member');
+    } else if (typeof v !== 'boolean' && !Number.isFinite(v)) refuse(k, 'must be an id, a number or true/false');
+    clean[k] = v;
+  }
+  const { after } = await mutateProject(tenantId, id, async (p) => {
+    const { [featureId]: _old, ...others } = p.ext ?? {};
+    const ext = Object.keys(clean).length > 0 ? { ...others, [featureId]: clean } : others;
+    const { ext: _ext, ...rest } = p;
+    return { ...rest, ...(Object.keys(ext).length > 0 ? { ext } : {}), updatedAt: nowIso() };
+  });
+  return after;
+}
+
 export async function listProjects(tenantId: string): Promise<Project[]> {
   // PRJC-2 — bounded per-tenant read via the tenant index (the filter stays as a
   // guard against a stale marker whose row was re-tenanted; it is cheap).
@@ -346,12 +403,61 @@ export function onProjectCharterChanged(key: string, fn: (c: CharterChange) => P
   charterListeners.set(key, fn);
 }
 
+/** The whole new list; null clears it. A link the project already has is not checked again,
+ *  so a list keeps saving for someone who cannot see every record on it. */
+async function parseRelated(raw: unknown, current: Project, canLink?: (orgId: string, link: CrmLink) => Promise<boolean>): Promise<CrmLink[]> {
+  if (raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > MAX_RELATED) {
+    throw new OpenwopError('validation_error', `Field \`related\` must be a list of at most ${MAX_RELATED} \`{ kind, id }\` links, or null.`, 400, { field: 'related', cap: MAX_RELATED });
+  }
+  const out: CrmLink[] = [];
+  for (const [index, item] of raw.entries()) {
+    const link = parseCrmLink(item);
+    if (!link) throw new OpenwopError('validation_error', `\`related[${index}]\` needs a \`kind\` (contact, company or deal) and an \`id\`.`, 400, { field: 'related', index });
+    if (out.some((l) => sameCrmLink(l, link))) continue;
+    const had = current.related?.find((l) => sameCrmLink(l, link));
+    if (!had && !(await canLink?.(current.orgId, link))) {
+      throw new OpenwopError('validation_error', `\`related[${index}]\` does not name a ${link.kind} this project can link.`, 400, { field: 'related', index });
+    }
+    out.push(had ?? link);
+  }
+  return out;
+}
+
+/** Change every link of the tenant's projects that `fn` answers for: a new link, or
+ *  `null` to drop it. `undefined` leaves the link alone. */
+async function rewriteRelated(tenantId: string, fn: (link: CrmLink) => CrmLink | null | undefined): Promise<void> {
+  for (const p of await listProjects(tenantId)) {
+    if (!p.related?.some((l) => fn(l) !== undefined)) continue;
+    // One project deleted or busy meanwhile never stops the rest.
+    try {
+      await mutateProject(tenantId, p.id, async (cur) => {
+        const related: CrmLink[] = [];
+        for (const link of cur.related ?? []) {
+          const to = fn(link);
+          const next = to === undefined ? link : to;
+          if (next && !related.some((l) => sameCrmLink(l, next))) related.push(next);
+        }
+        const { related: _old, ...rest } = cur;
+        return { ...rest, ...(related.length ? { related } : {}), updatedAt: nowIso() };
+      });
+    } catch (err) {
+      if (!(err instanceof OpenwopError && err.code === 'not_found')) {
+        log.warn('project_crm_link_cleanup_failed', { tenantId, projectId: p.id, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  }
+}
+onCrmRecordDeleted('projects-crm-unlink', (e) => rewriteRelated(e.tenantId, (l) => (l.kind === e.entity && l.id === e.recordId ? null : undefined)));
+onCrmRecordMerged('projects-crm-relink', (e) => rewriteRelated(e.tenantId, (l) => mergedCrmLink(l, e) ?? undefined));
+onCrmRecordUnmerged('projects-crm-relink', (e) => rewriteRelated(e.tenantId, (l) => unmergedCrmLink(l, e) ?? undefined));
+
 export async function updateProject(
   tenantId: string,
   id: string,
-  patch: { name?: unknown; workflows?: unknown; charter?: unknown; moderatorRosterId?: unknown; turnPolicy?: unknown },
+  patch: { name?: unknown; workflows?: unknown; charter?: unknown; moderatorRosterId?: unknown; turnPolicy?: unknown; related?: unknown },
   /** ADR 0831 — who made the change and through which path (for charter listeners). */
-  source: { actor?: string; origin?: 'direct' | 'ledger' } = {},
+  source: { actor?: string; origin?: 'direct' | 'ledger'; /** May the caller link this CRM record from the project's org? */ canLink?: (orgId: string, link: CrmLink) => Promise<boolean> } = {},
 ): Promise<Project> {
   // ADR 0839 D4 — validated and applied inside the CAS; a row deleted meanwhile is a 404.
   const { before: current, after: next } = await mutateProject(tenantId, id, async (current) => {
@@ -396,6 +502,10 @@ export async function updateProject(
         const charter = parseCharter(patch.charter);
         if (Object.keys(charter).length) next.charter = charter; else delete next.charter;
       }
+    }
+    if ('related' in patch && patch.related !== undefined) {
+      const related = await parseRelated(patch.related, current, source.canLink);
+      if (related.length) next.related = related; else delete next.related;
     }
     // ADR 0054 D6 — the group-chat cadence. `turnPolicy` rides the shared validator
     // (clamped for cost); `moderatorRosterId` MUST be a project AGENT member (the
@@ -965,4 +1075,9 @@ export async function exportSubjectProjects(tenantId: string, subjectKey: string
     });
   }
   return { ...(rows.length ? { projects: rows } : {}), ...(charterMentions.length ? { projectCharterMentions: charterMentions } : {}) };
+}
+
+/** ADR 1227 P5 (PRV-7) — the workspace's projects, for the business export. */
+export async function exportProjectRows(tenantId: string): Promise<FeatureDataSections> {
+  return { projects: (await store.listForTenantIndexed(tenantId)).filter((p) => p.tenantId === tenantId) };
 }

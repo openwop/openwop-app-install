@@ -20,6 +20,10 @@ export interface WorkflowLifecycle {
   generatedBy?: string;
   /** ISO timestamp — set on archive; absent ⇒ live. */
   archivedAt?: string;
+  /** The API key that last changed the content (`host/workflowWriter.ts`); absent ⇒ a
+   *  person, the host, or a save from before this was recorded. Set only by
+   *  `workflowsRegistry`'s write functions. */
+  writtenByKey?: string;
 }
 
 /** Safe reader — malformed/absent metadata reads as the empty lifecycle. */
@@ -31,6 +35,7 @@ export function lifecycleOf(def: WorkflowDefinition): WorkflowLifecycle {
     ...(l.transient === true ? { transient: true } : {}),
     ...(typeof l.generatedBy === 'string' && l.generatedBy ? { generatedBy: l.generatedBy } : {}),
     ...(typeof l.archivedAt === 'string' && l.archivedAt ? { archivedAt: l.archivedAt } : {}),
+    ...(typeof l.writtenByKey === 'string' && l.writtenByKey ? { writtenByKey: l.writtenByKey } : {}),
   };
 }
 
@@ -58,6 +63,7 @@ export function withHostLifecycle(def: WorkflowDefinition, lifecycle: WorkflowLi
   if (lifecycle.transient === true) next.transient = true;
   if (lifecycle.generatedBy) next.generatedBy = lifecycle.generatedBy;
   if (lifecycle.archivedAt) next.archivedAt = lifecycle.archivedAt;
+  if (lifecycle.writtenByKey) next.writtenByKey = lifecycle.writtenByKey;
   if (Object.keys(next).length > 0) metadata.lifecycle = next;
   return { ...def, metadata } as WorkflowDefinition;
 }

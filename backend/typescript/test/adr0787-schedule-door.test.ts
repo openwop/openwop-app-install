@@ -39,15 +39,52 @@
  */
 
 import http from 'node:http';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getSetCookies } from './headerCookies.js';
 import { createApp } from '../src/index.js';
 import { createMember, createWorkspace } from '../src/host/accessControlService.js';
-import { registerJob, getJob, updateJob, eraseSubjectSchedules, ONE_SHOT_CRON, type ScheduledJob } from '../src/host/schedulingService.js';
+import { applyBoardCommand, createBoard, getWorkItem } from '../src/host/kanbanService.js';
+import { sweepKanbanWorkItemOutbox } from '../src/host/kanbanWorkItemDaemon.js';
+import { registerJob, getJob, updateJob, eraseSubjectSchedules, exportSubjectSchedules, ONE_SHOT_CRON, type ScheduledJob } from '../src/host/schedulingService.js';
 import { createRosterEntry } from '../src/host/rosterService.js';
 import { eraseSubject } from '../src/host/subjectErasure.js';
-import { fireJob } from '../src/host/scheduleDaemon.js';
+import { fireJob, processDueSchedules } from '../src/host/scheduleDaemon.js';
+import { assertOrgScope, assertRunScopeOrg, resolveEffectiveAccess, resolveTenantLevelScopes } from '../src/host/accessControlService.js';
+import { issueApiKey, revokeApiKey } from '../src/features/developer-keys/apiKeyService.js';
+import { getNodeRegistry } from '../src/executor/nodeRegistry.js';
+import { emitHostEvent } from '../src/host/hostEventDispatcher.js';
+import { getRegisteredWorkflowAsync, readRegisteredWorkflowFresh } from '../src/host/workflowsRegistry.js';
+import { definitionWriterKey, writerOfScope } from '../src/host/workflowWriter.js';
+import { getRevision } from '../src/host/workflowRevisions.js';
+import { recordRoomKey, workflowRoomId } from '../src/host/collab/workflowCollabResource.js';
+import { joinCollabRoom } from '../src/host/collab/collabRoom.js';
+import { registerExchangeObserver } from '../src/host/exchange/persistExchange.js';
+import { handleConversationResolve } from '../src/host/conversationExchange.js';
+import { withLifecycle } from '../src/host/workflowLifecycle.js';
+import { EventEmitter } from 'node:events';
+import * as Y from 'yjs';
+import * as encoding from 'lib0/encoding';
+import { writeUpdate } from 'y-protocols/sync';
+import { startWorkflowRun } from '../src/host/runStarter.js';
+import { persistAuthoredWorkflow } from '../src/features/workflow-author/workflowAuthorService.js';
+import { RUN_LIMITS_METADATA_KEY, runLimitsOf, withRunLimits } from '../src/host/runLimits.js';
+import { isAutonomyRequester } from '../src/host/autonomyPolicy/selfApproval.js';
+import { actor as asDecider } from './helpers/deciderIdentity.js';
+import { applyApprovalRedactorsForSubject, createCompensationApproval, exportApprovalSubject, getApproval, listApprovals } from '../src/host/approvalService.js';
+import { assertApprovalEligibility } from '../src/host/approvalService.js';
+import { getToggleDefault } from '../src/host/featureToggles/registry.js';
+import { saveConfig } from '../src/host/featureToggles/service.js';
+import { createPage, transitionPage } from '../src/features/cms/cmsService.js';
+import { buildCmsSurface } from '../src/features/cms/surface.js';
+import { createCampaign, createTemplate, setEmailSender } from '../src/features/email/emailService.js';
+import { buildEmailSurface } from '../src/features/email/surface.js';
+import { createFunnel } from '../src/features/funnels/funnelsService.js';
+import { buildFunnelsSurface } from '../src/features/funnels/surface.js';
+import type { WorkflowDefinition } from '../src/executor/types.js';
 import { hasWorkflowScope } from '../src/host/workflowWriteAuthority.js';
 import type { StartRunDeps } from '../src/host/runStarter.js';
 import type { HostAdapterSuite } from '../src/host/index.js';
@@ -710,5 +747,547 @@ describe('ADR 0787 grade-code fixes (SCTCD-2/3/5/8; SCTCD-10 was an adopter feat
     const job = await getJob(id);
     expect(job?.enabled, 'an ambiguous principal must not be erased as this user').toBe(true);
     expect(job?.metadata?.actingUserId).toBe(principal);
+  });
+});
+
+/**
+ * The note of 2026-12-26: a workflow runs with the limits of whoever last changed it.
+ *
+ * The probe step asks for what an admin holds and an editor's key does not
+ * (`host:members:manage`), by the two roads a real step uses: the run's actor
+ * (`assertOrgScope`) and the run's subject (`assertRunScopeOrg`, the floor under the
+ * knowledge base and media). It records the answers; nothing is mocked between the
+ * route, the scheduler and the step.
+ */
+describe('ADR 0787 note 2026-12-26 — a workflow runs with the limits of whoever last changed it', () => {
+  interface Seen { runId: string; actor: string | undefined; asActor: boolean; asSubject: boolean; union: boolean }
+  const seen: Seen[] = [];
+  const NEED = 'host:members:manage' as const;
+  const holds = async (p: Promise<unknown>): Promise<boolean> => p.then(() => true, () => false);
+
+  beforeAll(() => {
+    getNodeRegistry().register({
+      typeId: 'test.asks-for-admin',
+      version: '1.0.0',
+      async execute(ctx) {
+        const scope = { tenantId: ctx.tenantId, actingUserId: ctx.actingUserId, orgScopeSubject: ctx.orgScopeSubject };
+        seen.push({
+          runId: ctx.runId,
+          actor: ctx.actingUserId,
+          asActor: ctx.actingUserId !== undefined && await holds(assertOrgScope(ctx.tenantId, ctx.actingUserId, ctx.tenantId, NEED)),
+          asSubject: await holds(assertRunScopeOrg(scope, ctx.tenantId, NEED)),
+          union: ctx.actingUserId !== undefined && (await resolveTenantLevelScopes(ctx.tenantId, ctx.actingUserId)).scopes.includes(NEED),
+        });
+        return { status: 'success', outputs: {} };
+      },
+    });
+  });
+
+  const def = (workflowId: string, step: string): Record<string, unknown> => ({
+    workflowId, metadata: { name: step }, edges: [], nodes: [{ nodeId: 'a', typeId: 'test.asks-for-admin', name: step }],
+  });
+  const W = '/host/openwop-app/workflows';
+
+  function keyClient(token: string): Client {
+    const call = async (method: string, path: string, body?: unknown): Promise<Res> => {
+      const res = await fetch(`${BASE}${path}`, { method, headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+      return { status: res.status, body: (await res.json().catch(() => ({}))) as DoorBody };
+    };
+    return { get: (p) => call('GET', p), post: (p, b) => call('POST', p, b), patch: (p, b) => call('PATCH', p, b), del: (p) => call('DELETE', p) };
+  }
+
+  /** An admin's workflow with their schedule on it, and an editor's key. */
+  async function scene() {
+    const ws = await workspace();
+    const workflowId = uniq('limits');
+    expect((await ws.writer.post(W, def(workflowId, 'first'))).status).toBe(201);
+    const jobId = idOf(await ws.writer.post(S, { cronExpr: '0 9 * * *', workflowId }));
+    const { key, token } = await issueApiKey({ tenantId: ws.tenantId, name: 'k', createdBy: ws.writer2Id, scopes: ['workspace:read', 'workspace:write', 'runs:create', 'runs:read'] });
+    return { ...ws, workflowId, jobId, keyId: key.keyId, subject: `apikey:${key.keyId}`, key: keyClient(token) };
+  }
+
+  /** The probe's answer for one run, once the run has ended. */
+  async function answerOf(answered: string | undefined): Promise<Seen> {
+    if (!answered) throw new Error('no run started');
+    const runId = answered.slice(answered.lastIndexOf('/') + 1); // `/runs` answers `<tenant>/<id>`
+    for (let i = 0; i < 400; i++) {
+      const status = (await deps.storage.getRun(runId))?.status;
+      if (status === 'completed' || status === 'failed') break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const hit = seen.find((x) => x.runId === runId);
+    if (!hit) throw new Error(`run ${runId} never reached the step: ${JSON.stringify(await deps.storage.getRun(runId))}`);
+    return hit;
+  }
+  const runNow = async (c: Client, jobId: string): Promise<Seen> => {
+    const r = await c.post(`${S}/${jobId}/trigger`);
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    return answerOf(r.body.runId);
+  };
+  /** Let the schedule's own time come, through the daemon's pass. */
+  async function atItsTime(jobId: string): Promise<Seen> {
+    const at = (await getJob(jobId))?.nextFireAt;
+    if (at === undefined) throw new Error('the job is not armed');
+    await processDueSchedules(deps, at + 1);
+    return answerOf((await getJob(jobId))?.lastRunId);
+  }
+  const FULL = { asActor: true, asSubject: true, union: true };
+  const LIMITED = { asActor: false, asSubject: false, union: false };
+
+  it('a key changes the workflow: its limits hold for the owner\'s Run now, the key\'s Run now and the scheduled time', async () => {
+    const { writer, writerId, jobId, workflowId, key, subject } = await scene();
+    expect(await runNow(writer, jobId), 'before the change: the owner\'s own rights').toMatchObject({ ...FULL, actor: writerId });
+    expect((await key.post(W, def(workflowId, 'second'))).status).toBe(201);
+    expect(await runNow(writer, jobId)).toMatchObject({ ...LIMITED, actor: subject });
+    expect(await runNow(key, jobId)).toMatchObject({ ...LIMITED, actor: subject });
+    expect(await atItsTime(jobId)).toMatchObject({ ...LIMITED, actor: subject });
+  });
+
+  it('a person changes the workflow: the schedule runs as its owner, as before', async () => {
+    const { writer2, writer, writerId, jobId, workflowId } = await scene();
+    expect((await writer2.post(W, def(workflowId, 'second'))).status).toBe(201);
+    expect(await runNow(writer, jobId)).toMatchObject({ ...FULL, actor: writerId });
+    expect(await runNow(writer2, jobId)).toMatchObject({ ...FULL, actor: writerId });
+    expect(await atItsTime(jobId)).toMatchObject({ ...FULL, actor: writerId });
+  });
+
+  it('Run now by a key carries that key\'s limits on a workflow only people wrote; the schedule itself does not', async () => {
+    const { key, subject, writerId, jobId } = await scene();
+    expect(await runNow(key, jobId)).toMatchObject({ ...LIMITED, actor: subject });
+    expect(await atItsTime(jobId)).toMatchObject({ ...FULL, actor: writerId });
+  });
+
+  it('a host event: the workflow\'s last writer, or the key that made the binding, binds the run', async () => {
+    const { tenantId, writer, writer2, key, subject, workflowId } = await scene();
+    const lastRun = async (type: string): Promise<Seen> => {
+      const before = seen.length;
+      await emitHostEvent({ type, tenantId, payload: {} });
+      for (let i = 0; i < 400 && seen.length === before; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(seen.length, 'the event started one run').toBe(before + 1);
+      return seen[before]!;
+    };
+    const bind = async (c: Client, eventType: string): Promise<void> => {
+      const r = await c.post('/host/openwop-app/host-events/bindings', { eventType, workflowId });
+      expect(r.status, JSON.stringify(r.body)).toBe(201);
+    };
+    const byPerson = `host.limits.${uniq('person')}`;
+    const byKey = `host.limits.${uniq('key')}`;
+    await bind(writer, byPerson);
+    await bind(key, byKey);
+    // The binding's own author is an admin: the subject floor passes, and there is no actor.
+    expect(await lastRun(byPerson)).toMatchObject({ actor: undefined, asSubject: true });
+    expect(await lastRun(byKey), 'armed by a key').toMatchObject({ ...LIMITED, actor: subject });
+    expect((await key.post(W, def(workflowId, 'second'))).status).toBe(201);
+    expect(await lastRun(byPerson), 'changed by a key').toMatchObject({ ...LIMITED, actor: subject });
+    expect((await writer2.post(W, def(workflowId, 'third'))).status).toBe(201);
+    expect(await lastRun(byPerson), 'changed by a person since').toMatchObject({ actor: undefined, asSubject: true });
+  });
+
+  it('the limits only narrow: a starter with fewer rights than the key gains none', async () => {
+    const { tenantId, writerId, viewerId, workflowId, writer } = await scene();
+    const wide = await issueApiKey({ tenantId, name: 'wide', createdBy: writerId, scopes: ['*'] });
+    expect((await keyClient(wide.token).post(W, def(workflowId, 'second'))).status).toBe(201);
+    const jobId = idOf(await writer.post(S, { cronExpr: '0 9 * * *', workflowId }));
+    expect(await runNow(writer, jobId), 'control: the key holds it and so does the owner').toMatchObject(FULL);
+    const r = await registerJob({ jobId: uniq('viewer'), tenantId, cronExpr: '0 9 * * *', workflowId, metadata: { actingUserId: viewerId } });
+    if (!r.ok) throw new Error('job not registered');
+    expect(await atItsTime(r.job.jobId)).toMatchObject(LIMITED);
+  });
+
+  it('nobody behind a limited run approves what it asks for: not its owner, not the key\'s issuer', async () => {
+    const { writerId, writer2Id, viewerId, tenantId, jobId, workflowId, key, subject } = await scene();
+    expect((await key.post(W, def(workflowId, 'second'))).status).toBe(201);
+    const { runId, actor } = await atItsTime(jobId);
+    expect(actor, 'it acts as the key').toBe(subject);
+    const run = await deps.storage.getRun(runId);
+    if (!run) throw new Error('no run');
+    const asked = async (userId: string): Promise<boolean> => isAutonomyRequester({ tenantId, metadata: run.metadata }, [asDecider(userId)]);
+    expect(await asked(writerId), 'the person it runs for').toBe(true);
+    expect(await asked(writer2Id), 'who issued the key').toBe(true);
+    expect(await asked(viewerId), 'control: somebody else').toBe(false);
+  });
+
+  // Sabotage: leave the keys out of `runCausesOf`, or the causes out of either gate.
+  it('a run that a second key starts counts that key\'s issuer as asking for it too', async () => {
+    const { tenantId, writer2Id, workflowId, key, subject, member } = await scene();
+    expect((await key.post(W, def(workflowId, 'second'))).status).toBe(201);
+    const starter = await member('admin');
+    const other = await member('admin');
+    const second = await issueApiKey({ tenantId, name: 'starter', createdBy: starter.id, scopes: ['workspace:read', 'workspace:write', 'runs:create', 'runs:read'] });
+    const started = await keyClient(second.token).post('/runs', { workflowId });
+    expect(started.status, JSON.stringify(started.body)).toBe(201);
+    expect(await answerOf(started.body.runId), 'it acts as the key that wrote the workflow').toMatchObject({ actor: subject });
+    const metadata = (await deps.storage.getRun(started.body.runId!.split('/').pop()!))?.metadata;
+    const asked = async (userId: string): Promise<boolean> => isAutonomyRequester({ tenantId, metadata }, [asDecider(userId)]);
+    expect([await asked(writer2Id), await asked(starter.id), await asked(other.id)]).toEqual([true, true, false]);
+    const row = await withRunLimits(metadata, () => createCompensationApproval({
+      tenantId, runId: 'r', workflowId, compensationId: uniq('c'), compensationNodeTypeId: 'core.noop', proposal: 'Undo it',
+    }));
+    await expect(assertApprovalEligibility(tenantId, asDecider(starter.id), row)).rejects.toMatchObject({ httpStatus: 403 });
+    await expect(assertApprovalEligibility(tenantId, asDecider(other.id), row)).resolves.toBeUndefined();
+  });
+
+  it('a fork, and a run started by a run, keep the limits; a revoked key\'s workflow is refused everything', async () => {
+    const { tenantId, writer, writerId, jobId, workflowId, key, keyId, subject } = await scene();
+    expect((await key.post(W, def(workflowId, 'second'))).status).toBe(201);
+    const { runId } = await runNow(writer, jobId);
+    // The fork keeps what the run carried, also once a person has changed the workflow.
+    expect((await writer.post(W, def(workflowId, 'third'))).status).toBe(201);
+    for (const mode of ['replay', 'branch'] as const) {
+      const forked = await writer.post(`/runs/${tenantId}~2F${runId}:fork`, { mode, fromSeq: 0 });
+      expect(forked.status, JSON.stringify(forked.body)).toBe(201);
+      expect(await answerOf(forked.body.runId), mode).toMatchObject({ ...LIMITED, actor: subject });
+      expect(runLimitsOf((await deps.storage.getRun(forked.body.runId!.split('/').pop()!))?.metadata)).toEqual({ keys: [subject], people: [writerId] });
+    }
+    // …and when only the start was the key's: nothing but the run itself records that.
+    const mine = uniq('mine');
+    expect((await writer.post(W, def(mine, 'by a person'))).status).toBe(201);
+    const started = await runNow(key, idOf(await writer.post(S, { cronExpr: '0 9 * * *', workflowId: mine })));
+    expect(started).toMatchObject({ ...LIMITED, actor: subject });
+    const copy = await writer.post(`/runs/${tenantId}~2F${started.runId}:fork`, { mode: 'replay', fromSeq: 0 });
+    expect(copy.status, JSON.stringify(copy.body)).toBe(201);
+    expect(await answerOf(copy.body.runId), 'the owner forks a run a key started').toMatchObject({ ...LIMITED, actor: subject });
+    // A step of the limited run starts a workflow only people wrote.
+    const parentId = uniq('parent');
+    const childId = uniq('child');
+    expect((await writer.post(W, def(childId, 'child'))).status).toBe(201);
+    expect((await key.post(W, { workflowId: parentId, metadata: { name: 'p' }, edges: [], nodes: [{ nodeId: 'a', typeId: 'core.subWorkflow', config: { workflowId: childId } }] })).status).toBe(201);
+    const before = seen.length;
+    const parentRun = await startWorkflowRun(deps, { tenantId, workflowId: parentId, orgScopeSubject: writerId });
+    expect(parentRun).toBeTruthy();
+    for (let i = 0; i < 400 && seen.length === before; i++) await new Promise((r) => setTimeout(r, 10));
+    expect(seen[before]).toMatchObject({ ...LIMITED, actor: subject });
+
+    expect((await key.post(W, def(workflowId, 'fourth'))).status).toBe(201);
+    await revokeApiKey(tenantId, keyId, { callerSubject: 'x', isAdmin: true });
+    expect(await runNow(writer, jobId)).toMatchObject(LIMITED);
+  });
+
+  it('a save that changes nothing leaves the limits; a person\'s change lifts them; a caller cannot set them', async () => {
+    const { writer, writer2, writerId, jobId, workflowId, key, subject } = await scene();
+    expect((await key.post(W, def(workflowId, 'second'))).status).toBe(201);
+    expect((await writer2.post(W, def(workflowId, 'second'))).status).toBe(201);
+    expect(await runNow(writer, jobId), 'the same content, saved again').toMatchObject({ ...LIMITED, actor: subject });
+    // A key cannot save its change as somebody else's, nor name its own limits on a run.
+    const posing = { ...def(workflowId, 'third'), metadata: { name: 'third', lifecycle: { writtenByKey: 'apikey:dk:other' } } };
+    expect((await key.post(W, posing)).status).toBe(201);
+    expect(await runNow(writer, jobId)).toMatchObject({ ...LIMITED, actor: subject });
+    const own = await key.post('/runs', { workflowId, metadata: { 'openwop-app.runLimits': { keys: ['apikey:dk:other'], people: [] } } });
+    expect(own.status, JSON.stringify(own.body)).toBe(201);
+    expect(await answerOf(own.body.runId)).toMatchObject({ ...LIMITED, actor: subject });
+
+    expect((await writer2.post(W, def(workflowId, 'fourth'))).status).toBe(201);
+    expect(await runNow(writer, jobId)).toMatchObject({ ...FULL, actor: writerId });
+  });
+
+  it('a published version keeps its own writer: a key\'s draft does not limit it, a key\'s publish does', async () => {
+    const { tenantId, writer, writerId, jobId, workflowId, key, subject } = await scene();
+    await runNow(writer, jobId); // promote asks for one completed run
+    expect((await writer.post(`${W}/${workflowId}/promote`)).status).toBe(200);
+    expect((await key.post(W, def(workflowId, 'a draft'))).status).toBe(201);
+    expect(await runNow(writer, jobId), 'the schedule still runs the published version').toMatchObject({ ...FULL, actor: writerId });
+    const draft = await startWorkflowRun(deps, { tenantId, workflowId, launch: 'draft', metadata: {} });
+    expect(await answerOf(draft ?? undefined)).toMatchObject({ ...LIMITED, actor: subject });
+    expect((await key.post(`${W}/${workflowId}/promote`)).status).toBe(200);
+    expect(await runNow(writer, jobId)).toMatchObject({ ...LIMITED, actor: subject });
+    // …and still so once the head has moved on and the published version is read from history.
+    expect((await writer.post(W, def(workflowId, 'another draft'))).status).toBe(201);
+    expect(await runNow(writer, jobId)).toMatchObject({ ...LIMITED, actor: subject });
+  });
+
+  it('every road that writes a definition names the key: restore, publish, template copy, live room, AI author', async () => {
+    const { tenantId, writer, workflowId, key, subject } = await scene();
+    const writerKey = async (id: string): Promise<string | undefined> => {
+      const head = (await readRegisteredWorkflowFresh(id)).def;
+      if (!head) throw new Error(`${id} is not stored`);
+      expect(definitionWriterKey((await getRegisteredWorkflowAsync(id))!), 'the cache agrees with storage').toBe(definitionWriterKey(head));
+      return definitionWriterKey(head);
+    };
+    const save = async (c: Client, step: string): Promise<string> => {
+      const r = await c.post(W, def(workflowId, step)) as unknown as { status: number; body: { revision: string } };
+      expect(r.status).toBe(201);
+      return r.body.revision;
+    };
+    const first = await save(writer, 'older');
+    await save(writer, 'newer');
+    expect(await writerKey(workflowId)).toBeUndefined();
+
+    expect((await key.post(`${W}/${workflowId}/rollback`, { revisionHash: first })).status).toBe(200);
+    expect(await writerKey(workflowId), 'restore').toBe(subject);
+    expect(definitionWriterKey((await getRevision(workflowId, first))!.definition), 'the stored version agrees').toBe(subject);
+
+    await save(writer, 'back to a person');
+    const own = await key.post('/runs', { workflowId });
+    await answerOf(own.body.runId); // a completed run, for promote
+    expect((await key.post(`${W}/${workflowId}/promote`)).status).toBe(200);
+    expect(await writerKey(workflowId), 'publish').toBe(subject);
+    expect((await writer.post(`${W}/${workflowId}/archive`)).status).toBe(200);
+    expect(await writerKey(workflowId), 'archiving is not a change of content').toBe(subject);
+
+    const copy = await key.post(`${W}/from-chain`, { chainId: 'tutorial.connect-your-ai' }) as unknown as { status: number; body: { workflowId: string; subChainWorkflowIds?: string[] } };
+    expect(copy.status, JSON.stringify(copy.body)).toBe(201);
+    expect(await writerKey(copy.body.workflowId), 'template copy').toBe(subject);
+    expect(await writerKey(copy.body.subChainWorkflowIds![0]!), 'a shared child holds the template\'s own content').toBeUndefined();
+
+    await save(writer, 'before the room');
+    await recordRoomKey(tenantId, workflowId, subject);
+    expect(await writerKey(workflowId), 'live room').toBe(subject);
+
+    const authoredId = uniq('authored');
+    const authored: WorkflowDefinition = { workflowId: authoredId, nodes: [{ nodeId: 'a', typeId: 'core.noop' }], edges: [] };
+    await persistAuthoredWorkflow(authored, { tenantId, writer: writerOfScope({ actingUserId: subject }) });
+    expect(await writerKey(authoredId), 'AI author, asked by a key').toBe(subject);
+  });
+
+  /** An admin's key without limits of its own wrote the workflow; a viewer is behind the run. */
+  async function wideKeyScene(node: { typeId: string; config?: Record<string, unknown> }) {
+    const base = await scene();
+    const wide = await issueApiKey({ tenantId: base.tenantId, name: 'wide', createdBy: base.writerId, scopes: ['*'] });
+    const workflowId = uniq('wide');
+    const wideKey = keyClient(wide.token);
+    expect((await wideKey.post(W, { workflowId, metadata: { name: 'w' }, edges: [], nodes: [{ nodeId: 'a', ...node }] })).status).toBe(201);
+    return { ...base, workflowId, wideKey, wideSubject: `apikey:${wide.key.keyId}` };
+  }
+
+  it('a run a step starts keeps the people too, and they cannot approve what it asks for', async () => {
+    getNodeRegistry().register({
+      typeId: 'test.starts-a-run',
+      version: '1.0.0',
+      async execute(ctx) {
+        await startWorkflowRun(deps, { tenantId: ctx.tenantId, workflowId: String(ctx.config?.workflowId), ...(ctx.actingUserId ? { metadata: { actingUserId: ctx.actingUserId } } : {}) });
+        return { status: 'success', outputs: {} };
+      },
+    });
+    const child = uniq('child');
+    const { tenantId, workflowId, writer, writerId, viewerId, wideSubject } = await wideKeyScene({ typeId: 'test.starts-a-run', config: { workflowId: child } });
+    expect((await writer.post(W, def(child, 'by a person'))).status).toBe(201);
+    for (const [person, want] of [[writerId, FULL], [viewerId, LIMITED]] as const) {
+      const before = seen.length;
+      await startWorkflowRun(deps, { tenantId, workflowId, metadata: { actingUserId: person } });
+      for (let i = 0; i < 400 && seen.length === before; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(seen[before], person === writerId ? 'control: key and person both hold it' : 'the viewer still narrows').toMatchObject({ ...want, actor: wideSubject });
+      const run = await deps.storage.getRun(seen[before]!.runId);
+      expect(runLimitsOf(run?.metadata)).toEqual({ keys: [wideSubject], people: [person] });
+      expect(await isAutonomyRequester({ tenantId, metadata: run?.metadata ?? {} }, [asDecider(person)])).toBe(true);
+    }
+  });
+
+  it('a schedule a step sets up fires with the same limits, and keeps them until somebody else answers for it', async () => {
+    getNodeRegistry().register({
+      typeId: 'test.sets-up-a-schedule',
+      version: '1.0.0',
+      async execute(ctx) {
+        await registerJob({
+          jobId: String(ctx.config?.jobId), tenantId: ctx.tenantId, cronExpr: '0 9 * * *', workflowId: String(ctx.config?.workflowId),
+          ...(ctx.actingUserId ? { metadata: { actingUserId: ctx.actingUserId } } : {}),
+        });
+        return { status: 'success', outputs: {} };
+      },
+    });
+    for (const role of ['admin', 'viewer'] as const) {
+      const jobId = uniq('later');
+      const later = uniq('later-flow');
+      const { tenantId, workflowId, writer, writerId, viewerId, wideSubject } = await wideKeyScene({ typeId: 'test.sets-up-a-schedule', config: { jobId, workflowId: later } });
+      expect((await writer.post(W, def(later, 'by a person'))).status).toBe(201);
+      const person = role === 'admin' ? writerId : viewerId;
+      const limits = { keys: [wideSubject], people: [person] };
+      await startWorkflowRun(deps, { tenantId, workflowId, metadata: { actingUserId: person } });
+      for (let i = 0; i < 400 && !(await getJob(jobId)); i++) await new Promise((r) => setTimeout(r, 10));
+      const fired = await atItsTime(jobId);
+      expect(fired, role === 'admin' ? 'control: key and person both hold it' : 'the viewer still narrows').toMatchObject({ ...(role === 'admin' ? FULL : LIMITED), actor: wideSubject });
+      expect(runLimitsOf((await deps.storage.getRun(fired.runId))?.metadata)).toEqual(limits);
+      if (role === 'admin') continue;
+
+      // Its feature saves it again as the same actor; a person renames it.
+      await registerJob({ jobId, tenantId, cronExpr: '0 10 * * *', workflowId: later, metadata: { actingUserId: wideSubject } });
+      await updateJob(jobId, { mergeMetadata: { label: 'renamed' } });
+      expect((await getJob(jobId))?.runLimits).toEqual(limits);
+      // A new actor answers for it from here on.
+      await updateJob(jobId, { workflowId: later, actingUserId: writerId });
+      expect((await getJob(jobId))?.runLimits).toBeUndefined();
+      expect(await atItsTime(jobId)).toMatchObject({ ...FULL, actor: writerId });
+      // An erased person's schedule stops, and no longer names them.
+      const erasedId = uniq('erased');
+      await withRunLimits({ [RUN_LIMITS_METADATA_KEY]: limits }, () => registerJob({ jobId: erasedId, tenantId, cronExpr: '0 9 * * *', workflowId: later, metadata: { actingUserId: wideSubject } }));
+      expect(JSON.stringify(await exportSubjectSchedules(tenantId, person))).toContain(erasedId);
+      await eraseSubjectSchedules(tenantId, person);
+      const erased = await getJob(erasedId);
+      expect(erased?.enabled).toBe(false);
+      expect(JSON.stringify(erased)).not.toContain(person);
+      await expect(updateJob(erasedId, { enabled: true })).rejects.toThrow();
+    }
+  });
+
+  it('work a limited run puts on a board starts with the same limits', async () => {
+    const { tenantId, writer, writerId, viewerId, wideSubject } = await wideKeyScene({ typeId: 'core.noop' });
+    const later = uniq('board-flow');
+    expect((await writer.post(W, def(later, 'by a person'))).status).toBe(201);
+    const board = await createBoard({ tenantId, name: 'Board' });
+    for (const [person, want] of [[writerId, FULL], [viewerId, LIMITED]] as const) {
+      const limits = { keys: [wideSubject], people: [person] };
+      const source = uniq('plan');
+      const { workItems } = await withRunLimits({ [RUN_LIMITS_METADATA_KEY]: limits }, () => applyBoardCommand({
+        type: 'work-items.materialize', tenantId, boardId: board.id, requestedBy: wideSubject,
+        scope: { kind: 'canvas.generic' }, source: { kind: 'feature.generic.plan', id: source, revision: '1' }, idempotencyKey: source,
+        items: [{ key: 'a', title: 'A', columnId: 'todo', workflowId: later, execution: { mode: 'auto', maxAttempts: 1 } }],
+      }));
+      expect(await sweepKanbanWorkItemOutbox(deps, 'worker', Date.now() + 1_000)).toBe(1);
+      const runId = (await getWorkItem(workItems[0]!.workItemId))?.execution.runId;
+      expect(await answerOf(runId), person === writerId ? 'control: key and person both hold it' : 'the viewer still narrows').toMatchObject({ ...want, actor: wideSubject });
+      expect(runLimitsOf((await deps.storage.getRun(runId!))?.metadata)).toEqual(limits);
+    }
+  });
+
+  it('whoever is behind a limited run cannot approve what it asks for, on any review it can file', async () => {
+    const { tenantId, writer, writerId, member } = await workspace();
+    const issuer = await member('admin');
+    const other = await member('admin');
+    for (const id of ['cms-approval-gate', 'cms-site-releases', 'email', 'email-approval-gate', 'funnels']) {
+      const d = getToggleDefault(id);
+      if (!d) throw new Error(`no toggle ${id}`);
+      await saveConfig({ ...d, status: 'on' }, 'test');
+    }
+    const { key } = await issueApiKey({ tenantId, name: 'wide', createdBy: issuer.id, scopes: ['*'] });
+    const subject = `apikey:${key.keyId}`;
+    const orgId = tenantId;
+    const scope = { tenantId, actingUserId: subject, runId: uniq('run') };
+    const page = async (): Promise<string> => (await createPage({ tenantId, orgId, title: uniq('Page'), createdBy: 'seed', sections: [{ type: 'hero', data: { heading: 'Hi' } }] })).pageId;
+    await setEmailSender(tenantId, orgId, { senderAddress: 'news@acme.test', postalAddress: 'Acme Ltd, 1 Test Street, Testville, TS 00001' }, 'seed');
+    const template = await createTemplate({ tenantId, orgId, name: 'N', subject: 'S', body: 'B', createdBy: 'seed' });
+
+    const files: Record<string, () => Promise<unknown>> = {
+      page: async () => buildCmsSurface(scope).submitPage!({ orgId, pageId: await page() }),
+      release: async () => {
+        const cms = buildCmsSurface(scope);
+        const r = (await cms.createRelease!({ orgId, name: 'Spring' })) as { releaseId: string };
+        await cms.addToRelease!({ orgId, releaseId: r.releaseId, pageId: await page() });
+        return cms.submitRelease!({ orgId, releaseId: r.releaseId });
+      },
+      email: async () => {
+        const c = await createCampaign({ tenantId, orgId, templateId: template.templateId, createdBy: 'seed' });
+        return buildEmailSurface(scope).submitForReview!({ orgId, campaignId: c.campaignId });
+      },
+      funnel: async () => {
+        const pageId = await page();
+        await transitionPage(tenantId, orgId, pageId, 'publish', 'seed');
+        const f = await createFunnel({ tenantId, orgId, createdBy: 'seed', name: uniq('Funnel'), steps: [{ kind: 'landing', pageId }] });
+        return buildFunnelsSurface(scope).requestPublish!({ orgId, funnelId: f.funnelId });
+      },
+    };
+    for (const [lane, file] of Object.entries(files)) {
+      const before = new Set((await listApprovals(tenantId, 'pending')).map((a) => a.approvalId));
+      await withRunLimits({ [RUN_LIMITS_METADATA_KEY]: { keys: [subject], people: [writerId] } }, file);
+      const mine = (await listApprovals(tenantId, 'pending')).filter((a) => !before.has(a.approvalId));
+      expect(mine, lane).toHaveLength(1);
+      expect(mine[0]!.submitterCauses, lane).toContain(writerId);
+      const claim = `/host/openwop-app/approvals/${mine[0]!.approvalId}/claim`;
+      const seenHash = mine[0]!.emailSend ? { expectedContentHash: mine[0]!.emailSend.reviewHash } : {};
+      for (const [who, c] of [['the person behind the run', writer], ['the key\'s issuer', issuer.c]] as const) {
+        const r = await c.post(claim, seenHash);
+        expect(r.status, `${lane}: ${who} ${JSON.stringify(r.body)}`).toBe(403);
+        expect(JSON.stringify(r.body), `${lane}: ${who}`).toMatch(/separation-of-duties|self_approval/);
+      }
+      const ok = await other.c.post(claim, seenHash);
+      expect(ok.status, `${lane}: somebody else ${JSON.stringify(ok.body)}`).toBeLessThan(300);
+    }
+  });
+
+  it('every new request for approval names the people behind its run, and erasure and export follow', async () => {
+    const src = readFileSync(fileURLToPath(new URL('../src/host/approvalService.ts', import.meta.url)), 'utf8');
+    // A new row is a row a creator builds: each is stored through `asked`.
+    const creators = src.split(/\n(?=export async function |async function |function )/).filter((f) => /: PendingApproval = \{\n\s+approvalId/.test(f));
+    expect(creators.length).toBeGreaterThan(20);
+    for (const f of creators) expect(f, f.split('\n')[0]).toContain('asked(approval)');
+    expect(src).not.toMatch(/approvals\.(putIfAbsent\(|compareAndSwap\(null, )approval\b/);
+
+    // A kind whose own erasure map does not know the field.
+    const { tenantId, writerId, writer2Id } = await workspace();
+    const { key } = await issueApiKey({ tenantId, name: 'k', createdBy: writer2Id, scopes: ['workspace:read'] });
+    const subject = `apikey:${key.keyId}`;
+    const row = await withRunLimits({ [RUN_LIMITS_METADATA_KEY]: { keys: [subject], people: [writerId] } }, () => createCompensationApproval({
+      tenantId, runId: 'r', workflowId: 'w', compensationId: 'c', compensationNodeTypeId: 'core.noop', proposal: 'Undo it',
+    }));
+    await expect(assertApprovalEligibility(tenantId, asDecider(writerId), row), 'the person whose run had the effect').rejects.toMatchObject({ httpStatus: 403 });
+    await expect(assertApprovalEligibility(tenantId, asDecider('user:somebody-else'), row)).resolves.toBeUndefined();
+    expect(JSON.stringify(await exportApprovalSubject(tenantId, writerId))).toContain(row.approvalId);
+    expect(await applyApprovalRedactorsForSubject(tenantId, writerId)).toBe(1);
+    expect((await getApproval(row.approvalId))?.submitterCauses).toEqual(['[erased]', subject]);
+    expect(JSON.stringify(await exportApprovalSubject(tenantId, writerId))).not.toContain(row.approvalId);
+  });
+
+  it('a conversation\'s turn has the run\'s limits, though a request carries it', async () => {
+    const { tenantId, workflowId, writerId, viewerId, wideSubject } = await wideKeyScene({ typeId: 'core.conversationGate', config: { prompt: 'x' } });
+    let answer: Promise<boolean> | undefined;
+    registerExchangeObserver({
+      id: 'test.adr0787',
+      afterExchange: ({ run }) => { answer = resolveTenantLevelScopes(tenantId, String(run.metadata?.actingUserId)).then((r) => r.scopes.includes(NEED)); },
+    });
+    const turnOf = async (person: string): Promise<boolean> => {
+      const runId = await startWorkflowRun(deps, { tenantId, workflowId, inputs: { provider: 'mock', model: 'mock-1' }, metadata: { actingUserId: person } });
+      if (!runId) throw new Error('no run started');
+      for (let i = 0; i < 400 && (await deps.storage.listOpenInterrupts(runId)).length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+      const [gate] = await deps.storage.listOpenInterrupts(runId);
+      if (!gate) throw new Error('the gate never opened');
+      expect((await deps.storage.getRun(runId))?.metadata?.actingUserId).toBe(wideSubject);
+      answer = undefined;
+      await handleConversationResolve(deps.storage, gate, { operation: 'exchange', turn: { content: 'hi' } }, async () => undefined, { callerPrincipal: person, callerUserId: person });
+      if (!answer) throw new Error('the turn reached no observer');
+      return answer;
+    };
+    expect(await turnOf(writerId), 'control: key and person both hold it').toBe(true);
+    expect(await turnOf(viewerId), 'the viewer still narrows').toBe(false);
+  });
+
+  it('a live room\'s save keeps the key another instance recorded', async () => {
+    const { tenantId, writer, workflowId, subject } = await scene();
+    const roomId = workflowRoomId(workflowId);
+    // A person's room, on this instance.
+    const ws = Object.assign(new EventEmitter(), { send: () => undefined, close: () => undefined });
+    await joinCollabRoom(ws as unknown as Parameters<typeof joinCollabRoom>[0], roomId, { tenantId, resource: 'workflow' });
+    const peer = new Y.Doc();
+    peer.getMap('doc').set('definition', JSON.stringify(def(workflowId, 'typed in the room')));
+    const message = encoding.createEncoder();
+    encoding.writeVarUint(message, 0);
+    writeUpdate(message, Y.encodeStateAsUpdate(peer));
+    // Another instance lets a key in: storage names it, this instance's cache does not.
+    const row = `wfreg:${workflowId}`;
+    const stored = await deps.storage.kvGet(row);
+    if (!stored) throw new Error('the workflow is not stored under the expected row');
+    await deps.storage.kvSet(row, JSON.stringify(withLifecycle(JSON.parse(stored) as WorkflowDefinition, { writtenByKey: subject })));
+    expect(definitionWriterKey((await getRegisteredWorkflowAsync(workflowId))!), 'control: the cache is behind').toBeUndefined();
+    ws.emit('message', Buffer.from(encoding.toUint8Array(message)));
+    ws.emit('close'); // the last one out saves
+    const head = async (): Promise<WorkflowDefinition> => JSON.parse((await deps.storage.kvGet(row))!) as WorkflowDefinition;
+    for (let i = 0; i < 400 && (await head()).metadata?.name !== 'typed in the room'; i++) await new Promise((r) => setTimeout(r, 10));
+    expect((await head()).metadata?.name, 'the room was saved').toBe('typed in the room');
+    expect(definitionWriterKey(await head())).toBe(subject);
+    expect((await writer.get(W)).status).toBe(200);
+  });
+
+  it('every call in src/ that writes a definition says who is writing', () => {
+    const root = fileURLToPath(new URL('../src/', import.meta.url));
+    const files = readdirSync(root, { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.ts') && !f.includes('__tests__') && !f.endsWith('.test.ts'));
+    const silent: string[] = [];
+    let calls = 0;
+    for (const f of files) {
+      const text = readFileSync(join(root, f), 'utf8');
+      for (const m of text.matchAll(/(?<!function )\b(registerWorkflow(?:Durable|IfUnchanged)?|persistAuthoredWorkflow|forkSharedWorkflow|instantiateOwnedChain)\(/g)) {
+        const line = text.slice(text.lastIndexOf('\n', m.index) + 1, m.index);
+        if (/^\s*(\*|\/\/)|`$/.test(line)) continue; // prose
+        let depth = 1; let i = m.index + m[0].length;
+        for (; i < text.length && depth > 0; i++) depth += text[i] === '(' ? 1 : text[i] === ')' ? -1 : 0;
+        calls += 1;
+        const args = text.slice(m.index + m[0].length, i - 1);
+        if (!/'host'|'unchanged'|writer|\{ by/i.test(args)) silent.push(`${f}: ${m[1]}(${args.slice(0, 60)}…)`);
+      }
+    }
+    expect(calls, 'the scan still finds the calls').toBeGreaterThan(25);
+    expect(silent).toEqual([]);
+  });
+
+  it('outside a limited run nobody\'s rights move', async () => {
+    const { tenantId, writerId, key, workflowId } = await scene();
+    expect((await key.post(W, def(workflowId, 'second'))).status).toBe(201);
+    expect((await resolveEffectiveAccess(tenantId, { subject: writerId, orgId: tenantId })).scopes).toContain(NEED);
   });
 });

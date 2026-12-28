@@ -154,6 +154,11 @@ function schemaPropertyNames(schema: unknown, out: string[] = [], depth = 0): st
   return out;
 }
 
+/** The host-owned scope keys a schema names, at any depth (empty = none). */
+export function scopeKeysNamedIn(schema: unknown): string[] {
+  return [...new Set(schemaPropertyNames(schema).filter(isScopeKey))];
+}
+
 const tools = new Map<string, ClientProjectTool>();
 
 export function registerClientProjectTool(tool: ClientProjectTool): void {
@@ -163,7 +168,7 @@ export function registerClientProjectTool(tool: ClientProjectTool): void {
   const effect = (tool as { effect: string }).effect;
   if (effect !== 'read' && effect !== 'propose') throw new Error(`client tool ${tool.id}: effect must be 'read' or 'propose'`);
   if (tool.effect === 'propose' && typeof tool.apply !== 'function') throw new Error(`client tool ${tool.id}: a propose tool needs apply()`);
-  const named = [...new Set(schemaPropertyNames(tool.inputSchema).filter(isScopeKey))];
+  const named = scopeKeysNamedIn(tool.inputSchema);
   if (named.length > 0) throw new Error(`client tool ${tool.id}: the input schema names host-owned scope keys (${named.join(', ')})`);
   const prior = tools.get(tool.id);
   if (prior && prior.featureId !== tool.featureId) throw new Error(`client tool ${tool.id}: already registered by ${prior.featureId}`);

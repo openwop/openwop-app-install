@@ -18,6 +18,197 @@ Commits by the `/cut-app-release` skill; required upgrade stops are tracked in
 
 ## [Unreleased]
 
+## [0.28.0] — 2026-12-27
+
+A MINOR release under ADR 0052: Postgres migration 67 (SQLite 69 is an empty step that keeps
+the two in line). It carries the work merged since v0.27.0, much of it asked for by adopters:
+requests kept on the device while offline, comments, share links and PDF export for every
+canvas type, links between projects and customer records, a record of who started a run,
+removal of a whole tenant, and API keys limited to some organizations. It also closes an
+access gap between organizations of one workspace (#7849).
+
+#### Upgrading from 0.27.0
+
+- **Required stop:** no. **Rolling-safe:** yes: a 0.27.0 revision runs against the migrated
+  schema. Migration 67 checks existing messaging routing rules against the rule 0.27.0 already
+  enforces on new ones, and locks out neither reads nor writes while it does. If a rule names
+  neither a workflow nor an agent, the check stays as it was and the boot logs a warning.
+- **Postgres:** 67 waits for the contracts 61 and 66. If one of them is not yet granted, 67
+  runs on the deploy that grants it. A contract that is not granted no longer stops the
+  migrations after it (ADR 1374).
+- **Operator actions** (as in `releases.json`):
+  - Optional: set OPENWOP_ACTOR_TRAIL=true to record who copied a workflow, started a run and
+    answered its approvals, with address and browser, for 30 days; it is personal data, so say
+    so in your privacy notice first (ADR 1381)
+- **Breaking config** (as in `releases.json`):
+  - A workflow last saved by an API key now runs with that key's limits, whoever or whatever
+    starts it, and stops working when the key is revoked; a saved workflow keeps its behaviour
+    until its next save, and a person ends the limits by changing and saving it (ADR 0787)
+  - The assistant tools list-commitments and compose-briefing need workspace:read, and
+    list-pending-actions needs workspace:write, as their routes do; a commitment the assistant
+    keeps for a signed-in person in a shared workspace is now private to that person and to
+    holders of host:members:manage
+  - A project health or phase provider is no longer asked when a request names no person, so
+    an API key with no user sees no computed health or phase
+- **New settings, all optional:** `OPENWOP_ACTOR_TRAIL`, `OPENWOP_CHAIN_COPY_CAP` and
+  `OPENWOP_CHAIN_COPY_CAP_PER_HOUR` (limits on template copies),
+  `OPENWOP_WORKFLOW_CHAIN_CATALOG_PACKS` (which host packs the template list offers),
+  four limits for sites on their own domain (named under Fixed, #7940), and for the frontend build
+  `VITE_OPENWOP_ADVERTISED_LOCALES` and `VITE_OPENWOP_CHOOSABLE_LOCALES`.
+- **Background conversion:** `kv-json-verify`, on Postgres only. It checks the feature store's JSON
+  copies against their values and clears a copy that differs; the values themselves are never
+  changed, and the app is fully usable while it runs (ADR 1180). **App migrations:** none.
+- Back up the database first. After the upgrade, `/readiness` reports `version` 0.28.0.
+
+`node scripts/upgrade-plan.mjs 0.27.0`: one step, no required stop, rolling-safe ("The schema
+permits 0.27.0 instances during 0.28.0 migrations"); migrations sqlite 68 → 69, postgres
+66 → 67, app 28 → 28; one conversion, `kv-json-verify`.
+
+### Added
+
+- **A campaign can send its approved ads to an ad account.** The Plan step has a new "Where
+  approved ads go" panel. With an account chosen, approving the ad copy creates one paused
+  campaign on the platform; without one it still becomes a draft document. Before this, the
+  campaign page had no way to name an account, so ads never reached a platform (ADR 0167).
+  `feature.campaign-channels.nodes` 1.31.0.
+- **Changes made offline are sent later (ADR 0873 D14).** A feature can declare writes that wait
+  on the device and go out in order when the connection returns. The person sees how many are
+  waiting, and why one was refused. No built-in page uses it yet (#7229).
+- **Any canvas type can have comments, a public share link and a PDF export** (#5924). It can
+  also add items to a frame's menu and place its element list. Drawings have an Export PDF button.
+- **Room concepts** (`scene-composer`, off by default). Places up to eight product cut-outs in one
+  empty room and saves the picture. The products are never redrawn (ADR 1383, #5888).
+- **Projects, board cards, quotes and orders link to each other,** and projects and cards to
+  contacts, companies and deals. A feature can keep its own fields on a project (#7217).
+- **Snooze a request in the inbox** for 3 hours, until tomorrow or until Monday. It stays open
+  for everyone else (ADR 1384, part of #5922).
+- **Who did what on a run.** Administrators can see who copied the workflow, started the run and
+  answered its approvals. Off unless `OPENWOP_ACTOR_TRAIL` is set (ADR 1381, #5893).
+- **Remove a whole tenant,** with a count of what would go first. It needs the operator's admin
+  token, and never passes a legal hold (#7539).
+- **API keys limited to some organizations** (#7227), and **a member can be deactivated and
+  brought back** with the same roles (#7223).
+- **Edit a held draft before approving it,** where a feature registers an editor (#7222).
+- **A parent workflow carries on when its child workflow finishes** after an approval (#7220).
+- **The agent firewall tells drafting a message from sending it** (#7459).
+- **A client's portal page can show files and have buttons** (#7216, #7218).
+- **A tutorial for each Campaign Studio page,** and Tutorials is in the main menu.
+- **The workspace data export covers ten more features:** forms, recommendations, approval
+  handoffs, the team ledger, podcasts, customer success accounts, scheduled chats, environments,
+  evals and manual test runs (ADR 1227, #7928, #7935, #7942).
+- **Smaller additions:** filter a board by due date (#7224), send a waiting signer's invite again
+  (#7219), delete a client report definition (#6235), and limits on template copies (#5893).
+- **For adopters:** choose which host packs the template list offers (#7919), a layout for
+  transactional mail (#7228), fewer languages in a build (#5887),
+  a tutorial library (#7823), cards on the Keys page (#5957), comments on a feature's own records
+  (#7215), files from a chat message kept in Media (#7221), typed approval previews (#5844), PDF
+  page rendering (#7225), request middleware (#5893) and which pages light a menu entry (#7256).
+
+### Changed
+
+- **A workflow runs with the limits of whoever last changed it (ADR 0787).** When an API key
+  was the last to change a workflow, or a key starts it, the run acts as that key, whoever or
+  whatever starts it: Run now, a schedule or an event. Its rights are the key's, narrowed by
+  the rights of the person it runs for. Workflows last changed by a person run as before.
+  Operators, before you upgrade: nothing changes for a saved workflow until its next save. After
+  a key saves one, its runs can no longer use a colleague's own connections or rights the key
+  does not hold, and they stop working when the key is revoked. To end the limits, a person
+  changes the workflow and saves it.
+- **Postgres migrations after a deferred contract now run (ADR 1374).** A contract
+  migration the revision was not granted (`OPENWOP_PG_CONTRACT_GRANT`) is skipped
+  instead of stopping the boot, and every later migration still applies. The
+  skipped versions are recorded in `__schema_version.deferred_versions`, and the
+  deploy that is granted them runs each once. The migration guard no longer refuses a
+  release whose migrations come after a deferred contract. It refuses one whose later
+  migration names an SQL object the contract names, unless that migration declares
+  `after=pg:N` and waits for it. Grant values are unchanged.
+- **Create forms open from a button, in a dialog,** on Users, Domains, Sharing, API keys and the
+  eight customer-record pages. They used to sit above the list (part of #5921).
+- **Each person's commitments are private to them** in a shared workspace (#7364).
+- **The deploy canary no longer counts the deploy's own readiness checks as errors** when a
+  provider key is not configured (#6813).
+
+### Security
+
+- **A member of one organization can no longer read another organization's people in the
+  same workspace.** With the other organization's id, `GET /host/openwop-app/orgs/:orgId/members`
+  returned its member names and emails. That read, and the reads of the organization
+  itself, its teams, groups and roles, now answer 404 for an organization that
+  `GET /orgs` does not list for the caller (#7849).
+- **Three assistant tools ask for the access their pages ask for** (#7214).
+- **Nobody behind an API key can approve what that key's run asks for,** also when several keys
+  started the run (ADR 0787, #7909).
+- **Erasing a person reaches more of a board item:** their id where they, or a run of theirs,
+  asked for it (#7909), and their details in what it is started with. An automatic item changed
+  this way waits for a person to start it (#7929).
+- **Project health and phase providers are not asked without a caller** (#6091).
+- **The desktop app moves to Electron 45.8.2.**
+
+### Fixed
+
+- **Page editor: unsaved changes kept in a browser belong to the person who made them.** On a shared
+  computer the next person to sign in and open the same page was offered them as their own. Changes kept
+  before this version do not say whose they are, so they are no longer offered and are removed the next
+  time the editor opens a page (ADR 0592).
+- **Words typed on a CMS page are no longer lost.** Text typed straight onto the page now survives an
+  autosave, a new section's first save and somebody else's change. Words that have no place left stay
+  on the screen to copy. This applies where typing on the page is switched on (ADR 1364).
+- **Chat:** an approval card survives a reload, and the approval chip follows a Decline (#7814,
+  #7727). Chats are no longer titled "English" (#7728). A rate-limited reply waits as long as the
+  provider asks, says so, and offers Retry (part of #7729).
+- **A workflow continues after its approval is answered** on Postgres with row-level security
+  enforced for runs (`OPENWOP_PG_RLS`). The decision was recorded, but the run could stay
+  waiting (ADR 1189, #7938).
+- **An edit made while approving in chat is used.** The run went on with the original (#7222).
+- **Names instead of internal ids** on schedules, contacts and builder templates (#7812).
+- **Phones and screen readers:** the canvas editor's missing phone text, tab lists and nested page
+  regions, the contrast of closed booking days, and pages a long name made too wide (#7638,
+  #7639, #7813, #7640).
+- **Muted conversations** reach a second device, and muting there no longer erases the others.
+- **Campaign Studio:** a follow-up campaign's brief can be confirmed, a rejected draft is recorded
+  as rejected, and alert links open Campaign Intelligence. Confirming a brief brings its draft
+  campaign up to date; the campaign used to keep an empty channel list. Confirm the brief again
+  to fix a campaign already in that state (ADR 1154, #7939). Rejecting a core message no longer
+  leaves the Brief step at "Needs you" with no way to confirm it (ADR 1020, #7947).
+- **A database error while answering a message from an outside chat no longer stops the server.**
+  The message's turn is dropped and logged.
+- **The `data.pool.pressure` alert counts only real waits for a database connection**
+  (ADR 1242 D5 correction, 2026-12-26). A `pg_pool_pressure` line used to be written
+  whenever one connection request started while every connection was busy, even when a
+  connection came free microseconds later, so on the reference install every 30 s window
+  logged one and the alert could not go quiet. A request now counts only if it waited at
+  least 100 ms (when the probe can time connection requests, a queue seen by one sample
+  no longer counts by itself). The line gains `maxWaitMs` and `waitThresholdMs`, and
+  `topCallers` lists only callers that waited. The alert now tickets on the first
+  evaluation that sees 1 such window in 15 minutes (it needed 3 windows and two
+  evaluations), because a real burst fills a single window.
+  `OPENWOP_DATA_ALERT_DATA_POOL_PRESSURE` still overrides the count.
+- **Two expired API keys no longer lock both their issuers out** of approving the same request
+  (ADR 1355, #7917).
+- **A draft's autosave no longer writes into a page that went live** in the meantime. The editor
+  says so and offers to put the words in a draft (ADR 0592, #7931).
+- **Inbox cards fit a phone,** and a wide table in a message scrolls by itself (#7930).
+- **Keyboard and screen readers:** deciding a "Needs you" card keeps focus in the queue, and the
+  run-log loop's Pause button says its state once.
+- **A busy site on its own domain no longer turns readers away early.** The site's style, font and
+  script files counted as page views, so some 50 new visitors in a minute could use up the site's
+  limit. They have limits of their own now (`OPENWOP_CUSTOM_DOMAIN_FILE_REQS_PER_MIN`, 6000, and
+  `OPENWOP_CUSTOM_DOMAIN_FILE_IP_REQS_PER_MIN`, 600). They and the site's statistics no longer
+  count towards the app-wide limit for forms, so a contact form from a busy office gets through; one
+  address has limits of its own for them over all sites (`OPENWOP_RATELIMIT_IP_SITE_FILE_REQS_PER_MIN`,
+  3000, and `OPENWOP_RATELIMIT_IP_SITE_CALL_REQS_PER_MIN`, 600). A reader who is over the limit sees a
+  short page in their language instead of a technical message (ADR 0295).
+- **A slow reply no longer pulls you back to an agent you left.** "Check now" and Delete moved
+  you to that agent's board, or to the agent list, even after you had opened another page.
+- **The last words typed before leaving a Markdown editor are kept.** Its draft was written
+  0.6 seconds after typing stopped, so leaving, or closing the tab, sooner lost them. A draft on
+  offer now stays while you only look at the page; once you type, the new text replaces it.
+  Saving right after typing no longer leaves a draft behind.
+- **An unsaved agent description or prompt is offered only to the person who typed it.** On a
+  shared browser the next person could be offered it. Older drafts, which name nobody, are
+  removed. Without a personal sign-in the browser can identify (company or password sign-in,
+  or none), no draft is kept.
+
 ## [0.27.0] — 2026-12-24
 
 A MINOR release under ADR 0052: Postgres migrations 62–66 and SQLite 64–68. All are

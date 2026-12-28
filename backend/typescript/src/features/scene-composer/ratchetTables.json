@@ -1,0 +1,7 @@
+{
+  "pathTables": {
+    "adr0832.orgScopeSubjectReaders": {
+      "surface.ts": "NARROWS only: assertRunScopeOrg refuses a run whose person is not in the named organization and returns nothing else; runFileMaker only says whose project files the run may open (ADR 1383, ADR 1211 D5.1)"
+    }
+  }
+}

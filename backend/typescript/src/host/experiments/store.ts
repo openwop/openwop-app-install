@@ -21,7 +21,7 @@ const experiments = new DurableCollection<Experiment>(
   (e) => e.tenantId,
 );
 declareCollection('experiments:experiment', { // ADR 1169 P2
-  owner: 'host', description: 'One experiment of a page, funnel step or other surface: hypothesis, plan, arms, allocation epochs, status and lifecycle times, with the member who created it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the pre-registered experiment and its outcome are kept as the record of what was tested' },
+  owner: 'host', description: 'One experiment of a page, funnel step or other surface: hypothesis, plan, arms, allocation epochs, status and lifecycle times, with the member who created it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseExperimentCreatorSubject', retention: { kind: 'permanent', reason: 'the pre-registered experiment and its outcome are kept as the record of what was tested' },
 });
 
 export async function getExperimentRow(tenantId: string, orgId: string, experimentId: string): Promise<Experiment | null> {

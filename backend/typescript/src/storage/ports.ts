@@ -158,10 +158,10 @@ export const STORAGE_PORT_METHODS = {
     'kvGet', 'kvSet', 'kvList', 'kvListContaining', 'kvScanContaining',
     'kvListPage', 'kvCount', 'kvCountOlderThan', 'kvNamespaceStats', 'kvTenantCounts',
     'kvListUnstamped', 'kvStampBatch', 'kvCountUnstamped',
-    'kvListWithoutJsonCopy', 'kvCountJsonCopyTooLarge', 'kvFillJsonCopyBatch',
+    'kvListWithoutJsonCopy', 'kvCountJsonCopyTooLarge', 'kvFillJsonCopyBatch', 'kvClearStaleJsonCopyBatch',
     'kvCountWithoutJsonCopy', 'kvDelete', 'kvCompareAndDelete',
     'kvExpiredPage', 'kvCountExpired',
-    'listHostExtIndexes', 'buildHostExtIndex', 'dropHostExtIndex',
+    'listHostExtIndexes', 'buildHostExtIndex', 'dropHostExtIndex', 'kvListByIndex',
     'kvListExpiryUnstamped', 'kvStampExpiryBatch', 'kvCountExpiryUnstamped', 'kvClearExpiryBatch',
     'kvCompareAndSwap', 'kvFenced', 'listHostExtTenantActivity',
   ],
@@ -178,7 +178,7 @@ export const STORAGE_PORT_METHODS = {
    *  statistics. */
   maintenance: [
     'pruneTerminalRuns', 'walkRunChildRuns', 'cleanRunChildOrphans', 'pruneWebhookDeliveries', 'countPrunableEngineRows',
-    'deleteAllTenantData', 'reassignTenant', 'backfillAuditTenant',
+    'deleteAllTenantData', 'countTenantData', 'reassignTenant', 'backfillAuditTenant',
     'backfillRunChildrenTenant', 'backfillParentTenant', 'countRowsMissingTenant', 'surfaceRowStats',
   ],
   /** App metadata, the migration lock, the isolation-posture probe, close. */

@@ -565,6 +565,13 @@ export const messages = {
   // Campaign Studio ANL-14 — send a published report to the client, or withdraw it.
   reportsSendToClient: "Send to client",
   reportsSendAgain: "Send again",
+  reportsDelete: 'Delete',
+  reportsDeleteAria: 'Delete the report “{{title}}”',
+  reportsDeleteTitle: 'Delete “{{title}}”?',
+  reportsDeleteBody: 'Its schedule stops and its drafts are deleted. Reports in review, published or withdrawn stay, and client links to published ones keep working.',
+  reportsDeleteForbidden: 'You don’t have permission to delete this report.',
+  reportsDeleteFailed: 'The report could not be deleted. Try again.',
+  reportsKeptHeading: 'Reports from deleted definitions',
   reportsWithdraw: "Withdraw",
   reportsSendRefused_portal_off: "The client portal is turned off for this workspace, so the report cannot be sent.",
   reportsSendRefused_client_inactive: "This client is not active, so the report cannot be sent.",

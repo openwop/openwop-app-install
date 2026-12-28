@@ -95,7 +95,7 @@ export const IMPLEMENTED_MODES: readonly EvalMode[] = ['golden', 'rubric', 'regr
 
 const suites = new DurableCollection<StoredEvalSuite>('agent:eval-suite', (r) => r.key, undefined, (r) => r.tenantId);
 declareCollection('agent:eval-suite', { // ADR 1169 P2
-  owner: 'host', description: 'One version of an agent eval suite: its tasks, fixtures and rubric, lock and erasure markers, and the member who created it', tenantKey: 'indexed', pii: ['createdBy', 'suite'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a suite version referenced by eval runs is kept as their definition' },
+  owner: 'host', description: 'One version of an agent eval suite: its tasks, fixtures and rubric, lock and erasure markers, and the member who created it', tenantKey: 'indexed', pii: ['createdBy', 'suite'], erasure: 'eraser', eraser: 'eraseSubjectEvalSuites', retention: { kind: 'permanent', reason: 'a suite version referenced by eval runs is kept as their definition' },
 });
 
 export const suiteRef = (s: { suiteId: string; version: string }): string => `${s.suiteId}@${s.version}`;

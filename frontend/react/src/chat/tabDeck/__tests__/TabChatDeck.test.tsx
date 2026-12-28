@@ -69,7 +69,7 @@ function sids(): string[] {
   return screen.getAllByTestId('tabsession').map((el) => el.getAttribute('data-sid')!).sort();
 }
 const convTabs = (): HTMLElement[] =>
-  within(screen.getByRole('tablist', { name: 'Open chat tabs' })).getAllByRole('tab');
+  within(screen.getByRole('tablist', { name: 'Open chat tabs' }).parentElement!).getAllByRole('tab');
 const wrapperOf = (sid: string): HTMLElement =>
   screen.getAllByTestId('tabsession').find((el) => el.getAttribute('data-sid') === sid)!.closest<HTMLElement>('[role="tabpanel"]')!;
 
@@ -121,7 +121,7 @@ describe('TabChatDeck — keep-alive', () => {
     const [closed, kept] = convTabs().map((el) => el.getAttribute('data-sid')!);
     // Scope to the conversation tab strip so the rail's "Close conversations" and the
     // strip's "Close chat tools" rail-toggle don't shadow the per-tab close buttons.
-    const closeButtons = within(screen.getByRole('tablist', { name: 'Open chat tabs' })).getAllByRole('button', { name: /^Close / });
+    const closeButtons = within(screen.getByRole('tablist', { name: 'Open chat tabs' }).parentElement!).getAllByRole('button', { name: /^Close / });
     await act(async () => { fireEvent.click(closeButtons[0]!); });
     expect(sids()).toEqual([kept]);
     expect(sids()).not.toContain(closed);

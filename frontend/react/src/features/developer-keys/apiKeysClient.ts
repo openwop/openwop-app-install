@@ -28,6 +28,8 @@ export interface DeveloperKey {
   /** Rotation (ADR 0798): the key that replaced this one / that this one replaced. */
   rotatedTo?: string;
   rotatedFrom?: string;
+  /** The only organizations the key works in (ADR 0270). Absent = no limit. */
+  orgIds?: string[];
   /** Issued by the caller (an admin's list also holds colleagues' keys). */
   mine?: boolean;
 }
@@ -54,6 +56,10 @@ export const API_KEY_PRESETS: Record<ApiKeyPreset, string[]> = {
     'workspace:read', 'workspace:write',
   ],
 };
+
+/** What a key limited to organizations may do. It reaches only the app's own routes that
+ *  name an organization, never runs, so the presets above would give it nothing. */
+export const ORG_KEY_SCOPES = { orgRead: ['workspace:read'], orgWrite: ['workspace:read', 'workspace:write'] };
 
 /** ADR 0795 D4 — what this deployment will issue (`GET /developer-keys` → `policy`). */
 export interface KeyMintPolicy {
@@ -115,7 +121,7 @@ export async function listDeveloperKeys(): Promise<DeveloperKey[]> {
  * `lifetimeDays`: a number of days, `null` for no expiry (only where the
  * deployment allows it), or omitted for the deployment's default.
  */
-export async function createDeveloperKey(name: string, scopes: string[], lifetimeDays?: number | null): Promise<{ token: string; key: DeveloperKey }> {
+export async function createDeveloperKey(name: string, scopes: string[], lifetimeDays?: number | null, orgIds?: string[]): Promise<{ token: string; key: DeveloperKey }> {
   const expiresAt = lifetimeDays === undefined ? undefined
     : lifetimeDays === null ? null
     : new Date(Date.now() + lifetimeDays * 86_400_000).toISOString();
@@ -123,7 +129,7 @@ export async function createDeveloperKey(name: string, scopes: string[], lifetim
     await fetch(keysUrl, fetchOpts({
       method: 'POST',
       headers: json(),
-      body: JSON.stringify({ name: name.slice(0, 120), scopes, ...(expiresAt !== undefined ? { expiresAt } : {}) }),
+      body: JSON.stringify({ name: name.slice(0, 120), scopes, ...(expiresAt !== undefined ? { expiresAt } : {}), ...(orgIds?.length ? { orgIds } : {}) }),
     })),
     'developer key issue',
   );

@@ -46,7 +46,7 @@ import type {
   RelayDeviceRecord,
 } from '../messaging/types.js';
 import type { ReassignTenantOptions, ReassignTenantResult } from './tenantMigration.js';
-import type { HostExtIndexSpec } from './hostExtIndexDdl.js';
+import type { HostExtIndexQuery, HostExtIndexSpec } from './hostExtIndexDdl.js';
 import type { IdempotentClaim } from '../host/idempotentResponse.js';
 import type { WorkspaceFileRow } from '../host/workspaceStore.js';
 import type { AnalyticsOutboxRow, AppendEventOptions, StoredAnalyticsOutboxRow, ListPendingAnalyticsOutboxOptions, AnalyticsOutboxBacklog } from './analyticsOutbox.js';
@@ -1518,6 +1518,16 @@ export interface Storage {
     tablesCovered: number;
   }>;
 
+  /**
+   * Issue 7539 — what `deleteAllTenantData` would delete, counted per table. Reads
+   * only. Lists tables with at least one row. Two things it does not count: the
+   * run-keyed kv rows (`runKvKeys.ts`) and `run_budget`, a rate counter that expires.
+   *
+   * A count that runs past `perCountMs`, or that `budgetMs` leaves no time for, is named in
+   * `unread` and never fails the others. SQLite is synchronous and ignores both limits.
+   */
+  countTenantData(tenantId: string, opts?: { budgetMs?: number; perCountMs?: number }): Promise<{ rows: Record<string, number>; unread: string[] }>;
+
   // ── tenant reassignment (anon → user migration) ──
   /**
    * Reassign every row owned by `fromTenant` to `toTenant`. Used when
@@ -2200,6 +2210,13 @@ export interface Storage {
   /** ADR 1220 D3 — drop one declared index by name. Refuses a name that is not
    *  `hek_i_` + 8 hex, so it can never drop an index it did not build. */
   dropHostExtIndex?(name: string): Promise<void>;
+  /** ADR 1220 D3 / P8a — one page of rows in one namespace through its declared
+   *  index: equality on the declared fields, an optional range on `order`, keys
+   *  after `afterKey` in key order, at most `limit`. Each row's version goes to
+   *  `onVersion`, as `kvList` does. Call it only when the reconciler recorded the
+   *  index `ready` (`DurableCollection.listByIndex` checks). OPTIONAL: absent
+   *  (Postgres until P8b, pg-mem, memory), the collection reads the slow path. */
+  kvListByIndex?(spec: HostExtIndexSpec, q: HostExtIndexQuery, onVersion?: (key: string, version: number) => void): Promise<Array<{ key: string; value: string }>>;
   /**
    * ADR 1220 D4 / P4 — the `kv-expiry-stamp` conversion's page: rows in
    * `namespaces` (the `ns` column) whose `expires_at` is NULL, in key order
@@ -2313,6 +2330,17 @@ export interface Storage {
    *  that starts like JSON but is refused stays counted (one re-check pass and
    *  a `backfill_done_with_remainder` warning, never a stuck job). OPTIONAL. */
   kvCountWithoutJsonCopy?(): Promise<number>;
+  /**
+   * ADR 1180 D5 / ADR 1220 D3 — the verification sweep. One page of rows that
+   * HAVE a copy (`v_json` NOT NULL), keys strictly after `after` in key order;
+   * on that page, each copy that is not what `v` casts to now is set back to
+   * NULL (a copy written before the mig 56 guard trigger could be stale). A row
+   * whose `v` no longer casts has a stale copy by definition, and is cleared
+   * too. Like the copy, the clear is not a write: `v`, `updated_at` and
+   * `version` are untouched. `lastKey` is the page's last key, `null` when the
+   * page was the last. OPTIONAL, and Postgres only (SQLite has no copy).
+   */
+  kvClearStaleJsonCopyBatch?(opts: { after?: string; limit: number }): Promise<{ lastKey: string | null; scanned: number; cleared: number }>;
   /** Delete one key. Returns true if a row existed. */
   kvDelete(key: string): Promise<boolean>;
   /** Atomically delete only if the stored bytes still equal `expected`.

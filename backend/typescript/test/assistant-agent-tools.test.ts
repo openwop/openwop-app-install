@@ -27,6 +27,7 @@ import { createApp } from '../src/index.js';
 import { upsertCommitmentBySource } from '../src/features/assistant/assistantService.js';
 import { enqueueActionWithApproval } from '../src/host/actionQueue/approval.js';
 import { createAgentToolProvider, builtinAgentToolIds } from '../src/host/agentToolProvider.js';
+import { createMember, resolveSubjectScopesUnion } from '../src/host/accessControlService.js';
 import {
   ASSISTANT_LIST_COMMITMENTS_TOOL_ID,
   ASSISTANT_LIST_PENDING_ACTIONS_TOOL_ID,
@@ -143,6 +144,49 @@ describe('CFP-1 — actions fail TYPED without an acting user', () => {
   });
 });
 
+// #7214 — the read tools asked for an acting user and the feature toggle only.
+// The routes ask `workspace:read` (commitments, briefing) and `workspace:write`
+// (pending actions). TENANT holds a seeded commitment and a seeded pending
+// action, so "empty" below is a refusal, not an empty workspace.
+describe('#7214 — reads need the access their routes ask', () => {
+  const stranger = provider({ actingUserId: 'u:cfp-stranger', runId: 'run-cfp-read-stranger' });
+  const VIEWER = 'u:cfp-viewer';
+  const viewer = provider({ actingUserId: VIEWER, runId: 'run-cfp-read-viewer' });
+  const owner = provider({ actingUserId: TENANT, runId: 'run-cfp-read-owner' });
+  beforeAll(async () => {
+    await createMember({ tenantId: TENANT, orgId: TENANT, subject: VIEWER, displayName: 'Viewer', roles: ['viewer'] });
+  });
+
+  it('the fixture is what the cases assume: the viewer holds workspace:read and not workspace:write', async () => {
+    const { scopes } = await resolveSubjectScopesUnion(TENANT, VIEWER);
+    expect(scopes).toContain('workspace:read');
+    expect(scopes).not.toContain('workspace:write');
+    expect((await resolveSubjectScopesUnion(TENANT, 'u:cfp-stranger')).scopes).toEqual([]);
+  });
+
+  it('a non-member reads nothing through any of the three tools', async () => {
+    expect(parse(await stranger.executeTool({ name: ASSISTANT_LIST_COMMITMENTS_TOOL_ID, input: {} }))).toEqual({ commitments: [] });
+    expect(parse(await stranger.executeTool({ name: ASSISTANT_LIST_PENDING_ACTIONS_TOOL_ID, input: {} }))).toEqual({ pendingActions: [] });
+    expect(parse(await stranger.executeTool({ name: ASSISTANT_COMPOSE_BRIEFING_TOOL_ID, input: {} })).brief).toBeNull();
+  });
+
+  it('a read-only member reads commitments and the briefing, but not the drafted actions', async () => {
+    const commitments = parse(await viewer.executeTool({ name: ASSISTANT_LIST_COMMITMENTS_TOOL_ID, input: {} })).commitments as unknown[];
+    expect(commitments.length).toBeGreaterThan(0);
+    // The briefing is composed, not refused (a refusal is `{ brief: null, note }`).
+    const briefing = parse(await viewer.executeTool({ name: ASSISTANT_COMPOSE_BRIEFING_TOOL_ID, input: {} }));
+    expect(briefing.brief).toBeTypeOf('object');
+    expect(briefing.brief).not.toBeNull();
+    expect(briefing.note).toBeUndefined();
+    expect(parse(await viewer.executeTool({ name: ASSISTANT_LIST_PENDING_ACTIONS_TOOL_ID, input: {} }))).toEqual({ pendingActions: [] });
+  });
+
+  it('the owner still reads all three (the refusals above are not an empty workspace)', async () => {
+    expect((parse(await owner.executeTool({ name: ASSISTANT_LIST_COMMITMENTS_TOOL_ID, input: {} })).commitments as unknown[]).length).toBeGreaterThan(0);
+    expect((parse(await owner.executeTool({ name: ASSISTANT_LIST_PENDING_ACTIONS_TOOL_ID, input: {} })).pendingActions as unknown[]).length).toBeGreaterThan(0);
+  });
+});
+
 describe('CFP-1 — actions need workspace:write (the routes\' predicate)', () => {
   const stranger = provider({ actingUserId: 'u:cfp-stranger', runId: 'run-cfp-stranger' });
 
@@ -208,7 +252,7 @@ describe('CFP-1 — validation + happy path (workspace owner)', () => {
   });
 
   it('populate-board no-ops safely on an unknown commitment (no throw)', async () => {
-    const out = await owner.executeTool({ name: ASSISTANT_POPULATE_BOARD_TOOL_ID, input: { commitmentId: 'nope' } });
+    const out = await owner.executeTool({ name: ASSISTANT_POPULATE_BOARD_TOOL_ID, input: { commitmentId: 'nope', ownerUserId: TENANT } });
     expect(out.isError).toBeFalsy();
     expect(parse(out)).toMatchObject({ card: null, created: false });
   });

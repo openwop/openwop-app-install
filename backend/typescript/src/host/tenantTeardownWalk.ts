@@ -156,7 +156,7 @@ export const TENANT_TEARDOWN_STEPS: readonly TeardownStepInfo[] = [
   { id: 'vectors', stores: ['vector:host_vectors'], idempotent: true, resumable: true },
   { id: 'active-workspace', stores: ['workspaces:active-pref'], idempotent: true, resumable: false },
   { id: 'toggle-overrides', stores: ['feature-toggle'], idempotent: true, resumable: true },
-  { id: 'memberships', stores: ['access-members'], idempotent: true, resumable: false },
+  { id: 'memberships', stores: ['access-members', 'access-deactivated-members'], idempotent: true, resumable: false },
 ];
 
 const STEP_BY_ID = new Map(TENANT_TEARDOWN_STEPS.map((s) => [s.id, s]));
@@ -264,6 +264,14 @@ export interface TeardownStoreResult {
   markers?: boolean;
   skipped: number;
   truncated: boolean;
+  /** `indexed` stores: the sampled rows carry no tenant field, so only markers were checked. */
+  markersOnly?: true;
+}
+
+/** Was this store read in full, with every row's tenant known? A `leftover` store may still
+ *  have been cut short, or hold rows that do not say whose they are. Pure. */
+export function storeFullyRead(x: TeardownStoreResult): boolean {
+  return x.status !== 'not-reached' && !x.truncated && x.skipped === 0 && !x.markersOnly;
 }
 
 /** What the hand-sequenced teardown actually did, for the `undeclared` diff. */
@@ -299,8 +307,7 @@ export interface TeardownCompareResult {
    *  accepted by name before the REF-5b switch. Absent on an older result. */
   unprobed?: string[];
   totals: { probed: number; clean: number; leftover: number; incomplete: number; markersOnly: number; notReached: number; external: number; reads: number };
-  /** Every planned feature-store store was fully read (none `incomplete`,
-   *  `markers-only` or `not-reached`). */
+  /** Every planned feature-store store was fully read (`storeFullyRead`). */
   complete: boolean;
   truncated?: 'budget';
 }
@@ -500,6 +507,7 @@ export async function compareTenantTeardown(storage: Storage, tenantId: string, 
       r.truncated = true;
       log.warn('teardown_compare_probe_failed', { store: step.store, error: err instanceof Error ? err.message : String(err) });
     }
+    if (markersOnly) r.markersOnly = true;
     if (r.remaining > 0 || r.markers) r.status = 'leftover';
     else if (r.truncated || r.skipped > 0) r.status = 'incomplete';
     else if (markersOnly) r.status = 'markers-only';
@@ -522,8 +530,7 @@ export async function compareTenantTeardown(storage: Storage, tenantId: string, 
     complete: false,
   };
   if (budgetHit) result.truncated = 'budget';
-  // A store cut short with rows found is still `leftover`, but it was not fully read.
-  result.complete = result.totals.incomplete === 0 && result.totals.markersOnly === 0 && result.totals.notReached === 0 && !all.some((x) => x.truncated);
+  result.complete = all.every((x) => x.status === 'external' || storeFullyRead(x));
   return result;
 }
 

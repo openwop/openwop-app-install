@@ -17,7 +17,8 @@
  */
 import { Button } from '../../ui/Button.js';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { UserIcon } from '../../ui/icons/index.js';
+import { PlusIcon, UserIcon } from '../../ui/icons/index.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
 import { StateCard } from '../../ui/StateCard.js';
 import { Trans, useTranslation } from 'react-i18next';
 import { PageHeader } from '../../ui/PageHeader.js';
@@ -64,7 +65,7 @@ export function UsersPage(): JSX.Element {
   const [meFailed, setMeFailed] = useState(false);
   const [principalId, setPrincipalId] = useState('');
   const [displayName, setDisplayName] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
   // USERS-UX-16 — inline field error for the known add-user failure classes.
   const [addError, setAddError] = useState<string | null>(null);
   // USERS-UX-14/15 — a designed, localized refusal (never raw server English).
@@ -112,15 +113,14 @@ export function UsersPage(): JSX.Element {
     toast.error(err instanceof UsersApiError ? loadErrorMessage(t, err) : t(fallbackKey));
   }, [t]);
 
-  const add = useCallback(async () => {
+  const add = useCallback(async (): Promise<void | false> => {
     const id = principalId.trim();
-    if (!id) { setAddError(t('addRequired')); return; }
+    if (!id) { setAddError(t('addRequired')); return false; }
     // The backend create is idempotent (one record per principal), so a
     // duplicate would silently return the EXISTING row as "added" — say so
     // before submitting instead.
-    if (/\s/.test(id)) { setAddError(t('addInvalidPrincipal')); return; }
-    if ((rows ?? []).some((u) => u.principalId === id)) { setAddError(t('addDuplicate')); return; }
-    setBusy(true);
+    if (/\s/.test(id)) { setAddError(t('addInvalidPrincipal')); return false; }
+    if ((rows ?? []).some((u) => u.principalId === id)) { setAddError(t('addDuplicate')); return false; }
     setAddError(null);
     try {
       await createUser({ principalId: id, ...(displayName.trim() ? { displayName: displayName.trim() } : {}) });
@@ -129,12 +129,11 @@ export function UsersPage(): JSX.Element {
       load();
       toast.success(t('userAdded'));
     } catch (err) {
-      if (codeOf(err) === 'validation_error') setAddError(t('addInvalidPrincipal'));
-      else surfaceFailure(err, 'addFailed');
-    } finally {
-      setBusy(false);
+      if (codeOf(err) === 'validation_error') { setAddError(t('addInvalidPrincipal')); return false; }
+      throw new Error(err instanceof UsersApiError ? loadErrorMessage(t, err) : t('addFailed'));
     }
-  }, [principalId, displayName, rows, load, surfaceFailure, t]);
+  }, [principalId, displayName, rows, load, t]);
+  const addButton = <Button variant="primary" size="sm" onClick={() => { setAddError(null); setAddOpen(true); }}><PlusIcon size={13} /> {t('addUser')}</Button>;
 
   const toggleEnabled = useCallback(async (u: User) => {
     const enable = u.status !== 'active';
@@ -268,7 +267,7 @@ export function UsersPage(): JSX.Element {
       )
       : <SkeletonRows rows={3} columns={[180, 160, 90, 120, 90, 120]} />
     : rows.length === 0
-      ? <StateCard icon={<UserIcon size={20} />} title={t('noUsers')} />
+      ? <StateCard icon={<UserIcon size={20} />} title={t('noUsers')} action={addButton} />
       : (
         <StateCard
           icon={<UserIcon size={20} />}
@@ -280,7 +279,7 @@ export function UsersPage(): JSX.Element {
 
   return (
     <section data-walkthrough="users.page" className="u-grid u-gap-4">
-      <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('lede')} />
+      <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('lede')} actions={addButton} />
       {me ? (
         <Notice variant="info">
           <Trans
@@ -306,7 +305,8 @@ export function UsersPage(): JSX.Element {
       {/* USERS-UX-16 — the shared field primitive: label↔control association,
           `required`, `aria-invalid` + an inline `role=alert` error for the known
           failure classes (empty / malformed / duplicate principal). */}
-      <form className="surface-card u-p-4 surface-form" noValidate onSubmit={(e) => { e.preventDefault(); void add(); }}>
+      {addOpen ? (
+      <CreateDialog title={t('addUser')} submitLabel={t('addUser')} canSubmit onSubmit={add} onClose={() => setAddOpen(false)} errorFallback={t('addFailed')}>
         <TextField
           label={t('fieldPrincipalId')}
           required
@@ -325,10 +325,8 @@ export function UsersPage(): JSX.Element {
           placeholder={t('displayNamePlaceholder')}
           autoComplete="off"
         />
-        <Button variant="primary" type="submit" loading={busy}>
-          {t('addUser')}
-        </Button>
-      </form>
+      </CreateDialog>
+      ) : null}
 
       {/* One filterbar row (rule 13) — gated on the UNFILTERED total so it can't
           vanish mid-search; the view toggle rides the same row (rule 11). */}

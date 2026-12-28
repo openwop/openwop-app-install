@@ -513,6 +513,21 @@ it). Then it re-runs `kv-json-copy` and only then switches the reads.
 
 > **UPDATED 2026-12-03 (ADR 1220 D3):** ADR 1220 D3 gates every indexed read on this sweep
 > having run.
+>
+> **BUILT 2026-12-27 (the `kv-json-verify` conversion).** `kvClearStaleJsonCopyBatch`
+> (Postgres only) pages the rows that HAVE a copy, keys only, in key order, and
+> clears each copy that `IS DISTINCT FROM v::jsonb`. A page Postgres refuses to
+> cast is retried row by row, and a row it still refuses is cleared (a stale copy
+> by definition). The copy is compared in SQL and never read into the process, so
+> the read guard admits the job file as a writer, not a reader. It runs on the
+> ADR 1164 runner, registered before `kv-json-copy`, and is listed in
+> `releases.next.json`. It does NOT re-run `kv-json-copy`: a cleared row reads
+> through the `v_json IS NULL` leg ADR 1220 D3 already requires, and its next
+> write copies it again, so the re-copy restores speed, not correctness. ADR
+> 1220 P8b gates the Postgres indexed read on this job being done. Tests: a
+> stale copy, an uncastable value's copy and a true copy, on real Postgres
+> (`adr1180-kv-json-copy-postgres-live`), and a shared contract case. The
+> cross-tenant reason is `kv-json-verify` in the ADR 1185 scope map.
 
 P7 tests: `test/adr1180-kv-json-copy.test.ts` (eligibility, the size cap and
 its env knob, refusal classifier including `54000` / `54001`, retry helper, SQLite mig 58 adds no column and is re-runnable, the

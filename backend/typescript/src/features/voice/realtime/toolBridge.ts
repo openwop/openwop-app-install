@@ -23,7 +23,7 @@ import { resolveAgentIdentity, type AgentIdentity } from '../../../host/agentIde
 import { sanitizeToolName } from '../../../providers/dispatchProviderTools.js';
 import { buildLaneFirewall } from '../../../host/laneFirewall.js';
 import { resolveConversationToolGate } from '../../../host/conversationToolScope.js';
-import { toolAuthorityHolds } from '../../../host/conversationVisibility.js';
+import { isPrivateTurn, toolAuthorityHolds } from '../../../host/conversationVisibility.js';
 import { APPROVAL_GONE_MESSAGE } from '../../../host/heldCallCard.js';
 import { listToolApprovals, dropApprovalsWithoutAuthority, recordToolApprovalRequested, makeApprovalGrant, scopeFoldRows, type ApprovalGrant } from '../../../host/conversationTools/approvalLedger.js';
 import type { RealtimeToolDecl } from './types.js';
@@ -250,8 +250,12 @@ export async function executeRealtimeToolCall(input: {
   // ADR 0324 — the scope is composed by the ONE composer the chat tool loop
   // uses, so the fail-closed fields (actingUserId, conversationId) stay in
   // parity across transports by construction.
+  const privateTurn = await isPrivateTurn({
+    tenantId: input.tenantId, conversationId: input.conversationId, callerPrincipal: input.actingUserId, actingUserId: input.actingUserId,
+  });
   const { executeTool } = createScopedAgentToolProvider({
     tenantId: input.tenantId, runId: `voice:${input.sessionId}`,
+    ...(privateTurn ? { privateTurn } : {}),
     ...(identity ? { agentProfileId: identity.profileId } : {}),
     ...(input.actingUserId ? { actingUserId: input.actingUserId } : {}),
     ...(input.conversationId ? { conversationId: input.conversationId } : {}),

@@ -43,8 +43,9 @@ export const NODE_FEATURE_REQUIREMENTS: Readonly<Record<string, NodeFeatureEntry
   'feature.campaign-channels.nodes.create-creative-briefs': { optional: ['creative-briefs'] },
   'feature.campaign-channels.nodes.publish-landing-page': { required: ['cms'], optional: ['campaign-brief'] },
   'feature.campaign-channels.nodes.publish-email-sequence': { required: ['email'], optional: ['campaign-brief'] },
-  // Documents only on the no-ad-account fallback; trackedUrl only with a landing URL.
-  'feature.campaign-channels.nodes.publish-ad-variants': { optional: ['documents', 'campaign-brief'] },
+  // Documents only on the no-ad-account fallback; trackedUrl only with a landing URL;
+  // campaign-orchestration only to read the campaign's chosen ad account.
+  'feature.campaign-channels.nodes.publish-ad-variants': { optional: ['documents', 'campaign-brief', 'campaign-orchestration'] },
   'feature.campaign-channels.nodes.publish-creative-briefs': { required: ['documents'], optional: ['campaign-brief'] },
   'feature.campaign-channels.nodes.publish-social-posts': { required: ['documents'], optional: ['campaign-brief'] },
   // ADR 1347 D9 — the texts become SMS templates in the Email feature.

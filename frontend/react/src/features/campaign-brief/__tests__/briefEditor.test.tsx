@@ -39,6 +39,7 @@ const startBriefSeeds = vi.fn<typeof C.startBriefSeeds>();
 const applyBriefSeeds = vi.fn<typeof C.applyBriefSeeds>();
 const putKernel = vi.fn<typeof C.putKernel>();
 const findCampaignForBrief = vi.fn<typeof C.findCampaignForBrief>();
+const getPendingKernelRun = vi.fn<typeof C.getPendingKernelRun>(async () => null);
 
 vi.mock('../../kb/kbClient.js', () => ({ listCollections: vi.fn(async () => []) }));
 vi.mock('../campaignBriefClient.js', async (orig) => {
@@ -61,7 +62,7 @@ vi.mock('../campaignBriefClient.js', async (orig) => {
     listOrgs: vi.fn(async () => [{ orgId: 'org-1', name: 'Acme' }]),
     listBrands: vi.fn(async () => []),
     findCampaignForBrief: (...a: Parameters<typeof C.findCampaignForBrief>) => findCampaignForBrief(...a),
-    getPendingKernelRun: vi.fn(async () => null),
+    getPendingKernelRun: (...a: Parameters<typeof C.getPendingKernelRun>) => getPendingKernelRun(...a),
     deleteBrief: vi.fn(async () => {}),
     duplicateBrief: vi.fn(async () => { throw new Error('duplicate not exercised here'); }),
   };
@@ -292,7 +293,7 @@ describe('BriefStepEditor — the campaign\u2019s Brief step renders the shared 
  */
 describe('Confirm brief', () => {
   const READY: CampaignBrief = { ...BRIEF, status: 'validated', kernel: KERNEL };
-  beforeEach(() => { updateBrief.mockReset(); updateBrief.mockResolvedValue({ ...READY, status: 'confirmed' }); });
+  beforeEach(() => { updateBrief.mockReset(); updateBrief.mockResolvedValue({ ...READY, status: 'confirmed' }); getPendingKernelRun.mockReset(); getPendingKernelRun.mockResolvedValue(null); });
 
   it('a validated brief with an approved, current kernel can be confirmed, through the update path', async () => {
     await openBrief(READY);
@@ -301,11 +302,42 @@ describe('Confirm brief', () => {
     expect(updateBrief).toHaveBeenCalledTimes(1);
   });
 
+  // CORRECTED (prod walk, 2026-12-26): a follow-up campaign's brief keeps its
+  // message but starts as a draft. The guided step (progress.ts) said "Confirm the
+  // brief" and this page offered nothing. A draft with a current message is now
+  // offered; confirming it validates on the server first. This replaces the old
+  // "not offered for a draft" case with two stricter ones.
+  it('a draft with a current message is offered; confirming validates first, then confirms (prod walk, 2026-12-26)', async () => {
+    const order: string[] = [];
+    validateBriefById.mockImplementation(async () => { order.push('validate'); return { valid: true, issues: [], enabledChannels: [] } as unknown as Awaited<ReturnType<typeof C.validateBriefById>>; });
+    updateBrief.mockImplementation(async () => { order.push('confirm'); return { ...READY, status: 'confirmed' }; });
+    await openBrief({ ...READY, status: 'draft' });
+    expect(screen.getByText(/checks the brief first/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm brief' }));
+    await waitFor(() => expect(updateBrief).toHaveBeenCalledWith('brief-1', { status: 'confirmed' }));
+    expect(validateBriefById).toHaveBeenCalledWith('brief-1');
+    expect(order).toEqual(['validate', 'confirm']);
+  });
+
+  it('a draft that fails the server check is not confirmed, and its issues show (prod walk, 2026-12-26)', async () => {
+    validateBriefById.mockResolvedValue({ valid: false, issues: [{ field: 'personaIds', message: 'At least one persona is required' }], enabledChannels: [] } as unknown as Awaited<ReturnType<typeof C.validateBriefById>>);
+    await openBrief({ ...READY, status: 'draft' });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm brief' }));
+    expect(await screen.findByText(/At least one persona is required/)).toBeTruthy();
+    expect(updateBrief).not.toHaveBeenCalled();
+  });
+
+  it('a validated brief confirms without a second check', async () => {
+    await openBrief(READY);
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm brief' }));
+    await waitFor(() => expect(updateBrief).toHaveBeenCalledWith('brief-1', { status: 'confirmed' }));
+    expect(validateBriefById).not.toHaveBeenCalled();
+  });
+
   const notOffered: Array<[string, CampaignBrief]> = [
-    ['a draft', { ...READY, status: 'draft' }],
+    ['a draft without a message', { ...BRIEF, status: 'draft' }],
     ['no kernel', { ...BRIEF, status: 'validated' }],
     ['a stale kernel', { ...READY, kernelStale: true }],
-    ['a kernel waiting for approval', { ...READY, kernelReview: { runId: 'r1', requestedAt: '2026-12-04T19:40:00.000Z' } }],
     ['already confirmed', { ...READY, status: 'confirmed' }],
   ];
   for (const [name, brief] of notOffered) {
@@ -314,6 +346,34 @@ describe('Confirm brief', () => {
       expect(screen.queryByRole('button', { name: 'Confirm brief' })).toBeNull();
     });
   }
+
+  // CORRECTED (prod walk, 2026-12-27): `kernelReview` is a marker nothing clears
+  // when the message is rejected. Whether a message waits is the server's answer
+  // (`getPendingKernelRun`, the run still at its gate). Sabotage: reading
+  // `brief.kernelReview` alone reds the rejected case; dropping the
+  // checked-revision guard reds the failed-check case.
+  const MARKED: CampaignBrief = { ...READY, kernelReview: { runId: 'r1', requestedAt: '2026-12-04T19:40:00.000Z' } };
+  it('is not offered while a generated message waits for approval', async () => {
+    getPendingKernelRun.mockResolvedValue('r1');
+    await openBrief(MARKED);
+    await waitFor(() => expect(getPendingKernelRun).toHaveBeenCalledWith('brief-1'));
+    expect(await screen.findByText(/waiting for your approval/i)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Confirm brief' })).toBeNull();
+  });
+
+  it('is offered again once the waiting message was rejected, though the marker stays (prod walk, 2026-12-27)', async () => {
+    await openBrief(MARKED);
+    expect(await screen.findByRole('button', { name: 'Confirm brief' })).toBeTruthy();
+    expect(screen.queryByText(/waiting for your approval/i)).toBeNull();
+  });
+
+  it('is not offered on a marked brief while the server could not say', async () => {
+    getPendingKernelRun.mockRejectedValue(new Error('down'));
+    await openBrief(MARKED);
+    await waitFor(() => expect(getPendingKernelRun).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.queryByRole('button', { name: 'Confirm brief' })).toBeNull();
+  });
 });
 
 // ADR 1272 D3 — the apply sends positions only; the server re-reads the run. After it,

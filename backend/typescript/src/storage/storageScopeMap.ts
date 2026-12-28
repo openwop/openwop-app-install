@@ -126,6 +126,7 @@ export const STORAGE_METHOD_SCOPE: Readonly<Partial<Record<keyof Storage, Storag
   walkRunChildRuns: { scope: host('run-child-integrity-gauge'), tables: 'every-tenant-table', why: 'ADR 1222 D2: the nightly run-child orphan gauge walks each child table\'s distinct run ids across tenants (ids only). The table name is a checked RUN_CHILD_TABLES constant.' },
   countPrunableEngineRows: { scope: host('retention-prune'), tables: ['runs', 'webhook_deliveries'], why: 'Counts prunable rows across tenants.' },
   deleteAllTenantData: { scope: host('tenant-teardown', tenantOf('deleteAllTenantData', (tenantId) => tenantId)), tables: 'every-tenant-table', why: 'Tenant teardown; a host job that carries its tenant (ADR 1189).' },
+  countTenantData: { scope: host('tenant-teardown', tenantOf('countTenantData', (tenantId) => tenantId)), tables: 'every-tenant-table', why: 'Issue 7539: the count-only preview of the tenant teardown; it reads the rows the teardown would delete.' },
   reassignTenant: { scope: host('tenant-fold'), tables: 'every-tenant-table', why: 'The sign-in fold names both tenants (ADR 1185 D2a).' },
   listChatSessions: { scope: tenantArg('listChatSessions', (tenantId) => tenantId), tables: ['chat_sessions'], why: 'Named tenant.' },
   createChatSession: { scope: tenantArg('createChatSession', (record) => record.tenantId), tables: ['chat_sessions'], why: 'The session record names its tenant.' },
@@ -148,6 +149,7 @@ export const STORAGE_METHOD_SCOPE: Readonly<Partial<Record<keyof Storage, Storag
   listHostExtIndexes: { scope: host('hostext-index-reconciler'), tables: [], why: 'ADR 1220 D3: reads the catalog for the declared-index names on host_ext_kv. Index names and validity only, no rows.' },
   buildHostExtIndex: { scope: host('hostext-index-reconciler'), tables: [], why: 'ADR 1220 D3: DDL. Builds one declared partial index (CONCURRENTLY on Postgres) from a spec whose names and paths are pattern-checked. Reads and writes no row.' },
   dropHostExtIndex: { scope: host('hostext-index-reconciler'), tables: [], why: 'ADR 1220 D3: DDL. Drops one hek_i_ index (an invalid build, or one undeclared for a release); refuses any other name.' },
+  kvClearStaleJsonCopyBatch: { scope: host('kv-json-verify'), tables: ['host_ext_kv'], why: 'ADR 1180 D5 / ADR 1220 D3: the verification sweep pages every tenant\'s rows that hold a JSONB copy, keys only, and clears each copy that no longer matches its value. It never reads a value or a copy.' },
   kvListExpiryUnstamped: { scope: host('kv-expiry-stamp'), tables: ['host_ext_kv'], why: 'ADR 1220 D4 / P4: the expiry-stamp conversion pages rows with no expires_at in the declared non-permanent namespaces, every tenant. Values only for namespaces that compute their own expiry.' },
   kvStampExpiryBatch: { scope: host('kv-expiry-stamp'), tables: ['host_ext_kv'], why: 'ADR 1220 D4 / P4: fills expires_at on rows the page returned, only while it is NULL and the row is unchanged. Never v, version or updated_at.' },
   kvTenantCounts: { scope: host('tenant-index-agreement'), tables: ['host_ext_kv'], why: 'ADR 1220 D5 / P10: the daily agreement gauge counts one collection\'s rows per tenant_id, every tenant, to compare with the index markers. Counts only, no keys or values.' },
@@ -375,11 +377,15 @@ export const RLS_UNCLASSIFIED_METHODS: Readonly<Record<string, readonly string[]
 // (`analytics-reconcile`), on `runs`; its only caller is a daily job, which no
 // replayed route reaches, and neither live file runs it yet.
 //
+// kvClearStaleJsonCopyBatch (ADR 1180 D5) is the same case: new, host-scoped
+// (`kv-json-verify`), on `host_ext_kv`; its one caller is the verification
+// conversion, which no replayed route reaches.
+//
 // buildHostExtIndex, dropHostExtIndex and listHostExtIndexes (ADR 1220 P7a) are
 // new, host-scoped (`hostext-index-reconciler`), DDL and catalog reads on
 // `host_ext_kv`; their one caller is the reconciler after listen, and neither
 // live file runs them yet.
-export const RLS_REPLAY_UNCOVERED_METHODS: readonly string[] = Object.freeze(['buildHostExtIndex', 'deleteNotificationsForRetention', 'dropHostExtIndex', 'kvClearExpiryBatch', 'kvCountExpired', 'kvCountExpiryUnstamped', 'kvExpiredPage', 'kvListExpiryUnstamped', 'kvStampExpiryBatch', 'kvTenantCounts', 'listHostExtIndexes', 'listNotificationRetentionCandidates', 'listRunsCompletedBetween', 'listTenantsWithUnknownWebhookCreators', 'mediaBytesDelete', 'mediaBytesGet', 'mediaBytesGetRange', 'mediaBytesPut', 'setWebhookCreator']);
+export const RLS_REPLAY_UNCOVERED_METHODS: readonly string[] = Object.freeze(['buildHostExtIndex', 'deleteNotificationsForRetention', 'dropHostExtIndex', 'kvClearExpiryBatch', 'kvClearStaleJsonCopyBatch', 'kvCountExpired', 'kvCountExpiryUnstamped', 'kvExpiredPage', 'kvListExpiryUnstamped', 'kvStampExpiryBatch', 'kvTenantCounts', 'listHostExtIndexes', 'listNotificationRetentionCandidates', 'listRunsCompletedBetween', 'listTenantsWithUnknownWebhookCreators', 'mediaBytesDelete', 'mediaBytesGet', 'mediaBytesGetRange', 'mediaBytesPut', 'setWebhookCreator']);
 
 /**
  * ADR 1235 B1's overturn — ambient methods with NO caller in `src/` outside the

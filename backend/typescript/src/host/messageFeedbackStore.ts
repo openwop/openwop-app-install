@@ -58,7 +58,7 @@ const feedback = new DurableCollection<MessageFeedback>(
   (f) => `${f.tenantId}:${f.conversationId}:${f.messageId}:${f.subjectRef}`,
 );
 declareCollection('chat:message-feedback', { // ADR 1169 P2
-  owner: 'host', description: 'One person rating one chat message up or down, with an optional reason', tenantKey: 'id-prefix', pii: ['subjectRef', 'reason'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept with the conversation; removed when it is deleted or the rater is erased' },
+  owner: 'host', description: 'One person rating one chat message up or down, with an optional reason', tenantKey: 'id-prefix', pii: ['subjectRef', 'reason'], erasure: 'eraser', eraser: 'eraseSubjectFeedback', retention: { kind: 'permanent', reason: 'kept with the conversation; removed when it is deleted or the rater is erased' },
   references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
 });
 

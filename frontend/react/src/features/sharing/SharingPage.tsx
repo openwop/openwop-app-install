@@ -21,6 +21,7 @@ import { StateCard } from '../../ui/StateCard.js';
 import { useOrgSelection } from '../../ui/useOrgSelection.js';
 import { OrgSelectionState } from '../../ui/OrgSelectionState.js';
 import { Skeleton } from '../../ui/Skeleton.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
 import { TextField, SelectField } from '../../ui/Field.js';
 import { toast } from '../../ui/toast.js';
 import { GlobeIcon, LockIcon, PlusIcon, TrashIcon } from '../../ui/icons/index.js';
@@ -41,6 +42,8 @@ import {
   type LinkStatus,
   type Org,
   type ResourceRef,
+  isCanvasShareType,
+  type BuiltinResourceType,
   type ResourceType,
   type ShareLink,
 } from './sharingClient.js';
@@ -70,7 +73,8 @@ const ADOPT_REFUSAL_KEY: Record<AdoptRefusal, string> = {
   unknown: 'adoptFailed',
 };
 
-const TYPE_LABEL_KEY: Record<ResourceType, string> = { cms_page: 'typeCmsPage', cms_release: 'typeCmsRelease', kb_collection: 'typeKbCollection', document: 'typeDocument', conversation: 'typeConversation', prompt: 'typePrompt', commerce_quote: 'typeCommerceQuote', commerce_order: 'typeCommerceOrder', app_builder_canvas: 'typeAppBuilderCanvas', slides_canvas: 'typeSlidesCanvas', creative_brief: 'typeCreativeBrief', booking_manage: 'typeBookingManage', sign_request: 'typeSignRequest', campaign_approval: 'typeCampaignApproval', client_report: 'typeClientReport', collab_invite: 'typeCollabInvite' };
+const TYPE_LABEL_KEY: Record<BuiltinResourceType, string> = { cms_page: 'typeCmsPage', cms_release: 'typeCmsRelease', kb_collection: 'typeKbCollection', document: 'typeDocument', conversation: 'typeConversation', prompt: 'typePrompt', commerce_quote: 'typeCommerceQuote', commerce_order: 'typeCommerceOrder', app_builder_canvas: 'typeAppBuilderCanvas', slides_canvas: 'typeSlidesCanvas', creative_brief: 'typeCreativeBrief', booking_manage: 'typeBookingManage', sign_request: 'typeSignRequest', campaign_approval: 'typeCampaignApproval', client_report: 'typeClientReport', collab_invite: 'typeCollabInvite' };
+const typeLabelKey = (type: ResourceType): string => (isCanvasShareType(type) ? 'typeCanvas' : TYPE_LABEL_KEY[type]);
 
 /** R2 SR-5 — links the APP mints in feature flows (booking confirmations, sign
  *  invites, order-status emails), as opposed to links a person minted here.
@@ -163,7 +167,7 @@ export function SharingPage(): JSX.Element {
   const [label, setLabel] = useState('');
   const [expiry, setExpiry] = useState('');
   const [expiryError, setExpiryError] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
   // R2 SR-5 — mine/system split + paging.
   const [showSystem, setShowSystem] = useState(false);
   /** SHARE-UX-2 — expired/revoked links, collapsed but reachable. */
@@ -204,42 +208,38 @@ export function SharingPage(): JSX.Element {
     return () => { active = false; };
   }, [orgId, resourceType]);
 
-  const create = useCallback(async () => {
-    if (!orgId || !resourceId) return;
+  const create = useCallback(async (): Promise<void | false> => {
+    if (!orgId || !resourceId) return false;
     // R2 SR-4 — a bad expiry used to be SILENTLY dropped (the link minted
     // never-expiring, success toast and all). Named field error, no mint.
     const days = parseExpiry(expiry);
-    if (days === 'invalid') { setExpiryError(t('expiryInvalid')); return; }
+    if (days === 'invalid') { setExpiryError(t('expiryInvalid')); return false; }
     setExpiryError('');
-    setBusy(true);
-    try {
-      const minted = await createLink(orgId, {
-        resourceType,
-        resourceId,
-        ...(label.trim() ? { label: label.trim() } : {}),
-        ...(days !== null ? { expiresInDays: days } : {}),
-      });
-      const url = sharedPageUrl(minted.token);
-      setMintedUrl(url);
-      setLabel(''); setExpiry(''); setResourceId('');
-      loadLinks(orgId);
-      // SHARE-UX-3 — the claim now depends on the outcome. This used to be a
-      // fire-and-forget `copy(url)` followed by an UNCONDITIONAL "URL copied to
-      // your clipboard", so in any non-secure context the user got the copy
-      // helper's failure toast AND a success toast asserting the copy happened —
-      // for a token ADR 0448 P2 guarantees can never be re-read. `null`
-      // suppresses the helper's own success toast (this one is more specific);
-      // its FAILURE toast is not suppressible by design.
-      const res = await copyToClipboard(url, null);
-      setCopyFailed(!res.ok);
-      // R2 review F6 — the WORDS stopped lying here but the CHANNEL still did:
-      // "it could NOT be copied" was shipped through `toast.success`, i.e. a
-      // green tick that auto-dismisses in 4s, for the one message the user must
-      // act on before the (unrepeatable) token is gone. Variant follows outcome.
-      if (res.ok) toast.success(t('linkCreatedCopied'));
-      else toast.warning(t('linkCreatedNotCopied'));
-    } catch (e) { toast.error(e instanceof Error ? e.message : t('createFailed')); }
-    finally { setBusy(false); }
+    const minted = await createLink(orgId, {
+      resourceType,
+      resourceId,
+      ...(label.trim() ? { label: label.trim() } : {}),
+      ...(days !== null ? { expiresInDays: days } : {}),
+    });
+    const url = sharedPageUrl(minted.token);
+    setMintedUrl(url);
+    setLabel(''); setExpiry(''); setResourceId('');
+    loadLinks(orgId);
+    // SHARE-UX-3 — the claim now depends on the outcome. This used to be a
+    // fire-and-forget `copy(url)` followed by an UNCONDITIONAL "URL copied to
+    // your clipboard", so in any non-secure context the user got the copy
+    // helper's failure toast AND a success toast asserting the copy happened —
+    // for a token ADR 0448 P2 guarantees can never be re-read. `null`
+    // suppresses the helper's own success toast (this one is more specific);
+    // its FAILURE toast is not suppressible by design.
+    const res = await copyToClipboard(url, null);
+    setCopyFailed(!res.ok);
+    // R2 review F6 — the WORDS stopped lying here but the CHANNEL still did:
+    // "it could NOT be copied" was shipped through `toast.success`, i.e. a
+    // green tick that auto-dismisses in 4s, for the one message the user must
+    // act on before the (unrepeatable) token is gone. Variant follows outcome.
+    if (res.ok) toast.success(t('linkCreatedCopied'));
+    else toast.warning(t('linkCreatedNotCopied'));
   }, [orgId, resourceType, resourceId, label, expiry, loadLinks, t]);
 
   const revoke = useCallback(async (token: string) => {
@@ -283,7 +283,7 @@ export function SharingPage(): JSX.Element {
     return (
     <div key={l.tokenHash} className="surface-inset sharing-link">
       <div className="u-flex u-gap-2 u-items-center u-wrap">
-        <span className="chip">{t(TYPE_LABEL_KEY[l.resourceType])}</span>
+        <span className="chip">{t(typeLabelKey(l.resourceType))}</span>
         {/* SHARE-UX-2 — every row states whether it still works. */}
         <span className={chip.className}>{t(chip.key)}</span>
         {/* ADR 0887 D2 — a title the reader may not see is withheld, never
@@ -317,7 +317,7 @@ export function SharingPage(): JSX.Element {
           one dead state that is fully reversible, and the owner cannot guess it
           from anything else the row shows. */}
       {status === 'feature-off' ? (
-        <span className="u-label-sm">{t('featureOffBody', { feature: t(TYPE_LABEL_KEY[l.resourceType]) })}</span>
+        <span className="u-label-sm">{t('featureOffBody', { feature: t(typeLabelKey(l.resourceType)) })}</span>
       ) : null}
       {/* SHUX-5 — a spent view budget is terminal and IRREVERSIBLE (the count only
           climbs), so say so plainly rather than leaving the owner to compare
@@ -376,7 +376,12 @@ export function SharingPage(): JSX.Element {
 
   return (
     <div data-walkthrough="sharing.page">
-      <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('lede')} actions={orgPicker} />
+      <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('lede')} actions={orgPicker ? (
+        <>
+          {orgPicker}
+          <Button variant="primary" size="sm" onClick={() => { setExpiryError(''); setCreateOpen(true); }}><PlusIcon size={13} /> {t('createLink')}</Button>
+        </>
+      ) : undefined} />
 
       {/* HG-4 — the noun and the branch ORDER (failed → zero-orgs → children) are
           `OrgSelectionState`'s now. This page had the order inverted (the
@@ -387,10 +392,7 @@ export function SharingPage(): JSX.Element {
           loading affordance, keyed on that sentinel and not on `orgs`. */}
       <OrgSelectionState orgs={orgs} orgsFailed={orgsFailed} retry={retryOrgs}
         emptyBody={t('orgsEmptyClause')} failedBody={t('orgsFailedClause')} icon={<GlobeIcon />}>
-        <div className="sharing-layout">
-          {/* Mint form — a real <form> so Enter submits (SHARE-2). */}
-          <form className="surface-card u-gap-2" onSubmit={(e) => { e.preventDefault(); void create(); }}>
-            <h2 className="u-fs-16 u-m-0">{t('mintTitle')}</h2>
+        <div className="u-grid u-gap-4">
             {/* SHARE-UX-3/9 — the ONE moment the raw token exists. It is
                 announced (a conditionally-mounted Notice speaks nothing —
                 `ui/Notice.tsx`), and when the clipboard write failed it says so
@@ -406,6 +408,8 @@ export function SharingPage(): JSX.Element {
                 <Button variant="quiet" size="sm" onClick={() => { setMintedUrl(null); setCopyFailed(false); }} aria-label={t('dismissMinted')}>{t('dismissMinted')}</Button>
               </Notice>
             )}
+            {createOpen ? (
+            <CreateDialog title={t('mintTitle')} submitLabel={<><PlusIcon size={14} /> {t('createLink')}</>} canSubmit={!!resourceId} onSubmit={create} onClose={() => setCreateOpen(false)} errorFallback={t('createFailed')}>
             <SelectField label={t('fieldResourceType')} value={resourceType} onChange={(e) => setResourceType(e.target.value as ResourceType)}>
               <option value="cms_page">{t('typeCmsPage')}</option>
               <option value="kb_collection">{t('typeKbCollection')}</option>
@@ -420,10 +424,8 @@ export function SharingPage(): JSX.Element {
             </SelectField>
             <TextField label={t('fieldLabel')} value={label} onChange={(e) => setLabel(e.target.value)} placeholder={t('labelPlaceholder')} />
             <TextField label={t('fieldExpiry')} value={expiry} onChange={(e) => { setExpiry(e.target.value); if (expiryError) setExpiryError(''); }} inputMode="numeric" placeholder={t('expiryPlaceholder')} error={expiryError || undefined} />
-            <div className="u-flex u-justify-end">
-              <Button variant="primary" type="submit" disabled={busy || !resourceId}><PlusIcon /> {t('createLink')}</Button>
-            </div>
-          </form>
+            </CreateDialog>
+            ) : null}
 
           {/* Active links */}
           <div className="surface-card u-gap-2">

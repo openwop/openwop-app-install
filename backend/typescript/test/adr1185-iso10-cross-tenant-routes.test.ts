@@ -49,6 +49,7 @@
  */
 import { addSubjectNote, listSubjectNotes } from '../src/host/subjectMemory.js';
 import { orgSubject } from '../src/host/subject.js';
+import { createSignRequest, getSignRequestById } from '../src/features/crm/entities/signRequests.js';
 import { createCoupon } from '../src/features/commerce/commerceService.js';
 import { getProductSubscription, __putSubscriptionForTest } from '../src/features/commerce/subscriptions.js';
 import { RUN_RECORDS_TOGGLE } from '../src/features/destination-sync/syncRunRecords.js';
@@ -64,14 +65,23 @@ import { definitionVersions, getSettings as getEventDefinitionSettings, saveDefi
 import { toWireRunId } from '../src/host/v2Ids.js';
 import { getSetCookies } from './headerCookies.js';
 import { collectFeatureRatchetDeclarations } from './helpers/featureRatchetDeclarations.js';
-import { mergeFeatureDeclarations, reasonlessDeclarations, staleDeclarations } from './helpers/featureRatchetSeams.js';
+import { mergeFeatureDeclarations, reasonlessDeclarations, recordRegisteredRoutes, staleDeclarations, unownedDeclarations } from './helpers/featureRatchetSeams.js';
 import { bareRunId } from './support/bareRunId.js';
 import { generateKeyPairSync } from 'node:crypto';
 import { selfSignedCert } from './helpers/selfSignedCert.js';
 import { createWorkspace } from '../src/host/accessControlService.js';
 import { createWorkspaceSsoConnection, setWorkspaceSsoStatus } from '../src/host/auth/workspaceSso.js';
-import { saveConfig } from '../src/host/featureToggles/service.js';
+import { saveConfig, getStoredConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
+import { createRosterEntry } from '../src/host/rosterService.js';
+import { registerGoalVerifier } from '../src/features/goals/goalVerifiers.js';
+import { seedWorkforceEntities } from '../src/host/workforceService.js';
+import { issueApiKey } from '../src/features/developer-keys/apiKeyService.js';
+import { upsertCommitmentBySource, contentHashOf, recordMeeting } from '../src/features/assistant/assistantService.js';
+import { enqueueActionWithApproval } from '../src/host/actionQueue/approval.js';
+import { writeMemoryEntry } from '../src/host/inMemorySurfaces.js';
+import { recordRelayOwner } from '../src/messaging/relayOwner.js';
+import { putProposal, getProposal } from '../src/features/proposals/proposalsService.js';
 import { createLink } from '../src/features/sharing/sharingService.js';
 import { getUser } from '../src/features/users/usersService.js';
 import { __readAttachmentForTests } from '../src/host/collabAttachments.js';
@@ -86,9 +96,9 @@ import { readSiteLook } from '../src/host/siteBrand.js';
 import { createPage, getPage, listPages, listVersionSummaries, transitionPage, updatePage } from '../src/features/cms/cmsService.js';
 import { getAsset } from '../src/features/media/mediaService.js';
 import { createRedirect, listRedirects } from '../src/features/cms/redirectService.js';
-import { createFunnel, publishFunnel } from '../src/features/funnels/funnelsService.js';
+import { createFunnel, getFunnel, publishFunnel } from '../src/features/funnels/funnelsService.js';
 import { keepVisit, readVisit } from '../src/features/funnels/funnelVisits.js';
-import { createDraft as createExperimentDraft } from '../src/features/experiments/experimentsService.js';
+import { createDraft as createExperimentDraft, getExperiment } from '../src/features/experiments/experimentsService.js';
 import { addPeer as addPriorityPeer } from '../src/features/priority-matrix/federationService.js';
 import { createForm, recordSubmission, setFormStatus } from '../src/features/forms/formsService.js';
 import type { Storage } from '../src/storage/storage.js';
@@ -129,6 +139,8 @@ export type Call = (method: string, path: string, body?: unknown, headers?: Reco
 let BASE = '';
 let server: http.Server;
 let registered: string[] = [];
+/** Issue 6760 — whether an adopter package registered a route itself, recorded at boot. */
+let ownsRoute: (srcRel: string, route: string) => boolean = () => false;
 
 function client(): Call {
   let cookie = '';
@@ -151,9 +163,30 @@ function client(): Call {
 
 let alpha: Call;
 let bravo: Call;
+/** The outside collaborator bravo invited and granted its project to. */
+let grantee: Call;
 
 /** Bravo's seeded ids. */
 const ids = {
+  approval: '', // ISO-10 — the approval bravo's pending action waits on
+  hostBinding: '', // ISO-10 — bravo's host-event binding
+  persona: '', // ISO-10 — bravo's campaign-brief persona
+  commitment: '', meeting: '', pendingAction: '', // ISO-10 — bravo's assistant records
+  devKey: '', csmAccount: '', // ISO-10 — bravo's developer key and CSM account
+  memory: '', // ISO-10 — bravo's tenant-memory entry
+  voice: '', // ISO-10 — bravo's open voice session
+  bUser: '', // ISO-10 — bravo's own user id (relay owner)
+  msgRule: '', msgIdentity: '', // ISO-10 — bravo's messaging routing rule and identity
+  triggerSub: '', triggerSubWire: '', // ISO-10 — bravo's webhook trigger subscription (bare, and bound to bravo)
+  artRevision: '', // ISO-10 — the artifact projection's id for bravo's document revision
+  note: '', // ISO-10 — bravo's own memory note
+  connection: '', // ISO-10 — bravo's API-key connection
+  channel: '', // ISO-10 — bravo's channel
+  provisionedUser: '', // ISO-10 — a user record bravo provisioned
+  kanbanBoard: '', kanbanCard: '', // ISO-10 — bravo's kanban board and card
+  show: '', board: '', boardHandle: '', // ISO-10 — bravo's podcast show and advisory board
+  goal: '', // ISO-10 — bravo's goal, for the by-id goal routes
+  signRequest: '', // issue 7219 — bravo's signature request
   libraryAsset: '',
   release: '', releasePage: '', pageLink: '',
   component: '', // ADR 1365 — bravo's published page component
@@ -169,6 +202,7 @@ const ids = {
   kbDoc: '',
   clientNote: '', // a curated note in bravo's org memory (AGT-15)
   coupon: '', // bravo's commerce coupon (COM-01)
+  product: '', // ISO-10 commerce — bravo's product, also a line in bravo's cart
   productSub: 'psub:iso10-bravo', // bravo's product subscription with an erasure waiting (COM-06)
   eventDef: '', // bravo's event definition name key (ANL-01)
   webhook: '', // a webhook of bravo's that names no registrant (ADR 0755)
@@ -211,6 +245,11 @@ const ids = {
   project: '', // ISO-10 projects — bravo's project (seeded for the ADR 1197 grant)
   notebook: '', // ISO-10 notebooks — bravo's research notebook
   cbrief: '', // ISO-10 creative briefs — bravo's brief in bravo's client org
+  company: '', // ISO-10 CRM — bravo's company in bravo's client org
+  segment: '', // ISO-10 CRM — bravo's segment
+  userAgent: '', // ISO-10 agents — bravo's own user agent
+  roster: '', // ISO-10 agents — bravo's roster entry for that agent (the `:id` routes)
+  crmField: '', // ISO-10 CRM — bravo's custom contact field
   canvasBy: {} as Record<string, string>, // ISO-10 canvas editors — bravo's canvas per feature
 };
 /** ADR 0391 (a) — bravo's published blog post, and the SPA shell the door serves instead. */
@@ -341,7 +380,10 @@ beforeAll(async () => {
   delete process.env.OPENWOP_AUTH_DISABLE_COOKIES;
   delete process.env.OPENWOP_TEST_SEAM_ENABLED;
   delete process.env.OPENWOP_PACKS_TEST_NAMESPACE_ENABLED;
-  const app = await createApp({ port: 0, storageDsn: STORAGE_DSN, serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
+  const { ADOPTER_BACKEND_FEATURES, ADOPTER_FEATURE_DIRS } = await import('../src/features/adopterFeatures.generated.js');
+  const recorded = recordRegisteredRoutes<express.Express>(ADOPTER_BACKEND_FEATURES, ADOPTER_FEATURE_DIRS, byIdRoutes);
+  ownsRoute = recorded.ownsRoute;
+  const app = await createApp({ port: 0, storageDsn: STORAGE_DSN, serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false }).finally(recorded.restore);
   registered = byIdRoutes(app);
   appStorage = app.locals.storage as Storage;
   appHostSuite = app.locals.hostSuite as RunSweeperDeps['hostSuite'];
@@ -350,7 +392,9 @@ beforeAll(async () => {
   alpha = client();
   bravo = client();
   expect((await alpha('POST', '/host/openwop-app/test/login', { email: 'alpha@iso10.test', tenantId: T_A })).status).toBe(201);
-  expect((await bravo('POST', '/host/openwop-app/test/login', { email: 'bravo@iso10.test', tenantId: T_B })).status).toBe(201);
+  const bLogin = await bravo('POST', '/host/openwop-app/test/login', { email: 'bravo@iso10.test', tenantId: T_B });
+  expect(bLogin.status).toBe(201);
+  ids.bUser = String((bLogin.json?.user as { userId?: string } | undefined)?.userId);
 
   // Bravo's workflow (owned: the ownership row is what the owner gates read).
   const wf = await bravo('POST', '/host/openwop-app/workflows', {
@@ -403,7 +447,9 @@ beforeAll(async () => {
 
   // ADR 1197 P2 — an outside collaborator on a bravo project, with a file attached
   // to the project chat. The file's name carries the marker.
-  for (const id of ['users', 'analytics', PROJECTS_CLIENT_PORTAL_TOGGLE]) {
+  // 'orgs' gates the invite routes BEFORE `loadOrgOwned`, so it is on: alpha's refusal there
+  // comes from the org wall (ISO-10 access-control org routes).
+  for (const id of ['users', 'analytics', 'orgs', PROJECTS_CLIENT_PORTAL_TOGGLE]) {
     const t = getToggleDefault(id);
     if (t) await saveConfig({ ...t, status: 'on' }, 'test');
   }
@@ -423,6 +469,20 @@ beforeAll(async () => {
   const kd = await bravo('POST', `/host/openwop-app/kb/orgs/${enc(bOrgId)}/collections/${enc(ids.kbCollection)}/documents`, { title: 'doc', text: `text ${SECRET}`, folder: SECRET, tags: { product: [SECRET] } });
   expect(kd.status, kd.text).toBe(201);
   ids.kbDocument = String(kd.json?.documentId);
+  // Bravo's own profile state for the profiles/me routes: a memory note, a portfolio image,
+  // both agent pins and a knowledge binding, so each of alpha's calls has bravo state to aim at.
+  for (const id of ['profile-memory', 'twin-recall']) {
+    const d = getToggleDefault(id);
+    if (!d) throw new Error(`no toggle ${id}`);
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  const note = await bravo('POST', '/host/openwop-app/profiles/me/memory', { content: `bravo note ${SECRET}` });
+  expect(note.status, note.text).toBe(201);
+  ids.note = String(((note.json?.notes as Array<{ id?: string }> | undefined) ?? [])[0]?.id);
+  const bsk = await bravo('PUT', '/host/openwop-app/profiles/me/skills', { skills: [{ name: 'iso10skill', proficiency: 3 }] });
+  expect(bsk.status, bsk.text).toBe(200);
+  const port = await bravo('POST', '/host/openwop-app/profiles/me/portfolio', { token: ids.asset });
+  expect(port.status, port.text).toBe(201);
   const bProject = await bravo('POST', '/host/openwop-app/projects', { orgId: bOrgId, name: `project ${SECRET}` });
   expect(bProject.status, bProject.text).toBeLessThan(300);
   ids.project = String(bProject.json?.id);
@@ -433,6 +493,7 @@ beforeAll(async () => {
   expect(bNotebook.status, bNotebook.text).toBe(201);
   ids.notebook = String((bNotebook.json?.notebook as { id?: string } | undefined)?.id);
   // Bravo's creative brief (the creative-briefs toggle is default OFF).
+  { const d = getToggleDefault('scene-composer'); if (!d) throw new Error('no toggle scene-composer'); await saveConfig({ ...d, status: 'on' }, 'test'); }
   { const d = getToggleDefault('creative-briefs'); if (!d) throw new Error('no toggle creative-briefs'); await saveConfig({ ...d, status: 'on' }, 'test'); }
   const bBrief = await bravo('POST', `/host/openwop-app/creative-briefs/orgs/${enc(bOrgId)}/briefs`, { title: `brief ${SECRET}`, sceneDescription: 'a lamp on a desk' });
   expect(bBrief.status, bBrief.text).toBe(201);
@@ -445,6 +506,7 @@ beforeAll(async () => {
     ids.canvasBy[f] = String(c.json?.canvasId ?? (c.json?.canvas as { canvasId?: string } | undefined)?.canvasId);
   }
   const outsider = client();
+  grantee = outsider;
   const who = await outsider('POST', '/host/openwop-app/test/login', { email: 'outsider@iso10.test' });
   expect(who.status, who.text).toBe(201);
   const outsiderEmail = (await getUser(String((who.json?.user as { userId?: string } | undefined)?.userId)))?.email ?? '';
@@ -494,6 +556,9 @@ beforeAll(async () => {
   if (assistantOn) await saveConfig({ ...assistantOn, status: 'on' }, 'test');
   const componentsOn = getToggleDefault('cms-components');
   if (componentsOn) await saveConfig({ ...componentsOn, status: 'on' }, 'test');
+  // ISO-10 CMS org routes — the localization routes check this toggle BEFORE the org scope,
+  // so it is on: alpha's refusal then comes from the org wall, not from the toggle.
+  { const d = getToggleDefault('cms-localization'); if (!d) throw new Error('no toggle cms-localization'); await saveConfig({ ...d, status: 'on' }, 'test'); }
   const designer = { userId: 'user:iso10', mayDesign: async () => true };
   const card = await createComponent(T_B, ids.org, { name: `${SECRET} card`, design: CARD }, designer);
   ids.component = card.componentId;
@@ -503,7 +568,7 @@ beforeAll(async () => {
   writeFileSync(shellFile, SHELL);
   // Bravo's campaign (ADR 1154 D8): the campaign toggles are default OFF, so turn
   // them on for this app; the owner control below proves the routes answer.
-  for (const id of ['campaign-orchestration', 'campaign-brief', 'campaign-autopilot', 'campaign-ops', 'campaign-studio', 'campaign-intel']) {
+  for (const id of ['campaign-orchestration', 'campaign-brief', 'campaign-autopilot', 'campaign-ops', 'campaign-studio', 'campaign-intel', 'campaign-ops.client-reports', 'campaign-ops.external-collab', 'campaign-orchestration.autonomy', 'campaign-orchestration.variant-factory']) {
     const d = getToggleDefault(id);
     if (!d) throw new Error(`no toggle ${id}`);
     await saveConfig({ ...d, status: 'on' }, 'test');
@@ -535,10 +600,190 @@ beforeAll(async () => {
   const ctc = await bravo('POST', '/host/openwop-app/crm/contacts', { name: `bravo ${SECRET}`, email: 'bravo-touches@example.com' });
   expect(ctc.status, ctc.text).toBe(201);
   ids.contact = String(ctc.json?.contactId);
+  // ISO-10 CRM tenant routes — bravo's segment, custom field and suppressed address,
+  // and the lead-intelligence toggle (its routes check it before the org scope).
+  const bseg = await bravo('POST', '/host/openwop-app/crm/segments', { name: `bravo segment ${SECRET}` });
+  expect(bseg.status, bseg.text).toBeLessThan(300);
+  ids.segment = String(bseg.json?.segmentId ?? (bseg.json?.segment as { segmentId?: string } | undefined)?.segmentId);
+  const bfield = await bravo('POST', '/host/openwop-app/crm/fields', { key: 'iso10field', label: 'ISO10', type: 'string' });
+  expect(bfield.status, bfield.text).toBeLessThan(300);
+  const bfj = (bfield.json ?? {}) as Record<string, unknown>;
+  const bfdef = (bfj.def ?? bfj.field ?? bfj) as { defId?: string; id?: string };
+  ids.crmField = String(bfdef.defId ?? bfdef.id);
+  const bsup = await bravo('POST', '/host/openwop-app/crm/suppressions', { email: CRM_SUPPRESSED });
+  expect(bsup.status, bsup.text).toBeLessThan(300);
+  { const d = getToggleDefault('crm.lead-intelligence'); if (!d) throw new Error('no toggle crm.lead-intelligence'); await saveConfig({ ...d, status: 'on' }, 'test'); }
+  // ISO-10 CRM org routes — bravo's company in bravo's client org (the marker in its name).
+  const bco = await bravo('POST', `/host/openwop-app/crm/orgs/${enc(bOrgId)}/companies`, { name: `bravo co ${SECRET}` });
+  expect(bco.status, bco.text).toBe(201);
+  ids.company = String(bco.json?.companyId ?? (bco.json?.company as { companyId?: string } | undefined)?.companyId);
   // ADR 1246 D7 — bravo's brief, for the autosaved-draft routes.
   const brf = await bravo('POST', '/host/openwop-app/campaign-brief/briefs', { orgId: bOrgId, name: `brief ${SECRET}`, productName: SECRET });
   expect(brf.status, brf.text).toBe(201);
   ids.brief = String((brf.json?.brief as { id?: string } | undefined)?.id);
+  const bpers = await bravo('POST', '/host/openwop-app/campaign-brief/personas', { orgId: bOrgId, name: `persona ${SECRET}` });
+  expect(bpers.status, bpers.text).toBe(201);
+  ids.persona = String((bpers.json?.persona as { id?: string } | undefined)?.id);
+  // Bravo's team intent ledger on its project, and a goal (host-judged, manual continuation).
+  for (const id of ['team-intent-ledger', 'goals']) {
+    const d = getToggleDefault(id);
+    if (!d) throw new Error(`no toggle ${id}`);
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  const led = await bravo('POST', `/host/openwop-app/team-ledger/projects/${enc(ids.project)}`, {});
+  expect(led.status, led.text).toBeLessThan(300);
+  registerGoalVerifier('iso10:never', async () => ({ satisfied: false, confidence: 0, runId: 'iso10-none' }));
+  const goal = await bravo('POST', '/host/openwop-app/goals', { objective: `goal ${SECRET}`, completion: { check: 'verifier', verifierRef: 'iso10:never' }, continuation: { mode: 'manual' }, bounds: { maxLoopIterations: 5, runTimeoutMs: 60_000 } });
+  expect(goal.status, goal.text).toBeLessThan(300);
+  ids.goal = String(goal.json?.id);
+  // Bravo's messaging relay config: a connector, an identity and a routing rule.
+  const mcon = await bravo('POST', '/host/openwop-app/messaging/connectors', { channel: 'discord', connectorId: 'iso10conn', displayName: 'iso10 connector' });
+  expect(mcon.status, mcon.text).toBe(201);
+  // Store a real policy: with none stored, the GET answers a default stamped with the current time.
+  const mpol = await bravo('PUT', '/host/openwop-app/messaging/connectors/iso10conn/policy', { requireMention: true });
+  expect(mpol.status, mpol.text).toBe(200);
+  const mid = await bravo('POST', '/host/openwop-app/messaging/identities', { displayName: 'iso10 identity', peers: [{ channel: 'discord', peerId: 'iso10peer' }] });
+  expect(mid.status, mid.text).toBe(201);
+  ids.msgIdentity = String(mid.json?.identityId);
+  const mrule = await bravo('POST', '/host/openwop-app/messaging/routing', { pattern: 'iso10', workflowId: 'openwop-app.uppercase' });
+  expect(mrule.status, mrule.text).toBe(201);
+  ids.msgRule = String(mrule.json?.ruleId);
+  // Bravo's scheduled job (disabled, so it never fires) and a tenant-memory entry.
+  const sjob = await bravo('POST', '/host/openwop-app/scheduler/jobs', { jobId: 'iso10job', cronExpr: '0 0 1 1 *', workflowId: 'openwop-app.uppercase', enabled: false });
+  expect(sjob.status, sjob.text).toBe(201);
+  ids.memory = (await writeMemoryEntry(T_B, 'tenant-memory', { content: `memory ${SECRET}`, tags: ['iso10'] })).id;
+  const hbind = await bravo('POST', '/host/openwop-app/host-events/bindings', { eventType: 'host.iso10.test', workflowId: 'openwop-app.uppercase' });
+  expect(hbind.status, hbind.text).toBe(201);
+  ids.hostBinding = String(hbind.json?.bindingId ?? hbind.json?.id);
+  const bprompt = await bravo('POST', '/prompts', { templateId: 'iso10.prompt', version: '1.0.0', kind: 'system', text: `prompt ${SECRET}` });
+  expect(bprompt.status, bprompt.text).toBe(201);
+  // Bravo's developer key and CSM account.
+  ids.devKey = (await issueApiKey({ tenantId: T_B, name: 'iso10 key', createdBy: ids.bUser, scopes: ['runs:read'] })).key.keyId;
+  {
+    const d = getToggleDefault('csm');
+    if (!d) throw new Error('no toggle csm');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  const csma = await bravo('POST', '/host/openwop-app/csm/accounts', { name: `account ${SECRET}` });
+  expect(csma.status, csma.text).toBe(201);
+  ids.csmAccount = String(csma.json?.accountId);
+  // Bravo's manual-test run for one suite (its note carries the secret).
+  {
+    const d = getToggleDefault('manual-tests');
+    if (!d) throw new Error('no toggle manual-tests');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  const mtr = await bravo('PUT', '/host/openwop-app/manual-tests/runs/iso10-suite', { results: { c1: { status: 'fail', note: `note ${SECRET}` } } });
+  expect(mtr.status, mtr.text).toBe(200);
+  // Bravo's assistant records: a shared commitment, a meeting, a pending action, an enabled loop.
+  {
+    const d = getToggleDefault('assistant');
+    if (!d) throw new Error('no toggle assistant');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  ids.commitment = (await upsertCommitmentBySource(T_B, {
+    owner: { kind: 'self' }, description: `commitment ${SECRET}`,
+    source: { kind: 'manual', externalId: 'iso10-c', contentHash: contentHashOf('iso10-c'), capturedAt: new Date().toISOString() },
+  })).commitment.commitmentId;
+  ids.meeting = (await recordMeeting(T_B, { calendarEventId: 'iso10-cal', title: `meeting ${SECRET}`, startAt: new Date().toISOString() })).meetingId;
+  const pact = await enqueueActionWithApproval(T_B, { kind: 'nudge', payload: { to: 'someone@iso10.test' }, draft: `draft ${SECRET}` });
+  ids.pendingAction = pact.actionId;
+  ids.approval = String(pact.approvalId);
+  expect(ids.approval).not.toBe('undefined');
+  const aloop = await bravo('POST', '/host/openwop-app/assistant/loops/calendar-ingest/enable', {});
+  expect(aloop.status, aloop.text).toBe(200);
+  // Bravo's open voice session (tenant- and opener-bound; no read route).
+  {
+    const d = getToggleDefault('voice');
+    if (!d) throw new Error('no toggle voice');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  const vs = await bravo('POST', '/host/openwop-app/voice/session', {});
+  expect(vs.status, vs.text).toBe(201);
+  ids.voice = String((vs.json?.session as { sessionId?: string } | undefined)?.sessionId);
+  // A messaging session is written by inbound relay traffic, not by a route: insert bravo's.
+  expect(await appStorage.upsertMessagingSession({ sessionKey: 'iso10sess', tenantId: T_B, channel: 'discord', conversationId: 'iso10-conv', peerId: 'iso10peer', lastInboundAt: new Date().toISOString(), messageCount: 1 })).toBe(true);
+  // Bravo's activated relay device, owned by bravo (activation is a device handshake, not a route).
+  {
+    const d = getToggleDefault('channel-ingress');
+    if (!d) throw new Error('no toggle channel-ingress');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  await appStorage.upsertRelayDevice({ relayId: 'iso10relay', tenantId: T_B, channel: 'discord', deviceName: 'iso10 relay', status: 'active', registeredAt: new Date().toISOString() });
+  await recordRelayOwner('iso10relay', T_B, ids.bUser);
+  {
+    const d = getToggleDefault('marketplace');
+    if (!d) throw new Error('no toggle marketplace');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  // Bravo's webhook trigger subscription (RFC trigger bridge, outside the host prefix).
+  const tsub = await bravo('POST', '/trigger-subscriptions', { source: 'webhook', workflowId: 'openwop-app.uppercase' });
+  expect(tsub.status, tsub.text).toBe(201);
+  ids.triggerSubWire = String((tsub.json?.subscription as { subscriptionId?: string } | undefined)?.subscriptionId);
+  ids.triggerSub = bareRunId(ids.triggerSubWire);
+  // A draft proposal in bravo's tenant (proposals are minted by the miner, not a route).
+  await putProposal({ id: 'iso10-proposal', kind: 'automation', state: 'draft', title: `bravo ${SECRET}`, rationale: `bravo ${SECRET}`, artifact: { steps: ['bravo'] },
+    provenance: { sourceRunIds: ['iso10-run'] }, owner: { tenant: T_B, principal: 'iso10-bravo-principal' }, createdAt: new Date().toISOString() });
+  // A broadcast notification in bravo's tenant (no route creates one; the emitter writes storage).
+  await appStorage.insertNotification({ notificationId: 'iso10-notification', tenantId: T_B, type: 'system', priority: 'normal', status: 'unread', title: `bravo ${SECRET}`, message: `bravo ${SECRET}`, createdAt: new Date().toISOString() });
+  // Bravo's API-key connection, with channel ingress on. The display name carries no bravo slug.
+  {
+    const d = getToggleDefault('channel-ingress');
+    if (!d) throw new Error('no toggle channel-ingress');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  const bconn = await bravo('POST', '/host/openwop-app/connections', { provider: 'shippo', kind: 'api_key', secret: 'iso10-key', scope: 'workspace', displayName: 'iso10 connection' });
+  expect(bconn.status, bconn.text).toBeLessThan(300);
+  ids.connection = String(bconn.json?.connectionId ?? (bconn.json?.connection as { connectionId?: string } | undefined)?.connectionId);
+  // Bravo's channel. The name carries no bravo slug.
+  {
+    const d = getToggleDefault('channels');
+    if (!d) throw new Error('no toggle channels');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  const chn = await bravo('POST', '/host/openwop-app/channels', { name: 'iso10 channel' });
+  expect(chn.status, chn.text).toBe(201);
+  ids.channel = String((chn.json?.channel as { conversationId?: string } | undefined)?.conversationId);
+  // A shared workforce template, with bravo's OWN cutover status and a secret-marked migration journey.
+  await seedWorkforceEntities(); // the boot seed the test app does not run
+  const wfp = await bravo('PATCH', `/host/openwop-app/workforces/${enc(WFORCE)}`, { status: 'piloting' });
+  expect(wfp.status, wfp.text).toBe(200);
+  const wfm = await bravo('PATCH', `/host/openwop-app/workforces/${enc(WFORCE)}/migration`, { dataManifest: { dataSources: `bravo ${SECRET}`, sensitivity: 'internal', approvalModel: 'manual' } });
+  expect(wfm.status, wfm.text).toBe(200);
+  // A user record bravo provisioned. The principal carries no bravo slug: a 404 echoes the id.
+  const busr = await bravo('POST', '/host/openwop-app/users/users', { principalId: 'oidc:iso10-provisioned', displayName: 'iso10 provisioned' });
+  expect(busr.status, busr.text).toBe(201);
+  ids.provisionedUser = String(busr.json?.userId);
+  // Bravo's kanban board and one card on it. The names carry no bravo slug.
+  const kb = await bravo('POST', '/host/openwop-app/kanban/boards', { name: 'iso10 board' });
+  expect(kb.status, kb.text).toBe(201);
+  ids.kanbanBoard = String(kb.json?.boardId ?? kb.json?.id);
+  const kcard = await bravo('POST', `/host/openwop-app/kanban/boards/${enc(ids.kanbanBoard)}/cards`, { title: 'iso10 card' });
+  expect(kcard.status, kcard.text).toBeLessThan(300);
+  ids.kanbanCard = String(kcard.json?.cardId ?? kcard.json?.id ?? (kcard.json?.card as { cardId?: string; id?: string } | undefined)?.cardId ?? (kcard.json?.card as { id?: string } | undefined)?.id);
+  // Bravo's podcast show and advisory board. Names carry no bravo slug: ids and handles derive from them.
+  for (const id of ['podcasts', 'advisory-board']) {
+    const d = getToggleDefault(id);
+    if (!d) throw new Error(`no toggle ${id}`);
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  const show = await bravo('POST', '/host/openwop-app/podcasts/shows', { orgId: bOrgId, title: 'iso10 show', author: 'iso10 author' });
+  expect(show.status, show.text).toBe(201);
+  ids.show = String((show.json?.show as { id?: string } | undefined)?.id);
+  // Bravo's entity type and one record. The type NAME carries no bravo slug: a 404 echoes it.
+  {
+    const d = getToggleDefault('entities');
+    if (!d) throw new Error('no toggle entities');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  const etype = await bravo('POST', '/host/openwop-app/entities/types', { name: 'iso10btype', fields: [{ key: 'title', label: 'Title', type: 'string' }] });
+  expect(etype.status, etype.text).toBe(201);
+  const erec = await bravo('POST', '/host/openwop-app/entities/types/iso10btype/entities', { values: { title: `entity ${SECRET}` }, entityId: 'ISO10E1' });
+  expect(erec.status, erec.text).toBe(201);
+  const etax = await bravo('POST', '/host/openwop-app/entities/taxonomies', { name: 'iso10btax' });
+  expect(etax.status, etax.text).toBe(201);
+  const eterm = await bravo('POST', '/host/openwop-app/entities/taxonomies/iso10btax/terms', { slug: 'iso10term' });
+  expect(eterm.status, eterm.text).toBe(201);
 
   // ADR-1345 — a workspace with its own sign-on, turned on; the feature switch stays off.
   const ssoWs = await createWorkspace({ name: `sso ${SECRET}`, ownerSubject: 'bravo' });
@@ -557,7 +802,7 @@ beforeAll(async () => {
 
   // #6550 — bravo's film (the marker in its name), a saved rehearsal take, and
   // an approved playback of it, all through the real routes.
-  for (const id of ['films', 'documents', 'forms', 'commerce', 'analytics', 'experiments']) { // experiments: RTE-07's serve-defaults switch
+  for (const id of ['films', 'documents', 'forms', 'commerce', 'commerce-ucp', 'commerce-ucp-buyer', 'job-search', 'analytics', 'experiments', 'campaign-connectors', 'campaign-intel.multi-touch', 'custom-domains', 'dealers', 'discovery', 'production', 'sales-commissions', 'service-desk', 'analytics.heatmaps', 'bi', 'canvas-packs', 'comments', 'computer-use', 'creative-video', 'promotions', 'recommendations', 'webinars', 'commerce-connect', 'social-publishing', 'usage-analytics', 'whatsapp']) { // experiments: RTE-07's serve-defaults switch
     const d = getToggleDefault(id);
     if (!d) throw new Error(`no toggle ${id}`);
     await saveConfig({ ...d, status: 'on' }, 'test');
@@ -584,6 +829,55 @@ beforeAll(async () => {
   await keepVisit(T_B, live, BRAVO_VISIT, { stepId: live.steps[0]!.stepId });
   // COM-01 — bravo's coupon, switched on.
   ids.eventDef = (await saveDefinition(T_B, ids.org, { name: 'bravo-signup', category: 'form', props: [{ name: 'plan', type: 'string', required: true }], expectedVersion: 0 }, 'bravo')).nameKey;
+  // Issue 7219 — bravo's signature request, waiting for its signer.
+  ids.signRequest = (await createSignRequest({ tenantId: T_B, orgId: bOrgId, title: SECRET, target: { kind: 'document', id: 'd' }, contentHash: 'h', createdBy: 'bravo', signers: [{ signerId: 'signer-0', email: `${SECRET}@x.test`, status: 'pending' }] })).signRequestId;
+  // ISO-10 commerce org routes — bravo's product, and a stored cart line in bravo's cart, so a
+  // refused cart write that reached bravo's cart would change what bravo reads back.
+  const bprod = await bravo('POST', `/host/openwop-app/commerce/orgs/${enc(bOrgId)}/products`, { type: 'physical', name: `bravo product ${SECRET}`, price: 1000 });
+  expect(bprod.status, bprod.text).toBeLessThan(300);
+  ids.product = String(bprod.json?.productId ?? (bprod.json?.product as { productId?: string } | undefined)?.productId);
+  const bcart = await bravo('PUT', `/host/openwop-app/commerce/orgs/${enc(bOrgId)}/cart/items/${enc(ids.product)}`, { quantity: 2 });
+  expect(bcart.status, bcart.text).toBeLessThan(300);
+  // ISO-10 agent routes — bravo's own user agent (its system prompt carries the marker; its persona must not contain B_SLUG, because a 404 echoes the id alpha asked for).
+  const bagent = await bravo('POST', '/host/openwop-app/agents', { persona: 'iso10-b-agent', modelClass: 'chat', systemPrompt: `prompt ${SECRET}` });
+  expect(bagent.status, bagent.text).toBe(201);
+  ids.userAgent = String(bagent.json?.agentId);
+  {
+    const d = getToggleDefault('agent-deployments');
+    if (!d) throw new Error('no toggle agent-deployments');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  // Bravo's agent-eval suite (its task input carries the secret) and capture on for its agent.
+  {
+    const d = getToggleDefault('evals');
+    if (!d) throw new Error('no toggle evals');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  const esuite = await bravo('PUT', `/host/openwop-app/agent-evals/suites/${EVS}`, {
+    suiteId: 'iso10.evals.bravo', version: '1.0.0', modes: ['golden'], thresholds: { passScore: 1 },
+    tasks: [{ taskId: 'iso10', input: { q: SECRET }, expected: { kind: 'golden', match: { strategy: 'contains', value: 'done' } } }],
+  });
+  expect(esuite.status, esuite.text).toBe(200);
+  const ecap = await bravo('PUT', `/host/openwop-app/agent-evals/capture/${enc(ids.userAgent)}`, { enabled: true });
+  expect(ecap.status, ecap.text).toBe(200);
+  // The profile, knowledge, readiness and twin routes name a ROSTER entry (`getRosterEntry`).
+  ids.roster = (await createRosterEntry({ tenantId: T_B, persona: 'iso10-b-roster', agentRef: { agentId: ids.userAgent } })).rosterId;
+  for (const pinPath of ['pinned-agents', 'pinned-chat-agents']) {
+    const pinned = await bravo('PUT', `/host/openwop-app/profiles/me/${pinPath}/${enc(ids.roster)}`);
+    expect(pinned.status, pinned.text).toBe(200);
+  }
+  const bound = await bravo('POST', '/host/openwop-app/profiles/me/knowledge/bindings', { collectionId: ids.kbCollection });
+  expect(bound.status, bound.text).toBe(201);
+  // Bravo's advisory board, seated with that roster entry.
+  const board = await bravo('POST', '/host/openwop-app/advisors/boards', { orgId: bOrgId, name: 'iso10 board', advisors: [ids.roster] });
+  expect(board.status, board.text).toBe(201);
+  ids.board = String(board.json?.boardId);
+  ids.boardHandle = String(board.json?.handle);
+  { const d = getToggleDefault('twin-recall'); if (!d) throw new Error('no toggle twin-recall'); await saveConfig({ ...d, status: 'on' }, 'test'); }
+  // Bravo's profile for that entry, so bravo's own profile read answers and a refused
+  // profile or capability write that reached it would change what bravo reads back.
+  const bprof = await bravo('PUT', `/host/openwop-app/agents/${enc(ids.roster)}/profile`, { roleKey: 'r', autonomy: { specLevel: 'draft-only' } });
+  expect(bprof.status, bprof.text).toBeLessThan(300);
   ids.coupon = (await createCoupon({ tenantId: T_B, orgId: bOrgId, code: 'BRAVO10', type: 'percentage', value: 10, actor: 'bravo' })).couponId;
   await __putSubscriptionForTest({ subscriptionId: ids.productSub, tenantId: T_B, orgId: bOrgId, productId: SECRET, interval: 'monthly', unitPrice: 1, currency: 'USD', status: 'active', paymentMode: 'live', stripeSubscriptionId: 'sub_iso10', erasureOwed: ['h'], nextOrderAt: '2030-01-01T00:00:00.000Z', createdBy: 'bravo', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' });
   // EXP-05 — bravo's draft experiment on bravo's page (its measured traffic comes from Analytics).
@@ -632,6 +926,11 @@ beforeAll(async () => {
   const dVer = await bravo('POST', `/host/openwop-app/documents/orgs/${enc(bOrgId)}/documents/${enc(ids.doc)}/versions`, { content: `body ${SECRET}` });
   expect(dVer.status, dVer.text).toBe(201);
   ids.docVersion = String(dVer.json?.versionId);
+  // The artifact projection's own id for that revision, read from bravo's revision list.
+  const artRevs = await bravo('GET', `/host/openwop-app/artifacts/${enc(`document:${ids.doc}`)}/revisions`);
+  expect(artRevs.status, artRevs.text).toBe(200);
+  ids.artRevision = String(((artRevs.json?.revisions ?? artRevs.json?.items) as Array<{ revisionId?: string }> | undefined)?.[0]?.revisionId);
+  expect(ids.artRevision, artRevs.text).not.toBe('undefined');
   const dTpl = await bravo('POST', `/host/openwop-app/documents/orgs/${enc(bOrgId)}/templates`, { name: `template ${SECRET}`, kind: 'doc', promptBody: `prompt ${SECRET}` });
   expect(dTpl.status, dTpl.text).toBe(201);
   ids.docTemplate = String(dTpl.json?.templateId);
@@ -835,6 +1134,7 @@ const RUN_CASES: Case[] = [
   // Host twins of protocol reads: bare storage id, no wire guard in front.
   { routes: ['GET /host/openwop-app/runs/:runId/events/token'], method: 'GET', path: () => `${H}/runs/${ids.run}/events/token`, refuse: NF, ownerOk: true },
   { routes: ['GET /host/openwop-app/runs/:runId/debug-bundle'], method: 'GET', path: () => `${H}/runs/${ids.run}/debug-bundle`, refuse: NF, ownerOk: true },
+  { routes: ['GET /host/openwop-app/runs/:runId/actor-trail'], method: 'GET', path: () => `${H}/runs/${ids.run}/actor-trail`, refuse: NF, ownerOk: true },
   { routes: ['GET /host/openwop-app/runs/:runId/pin'], method: 'GET', path: () => `${H}/runs/${ids.run}/pin`, refuse: NF, ownerOk: true },
   { routes: ['GET /host/openwop-app/runs/:runId/revision'], method: 'GET', path: () => `${H}/runs/${ids.wfRun}/revision`, refuse: NF, ownerOk: true },
   { routes: ['GET /host/openwop-app/runs/:runId/interrupts'], method: 'GET', path: () => `${H}/runs/${ids.gateRun}/interrupts`, refuse: NF, ownerOk: true },
@@ -1006,6 +1306,7 @@ const CAMPAIGN_CASES: Case[] = [
       expect(r.text).toContain(SECRET);
     } },
   // ADR-1347 D2 — a verdict on another workspace's copy: refused, and no line lands in bravo's bank.
+  { routes: ['POST /host/openwop-app/scene-composer/orgs/:orgId/compose'], method: 'POST', path: () => `${H}/scene-composer/orgs/${enc(ids.org)}/compose`, body: () => ({ scene: { assetId: 'masset:any' }, items: [{ assetId: 'masset:any' }] }), refuse: NF },
   { routes: ['POST /host/openwop-app/campaign-brief/orgs/:orgId/hooks/verdicts'], method: 'POST', path: () => `${H}/campaign-brief/orgs/${enc(ids.org)}/hooks/verdicts`,
     body: () => ({ items: [{ text: 'alpha verdict', verdict: 'reject', reasonCode: 'off_brand' }] }), refuse: NF,
     intact: async () => {
@@ -1131,6 +1432,9 @@ const COLLAB_CASES: Case[] = [
   { routes: ['POST /host/openwop-app/collab/grants/:grantId/attachments'], method: 'POST', path: () => `${H}/collab/grants/${ids.grant}/attachments`,
     body: () => ({ name: 'injected.pdf', contentType: 'application/pdf', contentBase64: Buffer.from('%PDF-1.4\n%%EOF\n').toString('base64') }), refuse: NF, intact: attachmentIntact },
   { routes: ['DELETE /host/openwop-app/collab/grants/:grantId/attachments/:attachmentId'], method: 'DELETE', path: () => `${H}/collab/grants/${ids.grant}/attachments/${ids.attachment}`, refuse: NF, intact: attachmentIntact },
+  // ADR 1099 D11/D12 — the grant is checked before the section, the file or the button is looked up.
+  { routes: ['GET /host/openwop-app/collab/grants/:grantId/sections/:sectionId/assets/:assetId'], method: 'GET', path: () => `${H}/collab/grants/${ids.grant}/sections/any.section/assets/any`, refuse: NF, intact: attachmentIntact },
+  { routes: ['POST /host/openwop-app/collab/grants/:grantId/sections/:sectionId/actions/:actionId'], method: 'POST', path: () => `${H}/collab/grants/${ids.grant}/sections/any.section/actions/any`, body: () => ({ input: {} }), refuse: NF, intact: attachmentIntact },
 ];
 
 // ADR 1211 P0 (D8) — the asset serve route. Under `OPENWOP_ASSET_ACCESS=enforce` a
@@ -1411,6 +1715,13 @@ const CLIENT_REPORT_SCHEDULE_CASES: Case[] = (['pause', 'resume'] as const).map(
   refusedBy: (r) => { expect(r.json?.message, r.text).toBe('Client not found.'); },
 }));
 
+// Issue 6235 — deleting bravo's report definition: no such client, before any report is read.
+CLIENT_REPORT_SCHEDULE_CASES.push({
+  routes: ['DELETE /host/openwop-app/campaign-ops/clients/:orgId/report-definitions/:definitionId'], method: 'DELETE',
+  path: () => `${H}/campaign-ops/clients/${enc(ids.org)}/report-definitions/rdef_any`, refuse: NF,
+  refusedBy: (r) => { expect(r.json?.message, r.text).toBe('Client not found.'); },
+});
+
 // Campaign Studio AGT-15 — editing a client note in place. Alpha naming bravo's
 // org and note is told there is no such client, and bravo's note keeps its text.
 const CLIENT_NOTE_CASES: Case[] = [
@@ -1562,6 +1873,16 @@ const ONE_CHANGE_CASES: Case[] = [
 // COM-01 — switching a coupon names an org and a coupon; alpha naming bravo's is
 // refused before the coupon is read, and bravo's coupon stays on.
 const COUPONS = (): string => `${H}/commerce/orgs/${enc(ids.org)}/coupons`;
+// Issue 7219 — sending bravo's signer another invite: refused through bravo's org, and
+// refused when alpha names its own org with bravo's request.
+const RESEND = 'POST /host/openwop-app/crm/orgs/:orgId/sign-requests/:signRequestId/resend';
+const notResent = async (): Promise<void> => { const r = await getSignRequestById(ids.signRequest); expect(r?.signers[0]?.status).toBe('pending'); expect(r?.signers[0]).not.toHaveProperty('inviteResentAt'); };
+const SIGN_CASES: Case[] = [
+  { routes: [RESEND], note: "bravo's org", method: 'POST', path: () => `${H}/crm/orgs/${enc(ids.org)}/sign-requests/${enc(ids.signRequest)}/resend`, refuse: NF, intact: notResent },
+  { routes: [RESEND], note: "alpha's org", method: 'POST', path: () => `${H}/crm/orgs/${enc(alphaOrgId)}/sign-requests/${enc(ids.signRequest)}/resend`, refuse: NF, intact: notResent,
+    refusedBy: (r) => { expect(r.json?.message, r.text).toBe('Sign request not found.'); } },
+];
+
 const COUPON_CASES: Case[] = [
   { routes: ['PATCH /host/openwop-app/commerce/orgs/:orgId/coupons/:couponId'], method: 'PATCH', path: () => `${COUPONS()}/${enc(ids.coupon)}`, body: () => ({ active: false }), refuse: NF,
     intact: async () => { const r = await bravo('GET', COUPONS()); expect((r.json?.coupons as Array<{ couponId: string; active: boolean }>).find((c) => c.couponId === ids.coupon)?.active, r.text).toBe(true); } },
@@ -1922,6 +2243,2332 @@ const canvasEditorCases = (f: string): Case[] => {
   ];
 };
 
+// ISO-10 experiments and funnels, the rest of each family. Every route is org-scoped
+// through `authorizeOrgScope`: alpha naming bravo's client org is the same 404 as a
+// missing org, before any experiment or funnel is read or written, and bravo's
+// experiment and funnel are unchanged after every refused write.
+const EXO = (suffix = ''): string => `${H}/experiments/orgs/${enc(ids.org)}${suffix}`;
+const EXR = '/host/openwop-app/experiments/orgs/:orgId';
+const experimentState = async (): Promise<string> => JSON.stringify(await getExperiment(T_B, ids.org, ids.experiment));
+const EX_READ = (route: string, path: () => string): Case => ({ routes: [`GET ${EXR}${route}`], method: 'GET', path, refuse: NF, ownerOk: true });
+const EX_WRITE = (method: string, route: string, path: () => string, body?: unknown): Case =>
+  ({ routes: [`${method} ${EXR}${route}`], method, path, ...(body !== undefined ? { body: () => body } : {}), refuse: NF, snapshot: experimentState });
+const EXPERIMENT_ORG_CASES: Case[] = [
+  EX_READ('/experiments', () => EXO('/experiments')),
+  EX_READ('/experiments/:experimentId/gates', () => EXPERIMENT('/gates')),
+  EX_READ('/experiments/:experimentId/results', () => EXPERIMENT('/results')),
+  EX_READ('/power', () => EXO('/power?baselineRate=0.1&mde=0.02&alpha=0.05&power=0.8')),
+  EX_WRITE('POST', '/experiments', () => EXO('/experiments'), { name: 'alpha-was-here' }),
+  EX_WRITE('PATCH', '/experiments/:experimentId', () => EXPERIMENT(), { name: 'stolen' }),
+  EX_WRITE('DELETE', '/experiments/:experimentId', () => EXPERIMENT()),
+  EX_WRITE('POST', '/experiments/:experimentId/abandon', () => EXPERIMENT('/abandon'), {}),
+  EX_WRITE('POST', '/experiments/:experimentId/epoch', () => EXPERIMENT('/epoch'), {}),
+  EX_WRITE('POST', '/experiments/:experimentId/launch', () => EXPERIMENT('/launch'), {}),
+  EX_WRITE('POST', '/experiments/:experimentId/lock', () => EXPERIMENT('/lock'), {}),
+  EX_WRITE('POST', '/experiments/:experimentId/promote', () => EXPERIMENT('/promote'), { arm: 'b' }),
+  EX_WRITE('POST', '/experiments/:experimentId/stop', () => EXPERIMENT('/stop'), {}),
+];
+const FNO = (suffix = ''): string => `${H}/funnels/orgs/${enc(ids.org)}${suffix}`;
+const FNF = (suffix = ''): string => FNO(`/funnels/${enc(ids.funnel)}${suffix}`);
+const FNR = '/host/openwop-app/funnels/orgs/:orgId';
+const funnelState = async (): Promise<string> => JSON.stringify(await getFunnel(T_B, ids.org, ids.funnel));
+const FN_READ = (route: string, path: () => string, ownerOk = true): Case => ({ routes: [`GET ${FNR}${route}`], method: 'GET', path, refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const FN_WRITE = (method: string, route: string, path: () => string, body?: unknown): Case =>
+  ({ routes: [`${method} ${FNR}${route}`], method, path, ...(body !== undefined ? { body: () => body } : {}), refuse: NF, snapshot: funnelState });
+const FUNNEL_ORG_CASES: Case[] = [
+  FN_READ('/blueprints', () => FNO('/blueprints')),
+  FN_READ('/funnels', () => FNO('/funnels')),
+  FN_READ('/funnels/:funnelId/steps/:stepId/experiment/results', () => FNF('/steps/step-1/experiment/results'), false),
+  FN_WRITE('POST', '/funnels', () => FNO('/funnels'), { name: 'alpha-was-here' }),
+  FN_WRITE('POST', '/generate', () => FNO('/generate'), { goal: 'x' }),
+  FN_WRITE('PATCH', '/funnels/:funnelId', () => FNF(), { name: 'stolen' }),
+  FN_WRITE('DELETE', '/funnels/:funnelId', () => FNF()),
+  FN_WRITE('POST', '/funnels/:funnelId/archive', () => FNF('/archive'), {}),
+  FN_WRITE('POST', '/funnels/:funnelId/publish', () => FNF('/publish'), {}),
+  FN_WRITE('POST', '/funnels/:funnelId/unpublish', () => FNF('/unpublish'), {}),
+  FN_WRITE('POST', '/funnels/:funnelId/stats/rebuild', () => FNF('/stats/rebuild'), {}),
+  FN_WRITE('POST', '/funnels/:funnelId/steps/:stepId/experiment', () => FNF('/steps/step-1/experiment'), {}),
+  FN_WRITE('DELETE', '/funnels/:funnelId/steps/:stepId/experiment', () => FNF('/steps/step-1/experiment')),
+];
+
+// ISO-10 CRM org routes — companies, deals, tasks, pipelines, fields, activities, booking
+// links, sign requests, merges, reports, import and export. Every route goes through
+// `authorizeOrgScope` for the path's org (orgRoutes, bookingRoutes, signRoutes): alpha
+// naming bravo's client org is the same 404 as a missing org, before any record is read
+// or written. A refused write leaves bravo's list of that resource unchanged.
+const CRM_SUPPRESSED = 'bravo-suppressed@example.com';
+const CRMO = (suffix = ''): string => `${H}/crm/orgs/${enc(ids.org)}${suffix}`;
+const CRMR = '/host/openwop-app/crm/orgs/:orgId';
+const crmList = (resource: string) => async (): Promise<string> => (await bravo('GET', CRMO(`/${resource}`))).text;
+const CRM_QUERY: Record<string, string> = { '/duplicates': '?entityType=company', '/export': '?entityType=companies' };
+const CRM_FILL = (route: string): string => route
+  .replace(':companyId', enc(ids.company)).replace(/:[A-Za-z]+/g, 'x-1') + (CRM_QUERY[route] ?? '');
+const CRM_READ = (route: string, ownerOk = !route.includes(':') || route.startsWith('/companies/:companyId')): Case =>
+  ({ routes: [`GET ${CRMR}${route}`], method: 'GET', path: () => CRMO(CRM_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const CRM_WRITE = (method: string, route: string, body?: unknown): Case => {
+  const resource = route.split('/')[1] === 'company-merge-events' ? 'companies' : route.split('/')[1] === 'import' ? 'companies' : route.split('/')[1];
+  return { routes: [`${method} ${CRMR}${route}`], method, path: () => CRMO(CRM_FILL(route)), ...(body !== undefined ? { body: () => body } : {}), refuse: NF, snapshot: crmList(resource) };
+};
+const CRM_ORG_CASES: Case[] = [
+  ...['/activities', '/booking-links', '/booking-links/:bookingLinkId', '/booking-links/:bookingLinkId/bookings', '/companies', '/companies/:companyId',
+    '/company-merge-events', '/deals', '/deals/:dealId', '/deals/:dealId/stage-history', '/duplicates', '/export', '/fields', '/pipelines',
+    '/reports/pipeline', '/sign-requests', '/sign-requests/:signRequestId', '/tasks', '/tasks/:taskId'].map((r) => CRM_READ(r)),
+  CRM_WRITE('POST', '/activities', { kind: 'note', body: 'alpha-was-here' }),
+  CRM_WRITE('POST', '/booking-links', { name: 'alpha-was-here' }),
+  CRM_WRITE('PATCH', '/booking-links/:bookingLinkId', { name: 'stolen' }),
+  CRM_WRITE('DELETE', '/booking-links/:bookingLinkId'),
+  CRM_WRITE('POST', '/companies', { name: 'alpha-was-here' }),
+  CRM_WRITE('PATCH', '/companies/:companyId', { name: 'stolen' }),
+  CRM_WRITE('DELETE', '/companies/:companyId'),
+  CRM_WRITE('POST', '/companies/:companyId/merge', { intoCompanyId: 'x-1' }),
+  CRM_WRITE('POST', '/company-merge-events/:id/unmerge', {}),
+  CRM_WRITE('POST', '/deals', { name: 'alpha-was-here' }),
+  CRM_WRITE('PATCH', '/deals/:dealId', { name: 'stolen' }),
+  CRM_WRITE('DELETE', '/deals/:dealId'),
+  CRM_WRITE('POST', '/fields', { entity: 'contact', key: 'alpha', label: 'alpha', type: 'text' }),
+  CRM_WRITE('DELETE', '/fields/:defId'),
+  CRM_WRITE('POST', '/import', { kind: 'companies', rows: [] }),
+  CRM_WRITE('POST', '/pipelines', { name: 'alpha-was-here' }),
+  CRM_WRITE('PATCH', '/pipelines/:pipelineId', { name: 'stolen' }),
+  CRM_WRITE('DELETE', '/pipelines/:pipelineId'),
+  CRM_WRITE('POST', '/sign-requests', { title: 'alpha-was-here' }),
+  CRM_WRITE('POST', '/sign-requests/:signRequestId/void', {}),
+  CRM_WRITE('POST', '/tasks', { title: 'alpha-was-here' }),
+  CRM_WRITE('PATCH', '/tasks/:taskId', { title: 'stolen' }),
+  CRM_WRITE('DELETE', '/tasks/:taskId'),
+];
+
+// ISO-10 commerce org routes: products, fields, price lists, cart, orders, refunds,
+// payments, payouts, quotes, subscriptions, affiliates, reports, and the UCP client and
+// buyer lanes. Every route goes through commerce's `authz` (`authorizeOrgScope` for the
+// path's org, then the plan check), so alpha naming bravo's client org is the same 404 as
+// a missing org, and bravo's list of that resource is unchanged after a refused write.
+const COMO = (suffix = ''): string => `${H}/commerce/orgs/${enc(ids.org)}${suffix}`;
+const COMR = '/host/openwop-app/commerce/orgs/:orgId';
+const COM_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1') + (route === '/price' ? `?productId=${enc(ids.product)}` : '');
+/** Bravo's cart without its `updatedAt`: with no stored cart, `getCart` answers a fresh one
+ *  stamped with the clock, so only the cart's identity and lines are compared. */
+const comSnapshot = async (list: string): Promise<string> => {
+  const r = await bravo('GET', COMO(list));
+  if (list !== '/cart') return r.text;
+  const c = r.json as { cartId?: string; lines?: unknown } | undefined;
+  return JSON.stringify({ status: r.status, cartId: c?.cartId, lines: c?.lines });
+};
+const COM_READ = (route: string): Case =>
+  ({ routes: [`GET ${COMR}${route}`], method: 'GET', path: () => COMO(COM_FILL(route)), refuse: NF, ...(route.includes(':') ? {} : { ownerOk: true }) });
+const COM_WRITE = (method: string, route: string, list: string): Case =>
+  ({ routes: [`${method} ${COMR}${route}`], method, path: () => COMO(COM_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: () => comSnapshot(list) });
+const COMMERCE_ORG_CASES: Case[] = [
+  COM_WRITE('DELETE', '/cart', '/cart'),
+  COM_WRITE('DELETE', '/price-lists/:priceListId', '/price-lists'),
+  COM_WRITE('DELETE', '/product-fields/:defId', '/product-fields'),
+  COM_WRITE('DELETE', '/products/:productId', '/products'),
+  COM_WRITE('DELETE', '/subscriptions/:subscriptionId', '/subscriptions'),
+  COM_WRITE('DELETE', '/ucp/clients/:clientId', '/ucp/clients'),
+  COM_READ('/affiliates'),
+  COM_READ('/affiliates/payouts.csv'),
+  COM_READ('/cart'),
+  COM_READ('/coupons'),
+  COM_READ('/orders'),
+  COM_READ('/orders/:orderId'),
+  COM_READ('/orders/:orderId/refunds'),
+  COM_READ('/payments'),
+  COM_READ('/payouts'),
+  COM_READ('/price'),
+  COM_READ('/price-lists'),
+  COM_READ('/product-fields'),
+  COM_READ('/products'),
+  COM_READ('/products/:productId'),
+  COM_READ('/products/:productId/media'),
+  COM_READ('/products/:productId/movements'),
+  COM_READ('/quotes'),
+  COM_READ('/quotes/:quoteId'),
+  COM_READ('/quotes/:quoteId/revisions'),
+  COM_READ('/reports/summary'),
+  COM_READ('/subscriptions'),
+  COM_READ('/ucp-buyer/purchases'),
+  COM_READ('/ucp-buyer/purchases/:purchaseId'),
+  COM_READ('/ucp/clients'),
+  COM_WRITE('PATCH', '/price-lists/:priceListId', '/price-lists'),
+  COM_WRITE('PATCH', '/products/:productId', '/products'),
+  COM_WRITE('PATCH', '/quotes/:quoteId', '/quotes'),
+  COM_WRITE('POST', '/affiliates', '/affiliates'),
+  COM_WRITE('POST', '/affiliates/:affiliateId/payout', '/affiliates'),
+  COM_WRITE('POST', '/affiliates/:affiliateId/redact', '/affiliates'),
+  COM_WRITE('POST', '/cart/checkout', '/cart'),
+  COM_WRITE('POST', '/coupons', '/coupons'),
+  COM_WRITE('POST', '/orders', '/orders'),
+  COM_WRITE('POST', '/orders/:orderId/cancel', '/orders'),
+  COM_WRITE('POST', '/orders/:orderId/fulfillment', '/orders'),
+  COM_WRITE('POST', '/orders/:orderId/partial-refund', '/orders'),
+  COM_WRITE('POST', '/orders/:orderId/pay', '/orders'),
+  COM_WRITE('POST', '/orders/:orderId/refund', '/orders'),
+  COM_WRITE('POST', '/price-lists', '/price-lists'),
+  COM_WRITE('POST', '/product-fields', '/product-fields'),
+  COM_WRITE('POST', '/products', '/products'),
+  COM_WRITE('POST', '/quotes', '/quotes'),
+  COM_WRITE('POST', '/quotes/:quoteId/accept', '/quotes'),
+  COM_WRITE('POST', '/quotes/:quoteId/decline', '/quotes'),
+  COM_WRITE('POST', '/quotes/:quoteId/send', '/quotes'),
+  COM_WRITE('POST', '/subscriptions', '/subscriptions'),
+  COM_WRITE('POST', '/subscriptions/:subscriptionId/cycle', '/subscriptions'),
+  COM_WRITE('POST', '/ucp-buyer/catalog-search', '/ucp-buyer/purchases'),
+  COM_WRITE('POST', '/ucp-buyer/discover', '/ucp-buyer/purchases'),
+  COM_WRITE('POST', '/ucp-buyer/purchases', '/ucp-buyer/purchases'),
+  COM_WRITE('POST', '/ucp-buyer/purchases/:purchaseId/checkout', '/ucp-buyer/purchases'),
+  COM_WRITE('POST', '/ucp-buyer/purchases/:purchaseId/close', '/ucp-buyer/purchases'),
+  COM_WRITE('POST', '/ucp-buyer/purchases/:purchaseId/track', '/ucp-buyer/purchases'),
+  COM_WRITE('POST', '/ucp/clients', '/ucp/clients'),
+  COM_WRITE('PUT', '/cart/items/:productId', '/cart'),
+  COM_WRITE('PUT', '/orders/:orderId/project', '/orders'),
+];
+
+// ISO-10 campaign-ops client routes: the client record, approvers, assets, change sets,
+// collaborators and grants, intakes, jobs, memory, report definitions and reports,
+// requests, agent bindings, autonomy default and team. Every route goes through
+// `authorizeClient` (campaign-ops `routes.ts`), which answers a client the caller cannot
+// read with the same 404 as a missing one; the collaboration and reports routers call it
+// after their own sub-toggle. Bravo's read of that resource is unchanged after a refused write.
+const COPSO = (suffix = ''): string => `${H}/campaign-ops/clients/${enc(ids.org)}${suffix}`;
+const COPSR = '/host/openwop-app/campaign-ops/clients/:orgId';
+const COPS_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const COPS_READ = (route: string): Case =>
+  ({ routes: [`GET ${COPSR}${route}`], method: 'GET', path: () => COPSO(COPS_FILL(route)), refuse: NF, ...(route.includes(':') ? {} : { ownerOk: true }) });
+const COPS_WRITE = (method: string, route: string, list: string): Case =>
+  ({ routes: [`${method} ${COPSR}${route}`], method, path: () => COPSO(COPS_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', COPSO(list))).text });
+const CAMPAIGN_OPS_CLIENT_CASES: Case[] = [
+  COPS_WRITE('DELETE', '/agent-bindings/:bindingId', '/agent-bindings'),
+  COPS_WRITE('DELETE', '/approvers/:approverId', '/approvers'),
+  COPS_WRITE('DELETE', '/assets/:assetId', '/assets'),
+  COPS_WRITE('DELETE', '/collaborators/:collaboratorId/grants/:grantId', '/collaborators'),
+  COPS_WRITE('DELETE', '/memory', '/memory/notes'),
+  COPS_WRITE('DELETE', '/memory/notes/:noteId', '/memory/notes'),
+  COPS_READ(''),
+  COPS_READ('/agent-bindings'),
+  COPS_READ('/approvals/:approvalId/job'),
+  COPS_READ('/approvers'),
+  COPS_READ('/asset-candidates'),
+  COPS_READ('/assets'),
+  COPS_READ('/assets/:assetId'),
+  COPS_READ('/autonomy-default'),
+  COPS_READ('/change-sets'),
+  COPS_READ('/change-sets/:changeSetId'),
+  COPS_READ('/collaborators'),
+  COPS_READ('/collaborators/audit'),
+  COPS_READ('/collaborators/grantable'),
+  COPS_READ('/intakes'),
+  COPS_READ('/intakes/:intakeId'),
+  COPS_READ('/intakes/:intakeId/files/:fileId'),
+  COPS_READ('/jobs'),
+  COPS_READ('/jobs/:jobId'),
+  COPS_READ('/memory/notes'),
+  COPS_READ('/memory/proposals'),
+  COPS_READ('/memory/recall'),
+  COPS_READ('/memory/sources'),
+  COPS_READ('/report-definitions'),
+  COPS_READ('/report-definitions/:definitionId'),
+  COPS_READ('/reports'),
+  COPS_READ('/reports/:reportId'),
+  COPS_READ('/requests'),
+  COPS_READ('/requests/:requestId'),
+  COPS_READ('/runs/:runId/memory-receipts'),
+  COPS_READ('/team'),
+  COPS_WRITE('PATCH', '', ''),
+  COPS_WRITE('PATCH', '/report-definitions/:definitionId', '/report-definitions'),
+  COPS_WRITE('PATCH', '/requests/:requestId', '/requests'),
+  COPS_WRITE('POST', '/approvers', '/approvers'),
+  COPS_WRITE('POST', '/assets', '/assets'),
+  COPS_WRITE('POST', '/assets/:assetId/refresh', '/assets'),
+  COPS_WRITE('POST', '/change-sets/:changeSetId/approval-links', '/change-sets'),
+  COPS_WRITE('POST', '/change-sets/:changeSetId/request-approval', '/change-sets'),
+  COPS_WRITE('POST', '/collaborators', '/collaborators'),
+  COPS_WRITE('POST', '/collaborators/:collaboratorId/grants', '/collaborators'),
+  COPS_WRITE('POST', '/collaborators/:collaboratorId/status', '/collaborators'),
+  COPS_WRITE('POST', '/intakes/:intakeId/accept', '/intakes'),
+  COPS_WRITE('POST', '/intakes/:intakeId/reject', '/intakes'),
+  COPS_WRITE('POST', '/memory/notes', '/memory/notes'),
+  COPS_WRITE('POST', '/memory/proposals/:proposalId/approve', '/memory/notes'),
+  COPS_WRITE('POST', '/memory/proposals/:proposalId/reject', '/memory/notes'),
+  COPS_WRITE('POST', '/report-definitions', '/report-definitions'),
+  COPS_WRITE('POST', '/report-definitions/:definitionId/reports', '/report-definitions'),
+  COPS_WRITE('POST', '/report-definitions/:definitionId/runs', '/report-definitions'),
+  COPS_WRITE('POST', '/reports/:reportId/links', '/reports'),
+  COPS_WRITE('POST', '/reports/:reportId/withdraw', '/reports'),
+  COPS_WRITE('POST', '/requests', '/requests'),
+  COPS_WRITE('POST', '/requests/:requestId/answers', '/requests'),
+  COPS_WRITE('PUT', '/agent-bindings', '/agent-bindings'),
+  COPS_WRITE('PUT', '/autonomy-default', '/autonomy-default'),
+  COPS_WRITE('PUT', '/memory/sources', '/memory/notes'),
+];
+
+// ISO-10 CMS org routes: pages, versions, review, publish and schedule, page experiments,
+// locales and translation, shared sections, language settings and locale grants. Every
+// route goes through `requireCmsScope` (`cms/cmsScope.ts`), which sends any org but the
+// reserved system site through `requireOrgScope`: alpha naming bravo's client org is the
+// same 404 as a missing org. `:pageId` and `:versionId` are bravo's own page and version,
+// and bravo's read of that page, list or setting is unchanged after a refused write.
+const CMSO = (suffix = ''): string => `${H}/cms/orgs/${enc(ids.org)}${suffix}`;
+const CMSR = '/host/openwop-app/cms/orgs/:orgId';
+const CMS_FILL = (route: string): string => route
+  .replace(':pageId', enc(ids.page)).replace(':versionId', enc(ids.pageVersion)).replace(/:[A-Za-z]+/g, 'x-1');
+const CMS_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${CMSR}${route}`], method: 'GET', path: () => CMSO(CMS_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+/** Bravo's read, without the language settings' `updatedAt`: an org that never configured
+ *  localization reads a skeleton stamped with the clock (`host/contentLocales.ts`). */
+const cmsSnapshot = async (read: string): Promise<string> => {
+  const r = await bravo('GET', CMSO(CMS_FILL(read)));
+  if (read !== '/language-settings') return r.text;
+  const { updatedAt: _at, ...rest } = (r.json ?? {}) as Record<string, unknown>;
+  return JSON.stringify({ status: r.status, ...rest });
+};
+const CMS_BODY: Record<string, unknown> = {
+  '/language-settings': { baseLocale: 'en', supportedLocales: ['fr'], autoTranslateOnPublish: true },
+};
+const CMS_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${CMSR}${route}`], method, path: () => CMSO(CMS_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => CMS_BODY[route] ?? { title: 'alpha-was-here' } }), refuse: NF,
+    snapshot: () => cmsSnapshot(read) });
+const CMS_ORG_CASES: Case[] = [
+  CMS_WRITE('DELETE', '/pages/:pageId', '/pages/:pageId'),
+  CMS_WRITE('DELETE', '/pages/:pageId/experiments/:experimentId', '/pages/:pageId/experiments'),
+  CMS_WRITE('DELETE', '/pages/:pageId/schedule', '/pages/:pageId'),
+  CMS_WRITE('DELETE', '/pages/:pageId/schedule-unpublish', '/pages/:pageId'),
+  CMS_WRITE('DELETE', '/shared-sections/:sharedSectionId', '/shared-sections'),
+  CMS_READ('/language-settings', true),
+  CMS_READ('/locale-grants', true),
+  CMS_READ('/locale-grants/mine', true),
+  CMS_READ('/pages', true),
+  CMS_READ('/pages/:pageId', true),
+  CMS_READ('/pages/:pageId/experiments', true),
+  CMS_READ('/pages/:pageId/experiments/:experimentId', false),
+  CMS_READ('/pages/:pageId/experiments/:experimentId/gates', false),
+  CMS_READ('/pages/:pageId/experiments/:experimentId/results', false),
+  CMS_READ('/pages/:pageId/review', true),
+  CMS_READ('/pages/:pageId/translation-status', true),
+  CMS_READ('/pages/:pageId/versions', true),
+  CMS_READ('/pages/:pageId/versions/:versionId', true),
+  CMS_READ('/pages/by-slug/:slug', false),
+  CMS_READ('/shared-sections', true),
+  CMS_READ('/shared-sections/:sharedSectionId/pages', false),
+  CMS_WRITE('PATCH', '/pages/:pageId', '/pages/:pageId'),
+  CMS_WRITE('PATCH', '/pages/:pageId/experiments/:experimentId', '/pages/:pageId/experiments'),
+  CMS_WRITE('PATCH', '/shared-sections/:sharedSectionId', '/shared-sections'),
+  CMS_WRITE('POST', '/pages', '/pages'),
+  CMS_WRITE('POST', '/pages/:pageId/approve', '/pages/:pageId'),
+  CMS_WRITE('POST', '/pages/:pageId/archive', '/pages/:pageId'),
+  CMS_WRITE('POST', '/pages/:pageId/experiments', '/pages/:pageId/experiments'),
+  CMS_WRITE('POST', '/pages/:pageId/experiments/:experimentId/promote', '/pages/:pageId/experiments'),
+  CMS_WRITE('POST', '/pages/:pageId/experiments/:experimentId/start', '/pages/:pageId/experiments'),
+  CMS_WRITE('POST', '/pages/:pageId/experiments/:experimentId/stop', '/pages/:pageId/experiments'),
+  CMS_WRITE('POST', '/pages/:pageId/locales/:locale/publish', '/pages/:pageId'),
+  CMS_WRITE('POST', '/pages/:pageId/locales/:locale/unpublish', '/pages/:pageId'),
+  CMS_WRITE('POST', '/pages/:pageId/publish', '/pages/:pageId'),
+  CMS_WRITE('POST', '/pages/:pageId/reject', '/pages/:pageId'),
+  CMS_WRITE('POST', '/pages/:pageId/restore/:versionId', '/pages/:pageId'),
+  CMS_WRITE('POST', '/pages/:pageId/schedule', '/pages/:pageId'),
+  CMS_WRITE('POST', '/pages/:pageId/schedule-unpublish', '/pages/:pageId'),
+  CMS_WRITE('POST', '/pages/:pageId/sections/:sectionId/locales/:locale/confirm-source', '/pages/:pageId'),
+  CMS_WRITE('POST', '/pages/:pageId/submit', '/pages/:pageId'),
+  CMS_WRITE('POST', '/pages/:pageId/unpublish', '/pages/:pageId'),
+  CMS_WRITE('POST', '/rewrite-section', '/pages'),
+  CMS_WRITE('POST', '/shared-sections', '/shared-sections'),
+  CMS_WRITE('POST', '/translate-section', '/pages'),
+  CMS_WRITE('PUT', '/language-settings', '/language-settings'),
+  CMS_WRITE('PUT', '/locale-grants', '/locale-grants'),
+];
+
+// ISO-10 CRM tenant and lead routes. The contact, segment, field, suppression, sender,
+// sync, run and merge-event routes resolve their record inside the CALLER's tenant, so
+// alpha naming bravo's contact, segment, custom field or suppressed address is the same
+// 404 as a missing record. The lead routes go through `authorizeLeadClient`
+// (`crm/leadIntel/routes.ts`): the crm and lead-intelligence toggles, then
+// `requireOrgScope` for the path's client org, so alpha naming bravo's client is a 404.
+// After each refused write, bravo's read of the record or list is unchanged.
+const CRMT = (suffix: string): string => `${H}/crm${suffix}`;
+const CRMT_FILL = (route: string): string => route
+  .replace(':orgId', enc(ids.org))
+  .replace(/^\/merge-events\/:id/, '/merge-events/x-1')
+  .replace(':id', enc(ids.contact)).replace(':contactId', enc(ids.contact))
+  .replace(':segmentId', enc(ids.segment)).replace(':defId', enc(ids.crmField))
+  .replace(':email', enc(CRM_SUPPRESSED)).replace(/:[A-Za-z]+/g, 'x-1');
+const CRMT_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET /host/openwop-app/crm${route}`], method: 'GET', path: () => CRMT(CRMT_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+/** Bodies that pass each handler's validation, so the refusal comes from the record
+ *  lookup in alpha's tenant and not from a missing field. */
+const crmtBody = (route: string): unknown => ({
+  '/contacts/:id/convert': { orgId: ids.org },
+  '/contacts/:id/merge': { sourceContactId: ids.contact },
+  '/contacts/:id/merge-proposal': { sourceContactId: ids.contact },
+} as Record<string, unknown>)[route] ?? { name: 'alpha-was-here' };
+/** Removing a suppression is idempotent in the CALLER's tenant: alpha's own list has no
+ *  such address, so alpha reads `{removed:false}`, and bravo's suppression stays. */
+const CRMT_REFUSE: Record<string, number[]> = { '/suppressions/:email': [200] };
+const CRMT_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} /host/openwop-app/crm${route}`], method, path: () => CRMT(CRMT_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => crmtBody(route) }), refuse: CRMT_REFUSE[route] ?? NF,
+    snapshot: async () => (await bravo('GET', CRMT(CRMT_FILL(read)))).text });
+const CRM_TENANT_CASES: Case[] = [
+  CRMT_WRITE('DELETE', '/contacts/:id', '/contacts/:id'),
+  CRMT_WRITE('DELETE', '/contacts/:id/identifiers', '/contacts/:id'),
+  CRMT_WRITE('DELETE', '/fields/:defId', '/fields'),
+  CRMT_WRITE('DELETE', '/gmail-sync/:syncId', '/contacts/:id'),
+  CRMT_WRITE('DELETE', '/segments/:segmentId', '/segments/:segmentId'),
+  CRMT_WRITE('DELETE', '/sms-senders/:number', '/contacts/:id'),
+  CRMT_WRITE('DELETE', '/suppressions/:email', '/suppressions'),
+  CRMT_READ('/clients/:orgId/leads', true),
+  CRMT_READ('/clients/:orgId/leads/:contactId/assessments/:runId', false),
+  CRMT_READ('/clients/:orgId/leads/:contactId/grade', false),
+  CRMT_READ('/clients/:orgId/leads/:contactId/routing/:epoch', false),
+  CRMT_READ('/clients/:orgId/leads/models/:modelId', false),
+  CRMT_READ('/clients/:orgId/leads/models/:modelId/versions', false),
+  CRMT_READ('/clients/:orgId/leads/models/active', true),
+  CRMT_READ('/clients/:orgId/leads/routing-policy', true),
+  CRMT_READ('/clients/:orgId/leads/sla-settings', true),
+  CRMT_READ('/contacts/:contactId/score', true),
+  CRMT_READ('/contacts/:id', true),
+  CRMT_READ('/runs/:runId', false),
+  CRMT_READ('/segments/:segmentId', true),
+  CRMT_READ('/segments/:segmentId/estimate', true),
+  CRMT_READ('/segments/:segmentId/insights', true),
+  CRMT_READ('/segments/:segmentId/members', true),
+  CRMT_WRITE('PATCH', '/contacts/:id', '/contacts/:id'),
+  CRMT_WRITE('PATCH', '/gmail-sync/:syncId', '/contacts/:id'),
+  CRMT_WRITE('PATCH', '/segments/:segmentId', '/segments/:segmentId'),
+  CRMT_WRITE('POST', '/clients/:orgId/leads', '/clients/:orgId/leads'),
+  CRMT_WRITE('POST', '/clients/:orgId/leads/:contactId/grade', '/clients/:orgId/leads'),
+  CRMT_WRITE('POST', '/clients/:orgId/leads/:contactId/qualify', '/clients/:orgId/leads'),
+  CRMT_WRITE('POST', '/clients/:orgId/leads/:contactId/route', '/clients/:orgId/leads'),
+  CRMT_WRITE('POST', '/clients/:orgId/leads/models/:modelId', '/clients/:orgId/leads/models/active'),
+  CRMT_WRITE('POST', '/clients/:orgId/leads/models/:modelId/activate', '/clients/:orgId/leads/models/active'),
+  CRMT_WRITE('POST', '/clients/:orgId/leads/routing-policy', '/clients/:orgId/leads/routing-policy'),
+  CRMT_WRITE('POST', '/contacts/:id/convert', '/contacts/:id'),
+  CRMT_WRITE('POST', '/contacts/:id/identifiers', '/contacts/:id'),
+  CRMT_WRITE('POST', '/contacts/:id/merge', '/contacts/:id'),
+  CRMT_WRITE('POST', '/contacts/:id/merge-proposal', '/contacts/:id'),
+  CRMT_WRITE('POST', '/contacts/:id/triage', '/contacts/:id'),
+  CRMT_WRITE('POST', '/gmail-sync/:syncId/sync-now', '/contacts/:id'),
+  CRMT_WRITE('POST', '/merge-events/:id/unmerge', '/contacts/:id'),
+  CRMT_WRITE('PUT', '/clients/:orgId/leads/sla-settings', '/clients/:orgId/leads/sla-settings'),
+];
+
+// ISO-10 access-control org routes: the org itself, members and ownership, roles, teams,
+// groups, invites and collaborators. Every route loads the org through `loadOrgOwned`
+// (`routes/accessControl.ts`), which answers an org outside the caller's tenant with the
+// same 404 as a missing one, before any member, role or grant is read or written. After
+// each refused write (deleting the org, transferring its ownership, adding a member, ...)
+// bravo's read of the org or of that list is unchanged.
+const ORGSO = (suffix = ''): string => `${H}/orgs/${enc(ids.org)}${suffix}`;
+const ORGSR = '/host/openwop-app/orgs/:orgId';
+const ORGS_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const ORGS_READ = (route: string): Case =>
+  ({ routes: [`GET ${ORGSR}${route}`], method: 'GET', path: () => ORGSO(ORGS_FILL(route)), refuse: NF, ...(route.includes(':') ? {} : { ownerOk: true }) });
+const ORGS_WRITE = (method: string, route: string, list: string): Case =>
+  ({ routes: [`${method} ${ORGSR}${route}`], method, path: () => ORGSO(ORGS_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', ORGSO(list))).text });
+const ORGS_CASES: Case[] = [
+  ORGS_WRITE('DELETE', '', ''),
+  ORGS_WRITE('DELETE', '/collaborators/:collaboratorId/grants/:grantId', '/collaborators'),
+  ORGS_WRITE('DELETE', '/groups/:groupId', '/groups'),
+  ORGS_WRITE('DELETE', '/invites/:inviteId', '/invites'),
+  ORGS_WRITE('DELETE', '/members/:memberId', '/members'),
+  ORGS_WRITE('DELETE', '/roles/:roleId', '/roles'),
+  ORGS_WRITE('DELETE', '/teams/:teamId', '/teams'),
+  ORGS_READ(''),
+  ORGS_READ('/collaborators'),
+  ORGS_READ('/collaborators/audit'),
+  ORGS_READ('/collaborators/grantable'),
+  ORGS_READ('/groups'),
+  ORGS_READ('/invites'),
+  ORGS_READ('/member-candidates'),
+  ORGS_READ('/members'),
+  ORGS_READ('/roles'),
+  ORGS_READ('/teams'),
+  ORGS_WRITE('PATCH', '', ''),
+  ORGS_WRITE('PATCH', '/groups/:groupId', '/groups'),
+  ORGS_WRITE('PATCH', '/members/:memberId', '/members'),
+  ORGS_WRITE('PATCH', '/roles/:roleId', '/roles'),
+  ORGS_WRITE('PATCH', '/teams/:teamId', '/teams'),
+  ORGS_WRITE('POST', '/collaborators', '/collaborators'),
+  ORGS_WRITE('POST', '/collaborators/:collaboratorId/grants', '/collaborators'),
+  ORGS_WRITE('POST', '/collaborators/:collaboratorId/grants/:grantId/extend', '/collaborators'),
+  ORGS_WRITE('POST', '/groups', '/groups'),
+  ORGS_WRITE('POST', '/invites', '/invites'),
+  ORGS_WRITE('POST', '/member-lookup', '/members'),
+  ORGS_WRITE('POST', '/members', '/members'),
+  ORGS_WRITE('POST', '/members/:memberId/link', '/members'),
+  ORGS_WRITE('POST', '/members/:memberId/transfer-ownership', '/members'),
+  ORGS_WRITE('POST', '/members/add-existing', '/members'),
+  ORGS_WRITE('POST', '/roles', '/roles'),
+  ORGS_WRITE('POST', '/teams', '/teams'),
+];
+
+// ISO-10 email org routes: campaigns and their sends, review and test sends, templates and
+// their versions, topics, webhook configs, settings and approvers, deliverability and
+// preview. Every route goes through email's `authz` (`authorizeOrgScope` for the path's
+// org), so alpha naming bravo's client org is the same 404 as a missing org, and bravo's
+// read of that list or setting is unchanged after a refused write.
+const EMAILO = (suffix = ''): string => `${H}/email/orgs/${enc(ids.org)}${suffix}`;
+const EMAILR = '/host/openwop-app/email/orgs/:orgId';
+const EMAIL_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const EMAIL_READ = (route: string): Case =>
+  ({ routes: [`GET ${EMAILR}${route}`], method: 'GET', path: () => EMAILO(EMAIL_FILL(route)), refuse: NF, ...(route.includes(':') ? {} : { ownerOk: true }) });
+const EMAIL_WRITE = (method: string, route: string, list: string): Case =>
+  ({ routes: [`${method} ${EMAILR}${route}`], method, path: () => EMAILO(EMAIL_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', EMAILO(list))).text });
+const EMAIL_ORG_CASES: Case[] = [
+  EMAIL_WRITE('DELETE', '/campaigns/:campaignId', '/campaigns'),
+  EMAIL_WRITE('DELETE', '/templates/:templateId', '/templates'),
+  EMAIL_WRITE('DELETE', '/topics/:topicId', '/topics'),
+  EMAIL_WRITE('DELETE', '/webhook-configs/:webhookId', '/webhook-configs'),
+  EMAIL_READ('/campaigns'),
+  EMAIL_READ('/campaigns/:campaignId/engagement'),
+  EMAIL_READ('/campaigns/:campaignId/sends'),
+  EMAIL_READ('/deliverability'),
+  EMAIL_READ('/provider-status'),
+  EMAIL_READ('/settings'),
+  EMAIL_READ('/templates'),
+  EMAIL_READ('/templates/:templateId'),
+  EMAIL_READ('/templates/:templateId/versions'),
+  EMAIL_READ('/templates/:templateId/versions/:version'),
+  EMAIL_READ('/templates/:templateId/versions/:version/diff'),
+  EMAIL_READ('/topics'),
+  EMAIL_READ('/webhook-configs'),
+  EMAIL_WRITE('PATCH', '/templates/:templateId', '/templates'),
+  EMAIL_WRITE('PATCH', '/topics/:topicId', '/topics'),
+  EMAIL_WRITE('POST', '/campaigns', '/campaigns'),
+  EMAIL_WRITE('POST', '/campaigns/:campaignId/send', '/campaigns'),
+  EMAIL_WRITE('POST', '/campaigns/:campaignId/submit-review', '/campaigns'),
+  EMAIL_WRITE('POST', '/campaigns/:campaignId/test-send', '/campaigns'),
+  EMAIL_WRITE('POST', '/campaigns/:campaignId/withdraw-review', '/campaigns'),
+  EMAIL_WRITE('POST', '/deliverability/resume', '/deliverability'),
+  EMAIL_WRITE('POST', '/preview', '/templates'),
+  EMAIL_WRITE('POST', '/templates', '/templates'),
+  EMAIL_WRITE('POST', '/templates/:templateId/versions/:version/restore', '/templates'),
+  EMAIL_WRITE('POST', '/topics', '/topics'),
+  EMAIL_WRITE('POST', '/webhook-configs', '/webhook-configs'),
+  EMAIL_WRITE('PUT', '/settings', '/settings'),
+  EMAIL_WRITE('PUT', '/settings/approvers', '/settings'),
+];
+
+// ISO-10 campaign-orchestration campaign routes: the campaign, its autonomy binding,
+// command center and runs, dispatches, links, preflight, progress, variant sets and their
+// versions, versions, vetoes, workspace and projection. Each route loads the campaign
+// inside the CALLER's tenant, so alpha naming bravo's campaign is the same 404 as a
+// missing one. Bravo's read of the campaign (or of its autonomy, variant sets or vetoes)
+// is unchanged after a refused write.
+const CORCHO = (suffix = ''): string => `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}${suffix}`;
+const CORCHR = '/host/openwop-app/campaign-orchestration/campaigns/:campaignId';
+const CORCH_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const CORCH_READ = (route: string): Case =>
+  ({ routes: [`GET ${CORCHR}${route}`], method: 'GET', path: () => CORCHO(CORCH_FILL(route)), refuse: NF, ...(route.includes(':') ? {} : { ownerOk: true }) });
+const CORCH_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${CORCHR}${route}`], method, path: () => CORCHO(CORCH_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', CORCHO(read))).text });
+const CAMPAIGN_ORCH_CASES: Case[] = [
+  CORCH_WRITE('DELETE', '', ''),
+  CORCH_WRITE('DELETE', '/autonomy', '/autonomy'),
+  CORCH_READ(''),
+  CORCH_READ('/autonomy'),
+  CORCH_READ('/command'),
+  CORCH_READ('/command/runs/:runId/definition'),
+  CORCH_READ('/dispatches'),
+  CORCH_READ('/links'),
+  CORCH_READ('/preflight'),
+  CORCH_READ('/progress'),
+  CORCH_READ('/variant-sets'),
+  CORCH_READ('/variant-sets/:setId'),
+  CORCH_READ('/variant-sets/:setId/versions'),
+  CORCH_READ('/variant-sets/:setId/versions/:version'),
+  CORCH_READ('/versions'),
+  CORCH_READ('/vetoes'),
+  CORCH_READ('/workspace'),
+  CORCH_WRITE('PATCH', '', ''),
+  CORCH_WRITE('POST', '/project', ''),
+  CORCH_WRITE('POST', '/variant-sets', '/variant-sets'),
+  CORCH_WRITE('POST', '/vetoes/:vetoId', '/vetoes'),
+  CORCH_WRITE('PUT', '/autonomy', '/autonomy'),
+  CORCH_WRITE('PUT', '/variant-sets/:setId', '/variant-sets'),
+];
+
+// ISO-10 agent routes: a user agent's record and dispatch, its profile and capabilities,
+// connection readiness, knowledge (bindings, collections, documents, notes, retrieval,
+// memory) and twin. `:agentId` is bravo's OWN user agent (`storage.getUserAgent(tenantId,
+// …)`, ADR 0379 P1) and `:id` is bravo's roster entry for it (`getRosterEntry(tenantId, …)`);
+// both resolve inside the caller's tenant, so alpha naming either is the same 404 as a
+// missing agent. Built-in manifest agents are
+// shared by design and are not used here. Bravo's read of the agent, its profile, its
+// knowledge or its twin is unchanged after a refused write.
+const AGENTO = (suffix: string): string => `${H}/agents${suffix}`;
+const AGENT_FILL = (route: string): string => route
+  .replace(':agentId', enc(ids.userAgent)).replace(':id', enc(ids.roster)).replace(/:[A-Za-z]+/g, 'x-1');
+const AGENT_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET /host/openwop-app/agents${route}`], method: 'GET', path: () => AGENTO(AGENT_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const AGENT_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} /host/openwop-app/agents${route}`], method, path: () => AGENTO(AGENT_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', AGENTO(AGENT_FILL(read)))).text });
+const AGENT_CASES: Case[] = [
+  AGENT_WRITE('DELETE', '/:agentId', '/:agentId'),
+  AGENT_WRITE('DELETE', '/:id/capabilities/:capabilityId', '/:id/profile'),
+  AGENT_WRITE('DELETE', '/:id/knowledge/bindings/:collectionId', '/:id/knowledge'),
+  AGENT_WRITE('DELETE', '/:id/knowledge/collections/:collectionId/documents/:documentId', '/:id/knowledge'),
+  AGENT_WRITE('DELETE', '/:id/knowledge/notes/:noteId', '/:id/knowledge'),
+  AGENT_WRITE('DELETE', '/:id/twin', '/:id/twin'),
+  AGENT_READ('/:agentId', true),
+  AGENT_READ('/:id/connection-readiness', true),
+  AGENT_READ('/:id/knowledge', true),
+  AGENT_READ('/:id/knowledge/notes', true),
+  AGENT_READ('/:id/profile', true),
+  AGENT_READ('/:id/twin', true),
+  AGENT_WRITE('PATCH', '/:agentId', '/:agentId'),
+  AGENT_WRITE('POST', '/:agentId/dispatch', '/:agentId'),
+  AGENT_WRITE('POST', '/:id/knowledge/bindings', '/:id/knowledge'),
+  AGENT_WRITE('POST', '/:id/knowledge/collections', '/:id/knowledge'),
+  AGENT_WRITE('POST', '/:id/knowledge/collections/:collectionId/documents', '/:id/knowledge'),
+  AGENT_WRITE('POST', '/:id/knowledge/collections/:collectionId/documents/from-connection', '/:id/knowledge'),
+  AGENT_WRITE('POST', '/:id/knowledge/notes', '/:id/knowledge'),
+  AGENT_WRITE('POST', '/:id/knowledge/retrieve', '/:id/knowledge'),
+  AGENT_WRITE('PUT', '/:id/capabilities/:capabilityId', '/:id/profile'),
+  AGENT_WRITE('PUT', '/:id/knowledge/memory-writable', '/:id/knowledge'),
+  AGENT_WRITE('PUT', '/:id/profile', '/:id/profile'),
+  AGENT_WRITE('PUT', '/:id/twin', '/:id/twin'),
+];
+
+// ISO-10 job-search org routes: applications and their attestations, drafts, follow-ups,
+// the funnel, grants, listings and their visibility, and the job-search agent's steering,
+// provisioning and campaigns. Every route goes through `authorizeOrgScope` for the path's
+// org (`job-search/routes.ts`), so alpha naming bravo's client org is the same 404 as a
+// missing org, and bravo's read of that list or setting is unchanged after a refused write.
+const JOBSO = (suffix = ''): string => `${H}/job-search/orgs/${enc(ids.org)}${suffix}`;
+const JOBSR = '/host/openwop-app/job-search/orgs/:orgId';
+const JOBS_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const JOBS_READ = (route: string): Case =>
+  ({ routes: [`GET ${JOBSR}${route}`], method: 'GET', path: () => JOBSO(JOBS_FILL(route)), refuse: NF, ...(route.includes(':') ? {} : { ownerOk: true }) });
+const JOBS_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${JOBSR}${route}`], method, path: () => JOBSO(JOBS_FILL(route)), body: () => ({ name: 'alpha-was-here' }), refuse: NF,
+    snapshot: async () => (await bravo('GET', JOBSO(read))).text });
+const JOB_SEARCH_ORG_CASES: Case[] = [
+  JOBS_WRITE('DELETE', '/attestations/:attestationId', '/attestations'),
+  JOBS_WRITE('DELETE', '/grants/:grantId', '/grants'),
+  JOBS_READ('/agent/steering'),
+  JOBS_READ('/applications'),
+  JOBS_READ('/applications/:dealId/attestation-preview'),
+  JOBS_READ('/attestations'),
+  JOBS_READ('/drafts'),
+  JOBS_READ('/follow-ups'),
+  JOBS_READ('/funnel'),
+  JOBS_READ('/funnel-bundle'),
+  JOBS_READ('/grants'),
+  JOBS_READ('/listings'),
+  JOBS_READ('/listings/visibility'),
+  JOBS_WRITE('POST', '/agent/provision', '/agent/steering'),
+  JOBS_WRITE('POST', '/agent/queue-campaign', '/agent/steering'),
+  JOBS_WRITE('POST', '/applications', '/applications'),
+  JOBS_WRITE('POST', '/applications/:dealId/advance', '/applications'),
+  JOBS_WRITE('POST', '/attestations', '/attestations'),
+  JOBS_WRITE('POST', '/drafts/:dealId/:kind/approve', '/drafts'),
+  JOBS_WRITE('POST', '/follow-ups/:dealId/:stage/complete', '/follow-ups'),
+  JOBS_WRITE('POST', '/grants', '/grants'),
+  JOBS_WRITE('PUT', '/agent/steering', '/agent/steering'),
+  JOBS_WRITE('PUT', '/listings/visibility', '/listings/visibility'),
+];
+
+// ISO-10 knowledge-base org routes: collections, their documents, retrieval settings,
+// reindex (start, cancel, drain), search, RAG, media ingestion and quality. Every route
+// goes through `authorizeOrgScope` for the path's org (`kb/routes.ts`); `:collectionId`
+// and `:documentId` are bravo's own collection and document, so alpha naming bravo's
+// client org is the same 404 as a missing org, and bravo's read of that collection or
+// list is unchanged after a refused write.
+const KBOO = (suffix = ''): string => `${H}/kb/orgs/${enc(ids.org)}${suffix}`;
+const KBOR = '/host/openwop-app/kb/orgs/:orgId';
+const KBO_FILL = (route: string): string => route.replace(':collectionId', enc(ids.kbCollection)).replace(':documentId', enc(ids.kbDocument)).replace(/:[A-Za-z]+/g, 'x-1');
+const KBO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${KBOR}${route}`], method: 'GET', path: () => KBOO(KBO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const KBO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${KBOR}${route}`], method, path: () => KBOO(KBO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', KBOO(KBO_FILL(read)))).text });
+const KBO_CASES: Case[] = [
+  KBO_WRITE('DELETE', '/collections/:collectionId', '/collections/:collectionId'),
+  KBO_WRITE('DELETE', '/collections/:collectionId/documents/:documentId', '/collections/:collectionId/documents'),
+  KBO_READ('/collections', true),
+  KBO_READ('/collections/:collectionId', true),
+  KBO_READ('/collections/:collectionId/documents', true),
+  KBO_READ('/collections/:collectionId/documents/:documentId', true),
+  KBO_READ('/collections/:collectionId/reindex', true),
+  KBO_READ('/quality', true),
+  KBO_WRITE('PATCH', '/collections/:collectionId/retrieval', '/collections/:collectionId'),
+  KBO_WRITE('POST', '/collections', '/collections'),
+  KBO_WRITE('POST', '/collections/:collectionId/documents', '/collections/:collectionId/documents'),
+  KBO_WRITE('POST', '/collections/:collectionId/ingest-media-collection', '/collections/:collectionId'),
+  KBO_WRITE('POST', '/collections/:collectionId/rag', '/collections/:collectionId'),
+  KBO_WRITE('POST', '/collections/:collectionId/reindex', '/collections/:collectionId'),
+  KBO_WRITE('POST', '/collections/:collectionId/reindex/cancel', '/collections/:collectionId'),
+  KBO_WRITE('POST', '/collections/:collectionId/reindex/drain', '/collections/:collectionId'),
+  KBO_WRITE('POST', '/collections/:collectionId/search', '/collections/:collectionId'),
+];
+
+// ISO-10 media org routes: assets (upload, bulk, select, use, alt text, autotag, AI edit,
+// upscale and generate, provenance, usage) and collections, and the image providers.
+// Every route goes through `requireCmsScope` (media `authorize`) or `authorizeOrgScope`
+// (`imageGenRoutes.ts`), so alpha naming bravo's client org is the same 404 as a missing
+// org, and bravo's asset or collection list is unchanged after a refused write.
+const MEDIAOO = (suffix = ''): string => `${H}/media/orgs/${enc(ids.org)}${suffix}`;
+const MEDIAOR = '/host/openwop-app/media/orgs/:orgId';
+const MEDIAO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const MEDIAO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${MEDIAOR}${route}`], method: 'GET', path: () => MEDIAOO(MEDIAO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const MEDIAO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${MEDIAOR}${route}`], method, path: () => MEDIAOO(MEDIAO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', MEDIAOO(MEDIAO_FILL(read)))).text });
+const MEDIAO_CASES: Case[] = [
+  MEDIAO_WRITE('DELETE', '/assets/:assetId', '/assets'),
+  MEDIAO_WRITE('DELETE', '/collections/:collectionId', '/collections'),
+  MEDIAO_READ('/assets', true),
+  MEDIAO_READ('/assets/:assetId', false),
+  MEDIAO_READ('/assets/:assetId/provenance', false),
+  MEDIAO_READ('/assets/:assetId/usage', false),
+  MEDIAO_READ('/collections', true),
+  MEDIAO_READ('/image-providers', true),
+  MEDIAO_WRITE('PATCH', '/assets/:assetId', '/assets'),
+  MEDIAO_WRITE('POST', '/assets', '/assets'),
+  MEDIAO_WRITE('POST', '/assets/:assetId/ai-edit', '/assets'),
+  MEDIAO_WRITE('POST', '/assets/:assetId/ai-upscale', '/assets'),
+  MEDIAO_WRITE('POST', '/assets/:assetId/alt-text', '/assets'),
+  MEDIAO_WRITE('POST', '/assets/:assetId/autotag', '/assets'),
+  MEDIAO_WRITE('POST', '/assets/:assetId/use', '/assets'),
+  MEDIAO_WRITE('POST', '/assets/bulk', '/assets'),
+  MEDIAO_WRITE('POST', '/assets/generate', '/assets'),
+  MEDIAO_WRITE('POST', '/assets/select', '/assets'),
+  MEDIAO_WRITE('POST', '/collections', '/collections'),
+];
+
+// ISO-10 campaign-connectors org routes (`authorizeOrgScope` in `campaign-connectors/routes.ts`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const CCONNO = (suffix = ''): string => `${H}/campaign-connectors/orgs/${enc(ids.org)}${suffix}`;
+const CCONNR = '/host/openwop-app/campaign-connectors/orgs/:orgId';
+const CCONN_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const CCONN_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${CCONNR}${route}`], method: 'GET', path: () => CCONNO(CCONN_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const CCONN_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${CCONNR}${route}`], method, path: () => CCONNO(CCONN_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', CCONNO(CCONN_FILL(read)))).text });
+const CCONN_CASES: Case[] = [
+  CCONN_WRITE('DELETE', '/pixels/:platform', '/pixels'),
+  CCONN_READ('/catalog-feed', true),
+  CCONN_READ('/connector-settings/:platform', false),
+  CCONN_READ('/conversions', true),
+  CCONN_READ('/conversions/health', true),
+  CCONN_READ('/pixels', true),
+  CCONN_READ('/sync-status', true),
+  CCONN_WRITE('POST', '/catalog-feed/push', '/catalog-feed'),
+  CCONN_WRITE('POST', '/catalog-feed/rotate', '/catalog-feed'),
+  CCONN_WRITE('POST', '/conversions/dispatch', '/conversions'),
+  CCONN_WRITE('POST', '/sync/backfill', '/pixels'),
+  CCONN_WRITE('PUT', '/catalog-feed', '/catalog-feed'),
+  CCONN_WRITE('PUT', '/connector-settings/:platform', '/pixels'),
+  CCONN_WRITE('PUT', '/pixels', '/pixels'),
+];
+
+// ISO-10 dealers org routes (the org gate in `dealers/routes.ts`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const DEALERO = (suffix = ''): string => `${H}/dealers/orgs/${enc(ids.org)}${suffix}`;
+const DEALERR = '/host/openwop-app/dealers/orgs/:orgId';
+const DEALER_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const DEALER_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${DEALERR}${route}`], method: 'GET', path: () => DEALERO(DEALER_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const DEALER_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${DEALERR}${route}`], method, path: () => DEALERO(DEALER_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', DEALERO(DEALER_FILL(read)))).text });
+const DEALER_CASES: Case[] = [
+  DEALER_WRITE('DELETE', '/dealers/:dealerId', '/dealers'),
+  DEALER_WRITE('DELETE', '/dealers/:dealerId/portal-token', '/dealers'),
+  DEALER_WRITE('DELETE', '/outlets/:outletId', '/outlets'),
+  DEALER_READ('/dealers', true),
+  DEALER_READ('/dealers/:dealerId', false),
+  DEALER_READ('/dealers/:dealerId/outlets', false),
+  DEALER_READ('/outlets', true),
+  DEALER_READ('/outlets/:outletId', false),
+  DEALER_READ('/registrations', true),
+  DEALER_WRITE('PATCH', '/dealers/:dealerId', '/dealers'),
+  DEALER_WRITE('PATCH', '/outlets/:outletId', '/outlets'),
+  DEALER_WRITE('POST', '/dealers', '/dealers'),
+  DEALER_WRITE('POST', '/dealers/:dealerId/outlets', '/dealers'),
+  DEALER_WRITE('POST', '/dealers/:dealerId/portal-token', '/dealers'),
+];
+
+// ISO-10 campaign-studio org routes (the org gate in `campaign-studio/routes.ts`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const CSTUDIOO = (suffix = ''): string => `${H}/campaign-studio/orgs/${enc(ids.org)}${suffix}`;
+const CSTUDIOR = '/host/openwop-app/campaign-studio/orgs/:orgId';
+const CSTUDIO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const CSTUDIO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${CSTUDIOR}${route}`], method: 'GET', path: () => CSTUDIOO(CSTUDIO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const CSTUDIO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${CSTUDIOR}${route}`], method, path: () => CSTUDIOO(CSTUDIO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', CSTUDIOO(CSTUDIO_FILL(read)))).text });
+const CSTUDIO_CASES: Case[] = [
+  CSTUDIO_WRITE('DELETE', '/canvases/:canvasId', '/plans'),
+  CSTUDIO_WRITE('DELETE', '/canvases/:canvasId/campaign', '/plans'),
+  CSTUDIO_READ('/canvases/:canvasId', false),
+  CSTUDIO_READ('/canvases/:canvasId/campaign', false),
+  CSTUDIO_READ('/canvases/:canvasId/versions', false),
+  CSTUDIO_READ('/canvases/:canvasId/versions/:versionId', false),
+  CSTUDIO_READ('/catalog', true),
+  CSTUDIO_WRITE('PATCH', '/canvases/:canvasId', '/plans'),
+  CSTUDIO_WRITE('POST', '/canvases', '/plans'),
+  CSTUDIO_WRITE('POST', '/canvases/:canvasId/present-remote', '/plans'),
+  CSTUDIO_WRITE('POST', '/canvases/:canvasId/versions/:versionId/restore', '/plans'),
+  CSTUDIO_WRITE('POST', '/canvases/from-artifact', '/plans'),
+  CSTUDIO_WRITE('PUT', '/canvases/:canvasId/campaign', '/plans'),
+];
+
+// ISO-10 service-desk org routes (the org gate in `service-desk` routes). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const SDESKO = (suffix = ''): string => `${H}/service-desk/orgs/${enc(ids.org)}${suffix}`;
+const SDESKR = '/host/openwop-app/service-desk/orgs/:orgId';
+const SDESK_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const SDESK_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${SDESKR}${route}`], method: 'GET', path: () => SDESKO(SDESK_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const SDESK_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${SDESKR}${route}`], method, path: () => SDESKO(SDESK_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', SDESKO(SDESK_FILL(read)))).text });
+const SDESK_CASES: Case[] = [
+  SDESK_READ('/assignees', true),
+  SDESK_READ('/intake-config', true),
+  SDESK_READ('/tickets', true),
+  SDESK_READ('/tickets/:ticketId', false),
+  SDESK_WRITE('POST', '/intake-config/rotate-key', '/intake-config'),
+  SDESK_WRITE('POST', '/tickets', '/tickets'),
+  SDESK_WRITE('POST', '/tickets/:ticketId/assign', '/tickets'),
+  SDESK_WRITE('POST', '/tickets/:ticketId/messages', '/tickets'),
+  SDESK_WRITE('POST', '/tickets/:ticketId/messages/:messageId/retry', '/tickets'),
+  SDESK_WRITE('POST', '/tickets/:ticketId/priority', '/tickets'),
+  SDESK_WRITE('POST', '/tickets/:ticketId/status', '/tickets'),
+  SDESK_WRITE('PUT', '/intake-config', '/intake-config'),
+];
+
+// ISO-10 campaign-intel org routes. Most go through `authorizeOrgScope` (a uniform 404).
+// The UTM, attribution-settings, reconciliation and ad-map routes go through
+// `requireOrgScopeFor` instead, which asks `orgScopeGranted` in the CALLER's tenant and
+// answers 403 for any org the caller holds no scope on. That is uniform too: a missing
+// org gets the same 403 (each such case's control asserts it), so it tells alpha nothing
+// about bravo's org, and every read and write there is keyed by the caller's tenant.
+// Bravo's nearest list read in this family is unchanged after each refused write.
+const CINTEL_SCOPE_403 = new Set(['/admap', '/attribution/models', '/attribution-settings', '/reconciliation', '/utm-aliases', '/utm-aliases/:utmCampaign', '/utm-lint', '/utm-policy']);
+const cintelRefuse = (method: string, route: string): Pick<Case, 'refuse' | 'control'> => (CINTEL_SCOPE_403.has(route)
+  ? { refuse: [403], control: async () => {
+    const r = await alpha(method, `${H}/campaign-intel/orgs/org-iso10-none${route.replace(/:[A-Za-z]+/g, 'x-1')}`, method === 'GET' || method === 'DELETE' ? undefined : { name: 'alpha-was-here' });
+    expect(r.status, `a missing org: ${r.text.slice(0, 200)}`).toBe(403);
+  } }
+  : { refuse: NF });
+const CINTELO = (suffix = ''): string => `${H}/campaign-intel/orgs/${enc(ids.org)}${suffix}`;
+const CINTELR = '/host/openwop-app/campaign-intel/orgs/:orgId';
+const CINTEL_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const CINTEL_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${CINTELR}${route}`], method: 'GET', path: () => CINTELO(CINTEL_FILL(route)), ...cintelRefuse('GET', route), ...(ownerOk ? { ownerOk: true } : {}) });
+const CINTEL_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${CINTELR}${route}`], method, path: () => CINTELO(CINTEL_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), ...cintelRefuse(method, route),
+    snapshot: async () => (await bravo('GET', CINTELO(CINTEL_FILL(read)))).text });
+const CINTEL_CASES: Case[] = [
+  CINTEL_WRITE('DELETE', '/utm-aliases/:utmCampaign', '/utm-aliases'),
+  CINTEL_READ('/admap', true),
+  CINTEL_READ('/attribution-settings', true),
+  CINTEL_READ('/attribution/models', true),
+  CINTEL_READ('/reconciliation', true),
+  CINTEL_READ('/utm-aliases', true),
+  CINTEL_READ('/utm-policy', true),
+  CINTEL_WRITE('POST', '/utm-lint', '/utm-policy'),
+  CINTEL_WRITE('PUT', '/attribution-settings', '/attribution-settings'),
+  CINTEL_WRITE('PUT', '/utm-aliases', '/utm-aliases'),
+  CINTEL_WRITE('PUT', '/utm-policy', '/utm-policy'),
+];
+
+// ISO-10 discovery org routes (the org gate in `discovery/routes.ts`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const DISCOO = (suffix = ''): string => `${H}/discovery/orgs/${enc(ids.org)}${suffix}`;
+const DISCOR = '/host/openwop-app/discovery/orgs/:orgId';
+const DISCO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const DISCO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${DISCOR}${route}`], method: 'GET', path: () => DISCOO(DISCO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const DISCO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${DISCOR}${route}`], method, path: () => DISCOO(DISCO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', DISCOO(DISCO_FILL(read)))).text });
+const DISCO_CASES: Case[] = [
+  DISCO_WRITE('DELETE', '/collections/:collectionId', '/collections'),
+  DISCO_WRITE('DELETE', '/rules/:ruleId', '/rules'),
+  DISCO_READ('/collections', true),
+  DISCO_READ('/collections/:collectionId/resolve', false),
+  DISCO_READ('/rules', true),
+  DISCO_READ('/search', true),
+  DISCO_WRITE('PATCH', '/collections/:collectionId', '/collections'),
+  DISCO_WRITE('PATCH', '/rules/:ruleId', '/rules'),
+  DISCO_WRITE('POST', '/collections', '/collections'),
+  DISCO_WRITE('POST', '/embeddings/rebuild', '/rules'),
+  DISCO_WRITE('POST', '/rules', '/rules'),
+];
+
+// ISO-10 forms org routes (the org gate in `forms/routes.ts`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const FORMSOO = (suffix = ''): string => `${H}/forms/orgs/${enc(ids.org)}${suffix}`;
+const FORMSOR = '/host/openwop-app/forms/orgs/:orgId';
+const FORMSO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const FORMSO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${FORMSOR}${route}`], method: 'GET', path: () => FORMSOO(FORMSO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const FORMSO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${FORMSOR}${route}`], method, path: () => FORMSOO(FORMSO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', FORMSOO(FORMSO_FILL(read)))).text });
+const FORMSO_CASES: Case[] = [
+  FORMSO_WRITE('DELETE', '/forms/:formId', '/forms'),
+  FORMSO_WRITE('DELETE', '/forms/:formId/submissions/:submissionId', '/forms'),
+  FORMSO_READ('/form-templates', true),
+  FORMSO_READ('/forms', true),
+  FORMSO_READ('/forms/:formId', false),
+  FORMSO_READ('/forms/:formId/submissions', false),
+  FORMSO_WRITE('PATCH', '/forms/:formId', '/forms'),
+  FORMSO_WRITE('PATCH', '/forms/:formId/status', '/forms'),
+  FORMSO_WRITE('POST', '/forms', '/forms'),
+  FORMSO_WRITE('POST', '/forms/:formId/submissions/:submissionId/release', '/forms'),
+  FORMSO_WRITE('POST', '/forms/from-template', '/forms'),
+];
+
+// ISO-10 chat-widget org routes (the org gate in `chat-widget/routes.ts`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const CWIDGETO = (suffix = ''): string => `${H}/chat-widget/orgs/${enc(ids.org)}${suffix}`;
+const CWIDGETR = '/host/openwop-app/chat-widget/orgs/:orgId';
+const CWIDGET_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const CWIDGET_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${CWIDGETR}${route}`], method: 'GET', path: () => CWIDGETO(CWIDGET_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const CWIDGET_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${CWIDGETR}${route}`], method, path: () => CWIDGETO(CWIDGET_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', CWIDGETO(CWIDGET_FILL(read)))).text });
+const CWIDGET_CASES: Case[] = [
+  CWIDGET_WRITE('DELETE', '/widgets/:widgetId', '/widgets'),
+  CWIDGET_WRITE('DELETE', '/widgets/:widgetId/conversations/:threadId', '/widgets'),
+  CWIDGET_READ('/tool-catalog', true),
+  CWIDGET_READ('/widgets', true),
+  CWIDGET_READ('/widgets/:widgetId', false),
+  CWIDGET_READ('/widgets/:widgetId/conversations', false),
+  CWIDGET_READ('/widgets/:widgetId/conversations/:threadId', false),
+  CWIDGET_WRITE('PATCH', '/widgets/:widgetId', '/widgets'),
+  CWIDGET_WRITE('POST', '/widgets', '/widgets'),
+  CWIDGET_WRITE('POST', '/widgets/:widgetId/rotate-token', '/widgets'),
+];
+
+// ISO-10 commissions org routes (the org gate in `sales-commissions/routes.ts`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const COMMISO = (suffix = ''): string => `${H}/commissions/orgs/${enc(ids.org)}${suffix}`;
+const COMMISR = '/host/openwop-app/commissions/orgs/:orgId';
+const COMMIS_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const COMMIS_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${COMMISR}${route}`], method: 'GET', path: () => COMMISO(COMMIS_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const COMMIS_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${COMMISR}${route}`], method, path: () => COMMISO(COMMIS_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', COMMISO(COMMIS_FILL(read)))).text });
+const COMMIS_CASES: Case[] = [
+  COMMIS_WRITE('DELETE', '/plans/:planId', '/plans'),
+  COMMIS_READ('/plans', true),
+  COMMIS_READ('/plans/:planId', false),
+  COMMIS_READ('/statements', true),
+  COMMIS_READ('/statements/:statementId', false),
+  COMMIS_WRITE('PATCH', '/plans/:planId', '/plans'),
+  COMMIS_WRITE('POST', '/plans', '/plans'),
+  COMMIS_WRITE('POST', '/plans/:planId/statements/compute', '/plans'),
+  COMMIS_WRITE('POST', '/statements/:statementId/approve', '/statements'),
+  COMMIS_WRITE('POST', '/statements/:statementId/pay', '/statements'),
+];
+
+// ISO-10 production org routes (the org gate in `production/routes.ts`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const PRODNO = (suffix = ''): string => `${H}/production/orgs/${enc(ids.org)}${suffix}`;
+const PRODNR = '/host/openwop-app/production/orgs/:orgId';
+const PRODN_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const PRODN_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${PRODNR}${route}`], method: 'GET', path: () => PRODNO(PRODN_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const PRODN_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${PRODNR}${route}`], method, path: () => PRODNO(PRODN_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', PRODNO(PRODN_FILL(read)))).text });
+const PRODN_CASES: Case[] = [
+  PRODN_WRITE('DELETE', '/vendors/:vendorId', '/vendors'),
+  PRODN_READ('/plans', true),
+  PRODN_READ('/plans/:planId', false),
+  PRODN_READ('/vendors', true),
+  PRODN_READ('/vendors/:vendorId', false),
+  PRODN_WRITE('PATCH', '/vendors/:vendorId', '/vendors'),
+  PRODN_WRITE('POST', '/plans/:planId/status', '/plans'),
+  PRODN_WRITE('POST', '/reindex-kb', '/plans'),
+  PRODN_WRITE('POST', '/vendors', '/vendors'),
+  PRODN_WRITE('PUT', '/vendors/:vendorId/portfolio', '/vendors'),
+];
+
+// ISO-10 analytics org routes (the org gate in `analytics/routes.ts`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const ANALYTICSOO = (suffix = ''): string => `${H}/analytics/orgs/${enc(ids.org)}${suffix}`;
+const ANALYTICSOR = '/host/openwop-app/analytics/orgs/:orgId';
+const ANALYTICSO_QUERY: Record<string, string> = { '/heatmap': '?page=%2F', '/trend': '?days=30', '/warehouse/event-counts': '?from=2026-12-01&to=2026-12-02' };
+const ANALYTICSO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1') + (ANALYTICSO_QUERY[route] ?? '');
+const ANALYTICSO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${ANALYTICSOR}${route}`], method: 'GET', path: () => ANALYTICSOO(ANALYTICSO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const ANALYTICSO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${ANALYTICSOR}${route}`], method, path: () => ANALYTICSOO(ANALYTICSO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', ANALYTICSOO(ANALYTICSO_FILL(read)))).text });
+const ANALYTICSO_CASES: Case[] = [
+  ANALYTICSO_READ('/behavior/settings', true),
+  ANALYTICSO_READ('/events', true),
+  ANALYTICSO_READ('/heatmap', true),
+  ANALYTICSO_READ('/heatmap/pages', true),
+  ANALYTICSO_READ('/replay/sessions', true),
+  ANALYTICSO_READ('/replay/sessions/:sessionId/chunks/:index', false),
+  ANALYTICSO_READ('/summary', true),
+  ANALYTICSO_READ('/trend', true),
+  ANALYTICSO_READ('/warehouse/event-counts', true),
+  ANALYTICSO_WRITE('PUT', '/replay/eligibility', '/replay/sessions'),
+];
+
+// ISO-10 custom-domains org routes (the org gate in `custom-domains/routes.ts`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const CDOMAINO = (suffix = ''): string => `${H}/custom-domains/orgs/${enc(ids.org)}${suffix}`;
+const CDOMAINR = '/host/openwop-app/custom-domains/orgs/:orgId';
+const CDOMAIN_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const CDOMAIN_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${CDOMAINR}${route}`], method: 'GET', path: () => CDOMAINO(CDOMAIN_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const CDOMAIN_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${CDOMAINR}${route}`], method, path: () => CDOMAINO(CDOMAIN_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', CDOMAINO(CDOMAIN_FILL(read)))).text });
+const CDOMAIN_CASES: Case[] = [
+  CDOMAIN_WRITE('DELETE', '/domains/:hostname', '/domains'),
+  CDOMAIN_READ('/domains', true),
+  CDOMAIN_READ('/domains/:hostname/status', false),
+  CDOMAIN_READ('/site-brand', true),
+  CDOMAIN_WRITE('POST', '/domains', '/domains'),
+  CDOMAIN_WRITE('POST', '/domains/:hostname/retry', '/domains'),
+  CDOMAIN_WRITE('POST', '/domains/:hostname/verify', '/domains'),
+  CDOMAIN_WRITE('PUT', '/site-brand', '/site-brand'),
+];
+
+// ISO-10 bi org routes (the org gate in `features/bi`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const BIOO = (suffix = ''): string => `${H}/bi/orgs/${enc(ids.org)}${suffix}`;
+const BIOR = '/host/openwop-app/bi/orgs/:orgId';
+const BIO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const BIO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${BIOR}${route}`], method: 'GET', path: () => BIOO(BIO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const BIO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${BIOR}${route}`], method, path: () => BIOO(BIO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', BIOO(BIO_FILL(read)))).text });
+const BIO_CASES: Case[] = [
+  BIO_WRITE('DELETE', '/metrics/:metricId', '/metrics'),
+  BIO_READ('/metrics', true),
+  BIO_READ('/metrics/:metricId', false),
+  BIO_WRITE('PATCH', '/metrics/:metricId', '/metrics'),
+  BIO_WRITE('POST', '/metrics', '/metrics'),
+  BIO_WRITE('POST', '/metrics/:metricId/adopt', '/metrics'),
+  BIO_WRITE('POST', '/metrics/:metricId/run', '/metrics'),
+];
+
+// ISO-10 webinars org routes (the org gate in `features/webinars`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const WEBINARO = (suffix = ''): string => `${H}/webinars/orgs/${enc(ids.org)}${suffix}`;
+const WEBINARR = '/host/openwop-app/webinars/orgs/:orgId';
+const WEBINAR_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const WEBINAR_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${WEBINARR}${route}`], method: 'GET', path: () => WEBINARO(WEBINAR_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const WEBINAR_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${WEBINARR}${route}`], method, path: () => WEBINARO(WEBINAR_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', WEBINARO(WEBINAR_FILL(read)))).text });
+const WEBINAR_CASES: Case[] = [
+  WEBINAR_READ('/events', true),
+  WEBINAR_READ('/events/:eventId/pending', false),
+  WEBINAR_WRITE('POST', '/events', '/events'),
+  WEBINAR_WRITE('POST', '/events/:eventId/bind-form', '/events'),
+  WEBINAR_WRITE('POST', '/events/:eventId/pending/:pendingId/remove', '/events'),
+  WEBINAR_WRITE('POST', '/events/:eventId/push-registrants', '/events'),
+  WEBINAR_WRITE('POST', '/events/:eventId/sync', '/events'),
+];
+
+// ISO-10 prompts org routes (the org gate in `features/prompts`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const PROMPTOO = (suffix = ''): string => `${H}/prompts/orgs/${enc(ids.org)}${suffix}`;
+const PROMPTOR = '/host/openwop-app/prompts/orgs/:orgId';
+const PROMPTO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const PROMPTO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${PROMPTOR}${route}`], method: 'GET', path: () => PROMPTOO(PROMPTO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const PROMPTO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${PROMPTOR}${route}`], method, path: () => PROMPTOO(PROMPTO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', PROMPTOO(PROMPTO_FILL(read)))).text });
+const PROMPTO_CASES: Case[] = [
+  PROMPTO_WRITE('DELETE', '/entries/:entryId', '/entries'),
+  PROMPTO_READ('/entries', true),
+  PROMPTO_READ('/entries/:entryId', false),
+  PROMPTO_WRITE('PATCH', '/entries/:entryId', '/entries'),
+  PROMPTO_WRITE('POST', '/entries', '/entries'),
+  PROMPTO_WRITE('POST', '/entries/:entryId/render', '/entries'),
+];
+
+// ISO-10 recommendations org routes (the org gate in `features/recommendations`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const RECOO = (suffix = ''): string => `${H}/recommendations/orgs/${enc(ids.org)}${suffix}`;
+const RECOR = '/host/openwop-app/recommendations/orgs/:orgId';
+const RECO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1') + (route === '/resolve' ? '?slot=pdp' : '');
+const RECO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${RECOR}${route}`], method: 'GET', path: () => RECOO(RECO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const RECO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${RECOR}${route}`], method, path: () => RECOO(RECO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', RECOO(RECO_FILL(read)))).text });
+const RECO_CASES: Case[] = [
+  RECO_WRITE('DELETE', '/placements/:placementId', '/placements'),
+  RECO_READ('/placements', true),
+  RECO_READ('/resolve', true),
+  RECO_WRITE('PATCH', '/placements/:placementId', '/placements'),
+  RECO_WRITE('POST', '/affinity/rebuild', '/resolve'),
+  RECO_WRITE('POST', '/placements', '/placements'),
+];
+
+// ISO-10 sharing org routes (the org gate in `features/sharing`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const SHAREOO = (suffix = ''): string => `${H}/sharing/orgs/${enc(ids.org)}${suffix}`;
+const SHAREOR = '/host/openwop-app/sharing/orgs/:orgId';
+const SHAREO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const SHAREO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${SHAREOR}${route}`], method: 'GET', path: () => SHAREOO(SHAREO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const SHAREO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${SHAREOR}${route}`], method, path: () => SHAREOO(SHAREO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', SHAREOO(SHAREO_FILL(read)))).text });
+const SHAREO_CASES: Case[] = [
+  SHAREO_WRITE('DELETE', '/links/:token', '/links'),
+  SHAREO_READ('/links', true),
+  SHAREO_READ('/links/:token/frame-views', false),
+  SHAREO_WRITE('POST', '/links', '/links'),
+  SHAREO_WRITE('POST', '/links/:token/adopt', '/links'),
+  SHAREO_WRITE('POST', '/links/:token/verification/unlock', '/links'),
+];
+
+// ISO-10 promotions org routes (the org gate in `features/promotions`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const PROMOO = (suffix = ''): string => `${H}/promotions/orgs/${enc(ids.org)}${suffix}`;
+const PROMOR = '/host/openwop-app/promotions/orgs/:orgId';
+const PROMO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const PROMO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${PROMOR}${route}`], method: 'GET', path: () => PROMOO(PROMO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const PROMO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${PROMOR}${route}`], method, path: () => PROMOO(PROMO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', PROMOO(PROMO_FILL(read)))).text });
+const PROMO_CASES: Case[] = [
+  PROMO_WRITE('DELETE', '/promotions/:promotionId', '/promotions'),
+  PROMO_READ('/promotions', true),
+  PROMO_READ('/promotions/:promotionId', false),
+  PROMO_WRITE('PATCH', '/promotions/:promotionId', '/promotions'),
+  PROMO_WRITE('POST', '/promotions', '/promotions'),
+];
+
+// ISO-10 creative-video org routes (the org gate in `features/creative-video`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const CVIDEOO = (suffix = ''): string => `${H}/creative-video/orgs/${enc(ids.org)}${suffix}`;
+const CVIDEOR = '/host/openwop-app/creative-video/orgs/:orgId';
+const CVIDEO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const CVIDEO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${CVIDEOR}${route}`], method: 'GET', path: () => CVIDEOO(CVIDEO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const CVIDEO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${CVIDEOR}${route}`], method, path: () => CVIDEOO(CVIDEO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', CVIDEOO(CVIDEO_FILL(read)))).text });
+const CVIDEO_CASES: Case[] = [
+  CVIDEO_READ('/jobs', true),
+  CVIDEO_READ('/jobs/:jobId', false),
+  CVIDEO_READ('/video-models', true),
+  CVIDEO_WRITE('POST', '/generate', '/jobs'),
+  CVIDEO_WRITE('POST', '/text-to-video', '/jobs'),
+];
+
+// ISO-10 comments org routes (the org gate in `features/comments`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const COMMENTOO = (suffix = ''): string => `${H}/comments/orgs/${enc(ids.org)}${suffix}`;
+const COMMENTOR = '/host/openwop-app/comments/orgs/:orgId';
+const COMMENTO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1') + (route === '/comments' ? `?resourceType=kb_collection&resourceId=${ids.kbCollection}` : '');
+const COMMENTO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${COMMENTOR}${route}`], method: 'GET', path: () => COMMENTOO(COMMENTO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const COMMENTO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${COMMENTOR}${route}`], method, path: () => COMMENTOO(COMMENTO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', COMMENTOO(COMMENTO_FILL(read)))).text });
+const COMMENTO_CASES: Case[] = [
+  COMMENTO_WRITE('DELETE', '/comments/:commentId', '/comments'),
+  COMMENTO_READ('/comments', true),
+  COMMENTO_WRITE('PATCH', '/comments/:commentId', '/comments'),
+  COMMENTO_WRITE('POST', '/comments', '/comments'),
+];
+
+// ISO-10 capability-firewall routes. The rule set and the decision log are TENANT-wide
+// (vuln-scan H3): every handler reads and writes `tenantOf(req)` under tenant-level
+// authority and never reads the path's `:orgId`. So alpha naming bravo's org reads ALPHA's
+// own (default) policy and decisions, a rule PUT lands in alpha's own tenant, and the
+// side-effect-free simulator validates its body first. Bravo's rules are unchanged after
+// alpha's write.
+const CAPFW_ANSWER: Record<string, { refuse: number[]; body?: unknown }> = {
+  'GET /decisions': { refuse: [200] }, 'GET /rules': { refuse: [200] },
+  'PUT /rules': { refuse: [200], body: { rules: [] } }, 'POST /simulate': { refuse: [400] },
+};
+const CAPFWO = (suffix = ''): string => `${H}/capability-firewall/orgs/${enc(ids.org)}${suffix}`;
+const CAPFWR = '/host/openwop-app/capability-firewall/orgs/:orgId';
+const CAPFW_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const CAPFW_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${CAPFWR}${route}`], method: 'GET', path: () => CAPFWO(CAPFW_FILL(route)), refuse: CAPFW_ANSWER[`GET ${route}`]?.refuse ?? NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const CAPFW_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${CAPFWR}${route}`], method, path: () => CAPFWO(CAPFW_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => CAPFW_ANSWER[`${method} ${route}`]?.body ?? { name: 'alpha-was-here' } }), refuse: CAPFW_ANSWER[`${method} ${route}`]?.refuse ?? NF,
+    snapshot: async () => (await bravo('GET', CAPFWO(CAPFW_FILL(read)))).text });
+const CAPFW_CASES: Case[] = [
+  CAPFW_READ('/decisions', true),
+  CAPFW_READ('/rules', true),
+  CAPFW_WRITE('POST', '/simulate', '/rules'),
+  CAPFW_WRITE('PUT', '/rules', '/rules'),
+];
+
+// ISO-10 marketplace org routes (the org gate in `features/marketplace`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const MKTOO = (suffix = ''): string => `${H}/marketplace/orgs/${enc(ids.org)}${suffix}`;
+const MKTOR = '/host/openwop-app/marketplace/orgs/:orgId';
+const MKTO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const MKTO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${MKTOR}${route}`], method: 'GET', path: () => MKTOO(MKTO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const MKTO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${MKTOR}${route}`], method, path: () => MKTOO(MKTO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', MKTOO(MKTO_FILL(read)))).text });
+const MKTO_CASES: Case[] = [
+  MKTO_WRITE('DELETE', '/listings/:packName/reviews/:reviewId', ''),
+  MKTO_READ('/listings/:packName/reviews', false),
+  MKTO_WRITE('POST', '/listings/:packName/reviews', ''),
+];
+
+// ISO-10 computer-use org routes (the org gate in `features/computer-use`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const CUSEO = (suffix = ''): string => `${H}/computer-use/orgs/${enc(ids.org)}${suffix}`;
+const CUSER = '/host/openwop-app/computer-use/orgs/:orgId';
+const CUSE_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const CUSE_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${CUSER}${route}`], method: 'GET', path: () => CUSEO(CUSE_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const CUSE_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${CUSER}${route}`], method, path: () => CUSEO(CUSE_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', CUSEO(CUSE_FILL(read)))).text });
+const CUSE_CASES: Case[] = [
+  CUSE_READ('/sessions', true),
+  CUSE_READ('/sessions/:sessionId', false),
+  CUSE_WRITE('POST', '/sessions/:sessionId/abort', '/sessions'),
+];
+
+// ISO-10 evals org routes (the org gate in `features/evals`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const EVALOO = (suffix = ''): string => `${H}/evals/orgs/${enc(ids.org)}${suffix}`;
+const EVALOR = '/host/openwop-app/evals/orgs/:orgId';
+const EVALO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1') + (route === '/arena/rating' ? '?model=iso10-model' : '');
+const EVALO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${EVALOR}${route}`], method: 'GET', path: () => EVALOO(EVALO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const EVALO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${EVALOR}${route}`], method, path: () => EVALOO(EVALO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', EVALOO(EVALO_FILL(read)))).text });
+const EVALO_CASES: Case[] = [
+  EVALO_READ('/arena/rating', true),
+  EVALO_READ('/leaderboard', true),
+  EVALO_WRITE('POST', '/arena/match', '/arena/rating'),
+];
+
+// ISO-10 canvas-packs org routes (the org gate in `features/canvas-packs`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const CPACKOO = (suffix = ''): string => `${H}/canvas-packs/orgs/${enc(ids.org)}${suffix}`;
+const CPACKOR = '/host/openwop-app/canvas-packs/orgs/:orgId';
+const CPACKO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const CPACKO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${CPACKOR}${route}`], method: 'GET', path: () => CPACKOO(CPACKO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const CPACKO_CASES: Case[] = [
+  CPACKO_READ('/types', true),
+];
+
+// ISO-10 operations org routes (the org gate in `features/operations`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const OPSOO = (suffix = ''): string => `${H}/operations/orgs/${enc(ids.org)}${suffix}`;
+const OPSOR = '/host/openwop-app/operations/orgs/:orgId';
+const OPSO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const OPSO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${OPSOR}${route}`], method: 'GET', path: () => OPSOO(OPSO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const OPSO_CASES: Case[] = [
+  OPSO_READ('/webhooks/summary', true),
+];
+
+// ISO-10 sales-maps org routes (the org gate in `features/sales-maps`). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const SMAPSO = (suffix = ''): string => `${H}/sales-maps/orgs/${enc(ids.org)}${suffix}`;
+const SMAPSR = '/host/openwop-app/sales-maps/orgs/:orgId';
+const SMAPS_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const SMAPS_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${SMAPSR}${route}`], method, path: () => SMAPSO(SMAPS_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', SMAPSO(SMAPS_FILL(read)))).text });
+const SMAPS_CASES: Case[] = [
+  SMAPS_WRITE('POST', '/geocode', ''),
+];
+
+// ISO-10 social org routes (the org gate in the `social` routes). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const SOCIALOO = (suffix = ''): string => `${H}/social/orgs/${enc(ids.org)}${suffix}`;
+const SOCIALOR = '/host/openwop-app/social/orgs/:orgId';
+const SOCIALO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const SOCIALO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${SOCIALOR}${route}`], method: 'GET', path: () => SOCIALOO(SOCIALO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const SOCIALO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${SOCIALOR}${route}`], method, path: () => SOCIALOO(SOCIALO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', SOCIALOO(SOCIALO_FILL(read)))).text });
+const SOCIALO_CASES: Case[] = [
+  SOCIALO_WRITE('DELETE', '/posts/:postId', '/posts'),
+  SOCIALO_READ('/posts', true),
+  SOCIALO_READ('/posts/:postId', false),
+  SOCIALO_WRITE('PATCH', '/posts/:postId', '/posts'),
+  SOCIALO_WRITE('POST', '/posts', '/posts'),
+  SOCIALO_WRITE('POST', '/posts/:postId/cancel', '/posts'),
+];
+
+// ISO-10 whatsapp org routes (the org gate in the `whatsapp` routes). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+// WhatsApp settings belong to the whole workspace: the route answers only at the caller's OWN
+// workspace root (`whatsapp/routes.ts`, `req.params.orgId !== tenantOf(req)` → 404). So the
+// probe names bravo's workspace root, which bravo reads and alpha gets the uniform 404 for.
+const WAOO = (suffix = ''): string => `${H}/whatsapp/orgs/${enc(T_B)}${suffix}`;
+const WAOR = '/host/openwop-app/whatsapp/orgs/:orgId';
+const WAO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const WAO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${WAOR}${route}`], method: 'GET', path: () => WAOO(WAO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const WAO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${WAOR}${route}`], method, path: () => WAOO(WAO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', WAOO(WAO_FILL(read)))).text });
+const WAO_CASES: Case[] = [
+  WAO_WRITE('DELETE', '/attestation', '/attestation'),
+  WAO_READ('/attestation', true),
+  WAO_READ('/connections', true),
+  WAO_READ('/delivery-failures', true),
+  // No owner control: `/health` needs a `connectionId`, and bravo's fixture has no WhatsApp connection.
+  WAO_READ('/health', false),
+  WAO_WRITE('PUT', '/attestation', '/attestation'),
+];
+
+// ISO-10 work-graph org routes (the org gate in the `work-graph` routes). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const WGRAPHO = (suffix = ''): string => `${H}/work-graph/orgs/${enc(ids.org)}${suffix}`;
+const WGRAPHR = '/host/openwop-app/work-graph/orgs/:orgId';
+const WGRAPH_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const WGRAPH_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${WGRAPHR}${route}`], method: 'GET', path: () => WGRAPHO(WGRAPH_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const WGRAPH_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${WGRAPHR}${route}`], method, path: () => WGRAPHO(WGRAPH_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', WGRAPHO(WGRAPH_FILL(read)))).text });
+const WGRAPH_CASES: Case[] = [
+  WGRAPH_READ('/settings', true),
+  WGRAPH_READ('/suggestions', true),
+  WGRAPH_WRITE('POST', '/suggestions/:id/accept', '/suggestions'),
+  WGRAPH_WRITE('POST', '/suggestions/:id/dismiss', '/suggestions'),
+  WGRAPH_WRITE('POST', '/suggestions/refresh', '/suggestions'),
+  WGRAPH_WRITE('PUT', '/settings', '/settings'),
+];
+
+// ISO-10 scheduled-chats org routes (the org gate in the `scheduled-chats` routes). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const SCHEDCOO = (suffix = ''): string => `${H}/scheduled-chats/orgs/${enc(ids.org)}${suffix}`;
+const SCHEDCOR = '/host/openwop-app/scheduled-chats/orgs/:orgId';
+const SCHEDCO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const SCHEDCO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${SCHEDCOR}${route}`], method: 'GET', path: () => SCHEDCOO(SCHEDCO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const SCHEDCO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${SCHEDCOR}${route}`], method, path: () => SCHEDCOO(SCHEDCO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', SCHEDCOO(SCHEDCO_FILL(read)))).text });
+const SCHEDCO_CASES: Case[] = [
+  SCHEDCO_WRITE('DELETE', '/chats/:chatId', '/chats'),
+  SCHEDCO_READ('/chats', true),
+  SCHEDCO_READ('/chats/:chatId', false),
+  SCHEDCO_WRITE('POST', '/chats', '/chats'),
+  SCHEDCO_WRITE('POST', '/chats/:chatId/pause', '/chats'),
+];
+
+// ISO-10 commerce-connect org routes (the org gate in the `commerce-connect` routes). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const CCONNOO = (suffix = ''): string => `${H}/commerce-connect/orgs/${enc(ids.org)}${suffix}`;
+const CCONNOR = '/host/openwop-app/commerce-connect/orgs/:orgId';
+const CCONNO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const CCONNO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${CCONNOR}${route}`], method: 'GET', path: () => CCONNOO(CCONNO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const CCONNO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${CCONNOR}${route}`], method, path: () => CCONNOO(CCONNO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', CCONNOO(CCONNO_FILL(read)))).text });
+const CCONNO_CASES: Case[] = [
+  // No owner control: only a client org of an AGENCY workspace has its own seller account, and
+  // bravo's fixture is not one (bravo's read is a 400 `not_a_client_org`). Alpha's 404 is the org wall.
+  CCONNO_READ('/seller', false),
+  CCONNO_WRITE('POST', '/seller/onboard', '/seller'),
+  CCONNO_WRITE('POST', '/seller/sync', '/seller'),
+];
+
+// ISO-10 model-router org routes. The legacy per-org alias accepts only the caller's OWN
+// workspace id (`model-router/routes.ts`): any other id, bravo's client org or one that
+// does not exist, is the same 409 `model_router_workspace_scoped` (each case's control
+// asserts the missing-org answer), so it tells alpha nothing about bravo. Bravo's own
+// workspace-level config is unchanged after each refused write.
+const MROUTERR = '/host/openwop-app/model-router/orgs/:orgId';
+const MROUTERO = (rest: string): string => `${H}/model-router/orgs/${enc(ids.org)}${rest}`;
+const mrouterControl = (method: string, rest: string) => async (): Promise<void> => {
+  const r = await alpha(method, `${H}/model-router/orgs/org-iso10-none${rest}`, method === 'GET' ? undefined : { enabled: true });
+  expect(r.status, `a missing org: ${r.text.slice(0, 200)}`).toBe(409);
+};
+const mrouterSnap = async (): Promise<string> => (await bravo('GET', `${H}/model-router/config`)).text;
+const MROUTER_CASES: Case[] = [
+  { routes: [`GET ${MROUTERR}/config`], method: 'GET', path: () => MROUTERO('/config'), refuse: [409], control: mrouterControl('GET', '/config') },
+  { routes: [`POST ${MROUTERR}/config/enable`], method: 'POST', path: () => MROUTERO('/config/enable'), body: () => ({ enabled: true }), refuse: [409], control: mrouterControl('POST', '/config/enable'), snapshot: mrouterSnap },
+  { routes: [`PUT ${MROUTERR}/config`], method: 'PUT', path: () => MROUTERO('/config'), body: () => ({ enabled: true }), refuse: [409], control: mrouterControl('PUT', '/config'), snapshot: mrouterSnap },
+];
+
+// ISO-10 publishing org routes (the org gate in the `publishing` routes). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const PUBOO = (suffix = ''): string => `${H}/publishing/orgs/${enc(ids.org)}${suffix}`;
+const PUBOR = '/host/openwop-app/publishing/orgs/:orgId';
+const PUBO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const PUBO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${PUBOR}${route}`], method: 'GET', path: () => PUBOO(PUBO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const PUBO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${PUBOR}${route}`], method, path: () => PUBOO(PUBO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', PUBOO(PUBO_FILL(read)))).text });
+const PUBO_CASES: Case[] = [
+  PUBO_READ('/pages/:pageId/seo', false),
+  PUBO_WRITE('PUT', '/pages/:pageId/seo', ''),
+];
+
+// ISO-10 usage org routes (the org gate in the `usage` routes). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const USAGEOO = (suffix = ''): string => `${H}/usage/orgs/${enc(ids.org)}${suffix}`;
+const USAGEOR = '/host/openwop-app/usage/orgs/:orgId';
+const USAGEO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const USAGEO_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${USAGEOR}${route}`], method: 'GET', path: () => USAGEOO(USAGEO_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const USAGEO_CASES: Case[] = [
+  USAGEO_READ('/rollup', true),
+];
+
+// ISO-10 docs org routes (the org gate in the `docs` routes). Alpha naming bravo's client org is the same
+// 404 as a missing org, and bravo's nearest list read in this family is unchanged after
+// each refused write.
+const DOCSOO = (suffix = ''): string => `${H}/docs/orgs/${enc(ids.org)}${suffix}`;
+const DOCSOR = '/host/openwop-app/docs/orgs/:orgId';
+const DOCSO_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const DOCSO_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${DOCSOR}${route}`], method, path: () => DOCSOO(DOCSO_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', DOCSOO(DOCSO_FILL(read)))).text });
+const DOCSO_CASES: Case[] = [
+  DOCSO_WRITE('POST', '/backfill', ''),
+];
+
+// ISO-10 campaign-brief (brief) routes (`campaign-brief/routes.ts`, the brief owner check). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const CBRIEFO = (suffix = ''): string => `${H}/campaign-brief/briefs/${enc(ids.brief)}${suffix}`;
+const CBRIEFR = '/host/openwop-app/campaign-brief/briefs/:briefId';
+const CBRIEF_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const CBRIEF_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${CBRIEFR}${route}`], method: 'GET', path: () => CBRIEFO(CBRIEF_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const CBRIEF_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${CBRIEFR}${route}`], method, path: () => CBRIEFO(CBRIEF_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', CBRIEFO(CBRIEF_FILL(read)))).text });
+const CBRIEF_CASES: Case[] = [
+  CBRIEF_WRITE('DELETE', '', ''),
+  CBRIEF_WRITE('DELETE', '/angles/:angleId', ''),
+  CBRIEF_WRITE('DELETE', '/targeting/:platform', ''),
+  CBRIEF_WRITE('DELETE', '/voc/:evidenceId', ''),
+  CBRIEF_READ('', true),
+  CBRIEF_READ('/angles', true),
+  CBRIEF_READ('/targeting', true),
+  CBRIEF_READ('/versions', true),
+  CBRIEF_READ('/voc', true),
+  CBRIEF_WRITE('PATCH', '', ''),
+  CBRIEF_WRITE('POST', '/duplicate', ''),
+  CBRIEF_WRITE('POST', '/validate', ''),
+];
+
+// ISO-10 team-ledger (project) routes (`resolveProjectAccess`: no read access is a uniform 404). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const TLEDGERO = (suffix = ''): string => `${H}/team-ledger/projects/${enc(ids.project)}${suffix}`;
+const TLEDGERR = '/host/openwop-app/team-ledger/projects/:id';
+const TLEDGER_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const TLEDGER_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${TLEDGERR}${route}`], method: 'GET', path: () => TLEDGERO(TLEDGER_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const TLEDGER_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${TLEDGERR}${route}`], method, path: () => TLEDGERO(TLEDGER_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', TLEDGERO(TLEDGER_FILL(read)))).text });
+const TLEDGER_CASES: Case[] = [
+  TLEDGER_READ('', true),
+  TLEDGER_READ('/deltas', true),
+  TLEDGER_READ('/suggestions', true),
+  TLEDGER_READ('/versions/:v', false),
+  TLEDGER_WRITE('POST', '', ''),
+  TLEDGER_WRITE('POST', '/decisions', ''),
+  TLEDGER_WRITE('POST', '/deltas', ''),
+  TLEDGER_WRITE('POST', '/deltas/:deltaId/accept', ''),
+  TLEDGER_WRITE('POST', '/deltas/:deltaId/reject', ''),
+  TLEDGER_WRITE('POST', '/drift/pull-request', ''),
+  TLEDGER_WRITE('POST', '/owner', ''),
+  TLEDGER_WRITE('POST', '/seen', ''),
+  TLEDGER_WRITE('POST', '/suggestions/:sid/dismiss', ''),
+  TLEDGER_WRITE('POST', '/suggestions/:sid/send-back', ''),
+  TLEDGER_WRITE('POST', '/write', ''),
+];
+
+// ISO-10 goals (goal) routes (`getGoal(tenantOf(req), id)`: the goal is read in the caller's tenant). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const GOALRO = (suffix = ''): string => `${H}/goals/${enc(ids.goal)}${suffix}`;
+const GOALRR = '/host/openwop-app/goals/:id';
+// Three goal writes validate their body before the goal is read, so each gets a valid one.
+const GOALR_BODY: Record<string, unknown> = { '/runs': { runId: 'iso10-run' }, '/evaluate': { snapshotRef: 'iso10-snapshot', snapshotHash: 'iso10-hash' }, '/arm': { workflowId: 'iso10-workflow', cronExpr: '0 * * * *' } };
+const GOALR_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const GOALR_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${GOALRR}${route}`], method: 'GET', path: () => GOALRO(GOALR_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const GOALR_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${GOALRR}${route}`], method, path: () => GOALRO(GOALR_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => GOALR_BODY[route] ?? { name: 'alpha-was-here' } }), refuse: NF,
+    snapshot: async () => (await bravo('GET', GOALRO(GOALR_FILL(read)))).text });
+const GOALR_CASES: Case[] = [
+  GOALR_READ('', true),
+  GOALR_WRITE('PATCH', '', ''),
+  GOALR_WRITE('POST', '', ''),
+  GOALR_WRITE('POST', '/abandon', ''),
+  GOALR_WRITE('POST', '/arm', ''),
+  GOALR_WRITE('POST', '/evaluate', ''),
+  GOALR_WRITE('POST', '/pause', ''),
+  GOALR_WRITE('POST', '/resume', ''),
+  GOALR_WRITE('POST', '/runs', ''),
+];
+
+// ISO-10 entities (type) routes (`entities/routes.ts`: types and records are read in the caller's tenant, so a type name names nothing of bravo's). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const ETYPEO = (suffix = ''): string => `${H}/entities/types/${enc('iso10btype')}${suffix}`;
+const ETYPER = '/host/openwop-app/entities/types/:name';
+// Two writes validate their body before the type is read, so each gets a valid one.
+const ETYPE_BODY: Record<string, unknown> = { '/entities': { values: { title: 'alpha-was-here' } }, '/import': { ndjson: '{"values":{"title":"alpha-was-here"}}' } };
+const ETYPE_FILL = (route: string): string => route.replace(':entityId', 'ISO10E1').replace(/:[A-Za-z]+/g, 'x-1');
+const ETYPE_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${ETYPER}${route}`], method: 'GET', path: () => ETYPEO(ETYPE_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const ETYPE_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${ETYPER}${route}`], method, path: () => ETYPEO(ETYPE_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ETYPE_BODY[route] ?? { name: 'alpha-was-here' } }), refuse: NF,
+    snapshot: async () => (await bravo('GET', ETYPEO(ETYPE_FILL(read)))).text });
+const ETYPE_CASES: Case[] = [
+  ETYPE_WRITE('DELETE', '', ''),
+  ETYPE_WRITE('DELETE', '/entities/:entityId', ''),
+  ETYPE_READ('', true),
+  ETYPE_READ('/entities', true),
+  ETYPE_READ('/entities/:entityId', true),
+  ETYPE_READ('/export', true),
+  ETYPE_WRITE('PATCH', '', ''),
+  ETYPE_WRITE('PATCH', '/entities/:entityId', ''),
+  ETYPE_WRITE('POST', '/entities', ''),
+  ETYPE_WRITE('POST', '/import', ''),
+  ETYPE_WRITE('POST', '/query', ''),
+];
+
+// ISO-10 brand (brand) routes (the brand owner check in `brand/routes.ts`). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const BRANDRO = (suffix = ''): string => `${H}/brand/brands/${enc(ids.brand)}${suffix}`;
+const BRANDRR = '/host/openwop-app/brand/brands/:brandId';
+const BRANDR_FILL = (route: string): string => route.replace(':role', 'heading').replace(/:[A-Za-z]+/g, 'x-1');
+const BRANDR_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${BRANDRR}${route}`], method: 'GET', path: () => BRANDRO(BRANDR_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const BRANDR_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${BRANDRR}${route}`], method, path: () => BRANDRO(BRANDR_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', BRANDRO(BRANDR_FILL(read)))).text });
+const BRANDR_CASES: Case[] = [
+  BRANDR_WRITE('DELETE', '', ''),
+  BRANDR_WRITE('DELETE', '/fonts/:role', ''),
+  BRANDR_READ('/audit', true),
+  BRANDR_READ('/fonts', true),
+  BRANDR_WRITE('PATCH', '', ''),
+  BRANDR_WRITE('PUT', '/fonts/:role', ''),
+];
+
+// ISO-10 destination-sync (sync) routes (the sync owner check in `destination-sync`). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const DSYNCRO = (suffix = ''): string => `${H}/destination-sync/syncs/${enc(ids.dsync)}${suffix}`;
+const DSYNCRR = '/host/openwop-app/destination-sync/syncs/:id';
+const DSYNCR_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const DSYNCR_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${DSYNCRR}${route}`], method: 'GET', path: () => DSYNCRO(DSYNCR_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const DSYNCR_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${DSYNCRR}${route}`], method, path: () => DSYNCRO(DSYNCR_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => (route === '/advance' ? { cursor: 'iso10-cursor' } : { name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', DSYNCRO(DSYNCR_FILL(read)))).text });
+const DSYNCR_CASES: Case[] = [
+  DSYNCR_WRITE('DELETE', '', ''),
+  DSYNCR_READ('', true),
+  DSYNCR_WRITE('PATCH', '', ''),
+  DSYNCR_WRITE('POST', '/advance', ''),
+  DSYNCR_WRITE('POST', '/dry-run', ''),
+  DSYNCR_WRITE('POST', '/prepare', ''),
+];
+
+// ISO-10 podcasts (show) routes (the show org check in `podcasts/routes.ts`). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const SHOWRO = (suffix = ''): string => `${H}/podcasts/shows/${enc(ids.show)}${suffix}`;
+const SHOWRR = '/host/openwop-app/podcasts/shows/:id';
+const SHOWR_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const SHOWR_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${SHOWRR}${route}`], method: 'GET', path: () => SHOWRO(SHOWR_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const SHOWR_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${SHOWRR}${route}`], method, path: () => SHOWRO(SHOWR_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', SHOWRO(SHOWR_FILL(read)))).text });
+const SHOWR_CASES: Case[] = [
+  SHOWR_WRITE('DELETE', '', ''),
+  SHOWR_READ('', true),
+  SHOWR_WRITE('POST', '/publish', ''),
+  SHOWR_WRITE('POST', '/unpublish', ''),
+  SHOWR_WRITE('PUT', '', ''),
+];
+
+// ISO-10 advisory-board (board) routes (the board read in the caller's tenant (`getBoardView(tenantOf(req), …)`)). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const ADVBO = (suffix = ''): string => `${H}/advisors/boards${suffix}`;
+const ADVBR = '/host/openwop-app/advisors/boards';
+// A board id holds colons (`host:advisory:…`), so it is encoded and filled with no catch-all after it.
+const ADVB_FILL = (route: string): string => route.replace(':boardId', enc(ids.board)).replace(':handle', enc(ids.boardHandle));
+const ADVB_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${ADVBR}${route}`], method: 'GET', path: () => ADVBO(ADVB_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const ADVB_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${ADVBR}${route}`], method, path: () => ADVBO(ADVB_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', ADVBO(ADVB_FILL(read)))).text });
+const ADVB_CASES: Case[] = [
+  ADVB_WRITE('DELETE', '/:boardId', '/:boardId'),
+  ADVB_READ('/:boardId', true),
+  ADVB_READ('/:boardId/shared-knowledge', true),
+  ADVB_READ('/:boardId/strategy-context', true),
+  ADVB_READ('/by-handle/:handle', true),
+  ADVB_WRITE('PATCH', '/:boardId', '/:boardId'),
+  ADVB_WRITE('POST', '/:boardId/chat', '/:boardId'),
+  ADVB_WRITE('POST', '/:boardId/shared-knowledge', '/:boardId'),
+];
+
+// ISO-10 kanban (board) routes (the board read in the caller's tenant (`routes/kanban.ts`)). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const KBOARDO = (suffix = ''): string => `${H}/kanban/boards/${enc(ids.kanbanBoard)}${suffix}`;
+const KBOARDR = '/host/openwop-app/kanban/boards/:boardId';
+const KBOARD_FILL = (route: string): string => route.replace(':columnId', 'todo').replace(':workItemId', 'x-1').replace(/:[A-Za-z]+/g, 'x-1');
+const KBOARD_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${KBOARDR}${route}`], method: 'GET', path: () => KBOARDO(KBOARD_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const KBOARD_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${KBOARDR}${route}`], method, path: () => KBOARDO(KBOARD_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', KBOARDO(KBOARD_FILL(read)))).text });
+const KBOARD_CASES: Case[] = [
+  KBOARD_WRITE('DELETE', '', ''),
+  KBOARD_READ('', true),
+  KBOARD_READ('/events', false), // a live event stream: bravo's own read never ends, so only the refusal is checked
+  KBOARD_WRITE('PATCH', '', ''),
+  KBOARD_WRITE('PATCH', '/columns/:columnId/limit', ''),
+  KBOARD_WRITE('POST', '/cards', ''),
+  KBOARD_WRITE('POST', '/work-items/:workItemId/run', ''),
+];
+
+// ISO-10 kanban (card) routes (the card read in the caller's tenant (`routes/kanban.ts`)). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const KCARDO = (suffix = ''): string => `${H}/kanban/cards/${enc(ids.kanbanCard)}${suffix}`;
+const KCARDR = '/host/openwop-app/kanban/cards/:cardId';
+const KCARD_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const KCARD_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${KCARDR}${route}`], method, path: () => KCARDO(KCARD_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    // A card has no GET of its own: bravo's board read shows the card and its fields.
+    snapshot: async () => { void read; return (await bravo('GET', `${H}/kanban/boards/${enc(ids.kanbanBoard)}`)).text; } });
+const KCARD_CASES: Case[] = [
+  KCARD_WRITE('DELETE', '', ''),
+  KCARD_WRITE('PATCH', '', ''),
+  KCARD_WRITE('POST', '/assign', ''),
+  KCARD_WRITE('POST', '/claim', ''),
+];
+
+// ISO-10 users (user) routes (`user.tenantId !== tenantOf(req)` → 404 in `users/routes.ts`). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const USRRO = (suffix = ''): string => `${H}/users/users/${enc(ids.provisionedUser)}${suffix}`;
+const USRRR = '/host/openwop-app/users/users/:id';
+const USRR_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const USRR_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${USRRR}${route}`], method: 'GET', path: () => USRRO(USRR_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const USRR_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${USRRR}${route}`], method, path: () => USRRO(USRR_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', USRRO(USRR_FILL(read)))).text });
+const USRR_CASES: Case[] = [
+  USRR_WRITE('DELETE', '', ''),
+  USRR_READ('', true),
+  USRR_WRITE('PATCH', '', ''),
+  USRR_WRITE('POST', '/disable', ''),
+  USRR_WRITE('POST', '/enable', ''),
+  USRR_WRITE('POST', '/sessions/revoke', ''),
+];
+
+// ISO-10 intent-ledger (conversation) routes (`requireVisible`: the conversation meta is read in the caller's tenant (`intent-ledger/routes.ts`)). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+// ISO-10 profiles/me routes. Each acts on the CALLER's own profile (`resolveCallerUser`),
+// so the question is whether alpha, handed one of bravo's record ids, can reach bravo's
+// state. Pinning checks the agent exists in alpha's tenant (404); removing a pin, a twin
+// grant or a workspace share edits only alpha's own list (200, a no-op for alpha);
+// a binding, a note, a portfolio token or a document alpha does not own is a 404 (the
+// document routes take alpha's OWN org, with bravo's collection id). In every case
+// bravo's own profile reads are byte-identical afterwards.
+const ME = `${H}/profiles/me`;
+const MER = '/host/openwop-app/profiles/me';
+const ME_SNAP = async (): Promise<string> => [
+  (await bravo('GET', ME)).text, (await bravo('GET', `${ME}/memory`)).text,
+  (await bravo('GET', `${ME}/knowledge`)).text, (await bravo('GET', `${ME}/twin-grants`)).text,
+].join('\n');
+const ME_CASE = (method: string, route: string, fill: () => string, refuse: number[], extra: Partial<Case> = {}): Case =>
+  ({ routes: [`${method} ${MER}${route}`], method, path: () => `${ME}${fill()}`, refuse, snapshot: ME_SNAP, ...extra });
+const ME_CASES: Case[] = [
+  ME_CASE('DELETE', '/memory/:noteId', () => `/memory/${enc(ids.note)}`, NF),
+  ME_CASE('PUT', '/pinned-agents/:rosterId', () => `/pinned-agents/${enc(ids.roster)}`, NF),
+  ME_CASE('PUT', '/pinned-chat-agents/:rosterId', () => `/pinned-chat-agents/${enc(ids.roster)}`, NF),
+  ME_CASE('DELETE', '/pinned-agents/:rosterId', () => `/pinned-agents/${enc(ids.roster)}`, [200]),
+  ME_CASE('DELETE', '/pinned-chat-agents/:rosterId', () => `/pinned-chat-agents/${enc(ids.roster)}`, [200]),
+  ME_CASE('DELETE', '/portfolio/:token', () => `/portfolio/${enc(ids.asset)}`, NF),
+  ME_CASE('DELETE', '/twin-grants/:agentId', () => `/twin-grants/${enc(ids.userAgent)}`, [200]),
+  ME_CASE('DELETE', '/workspace-share/:workspaceId', () => `/workspace-share/${enc(T_B)}`, [200]),
+  ME_CASE('DELETE', '/knowledge/bindings/:collectionId', () => `/knowledge/bindings/${enc(ids.kbCollection)}`, NF),
+  ME_CASE('POST', '/knowledge/collections/:collectionId/documents', () => `/knowledge/collections/${enc(ids.kbCollection)}/documents`, NF, { body: () => ({ orgId: alphaOrgId, title: 'alpha-was-here', text: 'alpha-was-here' }) }),
+  ME_CASE('DELETE', '/knowledge/collections/:collectionId/documents/:documentId', () => `/knowledge/collections/${enc(ids.kbCollection)}/documents/${enc(ids.kbDocument)}`, NF, { body: () => ({ orgId: alphaOrgId }) }),
+];
+
+// ISO-10 notification routes. `assertTenantOwnership` refuses a record whose tenant is not
+// the caller's (`routes/notifications.ts`), so alpha gets a 404 for bravo's notification and
+// bravo's list (which carries its status) is byte-identical afterwards.
+const NOTIFO = (suffix = ''): string => `${H}/notifications/iso10-notification${suffix}`;
+const NOTIFR = '/host/openwop-app/notifications/:id';
+const NOTIF_WRITE = (method: string, route: string): Case =>
+  ({ routes: [`${method} ${NOTIFR}${route}`], method, path: () => NOTIFO(route), refuse: NF,
+    snapshot: async () => (await bravo('GET', `${H}/notifications`)).text,
+    // Non-vacuity: the notification is really in bravo's list, so the snapshot can see it move.
+    control: async () => { expect((await bravo('GET', `${H}/notifications`)).text).toContain('iso10-notification'); } });
+const NOTIF_CASES: Case[] = [
+  NOTIF_WRITE('DELETE', ''),
+  NOTIF_WRITE('POST', '/archive'),
+  NOTIF_WRITE('POST', '/read'),
+  NOTIF_WRITE('POST', '/unread'),
+];
+
+// ISO-10 workspace operator-access routes (`routes/operatorAccess.ts`). These are
+// superadmin-only: `eligibilityTenantOf` refuses anyone who is not a listed superadmin
+// (403 `not_eligible`) before the workspace id is read. So alpha naming bravo's workspace
+// is refused by role, the same as naming its own; bravo has no owner control here either.
+const OPACC = (suffix = ''): string => `${H}/workspaces/${enc(T_B)}${suffix}`;
+const OPACCR = '/host/openwop-app/workspaces/:id';
+const OPACC_CASE = (method: string, route: string, fill: string, body?: unknown): Case =>
+  ({ routes: [`${method} ${OPACCR}${route}`], method, path: () => OPACC(fill), ...(body ? { body: () => body } : {}), refuse: [403],
+    refusedBy: (r) => { expect((r.json?.details as { code?: string } | undefined)?.code, r.text).toBe('not_eligible'); } });
+const OPACC_CASES: Case[] = [
+  OPACC_CASE('GET', '/operator-access', '/operator-access'),
+  OPACC_CASE('POST', '/operator-access', '/operator-access', { justification: 'alpha-was-here', durationMinutes: 15 }),
+  OPACC_CASE('DELETE', '/operator-access', '/operator-access'),
+  OPACC_CASE('DELETE', '/operator-access/:subject', '/operator-access/x-1'),
+  OPACC_CASE('POST', '/participant-removals', '/participant-removals', { member: 'x-1', reason: 'alpha-was-here', dryRun: true }),
+];
+
+// ISO-10 trigger-subscription routes (`routes/triggerBridge.ts`). Subscription ids are
+// tenant-bound on the wire, like run ids: bravo's OWN bound id is refused 403
+// `id_tenant_mismatch` before any route runs, and the REBOUND forgery `<alpha>/<opaque>`
+// passes that guard and reaches the route's own `sub.tenantId !== tenantOf(req)` 404 — the
+// case that matters. The owner control is bravo's call with its own bound id. The
+// operations `state` route is superadmin-only (403 first).
+const TSUB = (suffix = ''): string => `/trigger-subscriptions/${rebound(ids.triggerSub)}${suffix}`;
+const TSUB_OWN = (suffix = ''): string => `/trigger-subscriptions/${enc(ids.triggerSubWire)}${suffix}`;
+const TSUB_SNAP = async (): Promise<string> => (await bravo('GET', TSUB_OWN())).text;
+const TSUB_OWNER = (suffix: string) => async (): Promise<void> => {
+  const r = await bravo('GET', TSUB_OWN(suffix)); expect(r.status, r.text.slice(0, 300)).toBe(200);
+};
+const TSUB_CASES: Case[] = [
+  { routes: ['GET /trigger-subscriptions/:subscriptionId'], note: 'rebound id', method: 'GET', path: () => TSUB(), refuse: NF, control: TSUB_OWNER('') },
+  { routes: ['GET /trigger-subscriptions/:subscriptionId'], note: 'bravo-bound id', method: 'GET', path: () => TSUB_OWN(), refuse: [403] },
+  { routes: ['GET /trigger-subscriptions/:subscriptionId/dead-letters'], note: 'rebound id', method: 'GET', path: () => TSUB('/dead-letters'), refuse: NF, control: TSUB_OWNER('/dead-letters') },
+  { routes: ['PATCH /trigger-subscriptions/:subscriptionId'], note: 'rebound id', method: 'PATCH', path: () => TSUB(), body: () => ({ state: 'paused' }), refuse: NF, snapshot: TSUB_SNAP },
+  { routes: ['POST /trigger-subscriptions/:subscriptionId/ingest'], note: 'rebound id', method: 'POST', path: () => TSUB('/ingest'), body: () => ({ text: 'alpha-was-here' }), refuse: NF, snapshot: TSUB_SNAP },
+  { routes: ['DELETE /host/openwop-app/trigger-subscriptions/:subscriptionId'], note: 'rebound id', method: 'DELETE', path: () => `${H}${TSUB()}`, refuse: NF, snapshot: TSUB_SNAP },
+  { routes: ['POST /host/openwop-app/operations/trigger-subscriptions/:subscriptionId/state'], method: 'POST', path: () => `${H}/operations/trigger-subscriptions/${enc(ids.triggerSub)}/state`, body: () => ({ state: 'paused' }), refuse: [403], snapshot: TSUB_SNAP },
+];
+
+// ISO-10 superadmin-only host-global routes: feature-toggle configs, marketplace pack
+// uninstall, restore and revocation, agent tool allowlists, Commerce Connect listing and
+// refund administration, workflow-proposal auto-approval policies, and the operations
+// delivery-retry and outbox-redrive levers. None is a tenant record: `requireSuperadmin` refuses
+// any workspace member (403, "requires a superadmin principal") before the id is read, so
+// alpha naming a toggle or a pack is refused by role, as bravo would be. The snapshot shows
+// the toggle config alpha named did not move.
+const SUPER_REFUSED = (r: Reply): void => { expect(String(r.json?.message), r.text).toMatch(/requires a superadmin principal/); };
+const SUPER_CASE = (method: string, route: string, path: string, body?: unknown): Case =>
+  ({ routes: [`${method} /host/openwop-app${route}`], method, path: () => `${H}${path}`, ...(body ? { body: () => body } : {}), refuse: [403], refusedBy: SUPER_REFUSED,
+    snapshot: async () => JSON.stringify(await getStoredConfig('goals')) });
+const SUPER_CASES: Case[] = [
+  SUPER_CASE('GET', '/feature-toggles/admin/configs/:id', '/feature-toggles/admin/configs/goals'),
+  SUPER_CASE('GET', '/feature-toggles/admin/configs/:id/history', '/feature-toggles/admin/configs/goals/history'),
+  SUPER_CASE('PUT', '/feature-toggles/admin/configs/:id', '/feature-toggles/admin/configs/goals', { status: 'off' }),
+  SUPER_CASE('DELETE', '/feature-toggles/admin/configs/:id', '/feature-toggles/admin/configs/goals'),
+  SUPER_CASE('DELETE', '/marketplace/packs/:packName', '/marketplace/packs/feature.goals.nodes'),
+  SUPER_CASE('POST', '/marketplace/packs/:packName/restore', '/marketplace/packs/feature.goals.nodes/restore', {}),
+  SUPER_CASE('POST', '/marketplace/packs/:packName/revocations', '/marketplace/packs/feature.goals.nodes/revocations', { version: '1.0.0', reason: 'alpha-was-here' }),
+  SUPER_CASE('DELETE', '/marketplace/packs/:packName/revocations/:version', '/marketplace/packs/feature.goals.nodes/revocations/1.0.0'),
+  SUPER_CASE('GET', '/agent-allowlists/admin/agents/:agentId', '/agent-allowlists/admin/agents/openwop-app.iso10-agent'),
+  SUPER_CASE('PUT', '/agent-allowlists/admin/agents/:agentId', '/agent-allowlists/admin/agents/openwop-app.iso10-agent', { tools: [] }),
+  SUPER_CASE('DELETE', '/agent-allowlists/admin/agents/:agentId', '/agent-allowlists/admin/agents/openwop-app.iso10-agent'),
+  SUPER_CASE('DELETE', '/commerce-connect/admin/listings/:packName', '/commerce-connect/admin/listings/feature.goals.nodes', { reason: 'alpha-was-here' }),
+  SUPER_CASE('PUT', '/commerce-connect/admin/listings/:packName/state', '/commerce-connect/admin/listings/feature.goals.nodes/state', { state: 'suspended' }),
+  SUPER_CASE('POST', '/commerce-connect/admin/orders/:orderId/refund', '/commerce-connect/admin/orders/iso10-order/refund', {}),
+  SUPER_CASE('PUT', '/workflow-proposals/admin/policies/:tenantId/:agentProfileId', `/workflow-proposals/admin/policies/${enc(T_B)}/iso10-profile`, { autoApprove: true }),
+  SUPER_CASE('DELETE', '/workflow-proposals/admin/policies/:tenantId/:agentProfileId', `/workflow-proposals/admin/policies/${enc(T_B)}/iso10-profile`),
+  SUPER_CASE('POST', '/operations/webhooks/deliveries/:deliveryId/retry', '/operations/webhooks/deliveries/iso10-delivery/retry', {}),
+  SUPER_CASE('POST', '/operations/dispatch-outbox/:runId/redrive', '/operations/dispatch-outbox/iso10-run/redrive', { reason: 'alpha-was-here' }),
+];
+
+// ISO-10 messaging relay routes (`routes/messaging.ts`). `getConnectorOr404`,
+// `getIdentityOr404`, `getRoutingRuleOr404` and `getSessionOr404` each refuse a record whose `tenantId` is
+// not the caller's with the same 404 as a missing id; bravo's own reads are the controls,
+// and its connector, identity and rules read byte-identical after alpha's writes.
+const MSG = `${H}/messaging`;
+const MSG_SNAP = async (): Promise<string> => [
+  (await bravo('GET', `${MSG}/connectors/iso10conn`)).text, (await bravo('GET', `${MSG}/connectors/iso10conn/policy`)).text,
+  (await bravo('GET', `${MSG}/identities/${enc(ids.msgIdentity)}`)).text, (await bravo('GET', `${MSG}/routing`)).text,
+  (await bravo('GET', `${MSG}/sessions/iso10sess`)).text,
+].join('\n');
+const MSG_READ = (route: string, path: string): Case =>
+  ({ routes: [`GET /host/openwop-app/messaging${route}`], method: 'GET', path: () => `${MSG}${path}`, refuse: NF, ownerOk: true });
+const MSG_WRITE = (method: string, route: string, path: () => string, body?: unknown): Case =>
+  ({ routes: [`${method} /host/openwop-app/messaging${route}`], method, path, ...(body ? { body: () => body } : {}), refuse: NF, snapshot: MSG_SNAP });
+const MSG_CASES: Case[] = [
+  MSG_READ('/connectors/:id', '/connectors/iso10conn'),
+  MSG_READ('/connectors/:id/policy', '/connectors/iso10conn/policy'),
+  { ...MSG_READ('/identities/:id', ''), path: () => `${MSG}/identities/${enc(ids.msgIdentity)}` },
+  MSG_WRITE('POST', '/connectors/:id/enable', () => `${MSG}/connectors/iso10conn/enable`, {}),
+  MSG_WRITE('POST', '/connectors/:id/disable', () => `${MSG}/connectors/iso10conn/disable`, {}),
+  MSG_WRITE('POST', '/connectors/:id/test', () => `${MSG}/connectors/iso10conn/test`, {}),
+  MSG_WRITE('PUT', '/connectors/:id/policy', () => `${MSG}/connectors/iso10conn/policy`, { requireMention: true }),
+  MSG_WRITE('DELETE', '/identities/:id', () => `${MSG}/identities/${enc(ids.msgIdentity)}`),
+  MSG_WRITE('DELETE', '/routing/:ruleId', () => `${MSG}/routing/${enc(ids.msgRule)}`),
+  MSG_READ('/sessions/:key', '/sessions/iso10sess'),
+  MSG_WRITE('DELETE', '/sessions/:key', () => `${MSG}/sessions/iso10sess`),
+];
+
+// ISO-10 relay-device routes (`features/channel-ingress/routes.ts`): `managedRelay` and
+// `relayPeersAccess` refuse a device whose `tenantId` is not the caller's with the same
+// 404 as a missing or revoked one, before any owner check. Bravo (the device's owner) reads
+// both lists as the controls; its lane settings and senders read identical after alpha's writes.
+const RLY = `${H}/messaging/relay/iso10relay`;
+const RLY_SNAP = async (): Promise<string> => [(await bravo('GET', `${RLY}/channel`)).text, (await bravo('GET', `${RLY}/senders`)).text].join('\n');
+const RLY_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/messaging/relay/:relayId/channel'], method: 'GET', path: () => `${RLY}/channel`, refuse: NF, ownerOk: true },
+  { routes: ['GET /host/openwop-app/messaging/relay/:relayId/senders'], method: 'GET', path: () => `${RLY}/senders`, refuse: NF, ownerOk: true },
+  { routes: ['PUT /host/openwop-app/messaging/relay/:relayId/channel'], method: 'PUT', path: () => `${RLY}/channel`, body: () => ({}), refuse: NF, snapshot: RLY_SNAP },
+  { routes: ['POST /host/openwop-app/messaging/relay/:relayId/senders'], method: 'POST', path: () => `${RLY}/senders`, body: () => ({ senderId: 'iso10sender' }), refuse: NF, snapshot: RLY_SNAP },
+  { routes: ['DELETE /host/openwop-app/messaging/relay/:relayId/senders/:senderId'], method: 'DELETE', path: () => `${RLY}/senders/iso10sender`, refuse: NF, snapshot: RLY_SNAP },
+  { routes: ['DELETE /host/openwop-app/messaging/relay/:relayId/senders/:senderId/pending'], method: 'DELETE', path: () => `${RLY}/senders/iso10sender/pending`, refuse: NF, snapshot: RLY_SNAP },
+];
+
+// ISO-10 agent-eval routes (`routes/agentEvals.ts`). Suites and capture settings are keyed
+// by tenant: alpha naming bravo's suite ref reads 404 (bravo's own read is the control),
+// and alpha's PUT and DELETE act on ALPHA's row of that name, never bravo's, so they succeed
+// and bravo's suite reads byte-identical afterwards. The cases run in order: alpha's PUT
+// creates alpha's own suite, which alpha's DELETE then removes. Alpha's capture read
+// answers alpha's own setting for that agent (off, no runs), never bravo's (on).
+// Capture writes 404: bravo's user agent is not visible to alpha. The eval-run progress read
+// has no eval-run fixture, so it checks only alpha's refusal on bravo's run.
+const EVS = 'iso10.evals.bravo@1.0.0';
+const EVA = `${H}/agent-evals`;
+const EV_SNAP = async (): Promise<string> =>
+  [(await bravo('GET', `${EVA}/suites/${EVS}`)).text, (await bravo('GET', `${EVA}/capture/${enc(ids.userAgent)}`)).text].join('\n');
+const EV_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/agent-evals/suites/:ref'], method: 'GET', path: () => `${EVA}/suites/${EVS}`, refuse: NF, ownerOk: true },
+  { routes: ['PUT /host/openwop-app/agent-evals/suites/:ref'], note: "writes alpha's own row", method: 'PUT', path: () => `${EVA}/suites/${EVS}`,
+    body: () => ({ suiteId: 'iso10.evals.bravo', version: '1.0.0', modes: ['golden'], thresholds: { passScore: 1 }, tasks: [{ taskId: 'alpha', input: { q: 'alpha-was-here' }, expected: { kind: 'golden', match: { strategy: 'contains', value: 'x' } } }] }),
+    refuse: [200], snapshot: EV_SNAP },
+  { routes: ['POST /host/openwop-app/agent-evals/suites/:ref/tasks'], method: 'POST', path: () => `${EVA}/suites/${EVS}/tasks`, body: () => ({ fromRunId: ids.run }), refuse: NF, snapshot: EV_SNAP },
+  { routes: ['DELETE /host/openwop-app/agent-evals/suites/:ref'], note: "removes alpha's own row", method: 'DELETE', path: () => `${EVA}/suites/${EVS}`, refuse: [204], snapshot: EV_SNAP },
+  { routes: ['GET /host/openwop-app/agent-evals/capture/:agentId'], note: "answers alpha's own setting", method: 'GET', path: () => `${EVA}/capture/${enc(ids.userAgent)}`, refuse: [200],
+    control: async () => {
+      const a = await alpha('GET', `${EVA}/capture/${enc(ids.userAgent)}`); expect(a.json?.enabled, a.text).toBe(false);
+      const b = await bravo('GET', `${EVA}/capture/${enc(ids.userAgent)}`); expect(b.json?.enabled, b.text).toBe(true);
+    } },
+  { routes: ['PUT /host/openwop-app/agent-evals/capture/:agentId'], method: 'PUT', path: () => `${EVA}/capture/${enc(ids.userAgent)}`, body: () => ({ enabled: false }), refuse: NF, snapshot: EV_SNAP },
+  { routes: ['GET /host/openwop-app/agent-evals/runs/:runId/progress'], method: 'GET', path: () => `${EVA}/runs/${ids.run}/progress`, refuse: NF },
+];
+
+// ISO-10 voice-session routes (`features/voice/routes.ts`): `getOpenVoiceSession` refuses a
+// session whose tenant or opener is not the caller's with the same 404 as a missing one.
+// There is no read route, so the control is bravo's own audio append still answering 202
+// after alpha's call: the session is still open and still bravo's. DELETE is an idempotent
+// 204 on a miss that touches nothing, and the same control proves it did not close bravo's.
+const VOI = (suffix: string): string => `${H}/voice/session/${enc(ids.voice)}${suffix}`;
+const VOI_CHUNK = { audioChunk: Buffer.from('iso10').toString('base64') };
+const VOI_OPEN = async (): Promise<void> => {
+  const r = await bravo('POST', VOI('/audio'), VOI_CHUNK); expect(r.status, r.text.slice(0, 300)).toBe(202);
+};
+const VOI_CASES: Case[] = [
+  { routes: ['POST /host/openwop-app/voice/session/:sessionId/audio'], method: 'POST', path: () => VOI('/audio'), body: () => VOI_CHUNK, refuse: NF, control: VOI_OPEN },
+  { routes: ['POST /host/openwop-app/voice/session/:sessionId/commit'], method: 'POST', path: () => VOI('/commit'), body: () => ({}), refuse: NF, control: VOI_OPEN },
+  { routes: ['POST /host/openwop-app/voice/session/:sessionId/speak'], method: 'POST', path: () => VOI('/speak'), body: () => ({ text: 'alpha-was-here' }), refuse: NF, control: VOI_OPEN },
+  { routes: ['POST /host/openwop-app/voice/session/:sessionId/barge-in'], method: 'POST', path: () => VOI('/barge-in'), body: () => ({}), refuse: NF, control: VOI_OPEN },
+  { routes: ['DELETE /host/openwop-app/voice/session/:sessionId'], note: 'idempotent 204 that touches nothing', method: 'DELETE', path: () => VOI(''), refuse: [204], control: VOI_OPEN },
+];
+
+// ISO-10 scheduler-job routes (`routes/scheduler.ts`): `authorizeJob` answers 404 for a job
+// the caller's gate sees as `none` (another tenant's), before the write check. There is no
+// by-id read, so the snapshot is bravo's job as its own list shows it.
+const SJ = `${H}/scheduler/jobs/iso10job`;
+const SJ_SNAP = async (): Promise<string> => {
+  const r = await bravo('GET', `${H}/scheduler/jobs`);
+  return JSON.stringify(((r.json?.jobs ?? r.json?.items) as Array<{ jobId?: string }> | undefined)?.find((j) => j.jobId === 'iso10job') ?? r.text);
+};
+const SJ_CASES: Case[] = [
+  { routes: ['PATCH /host/openwop-app/scheduler/jobs/:jobId'], method: 'PATCH', path: () => SJ, body: () => ({ enabled: true }), refuse: NF, snapshot: SJ_SNAP },
+  { routes: ['POST /host/openwop-app/scheduler/jobs/:jobId/trigger'], method: 'POST', path: () => `${SJ}/trigger`, body: () => ({}), refuse: NF, snapshot: SJ_SNAP },
+  { routes: ['DELETE /host/openwop-app/scheduler/jobs/:jobId'], method: 'DELETE', path: () => SJ, refuse: NF, snapshot: SJ_SNAP },
+];
+
+// ISO-10 protocol webhook routes (`routes/webhooks.ts`, `webhooks.md` §Unregister). Webhook
+// ids are tenant-bound on a major-2 path, like run ids: the REBOUND forgery `<alpha>/<id>`
+// passes the wire guard and reaches the route's `sub.tenantId !== tenantId` 404 (the case
+// that matters); bravo's OWN bound id is refused 403 `id_tenant_mismatch` before the route.
+// Not probed: `?tenantId=<bravo>` (refused 403 not-a-member, but the refusal echoes the
+// tenant alpha named, which `expectNoBravoData` cannot tell from a disclosure).
+const WH = (bound: string, suffix = ''): string => `/webhooks/${bound}${suffix}`;
+const WH_SNAP = async (): Promise<string> => JSON.stringify(await appStorage!.getWebhook(ids.webhook));
+const WH_CASES: Case[] = ([['POST', '/rotate-secret'], ['POST', '/test'], ['DELETE', '']] as const).flatMap(([method, suffix]) => {
+  const body = method === 'POST' ? { body: () => ({}) } : {};
+  const route = `${method} /webhooks/:subscriptionId${suffix}`;
+  return [
+    { routes: [route], note: 'rebound id', method, path: () => WH(rebound(ids.webhook), suffix), ...body, refuse: NF, snapshot: WH_SNAP },
+    { routes: [route], note: 'bravo-bound id', method, path: () => WH(enc(toWireRunId(ids.webhook, T_B)), suffix), ...body, refuse: [403], snapshot: WH_SNAP },
+  ];
+});
+
+// ISO-10 memory routes (`routes/memory.ts`): entries are read and deleted from the CALLER's
+// tenant store, so bravo's id is absent in alpha's (the same 404 as a missing id).
+const MEM = (): string => `${H}/memory/${enc(ids.memory)}`;
+const MEM_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/memory/:memoryId'], method: 'GET', path: MEM, refuse: NF, ownerOk: true },
+  { routes: ['DELETE /host/openwop-app/memory/:memoryId'], method: 'DELETE', path: MEM, refuse: NF, snapshot: async () => (await bravo('GET', MEM())).text },
+];
+
+// ISO-10 developer-key routes (`features/developer-keys/routes.ts`): revoke and rotate answer
+// 404 for a key outside the caller's tenant ("no existence leak"); bravo's key list reads
+// identical afterwards (the key is neither revoked nor rotated).
+const DK = (suffix = ''): string => `${H}/developer-keys/${enc(ids.devKey)}${suffix}`;
+const DK_SNAP = async (): Promise<string> => (await bravo('GET', `${H}/developer-keys`)).text;
+const DK_CASES: Case[] = [
+  { routes: ['POST /host/openwop-app/developer-keys/:id/rotate'], method: 'POST', path: () => DK('/rotate'), body: () => ({}), refuse: NF, snapshot: DK_SNAP },
+  { routes: ['DELETE /host/openwop-app/developer-keys/:id'], method: 'DELETE', path: () => DK(), refuse: NF, snapshot: DK_SNAP },
+];
+
+// ISO-10 CSM account routes (`features/csm/routes.ts`): `existing.tenantId !== tenantOf(req)`
+// is the same 404 as a missing account (the toggle is on, so the 404 is not the toggle's).
+const CSMA = (): string => `${H}/csm/accounts/${enc(ids.csmAccount)}`;
+const CSMA_SNAP = async (): Promise<string> => (await bravo('GET', `${H}/csm/accounts`)).text;
+const CSMA_CASES: Case[] = [
+  { routes: ['PATCH /host/openwop-app/csm/accounts/:id'], method: 'PATCH', path: CSMA, body: () => ({ name: 'alpha-was-here' }), refuse: NF, snapshot: CSMA_SNAP,
+    control: async () => { const r = await bravo('GET', `${H}/csm/accounts`); expect(r.text, r.text.slice(0, 300)).toContain(ids.csmAccount); } },
+  { routes: ['DELETE /host/openwop-app/csm/accounts/:id'], method: 'DELETE', path: CSMA, refuse: NF, snapshot: CSMA_SNAP },
+];
+
+// ISO-10 assistant routes (`features/assistant/routes.ts`). Commitments, meetings and pending
+// actions are read by `(tenantOf(req), id)`, so bravo's id is the same 404 in alpha's
+// workspace as a missing one; bravo's own reads are the controls. Loops are a fixed catalog
+// keyed per tenant: alpha's disable of a loop alpha never enabled is 404, and alpha's enable
+// schedules ALPHA's own loop (200) while bravo's loop list reads identical. The cases run in
+// order, so the disable runs before alpha's enable.
+const AS = `${H}/assistant`;
+const AS_SNAP = async (): Promise<string> => [
+  (await bravo('GET', `${AS}/commitments`)).text, (await bravo('GET', `${AS}/meetings`)).text,
+  (await bravo('GET', `${AS}/pending-actions`)).text, (await bravo('GET', `${AS}/loops`)).text,
+].join('\n');
+const AS_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/assistant/commitments/:id'], method: 'GET', path: () => `${AS}/commitments/${enc(ids.commitment)}`, refuse: NF, ownerOk: true },
+  { routes: ['PATCH /host/openwop-app/assistant/commitments/:id'], method: 'PATCH', path: () => `${AS}/commitments/${enc(ids.commitment)}`, body: () => ({ status: 'done' }), refuse: NF, snapshot: AS_SNAP },
+  { routes: ['DELETE /host/openwop-app/assistant/commitments/:id'], method: 'DELETE', path: () => `${AS}/commitments/${enc(ids.commitment)}`, refuse: NF, snapshot: AS_SNAP },
+  { routes: ['GET /host/openwop-app/assistant/meetings/:id'], method: 'GET', path: () => `${AS}/meetings/${enc(ids.meeting)}`, refuse: NF, ownerOk: true },
+  // The edit route answers a MISSING action 409 ('missing or no longer pending'), so bravo's
+  // id in alpha's workspace is that same 409: an absent id and a foreign one read alike.
+  { routes: ['PATCH /host/openwop-app/assistant/pending-actions/:id'], method: 'PATCH', path: () => `${AS}/pending-actions/${enc(ids.pendingAction)}`, body: () => ({ draft: 'alpha-was-here', expectedContentHash: 'x' }), refuse: [409], snapshot: AS_SNAP },
+  { routes: ['POST /host/openwop-app/assistant/pending-actions/:id/approve'], method: 'POST', path: () => `${AS}/pending-actions/${enc(ids.pendingAction)}/approve`, body: () => ({}), refuse: NF, snapshot: AS_SNAP },
+  { routes: ['POST /host/openwop-app/assistant/pending-actions/:id/reject'], method: 'POST', path: () => `${AS}/pending-actions/${enc(ids.pendingAction)}/reject`, body: () => ({}), refuse: NF, snapshot: AS_SNAP },
+  // The shared approval loop (`routes/approvals.ts`): claim and reject decide by
+  // `(tenantOf(req), approvalId)`, so bravo's approval is the same 404 in alpha's workspace.
+  { routes: ['POST /host/openwop-app/approvals/:approvalId/claim'], method: 'POST', path: () => `${H}/approvals/${enc(ids.approval)}/claim`, body: () => ({}), refuse: NF, snapshot: AS_SNAP },
+  { routes: ['POST /host/openwop-app/approvals/:approvalId/reject'], method: 'POST', path: () => `${H}/approvals/${enc(ids.approval)}/reject`, body: () => ({}), refuse: NF, snapshot: AS_SNAP },
+  { routes: ['POST /host/openwop-app/assistant/loops/:loopId/disable'], method: 'POST', path: () => `${AS}/loops/calendar-ingest/disable`, body: () => ({}), refuse: NF, snapshot: AS_SNAP },
+  { routes: ['POST /host/openwop-app/assistant/loops/:loopId/enable'], note: "schedules alpha's own loop", method: 'POST', path: () => `${AS}/loops/calendar-ingest/enable`, body: () => ({}), refuse: [200], snapshot: AS_SNAP },
+];
+
+// ISO-10 host-event binding routes (`routes/hostEvents.ts`): update and delete are keyed
+// `(tenantId, bindingId)`, so bravo's binding is the same 404 in alpha's workspace as a
+// missing one; bravo's binding list reads identical afterwards.
+const HEB = (): string => `${H}/host-events/bindings/${enc(ids.hostBinding)}`;
+const HEB_SNAP = async (): Promise<string> => (await bravo('GET', `${H}/host-events/bindings`)).text;
+const HEB_CASES: Case[] = [
+  { routes: ['PATCH /host/openwop-app/host-events/bindings/:bindingId'], method: 'PATCH', path: HEB, body: () => ({ enabled: false }), refuse: NF, snapshot: HEB_SNAP,
+    control: async () => { const r = await bravo('GET', `${H}/host-events/bindings`); expect(r.text, r.text.slice(0, 300)).toContain(ids.hostBinding); } },
+  { routes: ['DELETE /host/openwop-app/host-events/bindings/:bindingId'], method: 'DELETE', path: HEB, refuse: NF, snapshot: HEB_SNAP },
+];
+
+// ISO-10 protocol proposal routes (`features/proposals/v2Routes.ts`, RFC 0249): `load` reads
+// `getProposal(tenantOf(req), id)`, so bravo's proposal is the same 404 in alpha's workspace
+// as a missing one, before the write authorization. Bravo's own read is the control; its
+// proposal reads identical after alpha's revise and archive. The facet is env-gated.
+const PROPV = '/proposals/iso10-proposal';
+const PROPV_ENV = { OPENWOP_PROPOSALS_ENABLED: 'true' };
+const PROPV_SNAP = async (): Promise<string> => JSON.stringify(await getProposal(T_B, 'iso10-proposal'));
+const PROPV_CASES: Case[] = [
+  { routes: ['GET /proposals/:proposalId'], method: 'GET', path: () => PROPV, refuse: NF, ownerOk: true, env: PROPV_ENV },
+  { routes: ['PATCH /proposals/:proposalId'], method: 'PATCH', path: () => PROPV, body: () => ({ title: 'alpha-was-here' }), refuse: NF, snapshot: PROPV_SNAP, env: PROPV_ENV },
+  { routes: ['DELETE /proposals/:proposalId'], method: 'DELETE', path: () => PROPV, refuse: NF, snapshot: PROPV_SNAP, env: PROPV_ENV },
+];
+
+// ISO-10 protocol prompt-template routes (`routes/prompts.ts`): templates resolve, update and
+// delete within `tenantOf(req)`, so bravo's template is the same 404 in alpha's workspace
+// as a missing one. Bravo's own read is the control and reads identical after alpha's writes.
+const PRT = '/prompts/iso10.prompt';
+const PRT_SNAP = async (): Promise<string> => (await bravo('GET', PRT)).text;
+const PRT_CASES: Case[] = [
+  { routes: ['GET /prompts/:templateId'], method: 'GET', path: () => PRT, refuse: NF, ownerOk: true },
+  { routes: ['PUT /prompts/:templateId'], method: 'PUT', path: () => PRT, body: () => ({ templateId: 'iso10.prompt', version: '1.0.1', kind: 'system', text: 'alpha-was-here' }), refuse: NF, snapshot: PRT_SNAP },
+  { routes: ['DELETE /prompts/:templateId'], method: 'DELETE', path: () => PRT, refuse: NF, snapshot: PRT_SNAP },
+];
+
+// ISO-10 agent routes keyed by bravo's user agent (`routes/agents.ts`,
+// `features/agent-deployments/v2Routes.ts` and `policyRoutes.ts`): each resolves the agent
+// with `resolveAgentForTenant(agentId, tenantOf(req))`, so bravo's agent is the same 404 in
+// alpha's workspace as an absent one ("not installed on this host"). Bravo's own reads are
+// the controls; its deployments and policy read identical after alpha's writes.
+// The deployment facet is env-gated (`OPENWOP_AGENT_DEPLOYMENT=on`); without it every route
+// here 404s for bravo too, which the owner control catches.
+const UAG_ENV = { OPENWOP_AGENT_DEPLOYMENT: 'on' };
+const UAG = (suffix = ''): string => `/agents/${enc(ids.userAgent)}${suffix}`;
+const UAGP = (): string => `${H}/agent-deployments/${enc(ids.userAgent)}/policy`;
+const UAG_SNAP = async (): Promise<string> => [(await bravo('GET', UAG('/deployments'))).text, (await bravo('GET', UAGP())).text].join('\n');
+const UAG_CASES: Case[] = [
+  { routes: ['GET /agents/:agentId'], method: 'GET', path: () => UAG(), refuse: NF, ownerOk: true, env: UAG_ENV },
+  { routes: ['GET /agents/:agentId/deployments'], method: 'GET', path: () => UAG('/deployments'), refuse: NF, ownerOk: true, env: UAG_ENV },
+  { routes: ['POST /agents/:agentId/deployments'], method: 'POST', path: () => UAG('/deployments'), body: () => ({ version: '1.0.0', transition: 'promote' }), refuse: NF, snapshot: UAG_SNAP, env: UAG_ENV },
+  { routes: ['GET /host/openwop-app/agent-deployments/:agentId/policy'], method: 'GET', path: UAGP, refuse: NF, ownerOk: true, env: UAG_ENV },
+  { routes: ['PUT /host/openwop-app/agent-deployments/:agentId/policy'], method: 'PUT', path: UAGP, body: () => ({ policy: {} }), refuse: NF, snapshot: UAG_SNAP, env: UAG_ENV },
+  { routes: ['DELETE /host/openwop-app/agent-deployments/:agentId/policy'], method: 'DELETE', path: UAGP, refuse: NF, snapshot: UAG_SNAP, env: UAG_ENV },
+];
+
+// ISO-10 operations compensation routes (`features/operations/routes.ts`, RFC 0132 §A.2): the
+// read answers another tenant's run IDENTICALLY to a missing one, and the operator action is
+// neutralized to the same 404 by `decideCompensationOperatorAction` (actor tenant ≠ run
+// tenant). Bravo's own compensation read is the control and reads identical afterwards.
+const CMP = (suffix = ''): string => `${H}/operations/runs/${ids.run}/compensation${suffix}`;
+const CMP_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/operations/runs/:runId/compensation'], method: 'GET', path: () => CMP(), refuse: NF, ownerOk: true },
+  { routes: ['POST /host/openwop-app/operations/runs/:runId/compensation/actions'], method: 'POST', path: () => CMP('/actions'), body: () => ({ action: 'skip' }), refuse: NF,
+    snapshot: async () => (await bravo('GET', CMP())).text },
+];
+
+// ISO-10 manual-test run routes (`features/manual-tests/routes.ts`): runs are keyed by
+// `(tenantOf(req), subject, suiteKey)`, so alpha naming bravo's suite reads and writes
+// ALPHA's own run of that name (200), never bravo's: alpha's read carries none of bravo's
+// results, and bravo's run reads identical after alpha's save.
+const MTR = `${H}/manual-tests/runs/iso10-suite`;
+const MTR_SNAP = async (): Promise<string> => (await bravo('GET', MTR)).text;
+const MTR_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/manual-tests/runs/:suiteKey'], note: "answers alpha's own run", method: 'GET', path: () => MTR, refuse: [200],
+    control: async () => { const b = await bravo('GET', MTR); expect(b.text, b.text.slice(0, 300)).toContain(SECRET); } },
+  { routes: ['PUT /host/openwop-app/manual-tests/runs/:suiteKey'], note: "writes alpha's own run", method: 'PUT', path: () => MTR, body: () => ({ results: { c1: { status: 'pass', note: 'alpha-was-here' } } }), refuse: [200], snapshot: MTR_SNAP },
+];
+
+// ISO-10 team-directory profile routes (`features/profiles/routes.ts`): the read resolves the
+// profile in the caller's directory scope, and an endorsement is set on the target's row in
+// the caller's OWN tenant (`setEndorsement(scope.tenantId, …)` → null → 404), so bravo's
+// user is the same 404 in alpha's directory as a missing one. Bravo's read of its own
+// profile is the control, and reads identical after alpha's endorse and un-endorse.
+const PRF = (suffix = ''): string => `${H}/profiles/${enc(ids.bUser)}${suffix}`;
+const PRF_SNAP = async (): Promise<string> => (await bravo('GET', PRF())).text;
+const PRF_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/profiles/:userId'], method: 'GET', path: () => PRF(), refuse: NF, ownerOk: true },
+  { routes: ['POST /host/openwop-app/profiles/:userId/skills/:skill/endorse'], method: 'POST', path: () => PRF('/skills/iso10skill/endorse'), body: () => ({}), refuse: NF, snapshot: PRF_SNAP },
+  { routes: ['DELETE /host/openwop-app/profiles/:userId/skills/:skill/endorse'], method: 'DELETE', path: () => PRF('/skills/iso10skill/endorse'), refuse: NF, snapshot: PRF_SNAP },
+];
+
+// ISO-10 collab grant routes. A grant is read through `checkGrantUse({ grantId, via:
+// { userId } })`, which answers only the GRANTEE (the outsider bravo invited): anyone
+// else, alpha included, gets the same uniform 404 as a grant that does not exist. The
+// non-vacuity control is therefore the grantee's own call, not bravo's.
+const CGRANTO = (suffix = ''): string => `${H}/collab/grants/${enc(ids.grant)}${suffix}`;
+const CGRANTR = '/host/openwop-app/collab/grants/:grantId';
+const CGRANT_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const CGRANT_READ = (route: string, granteeOk: boolean): Case =>
+  ({ routes: [`GET ${CGRANTR}${route}`], method: 'GET', path: () => CGRANTO(CGRANT_FILL(route)), refuse: NF,
+    ...(granteeOk ? { control: async () => { const r = await grantee('GET', CGRANTO(CGRANT_FILL(route))); expect(r.status, r.text.slice(0, 300)).toBeLessThan(300); } } : {}) });
+const CGRANT_WRITE = (method: string, route: string, body: unknown): Case =>
+  ({ routes: [`${method} ${CGRANTR}${route}`], method, path: () => CGRANTO(CGRANT_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => body }), refuse: NF,
+    snapshot: async () => (await grantee('GET', CGRANTO())).text });
+const CGRANT_CASES: Case[] = [
+  CGRANT_READ('', true),
+  CGRANT_READ('/intakes', false), // intakes answer only a campaign grant with upload; bravo's is a view-only project grant
+  CGRANT_READ('/messages', true),
+  CGRANT_READ('/sections', true),
+  CGRANT_READ('/sections/:sectionId', false),
+  CGRANT_READ('/turns', true),
+  CGRANT_WRITE('DELETE', '/turns', undefined),
+  CGRANT_WRITE('POST', '/intakes', { title: 'alpha-was-here' }),
+  CGRANT_WRITE('POST', '/intakes/:intakeId/withdraw', {}),
+  CGRANT_WRITE('POST', '/turn', { message: 'alpha-was-here' }),
+];
+
+// ISO-10 workforce routes. A workforce is a HOST-wide template every workspace shares
+// (`workforceService.ts`: one `workforce` collection, no tenant key); only the cutover
+// status and the migration journey are per workspace, kept in overlays keyed by
+// `tenantOf(req)`. So alpha naming a workforce reads the shared template with ALPHA's own
+// overlay (200, and never bravo's secret-marked journey — `expectNoBravoData`), and
+// alpha's PATCHes land in alpha's overlay while bravo's reads stay byte-identical.
+// `POST /eval` stays uncovered: without its env switch it is a 501 for everyone, which
+// proves nothing, and with it it runs a live evaluation.
+const WFORCE = 'workforce.finance.invoice-exception';
+const WFORCEO = (suffix = ''): string => `${H}/workforces/${enc(WFORCE)}${suffix}`;
+const WFORCER = '/host/openwop-app/workforces/:workforceId';
+const WFORCE_READ = (route: string): Case =>
+  ({ routes: [`GET ${WFORCER}${route}`], method: 'GET', path: () => WFORCEO(route), refuse: [200], ownerOk: true });
+const WFORCE_CASES: Case[] = [
+  { ...WFORCE_READ(''),
+    // Alpha sees the template's own status, not the 'piloting' bravo set for itself.
+    control: async () => { expect((await alpha('GET', WFORCEO())).json?.status).not.toBe('piloting'); } },
+  WFORCE_READ('/governance'),
+  WFORCE_READ('/metrics'),
+  WFORCE_READ('/migration'),
+  WFORCE_READ('/migration/targets'),
+  WFORCE_READ('/shadow'),
+  WFORCE_READ('/trace'),
+  { routes: [`PATCH ${WFORCER}`], method: 'PATCH', path: () => WFORCEO(), body: () => ({ status: 'shadow' }), refuse: [200],
+    snapshot: async () => (await bravo('GET', WFORCEO())).text },
+  { routes: [`PATCH ${WFORCER}/migration`], method: 'PATCH', path: () => WFORCEO('/migration'), body: () => ({ dataManifest: { dataSources: 'alpha-was-here', sensitivity: 'internal', approvalModel: 'manual' } }), refuse: [200],
+    snapshot: async () => (await bravo('GET', WFORCEO('/migration'))).text },
+];
+
+const ILEDGO = (suffix = ''): string => `${H}/intent-ledger/conversations/${enc(ids.session)}${suffix}`;
+const ILEDGR = '/host/openwop-app/intent-ledger/conversations/:conversationId';
+const ILEDG_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const ILEDG_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${ILEDGR}${route}`], method: 'GET', path: () => ILEDGO(ILEDG_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const ILEDG_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${ILEDGR}${route}`], method, path: () => ILEDGO(ILEDG_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', ILEDGO(ILEDG_FILL(read)))).text });
+const ILEDG_CASES: Case[] = [
+  ILEDG_READ('', true),
+  ILEDG_READ('/prefill', true),
+  ILEDG_READ('/reckoning', true),
+  ILEDG_WRITE('POST', '/approve', ''),
+  ILEDG_WRITE('POST', '/draft', ''),
+  ILEDG_WRITE('POST', '/reject', ''),
+  ILEDG_WRITE('PUT', '', ''),
+];
+
+// ISO-10 entities (taxonomy) routes (taxonomies are read in the caller's tenant (`entities/routes.ts`), so a name names nothing of bravo's). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const ETAXO = (suffix = ''): string => `${H}/entities/taxonomies/${enc('iso10btax')}${suffix}`;
+const ETAXR = '/host/openwop-app/entities/taxonomies/:name';
+// Two writes validate their body before the taxonomy is read, so each gets a valid one.
+const ETAX_BODY: Record<string, unknown> = { '/terms': { slug: 'alpha-was-here' }, '/terms/reorder': { orderedSlugs: ['iso10term'] } };
+const ETAX_FILL = (route: string): string => route.replace(':slug', 'iso10term').replace(/:[A-Za-z]+/g, 'x-1');
+const ETAX_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${ETAXR}${route}`], method: 'GET', path: () => ETAXO(ETAX_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const ETAX_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${ETAXR}${route}`], method, path: () => ETAXO(ETAX_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ETAX_BODY[route] ?? { name: 'alpha-was-here' } }), refuse: NF,
+    snapshot: async () => (await bravo('GET', ETAXO(ETAX_FILL(read)))).text });
+const ETAX_CASES: Case[] = [
+  ETAX_WRITE('DELETE', '', '/terms'),
+  ETAX_WRITE('DELETE', '/terms/:slug', '/terms'),
+  ETAX_READ('/terms', true),
+  ETAX_WRITE('PATCH', '/terms/:slug', '/terms'),
+  ETAX_WRITE('PATCH', '/terms/reorder', '/terms'),
+  ETAX_WRITE('POST', '/terms', '/terms'),
+];
+
+// ISO-10 channels (channel) routes (`getChannel(tenantOf(req), …)`: the channel is read in the caller's tenant). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const CHANO = (suffix = ''): string => `${H}/channels/${enc(ids.channel)}${suffix}`;
+const CHANR = '/host/openwop-app/channels/:channelId';
+// Three writes validate their body before the channel is read, so each gets a valid one;
+// the presence routes answer only with presence switched on.
+const CHAN_BODY: Record<string, unknown> = { '/members': { userId: 'x-1' }, '/agents/:agentId/policy': { policy: 'mention' }, '/project': { projectId: null } };
+const PRESENCE_ON = { OPENWOP_CHANNEL_PRESENCE_ENABLED: 'true' };
+const CHAN_FILL = (route: string): string => route.replace(':agentId', enc(ids.userAgent)).replace(/:[A-Za-z]+/g, 'x-1');
+const CHAN_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${CHANR}${route}`], method: 'GET', path: () => CHANO(CHAN_FILL(route)), refuse: NF, ...(route.startsWith('/presence') ? { env: PRESENCE_ON } : {}), ...(ownerOk ? { ownerOk: true } : {}) });
+const CHAN_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${CHANR}${route}`], method, path: () => CHANO(CHAN_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => CHAN_BODY[route] ?? { name: 'alpha-was-here' } }), refuse: NF, ...(route.startsWith('/presence') ? { env: PRESENCE_ON } : {}),
+    snapshot: async () => (await bravo('GET', CHANO(CHAN_FILL(read)))).text });
+const CHAN_CASES: Case[] = [
+  CHAN_WRITE('DELETE', '/agents/:agentId', ''),
+  CHAN_WRITE('DELETE', '/members/:userId', ''),
+  CHAN_WRITE('DELETE', '/members/me', ''),
+  CHAN_READ('', true),
+  CHAN_READ('/messages', true),
+  CHAN_READ('/presence', false), // a live presence stream, like '/stream'
+  CHAN_READ('/presence/snapshot', true),
+  CHAN_READ('/stream', false), // a live event stream: bravo's own read never ends, so only the refusal is checked
+  CHAN_WRITE('PATCH', '', ''),
+  CHAN_WRITE('POST', '/archive', ''),
+  CHAN_WRITE('POST', '/catchup', ''),
+  CHAN_WRITE('POST', '/join', ''),
+  CHAN_WRITE('POST', '/members', ''),
+  CHAN_WRITE('POST', '/messages', ''),
+  CHAN_WRITE('POST', '/presence/typing', ''),
+  CHAN_WRITE('PUT', '/agents/:agentId/policy', ''),
+  CHAN_WRITE('PUT', '/project', ''),
+];
+
+// ISO-10 scheduled-chats (channel) routes (the channel is resolved in the caller's tenant before its scheduled chats). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const SCHANO = (suffix = ''): string => `${H}/scheduled-chats/channels/${enc(ids.channel)}${suffix}`;
+const SCHANR = '/host/openwop-app/scheduled-chats/channels/:channelId';
+const SCHAN_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const SCHAN_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${SCHANR}${route}`], method: 'GET', path: () => SCHANO(SCHAN_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const SCHAN_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${SCHANR}${route}`], method, path: () => SCHANO(SCHAN_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', SCHANO(SCHAN_FILL(read)))).text });
+const SCHAN_CASES: Case[] = [
+  SCHAN_WRITE('DELETE', '/chats/:chatId', '/chats'),
+  SCHAN_READ('/chats', true),
+  SCHAN_WRITE('POST', '/chats', '/chats'),
+  SCHAN_WRITE('POST', '/chats/:chatId/pause', '/chats'),
+];
+
+// ISO-10 connections (connection) routes (`getConnection(tenantOf(req), id)`: the connection is read in the caller's tenant). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const CONNRO = (suffix = ''): string => `${H}/connections/${enc(ids.connection)}${suffix}`;
+const CONNRR = '/host/openwop-app/connections/:id';
+const CONNR_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const CONNR_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${CONNRR}${route}`], method: 'GET', path: () => CONNRO(CONNR_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const CONNR_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${CONNRR}${route}`], method, path: () => CONNRO(CONNR_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', CONNRO(CONNR_FILL(read)))).text });
+const CONNR_CASES: Case[] = [
+  CONNR_WRITE('DELETE', '', '/senders'),
+  CONNR_WRITE('DELETE', '/data-source', '/senders'),
+  CONNR_WRITE('DELETE', '/inbound', '/senders'),
+  CONNR_WRITE('DELETE', '/pairing', '/senders'),
+  CONNR_WRITE('DELETE', '/senders/:senderId', '/senders'),
+  CONNR_WRITE('DELETE', '/senders/:senderId/pending', '/senders'),
+  CONNR_READ('/channel', true),
+  CONNR_READ('/data-source', true),
+  CONNR_READ('/inbound', true),
+  CONNR_READ('/pairing', true),
+  CONNR_READ('/senders', true),
+  CONNR_WRITE('POST', '/senders', '/senders'),
+  CONNR_WRITE('POST', '/test', '/senders'),
+  CONNR_WRITE('PUT', '/channel', '/senders'),
+  CONNR_WRITE('PUT', '/data-source', '/senders'),
+  CONNR_WRITE('PUT', '/inbound', '/senders'),
+  CONNR_WRITE('PUT', '/pairing', '/senders'),
+  CONNR_WRITE('PUT', '/senders/:senderId/self', '/senders'),
+];
+
+// ISO-10 roster (entry) routes (`getRosterEntry(tenantOf(req), id)`: the roster entry is read in the caller's tenant). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const ROSTRO = (suffix = ''): string => `${H}/roster/${enc(ids.roster)}${suffix}`;
+const ROSTRR = '/host/openwop-app/roster/:rosterId';
+const ROSTR_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const ROSTR_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${ROSTRR}${route}`], method: 'GET', path: () => ROSTRO(ROSTR_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const ROSTR_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${ROSTRR}${route}`], method, path: () => ROSTRO(ROSTR_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', ROSTRO(ROSTR_FILL(read)))).text });
+const ROSTR_CASES: Case[] = [
+  ROSTR_WRITE('DELETE', '', ''),
+  ROSTR_READ('', true),
+  ROSTR_READ('/activity', true),
+  ROSTR_WRITE('PATCH', '', ''),
+  ROSTR_WRITE('POST', '/check', ''),
+];
+
+// ISO-10 reviews (interrupt) routes (`getReview` resolves the source record in the caller's tenant (`routes/reviews.ts`): a review alpha cannot see is a uniform 404). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const REVWO = (suffix = ''): string => `${H}/reviews/${enc(`interrupt:${ids.gateInterruptId}`)}${suffix}`;
+const REVWR = '/host/openwop-app/reviews/:reviewId';
+const REVW_FILL = (route: string): string => route.replace(':action', 'approve').replace(/:[A-Za-z]+/g, 'x-1');
+const REVW_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${REVWR}${route}`], method: 'GET', path: () => REVWO(REVW_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const REVW_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${REVWR}${route}`], method, path: () => REVWO(REVW_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', REVWO(REVW_FILL(read)))).text });
+const REVW_CASES: Case[] = [
+  REVW_READ('', true),
+  REVW_READ('/handoff', true),
+  REVW_WRITE('POST', '/actions/:action', ''),
+  REVW_WRITE('POST', '/handoff', ''),
+];
+
+// ISO-10 proposals (proposal) routes (`loadProposal`: `getProposal(tenantOf(req), id)` reads in the caller's tenant). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const PROPRO = (suffix = ''): string => `${H}/proposals/${enc('iso10-proposal')}${suffix}`;
+const PROPRR = '/host/openwop-app/proposals/:id';
+const PROPR_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const PROPR_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${PROPRR}${route}`], method: 'GET', path: () => PROPRO(PROPR_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const PROPR_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${PROPRR}${route}`], method, path: () => PROPRO(PROPR_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', PROPRO(PROPR_FILL(read)))).text });
+const PROPR_CASES: Case[] = [
+  PROPR_WRITE('DELETE', '', ''),
+  PROPR_READ('', true),
+  PROPR_WRITE('PATCH', '', ''),
+  PROPR_WRITE('POST', '/apply', ''),
+  PROPR_WRITE('POST', '/reject', ''),
+];
+
+// ISO-10 artifacts (document) routes (`getArtifact(tenantOf(req), subject, id)` resolves the source document in the caller's tenant). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const ARTFO = (suffix = ''): string => `${H}/artifacts/${enc(`document:${ids.doc}`)}${suffix}`;
+const ARTFR = '/host/openwop-app/artifacts/:artifactId';
+const ARTF_FILL = (route: string): string => route.replace(':revisionId', enc(ids.artRevision)).replace(/:[A-Za-z]+/g, 'x-1');
+const ARTF_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${ARTFR}${route}`], method: 'GET', path: () => ARTFO(ARTF_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const ARTF_CASES: Case[] = [
+  ARTF_READ('', true),
+  { ...ARTF_READ('/diff', true), path: () => ARTFO(`/diff?from=${enc(ids.docVersion)}&to=${enc(ids.docVersion)}`) },
+  ARTF_READ('/revisions', true),
+  ARTF_READ('/revisions/:revisionId', true),
+];
+
+// ISO-10 campaign-brief personas routes (`getPersona(tenantOf(req), id)` reads the caller's tenant only). Alpha naming bravo's record is the same 404 as a
+// missing record, and bravo's read of the record is unchanged after each refused write.
+const CBPERO = (suffix = ''): string => `${H}/campaign-brief/personas/${enc(ids.persona)}${suffix}`;
+const CBPERR = '/host/openwop-app/campaign-brief/personas/:personaId';
+const CBPER_FILL = (route: string): string => route.replace(/:[A-Za-z]+/g, 'x-1');
+const CBPER_READ = (route: string, ownerOk: boolean): Case =>
+  ({ routes: [`GET ${CBPERR}${route}`], method: 'GET', path: () => CBPERO(CBPER_FILL(route)), refuse: NF, ...(ownerOk ? { ownerOk: true } : {}) });
+const CBPER_WRITE = (method: string, route: string, read: string): Case =>
+  ({ routes: [`${method} ${CBPERR}${route}`], method, path: () => CBPERO(CBPER_FILL(route)), ...(method === 'DELETE' ? {} : { body: () => ({ name: 'alpha-was-here' }) }), refuse: NF,
+    snapshot: async () => (await bravo('GET', CBPERO(CBPER_FILL(read)))).text });
+const CBPER_CASES: Case[] = [
+  CBPER_WRITE('DELETE', '', ''),
+  CBPER_READ('', true),
+  CBPER_WRITE('PATCH', '', ''),
+];
+
 // ADR 0570 follow-up (ADR 1246 P3) — the plan picker's list names an org; alpha
 // naming bravo's is refused before any canvas is listed, and bravo's own read answers.
 const PLAN_LIST_CASES: Case[] = [
@@ -1992,6 +4639,27 @@ const orgKeyState = async (): Promise<string> => {
   expect(r.text).toContain('openai');
   return r.text;
 };
+// ADR 0815 D7 — a deactivated member of bravo's org, and an active one. The state is both of bravo's lists.
+const ORG_MEMBERS = (): string => `${H}/orgs/${enc(ids.org)}/members`;
+const memberIds = { active: '', gone: '' };
+const memberState = async (): Promise<string> => {
+  if (!memberIds.gone) {
+    for (const k of ['active', 'gone'] as const) {
+      const w = await bravo('POST', ORG_MEMBERS(), { displayName: `${SECRET} ${k}`, roles: ['viewer'] });
+      expect(w.status, w.text).toBe(201);
+      memberIds[k] = (JSON.parse(w.text) as { memberId: string }).memberId;
+    }
+    expect((await bravo('POST', `${ORG_MEMBERS()}/${enc(memberIds.gone)}/deactivate`, {})).status).toBe(200);
+  }
+  const lists = [await bravo('GET', ORG_MEMBERS()), await bravo('GET', `${ORG_MEMBERS()}/deactivated`)].map((r) => r.text);
+  expect([lists[0]!.includes(memberIds.active), lists[1]!.includes(memberIds.gone)]).toEqual([true, true]);
+  return lists.join('\n');
+};
+const ORG_MEMBER_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/orgs/:orgId/members/deactivated'], method: 'GET', path: () => `${ORG_MEMBERS()}/deactivated`, refuse: NF, ownerOk: true },
+  { routes: ['POST /host/openwop-app/orgs/:orgId/members/:memberId/deactivate'], method: 'POST', path: () => `${ORG_MEMBERS()}/${enc(memberIds.active)}/deactivate`, body: () => ({}), refuse: NF, snapshot: memberState },
+  { routes: ['POST /host/openwop-app/orgs/:orgId/members/:memberId/reactivate'], method: 'POST', path: () => `${ORG_MEMBERS()}/${enc(memberIds.gone)}/reactivate`, body: () => ({}), refuse: NF, snapshot: memberState },
+];
 const ORG_BYOK_CASES: Case[] = [
   { routes: ['GET /host/openwop-app/orgs/:orgId/byok/secrets'], method: 'GET', path: ORG_KEYS, refuse: NF, ownerOk: true },
   { routes: ['POST /host/openwop-app/orgs/:orgId/byok/secrets'], method: 'POST', path: ORG_KEYS, body: () => ({ credentialRef: 'openai', value: 'sk-iso10-alpha' }), refuse: NF, snapshot: orgKeyState },
@@ -2055,6 +4723,18 @@ const RETENTION_CONFIRM_CASES: Case[] = [
     refusedBy: SUPERADMIN_ONLY, snapshot: async () => JSON.stringify(await readNamespaceRetentionState(appStorage!, sweptNs())) },
 ];
 
+// Issue 7539 — the tenant removal and its preview name any tenant, so only the operator's own
+// admin token opens it: a signed-in person's credential is refused, whatever its tenant.
+const TENANT_PREVIEW_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/admin/tenants/:tenantId/removal-preview'], method: 'GET', path: () => `${H}/admin/tenants/${enc(T_B)}/removal-preview`, refuse: [401, 503],
+    refusedBy: (r) => { expect(r.json?.message, r.text).toMatch(/admin token|OPENWOP_ADMIN_TOKEN/i); } },
+  { routes: ['GET /host/openwop-app/admin/tenants/:tenantId/removal'], method: 'GET', path: () => `${H}/admin/tenants/${enc(T_B)}/removal`, refuse: [401, 503],
+    refusedBy: (r) => { expect(r.json?.message, r.text).toMatch(/admin token|OPENWOP_ADMIN_TOKEN/i); } },
+  { routes: ['POST /host/openwop-app/admin/tenants/:tenantId/removal'], method: 'POST', path: () => `${H}/admin/tenants/${enc(T_B)}/removal`,
+    body: () => ({ confirm: T_B, requestedBy: 'alpha', force: true }), refuse: [401, 503],
+    refusedBy: (r) => { expect(r.json?.message, r.text).toMatch(/admin token|OPENWOP_ADMIN_TOKEN/i); }, snapshot: async () => JSON.stringify(await (await import('../src/host/accessControlService.js')).getWorkspace(T_B)) },
+];
+
 /** ISO-10 — the priority matrix. Every list route loads the list under the CALLER's
  *  tenant before anything else (`loadListScoped`), so alpha gets the uniform 404 and
  *  bravo's list, ideas and sessions read the same before and after. Reads carry the
@@ -2108,11 +4788,13 @@ const PRIORITY_MATRIX_CASES: Case[] = [
 
 const FAMILIES: Array<[string, Case[]]> = [
   ['retention confirmations', RETENTION_CONFIRM_CASES],
+  ['tenant removal preview', TENANT_PREVIEW_CASES],
   ['workspace sign-on', WORKSPACE_SSO_CASES],
   ['keep a webhook', KEEP_WEBHOOK_CASES],
   ['ensure a workspace root', ENSURE_ROOT_CASES],
   ['destination-sync runs', DESTINATION_SYNC_RUN_CASES],
   ['relay settings', RELAY_CASES],
+  ['org members', ORG_MEMBER_CASES],
   ['org keys', ORG_BYOK_CASES],
   ['kb-refresh', KB_REFRESH_CASES],
   ['funnel-clone', FUNNEL_CLONE_CASES],
@@ -2137,6 +4819,7 @@ const FAMILIES: Array<[string, Case[]]> = [
   ['client-notes', CLIENT_NOTE_CASES],
   ['client-report-schedule', CLIENT_REPORT_SCHEDULE_CASES],
   ['coupons', COUPON_CASES],
+  ['e-sign invites', SIGN_CASES],
   ['cms rollback', CMS_ROLLBACK_CASES],
   ['site look, page preview and agent changes', SITE_LOOK_CASES],
   ['site releases and the design setting', RELEASE_CASES],
@@ -2148,6 +4831,101 @@ const FAMILIES: Array<[string, Case[]]> = [
   ['event definitions', EVENT_DEFINITION_CASES],
   ['kb corrections', KB_CORRECTION_CASES],
   ['experiments', EXPERIMENT_CASES],
+  ['experiments (org)', EXPERIMENT_ORG_CASES],
+  ['funnels (org)', FUNNEL_ORG_CASES],
+  ['crm (org)', CRM_ORG_CASES],
+  ['commerce (org)', COMMERCE_ORG_CASES],
+  ['campaign-ops (client)', CAMPAIGN_OPS_CLIENT_CASES],
+  ['cms (org)', CMS_ORG_CASES],
+  ['crm (tenant, leads)', CRM_TENANT_CASES],
+  ['orgs (access control)', ORGS_CASES],
+  ['email (org)', EMAIL_ORG_CASES],
+  ['campaign-orchestration (campaign)', CAMPAIGN_ORCH_CASES],
+  ['agents (user agent)', AGENT_CASES],
+  ['job-search (org)', JOB_SEARCH_ORG_CASES],
+  ['kb (org)', KBO_CASES],
+  ['media (org)', MEDIAO_CASES],
+  ['campaign-connectors (org)', CCONN_CASES],
+  ['dealers (org)', DEALER_CASES],
+  ['campaign-studio (org)', CSTUDIO_CASES],
+  ['service-desk (org)', SDESK_CASES],
+  ['campaign-intel (org)', CINTEL_CASES],
+  ['discovery (org)', DISCO_CASES],
+  ['forms (org)', FORMSO_CASES],
+  ['chat-widget (org)', CWIDGET_CASES],
+  ['commissions (org)', COMMIS_CASES],
+  ['production (org)', PRODN_CASES],
+  ['analytics (org)', ANALYTICSO_CASES],
+  ['custom-domains (org)', CDOMAIN_CASES],
+  ['bi (org)', BIO_CASES],
+  ['webinars (org)', WEBINAR_CASES],
+  ['prompts (org)', PROMPTO_CASES],
+  ['recommendations (org)', RECO_CASES],
+  ['sharing (org)', SHAREO_CASES],
+  ['promotions (org)', PROMO_CASES],
+  ['creative-video (org)', CVIDEO_CASES],
+  ['comments (org)', COMMENTO_CASES],
+  ['capability-firewall (org)', CAPFW_CASES],
+  ['marketplace (org)', MKTO_CASES],
+  ['computer-use (org)', CUSE_CASES],
+  ['evals (org)', EVALO_CASES],
+  ['canvas-packs (org)', CPACKO_CASES],
+  ['operations (org)', OPSO_CASES],
+  ['sales-maps (org)', SMAPS_CASES],
+  ['social (org)', SOCIALO_CASES],
+  ['whatsapp (org)', WAO_CASES],
+  ['work-graph (org)', WGRAPH_CASES],
+  ['scheduled-chats (org)', SCHEDCO_CASES],
+  ['commerce-connect (org)', CCONNO_CASES],
+  ['model-router (org)', MROUTER_CASES],
+  ['publishing (org)', PUBO_CASES],
+  ['usage (org)', USAGEO_CASES],
+  ['docs (org)', DOCSO_CASES],
+  ['campaign-brief (brief)', CBRIEF_CASES],
+  ['team-ledger (project)', TLEDGER_CASES],
+  ['goals (goal)', GOALR_CASES],
+  ['entities (type)', ETYPE_CASES],
+  ['brand (brand)', BRANDR_CASES],
+  ['destination-sync (sync)', DSYNCR_CASES],
+  ['podcasts (show)', SHOWR_CASES],
+  ['advisory-board (board)', ADVB_CASES],
+  ['kanban (board)', KBOARD_CASES],
+  ['kanban (card)', KCARD_CASES],
+  ['users (user)', USRR_CASES],
+  ['intent-ledger (conversation)', ILEDG_CASES],
+  ['workforces (shared template)', WFORCE_CASES],
+  ['collab grants (grantee only)', CGRANT_CASES],
+  ['profiles/me (caller-own)', ME_CASES],
+  ['notifications (notification)', NOTIF_CASES],
+  ['workspaces (operator access, superadmin-only)', OPACC_CASES],
+  ['trigger subscriptions (subscription)', TSUB_CASES],
+  ['superadmin-only host-global (toggles, packs)', SUPER_CASES],
+  ['messaging relay (connector, identity, rule, session)', MSG_CASES],
+  ['messaging relay devices (lane, senders)', RLY_CASES],
+  ['agent evals (suite, capture, progress)', EV_CASES],
+  ['voice sessions', VOI_CASES],
+  ['scheduler jobs', SJ_CASES],
+  ['protocol webhooks', WH_CASES],
+  ['memory entries', MEM_CASES],
+  ['developer keys', DK_CASES],
+  ['CSM accounts', CSMA_CASES],
+  ['assistant (commitment, meeting, pending action, loop)', AS_CASES],
+  ['host-event bindings', HEB_CASES],
+  ['protocol proposals', PROPV_CASES],
+  ['protocol prompt templates', PRT_CASES],
+  ['agents (protocol read, deployments, promotion policy)', UAG_CASES],
+  ['operations compensation', CMP_CASES],
+  ['manual-test runs', MTR_CASES],
+  ['team-directory profiles', PRF_CASES],
+  ['campaign-brief personas', CBPER_CASES],
+  ['reviews (interrupt)', REVW_CASES],
+  ['proposals (proposal)', PROPR_CASES],
+  ['artifacts (document)', ARTF_CASES],
+  ['roster (entry)', ROSTR_CASES],
+  ['channels (channel)', CHAN_CASES],
+  ['scheduled-chats (channel)', SCHAN_CASES],
+  ['connections (connection)', CONNR_CASES],
+  ['entities (taxonomy)', ETAX_CASES],
   ['brand', BRAND_CASES],
   ['campaign-studio plans', PLAN_LIST_CASES],
   ['priority matrix', PRIORITY_MATRIX_CASES],
@@ -2213,7 +4991,7 @@ async function probe(c: Case): Promise<void> {
 /** The allowlist's length when this suite landed. It may only go DOWN: lower it
  *  in the same PR that covers a route. A route added to the list (instead of
  *  covered) fails here even though the "new route" check would pass. */
-const MAX_UNCOVERED = 1193;
+const MAX_UNCOVERED = 216;
 
 describe('ADR 1185 ISO-10 — every by-id route is covered or allowlisted (shrink-only)', () => {
   const allow: string[] = (JSON.parse(readFileSync(ALLOWLIST_FILE, 'utf8')) as { uncovered: string[] }).uncovered;
@@ -2267,6 +5045,10 @@ describe('ADR 1185 ISO-10 — every by-id route is covered or allowlisted (shrin
     expect(staleDeclarations(featureUncovered, (k) => registered.includes(k)), 'stale feature entries: the route is gone').toEqual([]);
     expect(Object.keys(featureUncovered).filter((k) => allow.includes(k)), 'listed both in the host allowlist and a feature declaration').toEqual([]);
     expect(reasonlessDeclarations(featureUncovered)).toEqual([]);
+  });
+
+  it('a package declares only routes it registers itself (issue 6760)', async () => {
+    expect(unownedDeclarations(await collectFeatureRatchetDeclarations(), 'crossTenantUncoveredRoutes', ownsRoute)).toEqual([]);
   });
 
   it('the allowlist names only routes that exist, once each, sorted', () => {

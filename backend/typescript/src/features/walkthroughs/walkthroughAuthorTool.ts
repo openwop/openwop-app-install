@@ -25,6 +25,7 @@ import { toolError } from '../../host/agentToolKit.js';
 import { hasWorkflowScope } from '../../host/workflowWriteAuthority.js';
 import { transientCapMessage, transientCapReached } from '../../host/workflowComposeTool.js';
 import { registerWorkflow, getRegisteredWorkflowAsync } from '../../host/workflowsRegistry.js';
+import { writerOfScope } from '../../host/workflowWriter.js';
 import { recordRevision } from '../../host/workflowRevisions.js';
 import { recordOwnership } from '../../host/workflowOwnership.js';
 import { WALKTHROUGH_STEP_TYPE_ID, WALKTHROUGH_CHECKPOINT_TYPE_ID } from '../../host/walkthroughNodes.js';
@@ -132,7 +133,7 @@ export function registerWalkthroughAuthorTool(): void {
       if (await transientCapReached(scope.tenantId)) return err(transientCapMessage());
 
       const stamped = withLifecycle(def, { transient: true, generatedBy: `agent:${scope.agentProfileId ?? 'tour-author'}` });
-      registerWorkflow(stamped);
+      registerWorkflow(stamped, writerOfScope(scope));
       // ADR 0474 — the authored draft is the first revision.
       await recordRevision(scope.tenantId, stamped, { createdBy: `agent:${scope.agentProfileId ?? 'tour-author'}` });
       await recordOwnership(scope.tenantId, workflowId, { name, nodeCount: nodes.length, transient: true });

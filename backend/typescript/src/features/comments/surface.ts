@@ -22,7 +22,7 @@ import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { OpenwopError } from '../../types.js';
 import { assertOrgScope } from '../../host/accessControlService.js';
 import { surfaceStr as str, surfaceOptStr as optStr, type FeatureSurface } from '../../host/featureSurfaces.js';
-import { listThread, createComment, updateComment, getComment, RESOURCE_TYPES, type ResourceType, type CommentCaller, COMMENT_WRITE_SCOPE } from './commentsService.js';
+import { listThread, createComment, updateComment, getComment, commentableTypes, isResourceType, type ResourceType, type CommentCaller, COMMENT_WRITE_SCOPE } from './commentsService.js';
 import type { HostEventOrigin } from '../../host/hostEventDispatcher.js';
 import { emitCommentNotification } from './notifications.js';
 
@@ -34,7 +34,7 @@ function project(o: object): Record<string, unknown> {
 }
 const asResourceType = (v: unknown): ResourceType | null => {
   const s = str(v);
-  return (RESOURCE_TYPES as readonly string[]).includes(s) ? (s as ResourceType) : null;
+  return isResourceType(s) ? s : null;
 };
 
 /** WF-CMNT-2 — typed, and it NAMES the valid enum, matching what the chat tool
@@ -42,7 +42,7 @@ const asResourceType = (v: unknown): ResourceType | null => {
 function requireResourceType(v: unknown): ResourceType {
   const rt = asResourceType(v);
   if (!rt) {
-    throw new OpenwopError('validation_error', `\`resourceType\` MUST be one of: ${RESOURCE_TYPES.join(', ')}.`, 400, { field: 'resourceType' });
+    throw new OpenwopError('validation_error', `\`resourceType\` MUST be one of: ${commentableTypes().join(', ')}.`, 400, { field: 'resourceType' });
   }
   return rt;
 }

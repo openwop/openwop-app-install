@@ -34,7 +34,11 @@ const log = createLogger('features.assistant');
 /** Who a commitment/decision is about. People are owned by CRM, not here. */
 export type PersonRef =
   | { kind: 'crm-contact'; orgId: string; contactId: string }
+  /** The workspace itself: a shared record, not one person's. */
   | { kind: 'self' }
+  /** One member of the workspace, by user subject. Private to them (`commitmentAccess.ts`).
+   *  Set from who is acting, never from what a model or a node says. */
+  | { kind: 'member'; subject: string }
   | { kind: 'email'; address: string };
 
 // The cross-layer link type moved to the host queue with the pending actions
@@ -406,13 +410,24 @@ export async function upsertCommitmentBySource(
     status?: CommitmentStatus;
   },
 ): Promise<{ commitment: Commitment; created: boolean }> {
-  const commitmentId = `cmt:${commitmentDedupKey(tenantId, input.source, input.description)}`;
+  const sharedId = `cmt:${commitmentDedupKey(tenantId, input.source, input.description)}`;
+  let commitmentId = sharedId;
+  let owner = input.owner;
+  if (owner.kind === 'member') {
+    // Two people can owe the same thing from the same source, so the person is in the id:
+    // without it the second would take over the first one's row. A shared row that already
+    // records it (from before member owners, or a loop) stays the one row, and stays shared.
+    const ownId = `cmt:${createHash('sha256').update(JSON.stringify([sharedId, owner.subject])).digest('hex').slice(0, 24)}`;
+    const shared = await getCommitment(tenantId, ownId) ? null : await getCommitment(tenantId, sharedId);
+    if (shared) owner = shared.owner;
+    else commitmentId = ownId;
+  }
   const ts = now();
   // Update-in-place through the CAS (never a spread of an earlier read: a concurrent board
   // projection's `kanbanCardId` must survive an ingest re-tick).
   const updated = await casUpdateCommitment(tenantId, commitmentId, (existing) => ({
     ...existing,
-    owner: input.owner,
+    owner,
     description: input.description,
     source: input.source,
     confidence: clamp(input.confidence, 0, 1, existing.confidence),
@@ -428,7 +443,7 @@ export async function upsertCommitmentBySource(
   const commitment: Commitment = {
     commitmentId,
     tenantId,
-    owner: input.owner,
+    owner,
     description: input.description,
     status: input.status ?? 'open',
     confidence: clamp(input.confidence, 0, 1, 0.5),

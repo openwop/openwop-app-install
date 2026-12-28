@@ -12,8 +12,6 @@ import type { Request } from 'express';
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import {
-  listCommitments,
-  getCommitment,
   updateCommitment,
   deleteCommitment,
   listDecisions,
@@ -25,6 +23,7 @@ import {
 import { listPendingActions, getPendingAction } from '../../host/actionQueue/store.js';
 import { listLoopStatuses, enableLoop, disableLoop } from './loops.js';
 import { composeBriefing } from './briefing.js';
+import { assertMayChangeCommitment, COMMITMENT_MANAGER_SCOPE, getCommitmentFor, listCommitmentsFor, type CommitmentViewer } from './commitmentAccess.js';
 import { decideActionViaApproval, mayActOnAction, type ActionActor } from '../../host/actionQueue/approval.js';
 import { buildAssistantHealth } from './health.js';
 import { requireSuperadmin } from '../../host/superadmin.js';
@@ -147,19 +146,32 @@ export function registerAssistantRoutes(deps: RouteDeps): void {
   }));
 
   // ── Commitments ──
+  // Issue 7364 — one owned by a member is theirs; `commitmentAccess.ts` holds the rule.
+  const viewerOf = async (req: Request): Promise<CommitmentViewer> => ({
+    subjects: await callerSubjectSpellings(req),
+    // Every exit the scope check has (a personal owner, the operator key) counts here too.
+    manager: await requireTenantScope(req, COMMITMENT_MANAGER_SCOPE).then(() => true, (err: unknown) => {
+      if (err instanceof OpenwopError && err.httpStatus === 403) return false;
+      throw err;
+    }),
+  });
   app.get('/host/openwop-app/assistant/commitments', wrapRead(async (req, res) => {
     const filter: { status?: CommitmentStatus; projectId?: string } = {};
     if (typeof req.query.status === 'string') filter.status = req.query.status as CommitmentStatus;
     if (typeof req.query.projectId === 'string') filter.projectId = req.query.projectId;
-    res.json({ commitments: await listCommitments(tenantOf(req), filter) });
+    res.json({ commitments: await listCommitmentsFor(tenantOf(req), await viewerOf(req), filter) });
   }));
   app.get('/host/openwop-app/assistant/commitments/:id', wrapRead(async (req, res) => {
-    const c = await getCommitment(tenantOf(req), req.params.id);
+    const c = await getCommitmentFor(tenantOf(req), await viewerOf(req), req.params.id);
     if (!c) throw new OpenwopError('not_found', 'Commitment not found.', 404, { commitmentId: req.params.id });
     res.json(c);
   }));
   app.patch('/host/openwop-app/assistant/commitments/:id', wrapWrite(async (req, res) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
+    const viewer = await viewerOf(req);
+    const current = await getCommitmentFor(tenantOf(req), viewer, req.params.id);
+    if (!current) throw new OpenwopError('not_found', 'Commitment not found.', 404, { commitmentId: req.params.id });
+    assertMayChangeCommitment(current, viewer, body);
     const updated = await updateCommitment(tenantOf(req), req.params.id, {
       ...(typeof body.status === 'string' ? { status: body.status as CommitmentStatus } : {}),
       ...(typeof body.dueAt === 'string' ? { dueAt: body.dueAt } : {}),
@@ -169,7 +181,10 @@ export function registerAssistantRoutes(deps: RouteDeps): void {
     res.json(updated);
   }));
   app.delete('/host/openwop-app/assistant/commitments/:id', wrapWrite(async (req, res) => {
-    if (!(await deleteCommitment(tenantOf(req), req.params.id))) {
+    const viewer = await viewerOf(req);
+    const current = await getCommitmentFor(tenantOf(req), viewer, req.params.id);
+    if (current) assertMayChangeCommitment(current, viewer, null);
+    if (!current || !(await deleteCommitment(tenantOf(req), req.params.id))) {
       throw new OpenwopError('not_found', 'Commitment not found.', 404, { commitmentId: req.params.id });
     }
     res.status(204).end();
@@ -283,7 +298,7 @@ export function registerAssistantRoutes(deps: RouteDeps): void {
   // ONE batched read (commitments + meetings + approvals composed server-side)
   // so the page never fans out per-row requests into the per-IP rate budget.
   app.get('/host/openwop-app/assistant/briefing', wrapRead(async (req, res) => {
-    res.json({ brief: await composeBriefing(tenantOf(req)) });
+    res.json({ brief: await composeBriefing(tenantOf(req), { viewer: await viewerOf(req) }) });
   }));
 
   // ── Health (ADR 0029 / §12 T8 — admin/debug operating metrics) ──

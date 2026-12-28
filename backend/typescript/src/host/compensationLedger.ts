@@ -78,7 +78,7 @@ import { DurableCollection } from './hostExtPersistence.js';
 import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 import { registerSubjectEraser } from './subjectErasure.js';
-import { ERASED, ERASED_USER_REF, freeTextMentionForms, mentionsSubject, subjectKeyForms } from './subjectErasureRedaction.js';
+import { ERASED_USER_REF, freeTextMentionForms, mentionsSubject, subjectKeyForms, redactMentioningStrings } from './subjectErasureRedaction.js';
 import { rewriteRowsWithCas } from './subjectActorReattribution.js';
 import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { recordCompensationObligation, recordCompensationResolved } from '../observability/metricSeams.js';
@@ -379,7 +379,7 @@ const rows = new DurableCollection<CompensationObligation>(
   (r) => `${r.tenantId}::${r.inverseActionId}`,
 );
 declareCollection('compensation:obligation', { // ADR 1169 P2
-  owner: 'host', description: 'One compensation obligation of a run: the inverse action owed for a committed effect, its state, recorded inverse input, approval facts, who started it and the operator reason', tenantKey: 'id-prefix', pii: ['reason', 'startedBy', 'compensationInput'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the RFC 0151 audit of an owed inverse; the eraser redacts the reason, re-attributes startedBy and scrubs a settled obligation\'s inverse input, and keeps the row' },
+  owner: 'host', description: 'One compensation obligation of a run: the inverse action owed for a committed effect, its state, recorded inverse input, approval facts, who started it and the operator reason', tenantKey: 'id-prefix', pii: ['reason', 'startedBy', 'compensationInput'], erasure: 'eraser', eraser: 'eraseCompensation', retention: { kind: 'permanent', reason: 'the RFC 0151 audit of an owed inverse; the eraser redacts the reason, re-attributes startedBy and scrubs a settled obligation\'s inverse input, and keeps the row' },
 });
 
 export interface RecordObligationInput {
@@ -1117,14 +1117,6 @@ export async function eraseCompensationSubject(tenantId: string, subjectKey: str
   // there, under its per-row guard, so one malformed obligation fails alone.
   if (redacted > 0) log.info('compensation_obligations_redacted', { tenantId, redacted });
   return redacted;
-}
-
-/** Deep copy of `v` with every string that mentions the subject set to `[erased]`. */
-function redactMentioningStrings(v: unknown, mention: readonly string[], depth = 0): unknown {
-  if (typeof v === 'string') return mentionsSubject(v, mention) ? ERASED : v;
-  if (depth > 20 || v === null || typeof v !== 'object') return v;
-  if (Array.isArray(v)) return v.map((x) => redactMentioningStrings(x, mention, depth + 1));
-  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, redactMentioningStrings(x, mention, depth + 1)]));
 }
 
 /** ADR 0464 — called from `registerHostSubjectErasers()` (one explicit boot list). */

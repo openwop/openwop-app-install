@@ -47,6 +47,7 @@ import * as runner from '../src/host/selfHostedRunner.js';
 import { createRosterEntry } from '../src/host/rosterService.js';
 import { getAgentProfile, setAgentTwin, eraseSubjectAgentTwinLinks, __resetAgentProfileStore } from '../src/host/agentProfileService.js';
 import { personSubject } from '../src/host/subject.js';
+import { RUN_LIMITS_METADATA_KEY, withRunLimits } from '../src/host/runLimits.js';
 
 const T = 'tenant-A';
 const T2 = 'tenant-B';
@@ -109,6 +110,53 @@ describe('ADR 0464 — kanban card erasure (anonymize the subject\'s cards)', ()
     const bs = await kanban.getBoard(mineSubj.id);
     expect(bs?.ownerSubject).toEqual({ kind: 'user', id: ERASED });
     expect((await kanban.getBoard(theirs.id))?.ownerUserId).toBe(B_RAW);
+  });
+
+  // Sabotage: skip the work items, match only `requestedBy`, leave `input` as it is, or let it still start by itself.
+  it('a work item forgets who asked for it and who was behind the run that did', async () => {
+    const board = await kanban.createBoard({ tenantId: T, name: 'Board' });
+    const ask = (id: string, requestedBy: string, people: string[], input?: Record<string, unknown>, more: { refresh?: boolean; also?: boolean } = {}) => withRunLimits(
+      { [RUN_LIMITS_METADATA_KEY]: { keys: ['apikey:k1'], people } },
+      () => kanban.applyBoardCommand({
+        type: 'work-items.materialize', tenantId: T, boardId: board.id, requestedBy, idempotencyKey: id, ...(more.refresh ? { refresh: true } : {}),
+        scope: { kind: 'canvas.generic' }, source: { kind: 'feature.generic.plan', id, revision: '1' }, items: [{ key: 'a', title: id, columnId: 'todo', workflowId: 'wf-any', execution: { mode: 'auto', maxAttempts: 3 }, ...(input ? { input } : {}) },
+          ...(more.also ? [{ key: 'b', title: 'also', columnId: 'todo' }] : [])],
+      }));
+    await ask('asked', A_RAW, [B_RAW]);
+    await ask('behind', B_RAW, [A_RAW, B_RAW]);
+    await ask('other', B_RAW, [B_RAW], { note: 'For the team', count: 3 });
+    await ask('about', B_RAW, [B_RAW], { people: [{ id: A, role: 'Lead' }, B_RAW], count: 3 });
+    const all = () => kanban.listWorkItemsForBoard(T, board.id);
+    const inputs = async () => Object.fromEntries((await all()).map((i) => [i.source.id, i.input]));
+    const now = async () => Object.fromEntries((await kanban.listWorkItemsForBoard(T, board.id)).map((i) => [i.source.id, [i.requestedBy, i.runLimits?.people]]));
+    expect((await kanban.exportSubjectKanban(T, A)).kanbanWorkItems).toHaveLength(3);
+
+    await kanban.eraseSubjectKanban(T, A);
+
+    expect(await now()).toEqual({ asked: [ERASED, [B_RAW]], behind: [B_RAW, [ERASED, B_RAW]], other: [B_RAW, [B_RAW]], about: [B_RAW, [B_RAW]] });
+    expect(await inputs()).toMatchObject({ about: { people: [{ id: ERASED, role: 'Lead' }, B_RAW], count: 3 }, other: { note: 'For the team', count: 3 } });
+    const held = async () => (await all()).filter((i) => i.execution.held).map((i) => i.source.id);
+    expect(await held()).toEqual(['about']);
+    const about = (await all()).find((i) => i.source.id === 'about')!;
+    expect(kanban.toKanbanWorkItemProjection(about).execution.mode).toBe('manual');
+
+    // The same work sent again is still recognised, what comes after it arrives, and it stays held.
+    await ask('about', B_RAW, [B_RAW], { people: [], count: 3 });
+    const again = await ask('about', B_RAW, [B_RAW], { people: [], count: 3 }, { refresh: true, also: true });
+    expect(again.workItems).toHaveLength(2);
+    expect(await held()).toEqual(['about']);
+
+    // Only a person starts it. If the start is lost, it goes back to a person, never to the timer.
+    const claim = (mode: 'auto' | 'manual', at: number) => kanban.claimEligibleWorkItemExecution(T, about.workItemId, 'w1', mode, at);
+    const t0 = Date.now();
+    expect((await claim('auto', t0)).kind).toBe('skip');
+    expect((await claim('manual', t0)).kind).toBe('started');
+    expect((await claim('auto', t0 + 1)).kind).toBe('defer');
+    expect((await claim('auto', t0 + 3_600_000)).kind).toBe('skip');
+    expect(await kanban.getWorkItem(about.workItemId)).toMatchObject({ state: 'ready', execution: { status: 'failed', held: true } });
+    expect((await claim('auto', t0 + 3_600_001)).kind).toBe('skip');
+    expect((await claim('manual', t0 + 3_600_001)).kind).toBe('started');
+    expect((await kanban.exportSubjectKanban(T, A)).kanbanWorkItems).toBeUndefined();
   });
 
   // ADR 1237 P5 (Proofline probe triage) — `entity:sysidx` markers are DERIVED from the
@@ -488,11 +536,12 @@ describe('ADR 0464 — host fan-out wiring (eraseSubject reaches host stores)', 
     // store's eraser (registerIntentLedgerErasure → eraseIntentLedgerSubject), moved to
     // host with its store when the product half left for chat-extras, and ADR 1170 P3
     // the stored access exports' eraser (registerSubjectExportLinkErasure →
-    // eraseSubjectExportLinks): exactly 46 erasers
+    // eraseSubjectExportLinks), and ADR 1381 the run actor trail's eraser
+    // (registerActorTrailErasure → eraseSubjectActorTrail): exactly 47 erasers
     // `registerHostSubjectErasers` registers (host/hostSubjectErasers.ts).
     // Adding or removing one there must update this number — a dropped eraser is
     // no longer silently tolerated.
-    expect(res.total).toBe(46);
+    expect(res.total).toBe(47);
     expect(res.failed).toBe(0);
 
     expect((await kanban.getCard(card.id))?.assigneeId).toBe(ERASED);

@@ -12,7 +12,7 @@ import { authorizeOrgScope, requireString, optionalString, toggleSubjectOf } fro
 import { resolveEffectiveAccess } from '../../host/accessControlService.js';
 import { PREAUTHORIZED_CALLER } from '../../host/subjectAccess.js';
 import {
-  RESOURCE_TYPES, isResourceType,
+  commentableTypes, isResourceType,
   listThread, createComment, updateComment, deleteComment, type CommentCaller, COMMENT_WRITE_SCOPE,
 } from './commentsService.js';
 import { emitCommentNotification } from './notifications.js';
@@ -44,7 +44,7 @@ export function registerCommentsRoutes(deps: RouteDeps): void {
       const { user, orgId, tenantId } = await authz(req, 'workspace:read');
       const resourceType = optionalString(req.query.resourceType);
       const resourceId = optionalString(req.query.resourceId);
-      if (!isResourceType(resourceType)) throw new OpenwopError('validation_error', `\`resourceType\` MUST be one of: ${RESOURCE_TYPES.join(', ')}.`, 400, { field: 'resourceType' });
+      if (!isResourceType(resourceType)) throw new OpenwopError('validation_error', `\`resourceType\` MUST be one of: ${commentableTypes().join(', ')}.`, 400, { field: 'resourceType' });
       if (!resourceId) throw new OpenwopError('validation_error', '`resourceId` is required.', 400, { field: 'resourceId' });
       // ADR 0659 D1 — the READ lane carries the caller too. It used to call `listThread`
       // with no caller at all, so a member who could not see a subject-bound corpus read

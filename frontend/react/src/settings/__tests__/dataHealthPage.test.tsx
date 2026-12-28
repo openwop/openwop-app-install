@@ -462,6 +462,7 @@ describe('data health page', () => {
           untenantedTxSites: 'deleteRun=4', untenantedStatementSites: 'getRun=15, listRuns=5', untenantedStatementSiteCount: 2,
           txAfterResponse: 2, stmtAfterResponse: 1, afterResponseSites: 'appendChatMessage=2', txUnbindable: 1, stmtUnbindable: 0,
           foreignLatchedSites: 'pgvectorAnnQuery',
+          foreignTxTenant: 7, foreignTxBypass: 0, foreignTxNone: 3, foreignTxAfterResponse: 0, foreignTxUnbindable: 0, foreignTxAborted: 0,
         },
         detail: 'BACKEND ENGLISH counting', action: 'BACKEND ENGLISH counting action',
       },
@@ -488,6 +489,8 @@ describe('data health page', () => {
     expect(counting).toContain('Transactions with a tenant: 120; run as a host job: 30; with neither: 4.');
     // Grade fix TXC-8 — a foreign-database latch is named on the page, not only in a log line.
     expect(counting).toContain('open transactions without it on this instance: pgvectorAnnQuery.');
+    // TXC-N8 — foreign-database transactions are counted apart and shown, not dropped.
+    expect(counting).toContain('counted apart from the totals above. With a tenant: 7; run as a host job: 0; with neither: 3;');
     expect(counting).toContain('with no tenant and no host job: 20 of 100, from this many call sites: 2.');
     expect(counting).not.toContain('(s)');
     // DH3-10: no "No action" line; the not-enforced note is part of the finding.

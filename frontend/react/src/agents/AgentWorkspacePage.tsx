@@ -5,7 +5,7 @@
  */
 
 import { Button } from '../ui/Button.js';
-import { Suspense, useCallback, useEffect, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { confirm } from '../ui/confirm.js';
 import { handleTablistKeyDown } from '../ui/rovingTabs.js';
@@ -95,6 +95,9 @@ export function AgentWorkspacePage(): JSX.Element {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // False once the person has left this page: a slow reply must not navigate them back.
+  const here = useRef(true);
+  useEffect(() => { here.current = true; return () => { here.current = false; }; }, []);
   // ADR 0775 D1 (grade-ux ARUX-2) — pause / delete / check-now / edit details /
   // photo need `workspace:write`; a viewer is not offered them.
   const canWrite = useAgentWriteAccess();
@@ -238,7 +241,7 @@ export function AgentWorkspacePage(): JSX.Element {
           : t('wsNoEligible', { reason: heartbeatReasonText(t, result.reason, t('wsIdle')) }));
       await refresh();
       setBoardRefresh((n) => n + 1); // make the Board tab reflect the moved card immediately
-      if (result.picked) setTab('board');
+      if (result.picked && here.current) setTab('board');
     } catch (err) {
       setError(writeErrorMessage(err, t('common:error_forbidden')));
     } finally {
@@ -270,7 +273,7 @@ export function AgentWorkspacePage(): JSX.Element {
       // sidebar + chat welcome to re-read so the pin doesn't linger until reload.
       window.dispatchEvent(new Event('openwop:pinned-agents-changed'));
       window.dispatchEvent(new Event('openwop:pinned-chat-agents-changed'));
-      navigate('/agents');
+      if (here.current) navigate('/agents');
     } catch (err) {
       setError(writeErrorMessage(err, t('common:error_forbidden')));
       setBusy(false); // stay on the page so the user can retry; on success we navigate away

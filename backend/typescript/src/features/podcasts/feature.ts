@@ -28,10 +28,13 @@ import { registerPodcastsRoutes } from './routes.js';
 import { registerPodcastsAgentTools } from './agentTools.js';
 import { buildPodcastsSurface } from './surface.js';
 import { PODCASTS_AI_INGEST_TOGGLE } from './podcastsAccess.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportPodcastsData } from './podcastsService.js';
 
 export const podcastsFeature: BackendFeature = {
   id: 'podcasts',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('podcasts', exportPodcastsData); // ADR 1227 P5 — read-only workspace export
     // ADR 0820 §7 / G6 — this feature OWNS its chain-backed workflows (registered
     // in `features/index.ts`): every launch resolves 'podcasts' (toggle + plan).
     registerWorkflowsFeature([...podcastsBuiltinWorkflows.map((w) => w.workflowId), PODCASTS_INGEST_ID], 'podcasts');

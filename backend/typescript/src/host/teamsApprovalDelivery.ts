@@ -56,7 +56,7 @@ const prefs = new DurableCollection<TeamsApprovalDeliveryPref>(
   (p) => `${p.tenantId}:${p.userId}`,
 );
 declareCollection('approval:teams-delivery', { // ADR 1169 P2
-  owner: 'host', description: 'One user choice to receive approval cards in Microsoft Teams: the user, their Microsoft 365 connection and the target chat id', tenantKey: 'id-prefix', pii: ['userId', 'chatId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the user clears it' },
+  owner: 'host', description: 'One user choice to receive approval cards in Microsoft Teams: the user, their Microsoft 365 connection and the target chat id', tenantKey: 'id-prefix', pii: ['userId', 'chatId'], erasure: 'eraser', eraser: 'eraseTeamsDelivery', retention: { kind: 'permanent', reason: 'kept until the user clears it' },
 });
 
 export async function getTeamsDeliveryPref(tenantId: string, userId: string): Promise<TeamsApprovalDeliveryPref | null> {

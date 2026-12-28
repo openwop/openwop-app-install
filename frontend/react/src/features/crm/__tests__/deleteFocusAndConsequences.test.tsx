@@ -159,14 +159,14 @@ describe('contacts — row delete (CRM-UX-16 / -17)', () => {
     await waitFor(() => expect((document.activeElement as HTMLElement)?.tagName).toBe('CAPTION'));
   });
 
-  it('1 → 0 (the last row): the table swaps for the empty card and the caption goes — focus lands on the create form\'s NAME input', async () => {
+  it('1 → 0 (the last row): the table swaps for the empty card and the caption goes — focus lands on Add contact', async () => {
     crm.listContacts.mockResolvedValueOnce([c.c1]).mockResolvedValueOnce([]);
     render(<MemoryRouter><ContactsTab /></MemoryRouter>);
     fireEvent.click(await screen.findByRole('button', { name: 'Delete Ada Devine' }));
     await waitFor(() => expect(crm.deleteContact).toHaveBeenCalled());
     await screen.findByText('No contacts yet');
     expect(document.querySelector('caption')).toBeNull();
-    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText(/^name$/i)));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getAllByRole('button', { name: 'Add contact' })[0]));
   });
 
   it('GRID view, ≤3 contacts: no caption and no search exist — focus lands on the filterbar GROUP', async () => {
@@ -221,7 +221,7 @@ describe('tasks — row delete (CRM-UX-16 / -17)', () => {
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('searchbox')));
   });
 
-  it('1 → 0 (the last row): the caption goes with the table — focus lands on the create form\'s TITLE input', async () => {
+  it('1 → 0 (the last row): the caption goes with the table — focus lands on Add task', async () => {
     org.listTasks.mockResolvedValueOnce([tk.t1]).mockResolvedValueOnce([]);
     render(<MemoryRouter><TasksTab orgId="org:1" /></MemoryRouter>);
     await screen.findByText('Call Ada');
@@ -229,7 +229,7 @@ describe('tasks — row delete (CRM-UX-16 / -17)', () => {
     await waitFor(() => expect(org.deleteTask).toHaveBeenCalledWith('org:1', 't1'));
     await screen.findByText('No tasks yet');
     expect(document.querySelector('caption')).toBeNull();
-    await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText('Title')));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getAllByRole('button', { name: 'Add task' })[0]));
   });
 });
 

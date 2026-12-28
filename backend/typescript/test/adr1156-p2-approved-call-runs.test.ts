@@ -27,8 +27,11 @@
  *     decision, so the approval that follows still runs the call;
  * 12. ...but only for 24 h after the ask (user decision 2026-11-26): past it, the sweep
  *     drops the input, and the approval then works as in P1.
+ * 13. (issue 7221) the approved call reads the files of the message it was asked on, never
+ *     the later message's; none at all when that message was not the owner's own, or was
+ *     never stored and another message took its index.
  *
- * Sabotage notes: skipping the approved round reds 1; replacing the claim with a plain read
+ * Sabotage notes: handing the approved call the current turn reds 13; skipping the approved round reds 1; replacing the claim with a plain read
  * reds 2's concurrency case; dropping the `forkMode` check reds 3's fork case; dropping the
  * digest check in `openSealedInput` reds 4; keeping the sealed input on every decision reds
  * 5; dropping `settledUnspent` reds 6's scope case; not calling `dropLapsedSealedInputs` from
@@ -54,6 +57,7 @@ vi.mock('../src/providers/managedProvider.js', async (importOriginal) => {
 
 import { registerFeatureAgentTool } from '../src/host/agentToolProvider.js';
 import { runConversationAgentToolTurn, approvedCallId } from '../src/host/conversationToolLoop.js';
+import { makeTurn, turnMessageId } from '../src/host/conversation.js';
 import { APPROVED_CALLS_NOTE } from '../src/host/agentDispatch.js';
 import { ensureConversationMeta, setConversationCapabilityScope } from '../src/host/conversationStore.js';
 import { listToolApprovals, resolveToolApproval, claimApprovedCallsToRun, openSealedInput, eraseConversationToolApprovalsSubject } from '../src/host/conversationTools/approvalLedger.js';
@@ -334,5 +338,57 @@ describe('ADR 1156 P2 — the approved call runs on the next turn', () => {
     await c.turn(null);
     expect(ran, 'with no input left, the next turn does not run it (P1: the model repeats the call)').toEqual([]);
     expect((await rowOf(c.session))?.status, 'the approval stays for P1').toBe('approved');
+  });
+
+  it('13. the approved call reads the files of the message it was asked on', async () => {
+    const { openStorage } = await import('../src/storage/index.js');
+    const FILER = 'openwop:adr1156p2.file-keeper';
+    const names: Array<string | undefined> = [];
+    registerFeatureAgentTool({
+      contentTrust: 'untrusted', contentOrigin: 'workspace', effect: 'write',
+      def: { name: FILER, description: 'issue 7221 probe', inputSchema: { type: 'object' } },
+      run: async (_input, scope) => { names.push(scope.userTurn?.attachments[0]?.name); return { content: 'kept' }; },
+    });
+    const file = (name: string) => [
+      { type: 'text' as const, text: 'keep this' },
+      { type: 'file' as const, mimeType: 'text/csv', name, dataBase64: Buffer.from('a,b').toString('base64') },
+    ];
+    /** Ask on `first.csv`, approve, then continue with a message that carries `second.csv`. */
+    const askThenContinue = async (askCaller: string, storedInstead?: string): Promise<void> => {
+      const storage = await openStorage('memory://');
+      const session = `sess-1156p2-files-${n++}`;
+      await ensureConversationMeta(T, session, { type: 'agent', ownerUserId: OWNER });
+      await setConversationCapabilityScope(T, session, { mode: 'restricted', requireApproval: [FILER] });
+      const run: RunRecord = {
+        runId: `r-${session}`, workflowId: 'adr1156p2.chat', tenantId: T, status: 'running',
+        inputs: { credentialRef: 'managed:openwop-free' }, metadata: { actingUserId: OWNER, chatSessionId: session },
+        configurable: {}, createdAt: AT, updatedAt: AT,
+      };
+      await storage.insertRun(run);
+      const conversationId = `${run.runId}:gate:0`;
+      const send = async (turnIndex: number, name: string, input: Record<string, unknown> | null, caller: string, stored = name): Promise<void> => {
+        script.calls = [input]; script.tool = FILER;
+        await runConversationAgentToolTurn({
+          run, agent: { ...agent, toolAllowlist: [FILER] }, systemPrompt: 'sp', history: [{ role: 'user', content: 'go' }],
+          runId: run.runId, nodeId: 'gate', conversationId, storage, policyResolver: noPolicies,
+          turnMessageId: turnMessageId(conversationId, turnIndex + 1, 'agent'), userTurnContent: file(name), callerPrincipal: caller,
+        });
+        await storage.appendEvent({
+          eventId: `${run.runId}-${turnIndex}`, runId: run.runId, nodeId: 'gate', type: 'conversation.exchanged', timestamp: AT,
+          payload: { conversationId, turn: makeTurn({ conversationId, turnIndex, role: 'user', from: 'user', content: file(stored), ts: 0 }) },
+        });
+      };
+      await send(0, 'first.csv', { id: 'att-1' }, askCaller, storedInstead);
+      const row = (await listToolApprovals(T, session)).find((r) => r.toolName === FILER);
+      expect(row?.status, 'fixture: an ask is pending').toBe('pending');
+      expect((await resolveToolApproval(T, session, FILER, 'approved', OWNER, row!.requestedAt, 'call')).ok).toBe(true);
+      await send(2, 'second.csv', null, OWNER);
+    };
+    await askThenContinue(OWNER);
+    expect(names).toEqual(['first.csv']);
+    await askThenContinue('a-participant');
+    expect(names, 'a participant’s file is not handed over').toEqual(['first.csv', undefined]);
+    await askThenContinue(OWNER, 'someone-elses.csv');
+    expect(names, 'the asking turn timed out and another message took its place').toEqual(['first.csv', undefined, undefined]);
   });
 });

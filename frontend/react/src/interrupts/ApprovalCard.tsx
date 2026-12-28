@@ -1,5 +1,5 @@
 import { Button } from '../ui/Button.js';
-import { useId, useRef, useState } from 'react';
+import { lazy, Suspense, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { resolveByRun } from '../client/interruptsClient.js';
 import { TextField } from '../ui/Field.js';
@@ -8,9 +8,12 @@ import { decideErrorMessage } from './decideErrorMessage.js';
 import { useReviewStatusByRunNode } from '../chat/reviews/reviewStatusStore.js';
 import { confirm } from '../ui/confirm.js';
 import { GateEvidence, isBrowserActionGate } from '../chat/reviews/GateEvidence.js';
+import { gateEditTarget, plainGateActions } from '../chat/reviews/gateEditTarget.js';
 import { requestWords } from './requestWords.js';
 import { approvalResumeValue } from './approvalResumeValue.js';
 import { gateActionLabel, gatePrompt, gateRejectConfirm, useGateWordingNamespaces } from '../chat/reviews/gateWording.js';
+
+const GateEdit = lazy(() => import('../chat/reviews/GateEdit.js').then((m) => ({ default: m.GateEdit })));
 
 interface Props {
   runId: string;
@@ -57,7 +60,8 @@ export function ApprovalCard({ runId, nodeId, data, onResolved }: Props) {
   // ADR 0778 (`APUX-7`) — a gate may declare verbs beyond the five this card
   // knows (`accept`, …). They used to be cast into the known set and rendered
   // `t(undefined)`: a button with no accessible name (WCAG 4.1.2).
-  const allowedActions = ((data as { actions?: readonly string[] })?.actions ?? APPROVAL_ACTIONS) as readonly string[];
+  const allowedActions = plainGateActions(((data as { actions?: readonly string[] })?.actions ?? APPROVAL_ACTIONS) as readonly string[]);
+  const editTarget = gateEditTarget(data);
   const actionLabel = (action: string): string => gateActionLabel(t, data, action,
     action in ACTION_LABEL_KEYS ? t(ACTION_LABEL_KEYS[action as ApprovalAction]) : action.charAt(0).toUpperCase() + action.slice(1).replace(/[-_]/g, ' '));
 
@@ -72,7 +76,7 @@ export function ApprovalCard({ runId, nodeId, data, onResolved }: Props) {
   const resolvedElsewhere = !decidedHere && liveStatus !== undefined && liveStatus !== 'pending';
   const disabled = submitting || resolvedElsewhere;
 
-  async function send(action: string) {
+  async function send(action: string, edited?: { editedArtifactData: unknown }) {
     if (inFlight.current) return;
     // ADR 0600 §7 / rejection-copy correction — confirmation records a
     // rejection, not a predicted run outcome. core.chat.approvalGate can return
@@ -85,7 +89,7 @@ export function ApprovalCard({ runId, nodeId, data, onResolved }: Props) {
     setSubmitting(true);
     setError(null);
     try {
-      await resolveByRun(runId, nodeId, approvalResumeValue(action, comment));
+      await resolveByRun(runId, nodeId, { ...approvalResumeValue(action, comment), ...edited });
       setDecidedHere(true);
       onResolved();
     } catch (err) {
@@ -111,6 +115,11 @@ export function ApprovalCard({ runId, nodeId, data, onResolved }: Props) {
           returns them verbatim. Shared with the chat card so the two surfaces
           cannot drift apart again. */}
       <GateEvidence data={data} title={prompt} />
+      {editTarget ? (
+        <Suspense fallback={null}>
+          <GateEdit key={`${editTarget.artifactId}:${editTarget.revisionId}`} {...editTarget} disabled={disabled} onSend={(editedArtifactData) => { void send('edit-accept', { editedArtifactData }); }} />
+        </Suspense>
+      ) : null}
       <TextField label={t('commentLabel')} ref={commentRef} value={comment} onChange={(e) => setComment(e.target.value)} placeholder={t('commentPlaceholder')} />
       {resolvedElsewhere && <Notice variant="info" announce={t('resolvedElsewhere')}>{t('resolvedElsewhere')}</Notice>}
       {error && <Notice variant="error" announce={error}>{error}</Notice>}

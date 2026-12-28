@@ -14,6 +14,7 @@
  */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, fireEvent, cleanup, waitFor, within } from '@testing-library/react';
+import { createSubmit, openCreate } from '../__testing__/createDialog.js';
 import { MemoryRouter } from 'react-router-dom';
 import { Toaster } from '../../../ui/toast.js';
 import type * as CrmClient from '../crmClient.js';
@@ -66,17 +67,20 @@ describe('CRM contacts — the email a human could not see or set (CC-SP-1)', ()
     createContact.mockResolvedValue(contact('c9', 'New person'));
     renderTab();
     await screen.findByText(/no contacts/i);
+    await openCreate(/add contact/i);
     fireEvent.change(screen.getByLabelText(/^name$/i), { target: { value: 'New person' } });
     fireEvent.change(screen.getByLabelText(/^email$/i), { target: { value: 'new@example.com' } });
-    fireEvent.click(screen.getByRole('button', { name: /add contact/i }));
+    fireEvent.click(createSubmit(/add contact/i));
     await waitFor(() => expect(createContact).toHaveBeenCalled());
     expect(createContact.mock.calls[0]![0]).toMatchObject({ name: 'New person', email: 'new@example.com' });
 
     createContact.mockClear();
     listContacts.mockResolvedValue([]);
     createContact.mockResolvedValue(contact('c10', 'No mail'));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await openCreate(/add contact/i);
     fireEvent.change(screen.getByLabelText(/^name$/i), { target: { value: 'No mail' } });
-    fireEvent.click(screen.getByRole('button', { name: /add contact/i }));
+    fireEvent.click(createSubmit(/add contact/i));
     await waitFor(() => expect(createContact).toHaveBeenCalled());
     expect('email' in createContact.mock.calls[0]![0]).toBe(false);
   });
@@ -126,7 +130,9 @@ describe('CRM contacts — the email a human could not see or set (CC-SP-1)', ()
     ]);
     renderTab();
     await screen.findByText('Ada');
-    expect(screen.getByText('webinar')).toBeTruthy();
+    // #7812 — the host's own `webinar` id reads as its name; typed text is left alone.
+    expect(screen.getByText('Webinar')).toBeTruthy();
+    expect(screen.getByText('referral')).toBeTruthy();
     fireEvent.change(screen.getByLabelText(/search contacts/i), { target: { value: 'referral' } });
     await waitFor(() => expect(screen.queryByText('Ada')).toBeNull());
     expect(screen.getByText('Grace')).toBeTruthy();
@@ -145,9 +151,10 @@ describe('CRM contacts per client (ADR 1256 P1)', () => {
     expect(within(row).getByText('Alpha')).toBeTruthy();
     expect(screen.queryByRole('checkbox', { name: /select/i }), 'no bulk assign for a member').toBeNull();
     // One client they can add to: no picker, and the contact goes to it.
+    await openCreate(/add contact/i);
     expect(screen.queryByLabelText(/^client$/i)).toBeNull();
     fireEvent.change(screen.getByLabelText(/^name$/i), { target: { value: 'New person' } });
-    fireEvent.click(screen.getByRole('button', { name: /add contact/i }));
+    fireEvent.click(createSubmit(/add contact/i));
     await waitFor(() => expect(createContact).toHaveBeenCalled());
     expect(createContact.mock.calls[0]![0]).toMatchObject({ orgId: 'org:a', name: 'New person' });
   });
@@ -161,10 +168,11 @@ describe('CRM contacts per client (ADR 1256 P1)', () => {
     const row = (await screen.findByText('Ada Devine')).closest('tr')!;
     expect(within(row).getByText('Not assigned')).toBeTruthy();
     // The picker offers "Not assigned" first, and that is the default.
+    await openCreate(/add contact/i);
     const picker = await screen.findByLabelText(/^client$/i) as HTMLSelectElement;
     expect([...picker.options].map((o) => o.textContent)).toEqual(['Not assigned', 'Alpha', 'Beta']);
     fireEvent.change(screen.getByLabelText(/^name$/i), { target: { value: 'Loose' } });
-    fireEvent.click(screen.getByRole('button', { name: /add contact/i }));
+    fireEvent.click(createSubmit(/add contact/i));
     await waitFor(() => expect(createContact).toHaveBeenCalled());
     expect('orgId' in createContact.mock.calls[0]![0]).toBe(false);
 

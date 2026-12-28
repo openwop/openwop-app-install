@@ -21,7 +21,7 @@ import { resolveMediaAsset } from '../../host/inMemorySurfaces.js';
 import { createLogger } from '../../observability/logger.js';
 import { stripSourceMarkersDeep } from '../../host/contentRules/sourceMarkers.js';
 import { assertReadablePicks } from '../media/mediaService.js';
-import { auditCms, getContentLanguageSettings, getPage, getPublishedBySlug, getVersion, listLivePages, localizePage, pagesHeldByRelease, resolveSharedRefs, validateSections, withheldLocales, type Page, type PageListFilter, type PageSiteNav, type Section, type SiteNavFeatured } from '../cms/cmsService.js';
+import { assertExpectedStatus, auditCms, getContentLanguageSettings, getPage, getPublishedBySlug, getVersion, listLivePages, localizePage, pagesHeldByRelease, resolveSharedRefs, validateSections, withheldLocales, type Page, type PageListFilter, type PageSiteNav, type PageStatus, type Section, type SiteNavFeatured } from '../cms/cmsService.js';
 // ADR 0593 D1 — the ONE approval-gate predicate (see the class-enumeration note
 // in `putSeo`). Publishing already depends on cms for its page reads.
 import { liveEditRefusal, refuseLiveEdit } from '../cms/contentApproval.js';
@@ -142,11 +142,12 @@ export async function putSeo(
   // ADR 1211 D5.1 — `subject`: the person choosing the image.
   // `ifMatch` / `createOnly` — a save replaces the whole record, so an editor says which
   // version it read (or that it read none). Without either, the save is unconditional.
-  opts?: { authorize?: (page: Page) => Promise<void>; exemption?: PlanExemptScope; ifMatch?: string | undefined; createOnly?: boolean; subject?: string | undefined },
+  opts?: { authorize?: (page: Page) => Promise<void>; exemption?: PlanExemptScope; ifMatch?: string | undefined; createOnly?: boolean; subject?: string | undefined; expectedStatus?: PageStatus | undefined },
 ): Promise<PageSeo> {
   // The page MUST exist in THIS org (cross-page/org id fails closed).
   const page = await getPage(tenantId, orgId, pageId);
   if (!page) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId });
+  assertExpectedStatus(page, opts?.expectedStatus);
   const guarded = opts?.createOnly === true || opts?.ifMatch !== undefined;
   const prior = guarded ? await seoStore.get(`${tenantId}:${orgId}:${pageId}`) : null;
   if (opts?.authorize) await opts.authorize(page);

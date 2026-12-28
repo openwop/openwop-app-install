@@ -33,6 +33,7 @@ import { getCompany } from '../crm/crmEntitiesService.js';
 import { emitHostEvent, type HostEventOrigin } from '../../host/hostEventDispatcher.js';
 import { isWorkspaceMember, onMemberAuthorityLost } from '../../host/accessControlService.js';
 import { subjectKeyForms, mentionsSubject, freeTextMentionForms } from '../../host/subjectErasureRedaction.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 
 export interface CrmRef {
   orgId: string;
@@ -879,4 +880,9 @@ export const MAX_PLAY_ACCOUNTS = 50;
 /** Test-only: clear all accounts. */
 export async function __resetCsmStore(): Promise<void> {
   await store.__clear();
+}
+
+/** ADR 1227 P5 (ADR 0820 §7) — the workspace's customer-success accounts, read only. */
+export async function exportCsmData(tenantId: string): Promise<FeatureDataSections> {
+  return { accounts: (await store.listForTenantIndexed(tenantId)).filter((a) => a.tenantId === tenantId) };
 }

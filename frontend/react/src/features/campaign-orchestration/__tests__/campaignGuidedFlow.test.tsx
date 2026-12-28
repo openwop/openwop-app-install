@@ -57,6 +57,10 @@ vi.mock('../../../featureToggles/FeatureAccessContext.js', async (orig) => ({
 vi.mock('../../campaign-brief/BriefStepEditor.js', () => ({ BriefStepEditor: ({ briefId }: { briefId: string }) => <div>brief-step-editor {briefId}</div> }));
 
 import { CampaignDetailPage } from '../CampaignDetailPage.js';
+// The Review step's lazy sections, loaded with this file: the first test to open that step
+// otherwise waits for their whole import graph (over 5 s on a loaded machine).
+import '../CampaignReviewsSection.js';
+import '../ClientRequestsSection.js';
 
 const CAMPAIGN: MarketingCampaign = {
   id: 'cmp_a', tenantId: 't1', orgId: 'org-a', briefId: 'b1', name: 'Spring push', status: 'draft',

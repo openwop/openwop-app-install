@@ -445,7 +445,7 @@ export async function ensureKnowledgeSyncWorkflow(tenantId: string, sourceId: st
     { ...expanded, workflowId, metadata: { ...(expanded.metadata ?? {}), name } },
     { transient: true, generatedBy: KNOWLEDGE_SYNC_CHAIN_ID },
   );
-  await registerWorkflowDurable(def);
+  await registerWorkflowDurable(def, 'host');
   await recordRevision(tenantId, def);
   await recordOwnership(tenantId, workflowId, { name, nodeCount: expanded.nodes.length, transient: true });
   return workflowId;
@@ -1377,7 +1377,7 @@ async function archiveKnowledgeSyncWorkflow(tenantId: string, sourceId: string, 
   const def = await getRegisteredWorkflowAsync(workflowId);
   if (!def || lifecycleOf(def).archivedAt || await isAuthoredByOtherTenant(tenantId, workflowId)) return;
   const archived = withLifecycle(def, { transient: true, archivedAt: now });
-  await registerWorkflowDurable(archived);
+  await registerWorkflowDurable(archived, 'unchanged');
   const name = typeof archived.metadata?.name === 'string' ? archived.metadata.name : undefined;
   await recordOwnership(tenantId, workflowId, { nodeCount: archived.nodes.length, ...(name ? { name } : {}), transient: true, archivedAt: now });
 }

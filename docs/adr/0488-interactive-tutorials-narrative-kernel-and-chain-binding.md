@@ -510,3 +510,23 @@ All previous cases and terminal assertions remain intact. Fresh dependency
 installation, the measured CSSOM control, the whole hint controls, frontend
 statics/build and the eventual exact composed gate and deployed retest remain
 qualification obligations; authoring this correction executes none of them.
+
+## Addition: an adopter's tutorial library on the backend (2026-12-26, issue 7823)
+
+An adopter that replaces the tutorials in the reader could not tell the server, so the
+catalog route and the Tutor kept naming the stock ones.
+
+- **`BackendFeature.hostContributions.tutorialLibrary: { tutorials, readerPath? }`**, declared
+  by one feature per build. Each tutorial gives an id, title, description, phases (steps
+  optional) and the routes it teaches. The full text stays in the adopter's frontend library.
+- **It replaces the stock seeds** wherever the service reads them: the catalog and
+  one-tutorial routes, the Tutor's tools, the workflow surface and the example-data seeder.
+  A workspace row under any other id, such as a copied stock tutorial, is not offered,
+  because the reader would answer "not found" for it. The row is not deleted.
+- **The version is a hash of the declaration**, so an edit refreshes untouched workspace
+  copies without a version to bump. An edited copy still wins (D3).
+- **The Tutor's two tools return `path`**, where the reader opens the tutorial:
+  `<readerPath>/<id>`, `/tutorials/<id>` by default. A tutorial declared without steps
+  reports no step total instead of zero.
+- **A bad declaration fails at boot**: an empty list, a repeated or malformed id, a missing
+  title or description, a `readerPath` that is not a plain in-app path, or a second library.

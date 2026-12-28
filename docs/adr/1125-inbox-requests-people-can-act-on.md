@@ -244,7 +244,8 @@ Each phase is one PR, through a train.
 
 ## Open questions
 
-- [ ] Snooze and "Not mine": a later ADR each.
+- [x] Snooze: ADR 1384.
+- [ ] "Not mine": a later ADR.
 - [ ] Localizing stored request text for email, push and the card together.
   **Accepted known limit (review, 2026-11-15):** stored titles and messages are
   English until that decision.

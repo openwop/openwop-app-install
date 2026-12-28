@@ -248,10 +248,20 @@ function tenantContextExtras(p: Record<string, unknown>, t: T): string {
   const aborted = Number(p.txAborted ?? 0) + Number(p.stmtAborted ?? 0);
   // TXC-8 — foreign-database sites that refused the tenant setting (bare transactions there).
   const foreign = typeof p.foreignLatchedSites === 'string' ? p.foreignLatchedSites : '';
+  // TXC-N8 — transactions on a foreign database, counted apart from the main buckets.
+  const fx = {
+    tenant: Number(p.foreignTxTenant ?? 0), bypass: Number(p.foreignTxBypass ?? 0), none: Number(p.foreignTxNone ?? 0),
+    afterResponse: Number(p.foreignTxAfterResponse ?? 0), unbindable: Number(p.foreignTxUnbindable ?? 0), aborted: Number(p.foreignTxAborted ?? 0),
+  };
+  const foreignTotal = Object.values(fx).reduce((a, b) => a + b, 0);
   return `${sites ? ` ${t('dhTenantContextTopSites', { sites })}` : ''}`
     + `${after > 0 || nul > 0 ? ` ${t('dhTenantContextUnbound', { afterResponse: formatNumber(after), unbindable: formatNumber(nul) })}` : ''}`
     + `${aborted > 0 ? ` ${t('dhTenantContextAborted', { count: aborted })}` : ''}`
     + `${foreign ? ` ${t('dhTenantContextForeignLatched', { sites: foreign })}` : ''}`
+    + `${foreignTotal > 0 ? ` ${t('dhTenantContextForeignCounts', {
+      tenant: formatNumber(fx.tenant), bypass: formatNumber(fx.bypass), none: formatNumber(fx.none),
+      afterResponse: formatNumber(fx.afterResponse), unbindable: formatNumber(fx.unbindable), aborted: formatNumber(fx.aborted),
+    })}` : ''}`
     // TXC-5 — the Cloud Run revision these per-instance counters belong to.
     + `${typeof p.revision === 'string' && p.revision ? ` ${t('dhTenantContextRevision', { revision: p.revision })}` : ''}`;
 }

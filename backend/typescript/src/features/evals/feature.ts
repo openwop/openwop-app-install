@@ -17,10 +17,13 @@ import { buildAgentEvalsSurface } from '../../host/evals/surface.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { eraseArenaRaterSubject, exportArenaRaterSubject } from './arena.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportArenaData } from './arena.js';
 
 export const evalsFeature: BackendFeature = {
   id: 'evals',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('evals', exportArenaData); // ADR 1227 P5 — read-only workspace export
     registerEvalsRoutes(deps);
     // ADR 0889 D8 — agent-eval chat tools (allowlisted by the Agent Author pack, never default-on).
     registerAgentEvalTools();

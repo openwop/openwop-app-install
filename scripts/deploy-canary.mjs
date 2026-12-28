@@ -38,7 +38,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isEntryModule } from './lib/entry-module.mjs';
 import { parseContractGrant, pgReached } from './lib/pg-contract-grant.mjs';
-import { judgeCanary, monitoringClientFromEnv, thresholdsFromEnv } from './lib/cloud-monitoring.mjs';
+import { judgeCanary, monitoringClientFromEnv, readReadiness, thresholdsFromEnv, withoutBenignReadiness } from './lib/cloud-monitoring.mjs';
 import { appendLedger, deployTarget, ledgerPath } from './lib/deploy-ledger.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -115,10 +115,15 @@ function readMigrationState(file) {
  * The schema this deploy's revision REACHES, for the ledger the migration guard
  * times contracts by. Postgres: the newest migration, unless deploy.sh says the
  * revision was granted fewer contracts (ADR 1169 F6, decision 2026-12-20). Then
- * it is where the boot runner stops: from the serving revision's version
- * (OPENWOP_DEPLOY_PG_BASE), up to just below the first ungranted contract
- * (OPENWOP_DEPLOY_PG_GRANT). Recording the newest migration there would start a
- * contract's clock on an expand that never ran, or claim a contract that did not.
+ * it is what the boot runner does: from the serving revision's state
+ * (OPENWOP_DEPLOY_PG_BASE, plus OPENWOP_DEPLOY_PG_BASE_PENDING, the steps at or
+ * below it that had not run) under the new grant (OPENWOP_DEPLOY_PG_GRANT).
+ * Since ADR 1374 the runner SKIPS an ungranted contract and runs later steps, so
+ * `postgres` is the highest step that ran and `pgPending` lists the steps that
+ * did not (omitted when none), a contract above `postgres` included. `liveSince` never counts a record
+ * whose `pgPending` names the expand it is asked about. Recording the newest
+ * migration with no pending list would start a contract's clock on an expand
+ * that never ran, or claim a contract that did not.
  */
 export function schemaNow(env_ = env) {
   try {
@@ -129,9 +134,10 @@ export function schemaNow(env_ = env) {
     // empty body, so every ledger record said postgres 0 and no contract could pass.
     const grant = env_.OPENWOP_DEPLOY_PG_GRANT;
     const base = Number(env_.OPENWOP_DEPLOY_PG_BASE);
-    const { reached } = pgReached(pg, grant === undefined ? 'all' : parseContractGrant(grant).grant, Number.isFinite(base) && base > 0 ? base : 0);
+    const basePending = String(env_.OPENWOP_DEPLOY_PG_BASE_PENDING ?? '').split(',').map((x) => x.trim()).filter((x) => /^\d+$/.test(x)).map(Number);
+    const { reached, pending } = pgReached(pg, grant === undefined ? 'all' : parseContractGrant(grant).grant, Number.isFinite(base) && base > 0 ? base : 0, basePending);
     const appMax = Math.max(0, ...[...app.slice(app.indexOf('APP_MIGRATIONS')).matchAll(/version:\s*(\d+)/g)].map((m) => Number(m[1])));
-    return { postgres: reached, app: appMax, ...(grant !== undefined ? { pgContractGrant: String(grant) } : {}) };
+    return { postgres: reached, ...(pending.length ? { pgPending: pending } : {}), app: appMax, ...(grant !== undefined ? { pgContractGrant: String(grant) } : {}) };
   } catch { return null; }
 }
 
@@ -190,6 +196,21 @@ export async function watch({ newRev, prevRev, sha, shiftAt, verdictFile }) {
     if (verdictFile) writeFileSync(verdictFile, reason);
     return 5;
   };
+  // #6813 — the deploy's own readiness probes are left out only while this host's
+  // readiness 503 is the accepted kind (a managed provider with no key; config and
+  // storage passing). Read again before EVERY verdict that has probes to leave out: one
+  // bad reading (storage failing, another commit, no answer) counts them all, for the
+  // rest of the watch.
+  let keylessSeen = false; let badSeen = false;
+  const forVerdict = async (stats) => {
+    if (!stats?.readinessProbes) return stats;
+    if (!badSeen) {
+      const now = await readReadiness({ base: env.BASE, sha });
+      if (now === 'keyless') keylessSeen = true;
+      if (now === 'bad') { badSeen = true; console.log(`  note      readiness is not a plain keyless-provider 503: its probes count as 5xx from here on  [${stamp()}]`); }
+    }
+    return keylessSeen && !badSeen ? withoutBenignReadiness(stats) : stats;
+  };
   const readWithRetry = async (rev, a, b) => {
     let last;
     for (let i = 0; i < 3; i++) {
@@ -201,8 +222,9 @@ export async function watch({ newRev, prevRev, sha, shiftAt, verdictFile }) {
   console.log(`▶ canary — ${newRev} for ${windowMin} min against ${prevRev}'s baseline (${client.kind})  [${stamp()}]`);
   const base = await readWithRetry(prevRev, shiftAt - windowMin * 60, shiftAt);
   if (base.error) return roll(`canary: the baseline could not be read (${base.error})`);
-  const b = base.stats;
-  const how = (x) => (x?.p95Source === 'request-log' ? ` (${x.streams} live stream(s) left out)` : x?.p95Source ? ' (metric: live streams counted)' : '');
+  // The baseline too: probes left out of one side only would loosen or tighten the limit.
+  let b = await forVerdict(base.stats);
+  const how = (x) => (x?.p95Source === 'request-log' ? ` (${x.streams} live stream(s) left out)` : x?.p95Source ? ' (metric: live streams counted)' : '') + (x?.readiness503 ? ` (${x.readiness503} readiness 503 probe(s) left out)` : '');
   console.log(`  baseline  ${b ? `${b.requests} req, ${b.r5xx} 5xx, p95 ${b.p95Ms ?? '?'} ms${how(b)}, ${b.errorLogs} error logs` : 'none recorded'}`);
   // Interim reads stop early on a clear breach (enough traffic to judge); the final read decides.
   while (nowS() + pollS < end + lagS) {
@@ -210,6 +232,8 @@ export async function watch({ newRev, prevRev, sha, shiftAt, verdictFile }) {
     const t = Math.min(nowS(), end);
     const r = await readWithRetry(newRev, shiftAt, t);
     if (r.error) continue;
+    r.stats = await forVerdict(r.stats);
+    if (badSeen) b = base.stats;
     const v = judgeCanary({ baseline: b, canary: r.stats, baselineMin: windowMin, canaryMin: Math.max((t - shiftAt) / 60, 1 / 60), thresholds });
     console.log(`  t+${Math.round((t - shiftAt) / 60)}m     ${r.stats?.requests ?? 0} req, ${r.stats?.r5xx ?? 0} 5xx, p95 ${r.stats?.p95Ms ?? '?'} ms${how(r.stats)}, ${r.stats?.errorLogs ?? 0} error logs${v.healthy ? '' : ` — BREACH: ${v.breaches.join('; ')}`}  [${stamp()}]`);
     if (!v.healthy && (r.stats?.requests ?? 0) >= thresholds.minRequests) return roll(`canary breach at t+${Math.round((t - shiftAt) / 60)}m: ${v.breaches.join('; ')}`);
@@ -217,6 +241,8 @@ export async function watch({ newRev, prevRev, sha, shiftAt, verdictFile }) {
   await sleep((end + lagS - nowS()) * 1000);
   const fin = await readWithRetry(newRev, shiftAt, end);
   if (fin.error) return roll(`canary: the new revision's metrics could not be read (${fin.error})`);
+  fin.stats = await forVerdict(fin.stats);
+  if (badSeen) b = base.stats;
   const v = judgeCanary({ baseline: b, canary: fin.stats ?? { requests: 0, r5xx: 0, p95Ms: null, errorLogs: 0 }, baselineMin: windowMin, canaryMin: windowMin, thresholds });
   const s = fin.stats ?? { requests: 0, r5xx: 0, p95Ms: null, errorLogs: 0 };
   console.log(`  window    ${s.requests} req, ${s.r5xx} 5xx, p95 ${s.p95Ms ?? '?'} ms${how(s)}, ${s.errorLogs} error logs`);

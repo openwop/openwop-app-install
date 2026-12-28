@@ -46,10 +46,11 @@ vi.mock('../PublicPreviewFrame.js', () => ({
 }));
 
 vi.mock('../../../featureToggles/FeatureAccessContext.js', () => ({
-  // Only `comments` is ever switched on, by the ADR-1317 cases.
-  useFeatureAccess: (id: string) => makeFeatureAccess({ enabled: id === 'comments' && comments.on, loading: false }),
+  // Off unless a case switches it on: `comments` (ADR-1317), typing on the page (ADR 1364).
+  useFeatureAccess: (id: string) => makeFeatureAccess({ enabled: (id === 'comments' && comments.on) || (id === 'cms-inline-editing' && typing.on), loading: false }),
 }));
 
+const typing = vi.hoisted(() => ({ on: false }));
 // ADR-1317 D6 — the page's comments. Off unless a case turns them on.
 const comments = vi.hoisted(() => ({
   on: false,
@@ -174,7 +175,7 @@ const renderPage = () => render(
   </MemoryRouter>,
 );
 
-afterEach(() => { cleanup(); comments.on = false; comments.readThread.mockReset(); comments.postComment.mockReset(); comments.updateComment.mockReset(); cms.page = cms.defaultPage; cms.shared = []; vi.mocked(cmsClient.rollbackLiveVersion).mockReset(); vi.mocked(cmsClient.openLiveDraft).mockReset(); vi.mocked(cmsClient.publishLiveDraft).mockReset(); ui.confirm.mockClear(); ui.toast.success.mockClear(); ui.toast.error.mockClear(); });
+afterEach(() => { cleanup(); comments.on = false; typing.on = false; comments.readThread.mockReset(); comments.postComment.mockReset(); comments.updateComment.mockReset(); cms.page = cms.defaultPage; cms.shared = []; vi.mocked(cmsClient.rollbackLiveVersion).mockReset(); vi.mocked(cmsClient.openLiveDraft).mockReset(); vi.mocked(cmsClient.publishLiveDraft).mockReset(); ui.confirm.mockClear(); ui.toast.success.mockClear(); ui.toast.error.mockClear(); });
 
 describe('CmsPage (always-on, ADR 0027)', () => {
   it('renders REGARDLESS of the feature-access feed (retired toggle ⇒ absent id must not gate)', async () => {
@@ -271,6 +272,78 @@ describe('CmsPage — somebody else saved first', () => {
     expect(await screen.findByRole('button', { name: /Overwrite/ })).toBeTruthy();
     expect(vi.mocked(cmsClient.savePage).mock.lastCall?.[2]).toMatchObject({ title: 'My title', expectedVersion: 4 });
     expect(screen.getByDisplayValue('My title')).toBeTruthy();
+  });
+});
+
+/** ADR 1364 D3 — words being typed on the page outlive a save. Sabotage: key a section by its
+ *  id; look for the id it had; say true when no section matched; drop the kept words. */
+describe('CmsPage — typing on the page while it saves', () => {
+  const page = (): HTMLElement => screen.getByTestId('public-preview');
+  const type = async (shown: string, words: string): Promise<HTMLElement> => {
+    await waitFor(() => expect(within(page()).getByText(shown).tabIndex).toBe(0));
+    fireEvent.keyDown(within(page()).getByText(shown), { key: 'Enter' });
+    const box = page().querySelector<HTMLElement>('.cms-cv-box')!;
+    box.textContent = words;
+    return box;
+  };
+  const start = async (): Promise<void> => {
+    typing.on = true;
+    onTestFinished(() => { vi.mocked(cmsClient.savePage).mockReset(); });
+    renderDeepLink();
+    await waitFor(() => expect(screen.getByText(/\/landing · v3/)).toBeTruthy());
+  };
+
+  it('a copied section gets its own id under an open box, and the words go into it', async () => {
+    cms.page = { ...cms.defaultPage, sections: [{ sectionId: 'sec:1', type: 'hero', data: { heading: 'Hi' } }, { sectionId: 'sec:2', type: 'cta', data: { heading: 'Buy', label: 'Go', url: '/p/go' } }] };
+    let version = 3;
+    vi.mocked(cmsClient.savePage).mockImplementation(async (_o, _p, patch) => {
+      version += 1;
+      return { ...cms.page, version, sections: (patch.sections ?? []).map((x) => (x.sectionId.startsWith('new:') ? { ...x, sectionId: 'sec:3' } : x)) };
+    });
+    await start();
+    fireEvent.click(within(page()).getByRole('button', { name: /Duplicate.*Buy/i }));
+    await waitFor(() => expect(within(page()).getAllByText('Buy')).toHaveLength(2));
+    const copy = within(page()).getAllByText('Buy')[1]!;
+    await waitFor(() => expect(copy.tabIndex).toBe(0));
+    fireEvent.keyDown(copy, { key: 'Enter' });
+    const box = page().querySelector<HTMLElement>('.cms-cv-box')!;
+    box.textContent = 'Buy n';
+    await waitFor(() => expect(screen.getByText(/\/landing · v4/)).toBeTruthy(), { timeout: 4000 });
+    expect(page().querySelector('[data-section-id="sec:3"]')!.contains(box), 'the box stands').toBe(true);
+    box.textContent = 'Buy now';
+    fireEvent.keyDown(box, { key: 'Enter' });
+    expect(within(page()).getByText('Buy now')).toBeTruthy();
+    expect(ui.toast.error).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(vi.mocked(cmsClient.savePage).mock.lastCall?.[2].sections?.map((x) => [x.sectionId, (x.data as { heading?: unknown }).heading])).toEqual([['sec:1', 'Hi'], ['sec:2', 'Buy'], ['sec:3', 'Buy now']]));
+  });
+
+  it('keeps the words, and says so, when somebody took the section away or changed that text', async () => {
+    cms.page = { ...cms.defaultPage, sections: [{ sectionId: 'sec:1', type: 'hero', data: { heading: 'Hi' } }, { sectionId: 'sec:2', type: 'hero', data: { heading: 'Two' } }] };
+    await start();
+    const meanwhile = async (sections: Page['sections']): Promise<void> => {
+      const next = cms.page.version + 1;
+      cms.page = { ...cms.page, version: next, sections };
+      vi.mocked(cmsClient.savePage).mockRejectedValueOnce(new cms.ApiError('stale', 'conflict', 409, { currentVersion: next }));
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      await waitFor(() => expect(screen.getByText(new RegExp(`/landing · v${next}`))).toBeTruthy());
+    };
+    fireEvent.click(screen.getByRole('tab', { name: 'Page' }));
+    fireEvent.change(await screen.findByDisplayValue('Landing Page'), { target: { value: 'My title' } });
+    fireEvent.click(screen.getByRole('tab', { name: 'Edit' }));
+    let box = await type('Two', 'Two and more');
+    await meanwhile([{ sectionId: 'sec:1', type: 'hero', data: { heading: 'Hi' } }]);
+    const kept = await screen.findByTestId('stray-words');
+    expect(kept.textContent).toMatch(/“Two”/);
+    expect(within(kept).getByText('Two and more')).toBeTruthy();
+    fireEvent.click(within(kept).getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByTestId('stray-words')).toBeNull();
+
+    box = await type('Hi', 'Hi there');
+    await meanwhile([{ sectionId: 'sec:1', type: 'hero', data: { heading: 'Hello from a colleague' } }]);
+    if (box.isConnected) fireEvent.keyDown(box, { key: 'Enter' });
+    expect(within(await screen.findByTestId('stray-words')).getByText('Hi there')).toBeTruthy();
+    expect(within(page()).getByText('Hello from a colleague'), 'their words stand').toBeTruthy();
   });
 });
 

@@ -26,6 +26,7 @@ vi.mock('../../../chat/ChatPocket.js', () => ({
   ),
 }));
 import { act, render, screen, cleanup, waitFor, fireEvent } from '@testing-library/react';
+import { createSubmit, openCreate } from '../__testing__/createDialog.js';
 import { MemoryRouter } from 'react-router-dom';
 // Type-only (erased at runtime, so it does not race `vi.mock` below). Typing the
 // hoisted mocks against the REAL client types is what makes a fixture that drifts
@@ -447,13 +448,14 @@ describe('CrmPage UX audit fixes', () => {
     renderPage();
     fireEvent.click(await screen.findByRole('tab', { name: 'Deals' }));
     await screen.findByText('Could not load this');
+    await openCreate('New deal');
     // Before: the form stayed fully enabled, so "Add deal" posted with no
     // pipelineId while the surface below said the read failed.
     // A title is typed FIRST: with an empty title the button is disabled by
     // `!title.trim()` alone, which made this assertion unable to fail (probe
     // w4g4-cp-deals-gate stayed green with the pipelines gate removed).
     fireEvent.change(screen.getByPlaceholderText('Q3 expansion'), { target: { value: 'New deal' } });
-    const submit = screen.getByRole('button', { name: 'Add deal' }) as HTMLButtonElement;
+    const submit = createSubmit('Add deal');
     expect(submit.disabled).toBe(true);
     expect(screen.getByText(/nowhere to be filed/)).toBeTruthy();
   });
@@ -467,9 +469,10 @@ describe('CrmPage UX audit fixes', () => {
     renderPage();
     fireEvent.click(await screen.findByRole('tab', { name: 'Deals' }));
     await screen.findByText('Could not load this');
+    await openCreate('New deal');
     const title = screen.getByPlaceholderText('Q3 expansion') as HTMLInputElement;
     fireEvent.change(title, { target: { value: 'New deal' } });
-    const submit = screen.getByRole('button', { name: 'Add deal' }) as HTMLButtonElement;
+    const submit = createSubmit('Add deal');
     expect(submit.disabled).toBe(false);
   });
 
@@ -480,17 +483,19 @@ describe('CrmPage UX audit fixes', () => {
     setAccess({ enabled: true });
     listContactFields.mockRejectedValueOnce(new Error('fields boom'));
     renderPage();
+    await openCreate('Add contact');
     expect(await screen.findByText('Contact fields didn’t load')).toBeTruthy();
     fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'New person' } });
-    expect((screen.getByRole('button', { name: 'Add contact' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(createSubmit('Add contact').disabled).toBe(true);
     expect(screen.getByText(/a required one would be rejected on save/)).toBeTruthy();
   });
 
   it('contacts: a SUCCESSFUL field-defs read leaves Add contact usable (the discriminator)', async () => {
     setAccess({ enabled: true });
     renderPage();
-    fireEvent.change(await screen.findByLabelText('Name'), { target: { value: 'New person' } });
-    expect((screen.getByRole('button', { name: 'Add contact' }) as HTMLButtonElement).disabled).toBe(false);
+    await openCreate('Add contact');
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'New person' } });
+    expect(createSubmit('Add contact').disabled).toBe(false);
   });
 });
 

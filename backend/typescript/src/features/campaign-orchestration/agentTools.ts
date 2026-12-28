@@ -38,9 +38,10 @@ import { startWorkflowRun, type StartRunDeps } from '../../host/runStarter.js';
 import { claimIgnition, recordIgnitionRun, releaseIgnition, ignitionKey } from '../../host/ignitionGuard.js';
 import { surfaceDispatchedRun } from '../../host/turnRunDispatch.js';
 import { createLogger } from '../../observability/logger.js';
-import { getBrief } from '../campaign-brief/briefService.js';
+import { getBrief, withLiveKernelReview } from '../campaign-brief/briefService.js';
 import type { CampaignBrief } from '../campaign-brief/types.js';
 import { ensureDraftCampaign, getCampaign, getCampaignByBrief, isFinalized, listCampaigns } from './campaignService.js';
+import { withRejectedChannels } from './channelRejection.js';
 import { foldProgress, type ProgressInputs } from './progress.js';
 import { listReviews } from '../../host/reviewProjection.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
@@ -143,12 +144,15 @@ export async function runStatusTool(input: Record<string, unknown>, scope: Bundl
     const campaign = await getCampaign(scope.tenantId, campaignId);
     if (!campaign || !(await hasOrgScope(scope.tenantId, scope.actingUserId, campaign.orgId, 'workspace:read'))) return { content: empty };
     let brief: ProgressInputs['brief'] = null;
-    if (campaign.briefId) { try { brief = await getBrief(scope.tenantId, campaign.briefId); } catch { brief = 'unknown'; } }
+    if (campaign.briefId) {
+      // The same read as the route: a waiting-message marker counts only while its run waits.
+      try { const b = await getBrief(scope.tenantId, campaign.briefId); brief = b ? await withLiveKernelReview(b, hostExtStorage()) : null; } catch { brief = 'unknown'; }
+    }
     let waiting: ProgressInputs['waiting'];
     try {
       waiting = (await listReviews(hostExtStorage(), { tenantId: scope.tenantId, subjectRef: scope.actingUserId }, { status: 'pending', campaignId })).length;
     } catch { waiting = 'unknown'; }
-    return { content: JSON.stringify({ campaigns: [], brief: null, progress: foldProgress({ campaign, brief, waiting }) }) };
+    return { content: JSON.stringify({ campaigns: [], brief: null, progress: foldProgress({ campaign: await withRejectedChannels(campaign, waiting), brief, waiting }) }) };
   }
 
   const briefId = str(input.briefId);

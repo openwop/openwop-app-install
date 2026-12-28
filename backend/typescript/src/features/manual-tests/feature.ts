@@ -17,6 +17,8 @@ import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { MANUAL_TESTS_LABEL, registerManualTestsRoutes } from './routes.js';
 import { eraseManualTestRunsSubject, exportManualTestRunsSubject } from './manualTestsService.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportManualTestsData } from './manualTestsService.js';
 
 export const manualTestsFeature: BackendFeature = {
   id: 'manual-tests',
@@ -34,6 +36,7 @@ export const manualTestsFeature: BackendFeature = {
     salt: 'manual-tests',
   },
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('manual-tests', exportManualTestsData); // ADR 1227 P5 — read-only workspace export
     registerManualTestsRoutes(deps);
     // ADR 0464 correction (DSAR-DBL) — a run's verdicts and notes are the tester's own data.
     registerSubjectEraser(eraseManualTestRunsSubject);

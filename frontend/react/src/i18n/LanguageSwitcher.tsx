@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { GlobeIcon } from '../ui/icons/index.js';
-import { PREVIEW_ENABLED, PREVIEW_LOCALES, SUPPORTED_LOCALES } from './locales.js';
+import { OFFERED_LOCALES, PREVIEW_ENABLED, PREVIEW_LOCALES } from './locales.js';
 import { setLocale } from './index.js';
 import { PSEUDO_LOCALE, PSEUDO_LOCALE_ENABLED } from './pseudo.js';
 
@@ -18,7 +18,8 @@ import { PSEUDO_LOCALE, PSEUDO_LOCALE_ENABLED } from './pseudo.js';
 function localeOptions(): string[] {
   const previewLocales = PREVIEW_ENABLED ? (PREVIEW_LOCALES as readonly string[]) : [];
   return [
-    ...SUPPORTED_LOCALES,
+    // The locales this build offers (ADR 0065): the advertised ones, or all supported ones under `?preview=1`.
+    ...OFFERED_LOCALES,
     ...previewLocales,
     ...(PSEUDO_LOCALE_ENABLED ? [PSEUDO_LOCALE] : []),
   ];

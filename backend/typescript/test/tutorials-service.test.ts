@@ -33,7 +33,8 @@
  * (`EntityRecord`, `EntityTypeRecord`), so a fixture the kernel could not
  * return no longer compiles.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
+import type { TutorialLibraryDeclaration } from '../src/host/featureContributions.js';
 import type * as Entities from '../src/host/contentKernel/entitiesService.js';
 import type { EntityRecord, EntityTypeRecord } from '../src/host/contentKernel/entitiesService.js';
 
@@ -259,5 +260,50 @@ describe('ADR 0488 — the /example-data lane (DATA-T1)', () => {
   it('clear degrades to 0 when the kernel is unreachable (never throws at the seeder)', async () => {
     kernel.listSystemEntities.mockRejectedValue(new Error('down'));
     expect((await clearTutorialRows(TENANT)).cleared).toBe(0);
+  });
+});
+
+describe('issue 7823 — an adopter library replaces the stock tutorials', () => {
+  const PLAN = { id: 'plan-a-room', title: 'Plan a room', description: 'From brief to board.', surfaces: ['/rooms'], phases: [{ title: 'Brief', steps: [{ id: '1.1', title: 'Ask' }] }, { title: 'Board' }] };
+  /** A fresh module graph, so the library is recorded as an adopter build's registry does. */
+  async function withLibrary(tutorialLibrary: TutorialLibraryDeclaration, second?: TutorialLibraryDeclaration) {
+    vi.resetModules();
+    const leaf = await import('../src/host/featureContributions.js');
+    leaf.recordFeatureHostContributions([{ id: 'studio', hostContributions: { tutorialLibrary } }, ...(second ? [{ id: 'other', hostContributions: { tutorialLibrary: second } }] : [])]);
+    return import('../src/features/tutorials/tutorialsService.js');
+  }
+  afterEach(() => vi.resetModules());
+
+  it('lists only the adopter\'s, even in a workspace that copied stock tutorials', async () => {
+    const svc = await withLibrary({ readerPath: '/help/lessons', tutorials: [PLAN] });
+    const stock = SEED_TUTORIALS[0]!;
+    kernel.listSystemEntities.mockResolvedValue([kernelRow({ slug: stock.id, title: stock.title, seed_version: stock.seedVersion }, { phases: stock.phases })]);
+    kernel.getSystemEntity.mockImplementation(async (_t, _n, id) => id === stock.id ? kernelRow({ slug: stock.id, seed_version: stock.seedVersion }, { phases: stock.phases }) : null);
+    const { tutorials } = await svc.listTutorials(TENANT);
+    expect(tutorials.map((t) => [t.id, t.title, t.surfaces, t.phases.map((p) => [p.number, p.title, p.steps.length])])).toEqual([['plan-a-room', 'Plan a room', ['/rooms'], [[1, 'Brief', 1], [2, 'Board', 0]]]]);
+    expect(await svc.getTutorial(TENANT, stock.id)).toBeNull();
+    expect((await svc.getTutorial(TENANT, 'plan-a-room'))?.source).toBe('seed');
+    expect(svc.tutorialPath('plan-a-room')).toBe('/help/lessons/plan-a-room');
+  });
+
+  it('a workspace copy yields once the declaration changes, with no version to bump', async () => {
+    const copy = (await (await withLibrary({ tutorials: [PLAN] })).getTutorial(TENANT, PLAN.id))!;
+    const svc = await withLibrary({ tutorials: [{ ...PLAN, title: 'Plan any room' }] });
+    kernel.getSystemEntity.mockResolvedValue(kernelRow({ slug: PLAN.id, title: PLAN.title, seed_version: copy.seedVersion }, { phases: copy.phases }));
+    expect((await svc.getTutorial(TENANT, PLAN.id))?.title).toBe('Plan any room');
+  });
+
+  it('refuses a bad declaration at boot, and a second library', async () => {
+    await expect(withLibrary({ tutorials: [] })).rejects.toThrow(/empty/);
+    await expect(withLibrary({ tutorials: [PLAN, PLAN] })).rejects.toThrow(/listed twice/);
+    await expect(withLibrary({ tutorials: [{ ...PLAN, id: 'Plan/../x' }] })).rejects.toThrow(/does not match/);
+    await expect(withLibrary({ readerPath: 'https://x.example', tutorials: [PLAN] })).rejects.toThrow(/readerPath/);
+    await expect(withLibrary({ tutorials: [PLAN] }, { tutorials: [PLAN] })).rejects.toThrow(/already declares one/);
+  });
+
+  it('with no library the stock tutorials and address are unchanged', async () => {
+    const svc = await import('../src/features/tutorials/tutorialsService.js');
+    expect((await svc.listTutorials(TENANT)).tutorials).toHaveLength(SEED_TUTORIALS.length);
+    expect(svc.tutorialPath('connect-your-ai')).toBe('/tutorials/connect-your-ai');
   });
 });

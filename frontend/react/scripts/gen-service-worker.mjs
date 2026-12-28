@@ -46,7 +46,9 @@ export const SHELL_URL = '/app-shell.html';
 export const DEFAULT_PRECACHE_MAX_KB = 1500;
 
 const WORKER_SCRIPTS = new Set(['/sw.js', '/sw-push.js']);
-const OFFLINE_KEYS = new Set(['navigations', 'precache', 'runtime', 'entitlement', 'onlineOnly']);
+const OFFLINE_KEYS = new Set(['navigations', 'precache', 'runtime', 'entitlement', 'onlineOnly', 'queue']);
+const QUEUE_METHODS = new Set(['POST', 'PUT', 'PATCH']);
+const QUEUE_ROUTE = /^\/host\/openwop-app(\/(:?[A-Za-z0-9._-]+))+$/;
 /** D6 `onlineOnly` — a source module, named relative to the feature's `offline.ts`. */
 const ONLINE_ONLY_PATH = /^\.\.?\/[^*?@{}#\s]+\.(?:tsx?|jsx?|mjs)$/;
 const RUNTIME_KEYS = new Set(['match', 'strategy', 'maxEntries']);
@@ -272,6 +274,15 @@ export function checkOfflineShape(id, offline) {
       }
     }
   }
+  if (offline.queue !== undefined) {
+    if (!Array.isArray(offline.queue) || offline.queue.length === 0) at('queue must be a non-empty array (omit it otherwise)');
+    else for (const q of offline.queue) {
+      if (!q || typeof q !== 'object' || Object.keys(q).some((k) => k !== 'method' && k !== 'route')) { at('queue entries must be { method, route }'); continue; }
+      if (!QUEUE_METHODS.has(q.method)) at(`queue method ${JSON.stringify(q.method)} must be POST, PUT or PATCH`);
+      if (typeof q.route !== 'string' || !QUEUE_ROUTE.test(q.route)) at(`queue route ${JSON.stringify(q.route)} must be a server route like "/host/openwop-app/<feature>/things/:id"`);
+    }
+    if (offline.entitlement !== 'last-known') at('queue needs entitlement: "last-known" (a queued write belongs to the last known person and workspace)');
+  }
   return errors;
 }
 
@@ -307,6 +318,20 @@ export function checkOfflineTable({ features, neverCache, startUrl }) {
   return errors;
 }
 
+/** D14 — the routes the server serves through `replaySafe('<METHOD> <route>', …)`, read from
+ *  its source. An unreadable source is an empty set, so every queued route is refused. */
+export function replaySafeRoutes(backendSrc) {
+  const found = new Set();
+  if (!backendSrc || !existsSync(backendSrc)) return found;
+  for (const file of readdirSync(backendSrc, { recursive: true })) {
+    if (!String(file).endsWith('.ts')) continue;
+    // Comments go first: an example in one is not a route.
+    const text = readFileSync(join(backendSrc, String(file)), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    for (const m of text.matchAll(/\breplaySafe\(\s*['"`]([A-Z]+ \/[^'"`$]+)['"`]/g)) found.add(m[1]);
+  }
+  return found;
+}
+
 /**
  * Config-time step of the Vite plugin. Returns `{ features, neverCache }`, with
  * `features` empty when nothing declares (then nothing else is read, so a
@@ -316,7 +341,7 @@ export function checkOfflineTable({ features, neverCache, startUrl }) {
  * `importModule(file)` loads an `offline.ts` and returns its exports (Vite's
  * `runnerImport` in the build; a plain `import()` in tests).
  */
-export async function prepareOfflineBuild({ registrySource, registryPath, importModule, hostingConfigPath, hostingTarget = 'app', startUrl = '/' }) {
+export async function prepareOfflineBuild({ registrySource, registryPath, importModule, hostingConfigPath, hostingTarget = 'app', startUrl = '/', backendSrc }) {
   const files = findOfflineDeclarationFiles(registrySource, registryPath);
   if (files.length === 0) return { features: [], neverCache: [] };
   const errors = [];
@@ -329,6 +354,14 @@ export async function prepareOfflineBuild({ registrySource, registryPath, import
     features.push({ id, dir, offline: mod.offline });
     for (const p of mod.offline.onlineOnly ?? []) {
       if (!existsSync(resolve(dir, p))) errors.push(`${id}: onlineOnly ${p} does not exist (paths are relative to the feature's offline.ts)`);
+    }
+  }
+  if (features.some((f) => f.offline.queue)) {
+    const safe = replaySafeRoutes(backendSrc);
+    for (const { id, offline } of features) {
+      for (const q of offline.queue ?? []) {
+        if (!safe.has(`${q.method} ${q.route}`)) errors.push(`${id}: queue ${q.method} ${q.route} is not a replay-safe route (D14: the server must answer it through replaySafe in host/replaySafe.ts)`);
+      }
     }
   }
   let neverCache = [];

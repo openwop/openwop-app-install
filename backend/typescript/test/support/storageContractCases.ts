@@ -558,6 +558,32 @@ const kv: PortCases = [
     }
     expect((await s.listHostExtIndexes!()).some((i) => i.name === name)).toBe(false);
   }],
+  ['kvListByIndex (SQLite until ADR 1220 P8b): one tenant\'s matching rows in key order, keyset paged, versions reported', async (s, kind) => {
+    if (kind !== 'sqlite') {
+      // Documented (storage.ts): Postgres reads through the slow path until P8b adds
+      // the v_json verification sweep that D3's indexed read depends on.
+      expect(s.kvListByIndex).toBeUndefined();
+      return;
+    }
+    const ns = `c-lbi${uid().replace(/[^a-z0-9]/gi, '').slice(0, 12).toLowerCase()}`;
+    const spec = { ns, name: 'by_status', fields: ['status'], hostGlobal: false };
+    const k = (id: string) => `hostext:${ns}:${id}`;
+    for (const [id, tenantId, status] of [['a', 't1', 'open'], ['b', 't1', 'won'], ['c', 't2', 'open'], ['d', 't1', 'open'], ['e', 't1', 'open']] as const) {
+      await s.kvSet(k(id), JSON.stringify({ status, tenantId }), { ns, tenantId });
+    }
+    await s.buildHostExtIndex!(spec);
+    try {
+      const seen = new Map<string, number>();
+      const first = await s.kvListByIndex!(spec, { tenantId: 't1', equals: ['open'], limit: 2 }, (key, v) => seen.set(key, v));
+      expect(first.map((r) => r.key)).toEqual([k('a'), k('d')]);
+      expect([...seen.keys()]).toEqual([k('a'), k('d')]);
+      const rest = await s.kvListByIndex!(spec, { tenantId: 't1', equals: ['open'], afterKey: k('d'), limit: 2 });
+      expect(rest.map((r) => r.key)).toEqual([k('e')]);
+      expect(await s.kvListByIndex!(spec, { tenantId: 't3', equals: ['open'], limit: 2 })).toEqual([]);
+    } finally {
+      await s.dropHostExtIndex!(hostExtIndexName(spec));
+    }
+  }],
   ['kvExpiredPage / kvCountExpired: one selection, holds excluded, untenanted kept, keyset by (expires_at, key)', async (s) => {
     // ADR 1221 P2 / D4. The page and the count share one SQL fragment, so a held
     // tenant's expired row is in neither, and a row with no tenant is in both.
@@ -687,6 +713,22 @@ const kv: PortCases = [
     // KV-3: the ns-only row is listed as tenant-missing.
     const tm = await s.kvListUnstamped!({ after: p, limit: 5, tenantNamespaces: ['already'], tenantOnly: true });
     expect(tm.map((r) => r.key).filter((k) => k.startsWith(p))).toEqual([`${p}b`]);
+  }],
+  ['JSON copy verification sweep (Postgres only): pages rows that have a copy, keeps a true copy, writes nothing', async (s, kind) => {
+    // ADR 1180 D5. A stale copy cannot be made through this interface (every
+    // writer keeps the copy equal to v); the real-Postgres file makes one by hand.
+    if (kind === 'sqlite') {
+      expect(s.kvClearStaleJsonCopyBatch).toBeUndefined();
+      return;
+    }
+    const p = `c-kvv:${uid()}:`;
+    await s.kvSet(`${p}a`, '{"a":1}'); await s.kvSet(`${p}b`, '[2]'); await s.kvSet(`${p}c`, 'not json');
+    const before = await s.kvGet(`${p}a`);
+    const first = await s.kvClearStaleJsonCopyBatch!({ after: p, limit: 1 });
+    expect(first).toEqual({ lastKey: `${p}a`, scanned: 1, cleared: 0 });
+    const rest = await s.kvClearStaleJsonCopyBatch!({ after: `${p}a`, limit: 1 });
+    expect(rest).toMatchObject({ lastKey: `${p}b`, scanned: 1, cleared: 0 });
+    expect(await s.kvGet(`${p}a`)).toBe(before);
   }],
   ['JSON copy backfill (Postgres only): list, count over cap, fill, count', async (s, kind) => {
     if (kind === 'sqlite') {
@@ -1778,8 +1820,12 @@ const maintenance: PortCases = [
       return run.runId;
     };
     await seed(t); const keepRun = await seed(keep);
+    // Issue 7539 — the count-only preview: this tenant's rows, per table, and nothing after.
+    expect((await s.countTenantData(t)).rows).toMatchObject({ runs: 1, events: 1, interrupts: 1, notifications: 1 });
     const c = await s.deleteAllTenantData(t);
     expect([c.runs, c.events, c.interrupts, c.secrets, c.notifications]).toEqual([1, 1, 1, 1, 1]);
+    expect((await s.countTenantData(t)).rows).toEqual({});
+    expect((await s.countTenantData(keep)).rows.runs).toBe(1);
     expect(c.tablesCovered).toBeGreaterThan(5);
     expect(await s.getRun(r.runId)).toBeNull();
     expect(await s.listEvents(r.runId)).toEqual([]);

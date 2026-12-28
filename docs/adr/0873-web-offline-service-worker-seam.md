@@ -398,6 +398,41 @@ makes an immediate takeover safe for tabs still running the old build.
   survives. A previous app's OTHER worker URLs are the distribution's own concern
   (a static stub at that URL, like D2's shim).
 
+**D14 — A feature may queue declared writes offline** (added 2026-12-27, issue 7229).
+
+> **Amends the scope line above** ("Offline data stores ... are feature-owned and outside this
+> seam"). It still holds for a feature's own offline DATA. Waiting WRITES now have one shared
+> owner, so the next feature does not build a second queue.
+
+- **Declared:** `offline.queue: [{ method, route }]`, POST, PUT or PATCH, with the server's own
+  route text. It needs `entitlement: 'last-known'`, which is where the identity below comes from.
+- **Refused at build** unless the server serves that route through `replaySafe('<METHOD> <route>', …)`
+  (`backend/typescript/src/host/replaySafe.ts`), read from its source. The helper also throws when
+  its marker does not name the route it is serving, so the text cannot drift.
+- **Server:** with an `Idempotency-Key` the work runs once, through the ADR 0549 ledger. The key is
+  bound to the method, path, person and body. The ledger keeps no answer body, because it has no
+  eraser: a repeat gets the same status and `{ replayed: true }`.
+- **Client:** `sendOrQueue(offline, { method, path, body, label })` in `src/sw/writeQueue.ts`. It is a
+  page module, not worker code, so the worker still holds no data. It sends in order, on reconnect,
+  at start, and every 30 seconds while something waits.
+- **A refusal** (a 4xx that is not about timing or sign-in) is kept and shown with Try again and
+  Discard. Later writes to the same path wait behind it; other work goes on.
+- **Whose:** each write is stamped with a hash of the last known person and workspace, and the key
+  carries it. Another person or workspace neither sees nor sends it, and the server refuses it too.
+- **Sign-out** deletes waiting writes, as the issue asks, so the account menu asks first when there
+  are any. An expired session keeps them (ADR 1171).
+
+**`localStorage`, not the IndexedDB the issue names.** The storage registry already sweeps it on every
+sign-out path, tells other tabs, and is tested. Bodies are small JSON. The cost is a quota of a few
+megabytes shared with the app: at 200 writes, or when storage is full, the write fails like any
+other offline request, visibly.
+
+**Limits.** Not encrypted on the device. No files: a photo needs an upload. If the server dies after
+the work and before the ledger is told, the key frees up after its lease and the work can run again,
+so a queued route's own write should tolerate a repeat. A write is sent only while the app is open.
+
+No feature on main declares a queue, so nothing changes for one that does not.
+
 ## Failure modes weighed
 
 | Failure | How this design behaves |
@@ -584,6 +619,7 @@ Not measured in a browser yet.
 |---|---|---|
 | **D13** (2026-10-18) | `parseLegacyCachePurge` + `sw/legacy-purge.js`; the Vite plugin reads `VITE_SW_LEGACY_CACHE_PURGE` at config time and passes it to every `generateServiceWorker` call | `scripts/__tests__/offlineEngine.test.ts` (D13 block: unset is byte-identical with and without a table; parse and refusals; the worker RUN with open tabs deletes exactly the listed caches and reloads each tab once, a second activation reloads nobody, a browser without legacy caches is never reloaded, the engine's caches survive) |
 | **D6 `onlineOnly`** (2026-11-22, P45) | `FeatureOffline.onlineOnly`; `checkOfflineShape` (relative source paths with an extension, no duplicates); `prepareOfflineBuild` refuses a path that does not exist; `computePrecache` skips dynamic imports into the listed modules' chunks and refuses a mark that is absent from the output, in the shell, or still needed offline; the build log names how many chunks a feature left out | `scripts/__tests__/offlineEngine.test.ts` (`onlineOnly` block: the unmarked cost, the reduced closure, the budget on the reduced closure, per-feature scope, four refusals; eight shape refusals; the config-time missing-path refusal) |
+| **D14** (2026-12-27) | `FeatureOffline.queue`; `sw/writeQueue.ts`; `chrome/WriteQueueNotice.tsx`; `host/replaySafe.ts`; the build check in `gen-service-worker.mjs`; the sign-out question | `offlineBoot.test.ts`, `offlineEngine.test.ts`, `RateLimitBanner.test.tsx`, `SignInButton.lazyDialogs.test.tsx`, `idempotency-tenant-isolation.test.ts` |
 
 ## Open questions
 

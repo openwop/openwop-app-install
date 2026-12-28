@@ -561,6 +561,13 @@ export const messages = {
   // Campaign Studio ANL-14 — send a published report to the client, or withdraw it.
   reportsSendToClient: "Envoyer au client",
   reportsSendAgain: "Envoyer à nouveau",
+  reportsDelete: 'Supprimer',
+  reportsDeleteAria: 'Supprimer le rapport « {{title}} »',
+  reportsDeleteTitle: 'Supprimer « {{title}} » ?',
+  reportsDeleteBody: 'Sa planification s’arrête et ses brouillons sont supprimés. Les rapports en révision, publiés ou retirés sont conservés, et les liens clients vers les rapports publiés continuent de fonctionner.',
+  reportsDeleteForbidden: 'Vous n’avez pas l’autorisation de supprimer ce rapport.',
+  reportsDeleteFailed: 'Le rapport n’a pas pu être supprimé. Réessayez.',
+  reportsKeptHeading: 'Rapports de définitions supprimées',
   reportsWithdraw: "Retirer",
   reportsSendRefused_portal_off: "Le portail client est désactivé pour cet espace de travail ; le rapport ne peut pas être envoyé.",
   reportsSendRefused_client_inactive: "Ce client n’est pas actif ; le rapport ne peut pas être envoyé.",

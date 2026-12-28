@@ -16,6 +16,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { fireEvent, render, screen, cleanup, waitFor } from '@testing-library/react';
 import type * as C from '../sharingClient.js';
 import type { SharedResource } from '../sharingClient.js';
+import type { FeatureSharedCanvasViewer } from '../../registry.js';
 
 const resolveSharedPublic = vi.fn<typeof C.resolveSharedPublic>();
 vi.mock('../sharingClient.js', async (importOriginal) => ({
@@ -26,6 +27,9 @@ vi.mock('../sharingClient.js', async (importOriginal) => ({
 vi.mock('../../chat/artifacts/AppBuilderInteractiveViewer.js', () => ({ AppBuilderInteractiveViewer: () => <div data-testid="app-viewer" /> }));
 vi.mock('../../slides/SharedDeckViewer.js', () => ({ SharedDeckViewer: () => <div data-testid="deck-viewer" /> }));
 vi.mock('../SharedQuoteView.js', () => ({ SharedQuoteView: () => <div data-testid="quote-view" /> }));
+// The real module loads every feature's extension chunk.
+const sharedCanvasViewers = vi.fn<() => FeatureSharedCanvasViewer[]>();
+vi.mock('../../featureExtensions.js', () => ({ featureSharedCanvasViewers: () => sharedCanvasViewers() }));
 
 const { SharedSharePage } = await import('../SharedSharePage.js');
 
@@ -54,6 +58,26 @@ describe('shared viewer — unlisted head (SH-G3)', () => {
     // The whole app must not be left unindexable by visiting one share link.
     await waitFor(() => expect(robots()).toBeNull());
     expect(document.title).toBe(before);
+  });
+});
+
+describe('a canvas shared under its own type (ADR 1380)', () => {
+  const shared: SharedResource = { resourceType: 'canvas.test-board', resource: { title: 'Living room', state: { items: ['Sofa'] } } };
+
+  it("draws it with the owning feature's viewer", async () => {
+    sharedCanvasViewers.mockReturnValue([{ canvasTypeId: 'canvas.test-board', component: ({ state }) => <p>board of {(state.items as string[]).join()}</p> }]);
+    resolveSharedPublic.mockResolvedValue(shared);
+    render(<SharedSharePage token="tok" />);
+    expect(await screen.findByText('board of Sofa')).toBeTruthy();
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Living room');
+    expect(screen.getByText(/live view/i)).toBeTruthy();
+  });
+
+  it('says so when this build has no viewer for it', async () => {
+    sharedCanvasViewers.mockReturnValue([]);
+    resolveSharedPublic.mockResolvedValue(shared);
+    render(<SharedSharePage token="tok" />);
+    expect(await screen.findByText(/can’t be shown here/)).toBeTruthy();
   });
 });
 

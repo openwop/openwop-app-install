@@ -29,7 +29,9 @@
  * proceeds as a winner leaves two pending rows and the case goes red. The viewer
  * refusals assert their body, and D1 reads back that no refused write landed.
  */
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { __keyIssuerLookupForTests, registerKeyIssuerLookup } from '../src/host/delegatedSubject.js';
+import { RUN_LIMITS_METADATA_KEY, withRunLimits } from '../src/host/runLimits.js';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../src/index.js';
@@ -337,6 +339,21 @@ describe('D3 — a warehouse approval is bound to its rows, decidable in the inb
     // The same rows now pass the gate and reach the insert (no BigQuery connection here).
     const loaded = await warehouseLoad(loadDeps(editor), { syncId, records: [{ id: 'c9', email: 'z@x.test' }] });
     expect(loaded.status).toBe('no_connection');
+  });
+
+  it('the person behind a run that acts as a key cannot approve its load; another editor can (ADR 0787)', async () => {
+    const person = userIdFor(WS, EDITOR);
+    // The key is theirs. A key nobody can trace counts as anyone's, so it would refuse EDITOR2 too.
+    const issuers = __keyIssuerLookupForTests();
+    registerKeyIssuerLookup(async (id) => (id === 'k' ? { issuer: person, tenantId: WS } : null));
+    onTestFinished(() => { if (issuers) registerKeyIssuerLookup(issuers); });
+    const out = await withRunLimits({ [RUN_LIMITS_METADATA_KEY]: { keys: ['apikey:k'], people: [person] } }, () =>
+      warehouseLoad(loadDeps('user:the-key'), { syncId, records: [{ id: 'c12', email: 'k@x.test' }] }));
+    if (out.status !== 'requires_approval') throw new Error(`expected requires_approval, got ${out.status}`);
+    await expect(claimApproval(decideDeps(), { tenantId: WS, decider: actor(person) }, out.approvalId))
+      .rejects.toMatchObject({ httpStatus: 403, details: { reason: 'separation-of-duties' } });
+    await claimApproval(decideDeps(), { tenantId: WS, decider: actor(userIdFor(WS, EDITOR2)) }, out.approvalId);
+    expect((await getApproval(out.approvalId))?.status).toBe('approved');
   });
 
   it('the requester may withdraw their own load, and a personal-workspace owner may approve their own', async () => {

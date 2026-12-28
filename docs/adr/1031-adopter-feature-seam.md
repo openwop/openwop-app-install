@@ -341,6 +341,8 @@ declaration the package owns:
 | Lazy declarations | Only lazy surfaces read the five `lazyExtensions` fields: the dashboard, the review registry, the review card, the chat run header and the Keys page. `featureExtensions.ts` is imported only by those surfaces. Its top-level await resolves every composed feature's `() => import('./extensions.js')` once, so the accessors stay synchronous. The registry starts those fetches after the first paint. A chunk that fails to load contributes nothing. The P1 sync `dashboardTiles` / `reviewArtifactRenderers` fields still work, and they come first | P1/P2 tile, renderer and section metadata in the entry chunk. The entry headroom goes from 262 B (round 1) to 433 B |
 | Gate rows | frontend `<feature>/gateDeclarations.json` (`scripts/featureGateDeclarations.mjs`); backend `<feature>/ratchetTables.json` (`pathTables`, `idTables`, read synchronously by `test/helpers/featureRatchetTables.ts`) | KickTodo rows in `check-notice-announce`, the 0598 cohort, and 14 more backend ratchets |
 | Offline lane | `build-offline-fixture.mjs` writes a throwaway `src/adopter/features/offline-fixture/` package; `gen-service-worker` scans adopter dirs | KickTodo as the offline fixture |
+| Request middleware (issue 5893, 2026-12-26) | `BackendFeature.preRouteMiddleware`, mounted by `mountFeatureMiddleware` after the host's auth, CSRF guard and rate limits and before the first API route; it observes or refuses a request, and calls `next()` for the rest | CasaVoga's three-line edit to core files for its request trail |
+| Public canvas links (issue 5924, ADR 1380, 2026-12-27) | `registerCanvasShare({ canvasTypeId, featureId, audience })` from the feature's `registerRoutes`, with `FeatureLazyExtensions.sharedCanvasViewers` for the public page. `audience` is required: the stored canvas is never served as it is | only app designs and slide decks could be shared |
 
 Mixed tests are split by owner: the KickTodo half of each is under `test/kicktodo/`
 (or the package's `__tests__/`), and the generic half uses neutral fixtures.
@@ -597,6 +599,13 @@ exceptions, and the check unions them with its host table.
 | `host-slot-table` (SEC-8) | No declaration: reader counts skip `src/adopter/`, because ARCHITECTURE.md is upstream's document. |
 | `films-1208-*` | Fixed separately by 9996173817 (`ADOPTER_FILM_FEATURE_DIRS` in the import-free film index), so no seam is needed here. |
 
+> **ADDED 2026-12-26 (issue 6760): a declared key must name code the package owns.** A
+> route key could name any registered route, and a namespace any store. Now a route counts
+> only when the declaring package's own `registerRoutes` added it (recorded at boot in the
+> test), and a namespace only when a source file of the package builds a `DurableCollection`
+> and names it. Neither rule reads the key's spelling: a package's routes share no prefix,
+> and a package may build a second handle on a host store and declare that.
+
 The three maps are **adopter-only**: a declaration from a first-party package
 (`src/features/<x>/`) is red. A first-party exception still goes in the
 ratchet's own host table, under its ceiling, where upstream review sees it; a
@@ -659,3 +668,38 @@ steps), each seeder's owner, a host seeder registry closed over core, and the
       every KickTodo module ships. The KickTodo build's
       `OPENWOP_DISTRIBUTION=kicktodo` resolves to the same path. Upstream deletes
       it in the P3 PR, and the KickTodo sync PR re-adds it in the same merge.
+
+## Addition: Keys page cards and providers (2026-12-26, issue 5957)
+
+`cardOwnedCredentialRefPrefixes` let a feature claim refs but gave it nowhere to show them.
+`FeatureLazyExtensions` gains two fields, read with it through `featureKeysPageParts()`
+(which replaces `featureCardOwnedCredentialRefPrefixes()`):
+
+- **`keysPageCards: { id, component }[]`** render after the host's cards, inside an element
+  with the id `keys-card-<id>`. A card receives `{ refs, canManage, onChanged }`: ref names
+  only, never key values.
+- **`keysPageProviders: { id, label, … }[]`** give a provider the chat does not use its own
+  section, with the page's own add, list and delete, for refs `<id>:<label>`. No "Use for
+  chat" and no chat-binding notice. An id the host already lists is ignored.
+- **All three apply only while the feature is on and not plan-locked.** This changes the
+  prefixes: a claim used to hide refs even with the feature off, which left stored keys
+  shown nowhere. They are now listed as unscoped, so they can be deleted.
+- **Total counts what the page lists**, so it equals the tiles beside it. Refs a card owns,
+  including the host's web-search and subscription keys, are not counted.
+
+## Addition: editing a held draft in the approval card (2026-12-26, issue 7222)
+
+A gate can offer `edit-accept` (approve with changes), but neither approval card had
+anywhere to make the change. `FeatureLazyExtensions` gains one field:
+
+- **`approvalArtifactEditors: { artifactTypeId, component }[]`**. Both cards (the inbox's and
+  the chat's) show "Edit and approve" when the gate offers `edit-accept`, names an artifact
+  whose type has an editor, and holds a draft that can be read. The component receives
+  `{ artifact, value, onChange, disabled }`; the edited draft is sent whole as
+  `editedArtifactData`.
+- **The server decides.** Its rules for accepting an edit are unchanged: the action must
+  be offered and an edit present, and its shape is checked only when the gate declares a
+  `resumeSchema`. A
+  gate that needs several approvers offers no edit, because the server refuses one there.
+- **No editor, no button.** A gate that offers `edit-accept` with nothing to edit with no
+  longer shows a bare button that would approve the draft unchanged.

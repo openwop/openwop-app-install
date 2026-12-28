@@ -168,7 +168,7 @@ const store = new DurableCollection<LinkDenyRow>(
   (r) => r.tenantId,
 );
 declareCollection('auth:subjectLinkDeny', { // ADR 1169 P2
-  owner: 'host', description: 'A cross-lane deny for one SCIM-deactivated opaque IdP subject (externalId == SAML NameID) in a tenant, so the SAML lane fails it closed', tenantKey: 'indexed', pii: ['externalId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the subject is reactivated or erased' },
+  owner: 'host', description: 'A cross-lane deny for one SCIM-deactivated opaque IdP subject (externalId == SAML NameID) in a tenant, so the SAML lane fails it closed', tenantKey: 'indexed', pii: ['externalId'], erasure: 'eraser', eraser: 'eraseSubjectLinkDeny', retention: { kind: 'permanent', reason: 'kept until the subject is reactivated or erased' },
 });
 
 /**

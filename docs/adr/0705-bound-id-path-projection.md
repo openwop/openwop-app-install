@@ -251,3 +251,9 @@ only the two `@openwop/*` versions and their integrity hashes moved.
   under another kind, it needs the same decode, and the chokepoint is the same
   middleware. Recorded so the next reader does not have to re-derive that the
   narrow scope was checked rather than assumed.
+
+> **CORRECTED 2026-12-26 (issue 7222).** The host required and recorded
+> `editedArtifactData`, but `core.chat.approvalGate` (`vendor.myndhyve.chat`) read only the
+> older `editedArtifact`. An edit sent under the RFC's name was written to the log and then
+> dropped: the ORIGINAL artifact went on, with `decision: 'edit-accept'`. The gate reads
+> both names since pack 1.5.1, and the RFC's name wins.

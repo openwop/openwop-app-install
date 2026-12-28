@@ -26,12 +26,15 @@
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   registerTransactionalTemplate, overrideTransactionalTemplate, renderTransactional, sendTransactional, sendTransactionalEmail,
-  setTransactionalEmailTransport, __resetTransactionalEmail,
+  setTransactionalEmailTransport, __resetTransactionalEmail, registerTransactionalLayout, __resetTransactionalLayout, escapeMailHtml,
   type TransactionalEmail, type TransactionalTemplate, type TransactionalCatalog, type TransactionalLocale,
 } from '../src/host/transactionalEmail.js';
+import { openStorage } from '../src/storage/index.js';
+import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
+import { editAppBrand, __resetSystemBrand } from '../src/host/systemBrand.js';
 
 const SRC = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
 
@@ -118,5 +121,48 @@ describe('ownership', () => {
     expect(commerce).not.toMatch(/from '\.\.\/email\//);
     const email = readFileSync(join(SRC, 'features', 'email', 'feature.ts'), 'utf8');
     expect(email).toContain('setTransactionalEmailTransport(');
+  });
+});
+
+describe('issue 7228 — the deployment layout', () => {
+  const sent: TransactionalEmail[] = [];
+  beforeEach(async () => {
+    sent.length = 0;
+    vi.stubEnv('OPENWOP_PUBLIC_BASE_URL', 'https://app.studio.test');
+    initHostExtPersistence(await openStorage('memory://'));
+    __resetSystemBrand();
+    setTransactionalEmailTransport(async (e) => { sent.push(e); return true; });
+  });
+  afterEach(() => { __resetTransactionalLayout(); __resetTransactionalEmail(); vi.unstubAllEnvs(); });
+  const mail = async (data: Greeting): Promise<TransactionalEmail> => {
+    expect(await sendTransactional<Greeting>('test.greeting', { to: 'a@b.test', data, locale: 'en' })).toEqual({ sent: true });
+    return sent.at(-1)!;
+  };
+
+  it('wraps a kind in the app\'s brand, beside the plain text; without one there is no HTML part', async () => {
+    expect((await mail({ name: 'Ana' })).html).toBeUndefined();
+    await editAppBrand({ identity: { productName: 'Studio <One>', logo: { markSrc: '/logo.png' } } }, 'user:admin');
+    registerTransactionalLayout((brand, body) => ({ html: `<img src="${escapeMailHtml(brand.logoUrl ?? '')}"><h1>${escapeMailHtml(brand.name ?? '')}</h1>${body.html}` }));
+    const out = await mail({ name: 'Ana', url: 'https://app.studio.test/x?a=1&b=2' });
+    expect(out.html).toBe('<img src="https://app.studio.test/logo.png"><h1>Studio &#60;One&#62;</h1><p>[en] Welcome, Ana.</p>\n<p>[en] Open: <a href="https://app.studio.test/x?a=1&#38;b=2">https://app.studio.test/x?a=1&#38;b=2</a></p>');
+    expect(out.text).toBe('[en] Welcome, Ana.\n\n[en] Open: https://app.studio.test/x?a=1&b=2');
+  });
+
+  it('data is escaped, and a foreign address in it is not made a link', async () => {
+    registerTransactionalLayout((_brand, body) => ({ html: body.html }));
+    expect((await mail({ name: '<img src=x> https://evil.test/a' })).html).toBe('<p>[en] Welcome, &#60;img src=x&#62; https://evil.test/a.</p>');
+  });
+
+  it('a layout that throws costs the look, not the mail; a second layout is refused', async () => {
+    // Its message may quote the mail (an invite token, a decide link): never logged.
+    registerTransactionalLayout((_brand, body) => { throw new Error(`boom ${body.text}`); });
+    const lines: string[] = [];
+    const out$ = vi.spyOn(process.stdout, 'write').mockImplementation((l) => { lines.push(String(l)); return true; });
+    const out = await mail({ name: 'Ana' }).finally(() => out$.mockRestore());
+    expect([out.html, out.text]).toEqual([undefined, '[en] Welcome, Ana.']);
+    const logged = lines.filter((l) => l.includes('transactional_layout_failed'));
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).not.toContain('Welcome');
+    expect(() => registerTransactionalLayout(() => ({ html: 'x' }))).toThrow(/already registered/);
   });
 });

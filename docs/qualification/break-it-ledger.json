@@ -3321,6 +3321,122 @@
         "skipped": 0,
         "loadError": false
       }
+    },
+    {
+      "ratchet": "storage-ports",
+      "patchSha256": "74d41c4eccfb32798b2f97a225b561286aba7efface2c62fa7506486f6ecbb1c",
+      "commit": "e0fb1779ca57e43c5766fb9e40c8ae4e29629482",
+      "date": "2026-12-26T15:56:31.105Z",
+      "runner": "openwop-app-1a",
+      "outcome": "red",
+      "case": "maps every Storage member to exactly one port",
+      "failingCases": [
+        "maps every Storage member to exactly one port"
+      ],
+      "firstFailure": {
+        "case": "maps every Storage member to exactly one port",
+        "file": "backend/typescript/test/storage-ports.test.ts",
+        "line": 47
+      },
+      "control": {
+        "result": "green",
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 3,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1163-migration-lock-postgres-live",
+      "patchSha256": "de0ee4eb907c5a2869f4b70a08176bda3dc9c715e858de97e4fcdfa38b0c5eb2",
+      "commit": "fe6a170359a8b811dfdd12afeab373509a8656af",
+      "date": "2026-12-27T19:04:51.260Z",
+      "runner": "fe-a11y",
+      "outcome": "red",
+      "case": "3. two real boots apply each step exactly once, and a failed step rolls its DDL back",
+      "failingCases": [
+        "3. two real boots apply each step exactly once, and a failed step rolls its DDL back"
+      ],
+      "firstFailure": {
+        "case": "3. two real boots apply each step exactly once, and a failed step rolls its DDL back",
+        "file": "backend/typescript/test/adr1163-migration-lock-postgres-live.test.ts",
+        "line": 131
+      },
+      "control": {
+        "result": "green",
+        "passed": 8,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 7,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1189-execute-run-tenant",
+      "patchSha256": "0c3e7eaa4a7bd710c08b81ff6a00ea01a105eea0ff5c6b0c174491822442a077",
+      "commit": "fe6a170359a8b811dfdd12afeab373509a8656af",
+      "date": "2026-12-27T19:04:51.266Z",
+      "runner": "fe-a11y",
+      "outcome": "red",
+      "case": "a run of tenant B launched inside a request of tenant A stamps B, and counts no mismatch",
+      "failingCases": [
+        "a run of tenant B launched inside a request of tenant A stamps B, and counts no mismatch"
+      ],
+      "firstFailure": {
+        "case": "a run of tenant B launched inside a request of tenant A stamps B, and counts no mismatch",
+        "file": "backend/typescript/test/adr1189-execute-run-tenant.test.ts",
+        "line": 85
+      },
+      "control": {
+        "result": "green",
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 0,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "storage-ports",
+      "patchSha256": "b455c9ad5f5691f623a59010c71962e3a24bfb0321c66f873c3407dff8ffa2a5",
+      "commit": "129ab2f2f0f7e2d416223315a220037ffcb559e3",
+      "date": "2026-12-27T21:44:33.753Z",
+      "runner": "fe-a11y",
+      "outcome": "red",
+      "case": "maps every Storage member to exactly one port",
+      "failingCases": [
+        "maps every Storage member to exactly one port"
+      ],
+      "firstFailure": {
+        "case": "maps every Storage member to exactly one port",
+        "file": "backend/typescript/test/storage-ports.test.ts",
+        "line": 47
+      },
+      "control": {
+        "result": "green",
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 3,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
     }
   ]
 }

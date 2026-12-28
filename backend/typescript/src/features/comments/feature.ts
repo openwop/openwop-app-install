@@ -14,7 +14,7 @@ import { buildCommentsSurface } from './surface.js';
 import { registerCommentsAgentTools } from './agentTools.js';
 import { onConversationDeleted } from '../../host/conversationLifecycle.js';
 import { onCanvasDeleted } from '../../host/canvasLifecycle.js';
-import { pruneThreadsForDeletedResources, pruneThreadsForResourceAndComposites } from './commentsService.js';
+import { canvasThreadType, pruneThreadsForDeletedResources, pruneThreadsForResourceAndComposites } from './commentsService.js';
 import { onMediaAssetDeleted } from '../../host/mediaAssetLifecycle.js';
 import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { exportCommentsData } from './dataExport.js';
@@ -36,13 +36,12 @@ export const commentsFeature: BackendFeature = {
       await pruneThreadsForDeletedResources(tenantId, 'chat_message', messageIds.map((m) => `${conversationId}#${m}`));
     });
     // ADR 0334 DATA-1 / 6b — a deleted canvas.document has no reachable comment
-    // surface left; prune its threads (gated on the type — only documents and
-    // slide decks carry comments). This cascades BOTH the whole-canvas thread
+    // surface left; prune its threads (gated on the type: documents, slide decks and
+    // the types a feature registered). This cascades BOTH the whole-canvas thread
     // (resourceId === canvasId) AND every inline range-anchored thread
     // (resourceId === `${canvasId}#${threadId}`), whose threadIds die with the doc.
     onCanvasDeleted('comments', async ({ tenantId, canvasId, canvasTypeId }) => {
-      // ADR 0886 D5 — slide decks carry per-slide threads (`${canvasId}#${slideId}`).
-      const resourceType = canvasTypeId === 'canvas.document' ? 'canvas_document' : canvasTypeId === 'canvas.slides' ? 'canvas_slides' : null;
+      const resourceType = canvasThreadType(canvasTypeId);
       if (!resourceType) return;
       await pruneThreadsForResourceAndComposites(tenantId, resourceType, canvasId);
     });

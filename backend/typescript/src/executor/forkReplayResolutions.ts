@@ -27,6 +27,7 @@
  *
  * `branch` forks are untouched: a branch is a NEW decision point by definition.
  */
+import { subWorkflowChildOf } from '../host/subWorkflowMirrorGuard.js';
 import { createHash } from 'node:crypto';
 import type { Storage } from '../storage/storage.js';
 import type { InterruptRecord, RunRecord } from '../types.js';
@@ -179,8 +180,8 @@ export async function deriveRecordedResolutions(input: {
       resolvedValue: sourceValue,
       alreadyRecorded,
       conflict,
-      ...(sourceData?.__resumeStyle === 'reinvoke' ? {
-        reinvoke: { resumeKey: typeof sourceData.__resumeKey === 'string' ? sourceData.__resumeKey : nodeId },
+      ...(sourceData?.__resumeStyle === 'reinvoke' || (sourceRow && subWorkflowChildOf(sourceRow)) ? {
+        reinvoke: { resumeKey: typeof sourceData?.__resumeKey === 'string' ? sourceData.__resumeKey : nodeId },
       } : {}),
     });
   }

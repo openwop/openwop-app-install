@@ -34,6 +34,8 @@ import { resolveOne } from '../../host/featureToggles/service.js';
 import { handoffEvidenceObserver, registerHandoffEvidenceRoute } from './evidence.js';
 import { handoffCardObserver } from './handoffCards.js';
 import { registerApprovalHandoffErasure, registerApprovalHandoffRoutes } from './approvalHandoffs.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportApprovalHandoffsData } from './approvalHandoffs.js';
 
 /** The toggle id (= the feature id and the bundle member id). */
 export const STRUCTURED_HANDOFFS_TOGGLE = 'structured-handoffs';
@@ -67,6 +69,7 @@ export const structuredHandoffsFeature: BackendFeature = {
     salt: 'structured-handoffs',
   },
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('structured-handoffs', exportApprovalHandoffsData); // ADR 1227 P5 — read-only workspace export
     // ADR 0829 P5 — measure the protocol tripwire instead of recollecting it.
     registerHandoffObserver('structured-handoffs.evidence', whenHandoffsEnabled(handoffEvidenceObserver(deps.storage)));
     registerHandoffEvidenceRoute(deps);

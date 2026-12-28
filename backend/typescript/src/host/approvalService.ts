@@ -23,6 +23,7 @@ import type { PlanExemptScope } from './operatorPlanExemption.js';
 import type { DeciderIdentity } from './approvalIdentity.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { DurableCollection } from './hostExtPersistence.js';
+import { withRunCauses } from './runLimits.js';
 import { declareCollection } from './dataCatalog.js';
 import { appendAudit, AUDIT_KIND_GOVERNANCE_DECISION } from './auditChainService.js';
 import { registerSubjectEraser } from './subjectErasure.js';
@@ -206,8 +207,9 @@ export interface PendingApproval {
     idempotencyKey: string;
     summary: string;
     payload: Record<string, unknown>;
-    /** The firm's run the proposal was made in (the audit anchor). */
-    runId: string;
+    /** The firm's run the proposal was made in (the audit anchor). Absent when a
+     *  section's button made it (ADR 1099 D12): no run, the audit chain names it. */
+    runId?: string;
     audience?: string;
     /** ADR 1099 P3b — the name the FIRM gave this collaborator when inviting them
      *  (`displayName`), for the review card. Redacted with the collaborator. */
@@ -595,7 +597,7 @@ export function isApprovalRow(parsed: unknown): PendingApproval | null {
 
 const approvals = new DurableCollection<PendingApproval>('approval', (a) => a.approvalId, isApprovalRow);
 declareCollection('approval', { // ADR 1169 P2
-  owner: 'host', description: 'An approval request of a tenant: kind, proposing agent or action, the proposal text, approver policy, submitters, status, decision, deciding user and note, and the kind-specific payload (visitor-captured contact details, collaborator proposals, permission prompts and others)', tenantKey: 'field', pii: ['proposal', 'note', 'decidedBy', 'submitters', 'submitterCauses', 'policy', 'anonSurfaceWrite', 'collabProposal', 'claudeCodePermission'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'pending rows are kept until decided; the newest 100 resolved rows per tenant, plus the newest review of up to 500 pages, are kept and older resolved rows deleted; pending anonymous-visitor holds are purged by the confidential-pii retention window' },
+  owner: 'host', description: 'An approval request of a tenant: kind, proposing agent or action, the proposal text, approver policy, submitters, status, decision, deciding user and note, and the kind-specific payload (visitor-captured contact details, collaborator proposals, permission prompts and others)', tenantKey: 'field', pii: ['proposal', 'note', 'decidedBy', 'submitters', 'submitterCauses', 'policy', 'anonSurfaceWrite', 'collabProposal', 'claudeCodePermission'], erasure: 'eraser', eraser: 'eraseApprovals', retention: { kind: 'permanent', reason: 'pending rows are kept until decided; the newest 100 resolved rows per tenant, plus the newest review of up to 500 pages, are kept and older resolved rows deleted; pending anonymous-visitor holds are purged by the confidential-pii retention window' },
 });
 
 // ── tenant/status secondary index (ADR 0029, T8) ──
@@ -611,6 +613,14 @@ const approvalsByTenantStatus = new DurableCollection<ApprovalIndexRow>('approva
 declareCollection('approval:by-tenant-status', { // ADR 1169 P2
   owner: 'host', description: 'The secondary index from a tenant and approval status to one approval id', tenantKey: 'id-prefix', pii: [], erasure: 'not-subject-keyed', retention: { kind: 'permanent', reason: 'moved with its approval on every status change and deleted with it' }, references: [{ field: 'approvalId', target: 'approval', onDelete: 'cascade' }],
 });
+/** Every new request names whoever is behind the run that files it (ADR 0787, note of
+ *  2026-12-26). Here, so that no kind has to remember; `test/adr0787-schedule-door.test.ts`
+ *  holds that every new row passes through it. */
+function asked(row: PendingApproval): PendingApproval {
+  const causes = withRunCauses(row.submitterCauses);
+  if (causes.length > 0) row.submitterCauses = causes;
+  return row;
+}
 const approvalIxId = (tenantId: string, status: ApprovalStatus, approvalId: string): string =>
   `${tenantId}:${status}:${approvalId}`;
 
@@ -706,7 +716,7 @@ export async function createApproval(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  await approvals.put(approval);
+  await approvals.put(asked(approval));
   await indexApproval(approval);
   return approval;
 }
@@ -746,7 +756,7 @@ export async function createAssistantActionApproval(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  await approvals.put(approval);
+  await approvals.put(asked(approval));
   await indexApproval(approval);
   return approval;
 }
@@ -775,7 +785,7 @@ export async function createClaudeCodePermissionApproval(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  await approvals.put(approval);
+  await approvals.put(asked(approval));
   await indexApproval(approval);
   return approval;
 }
@@ -862,13 +872,13 @@ export async function insertApproval(approval: PendingApproval, opts: { ifAbsent
   if (opts.ifAbsent) {
     const prior = await approvals.get(approval.approvalId);
     if (prior) return prior;
-    if (!(await approvals.compareAndSwap(null, approval))) {
+    if (!(await approvals.compareAndSwap(null, asked(approval)))) {
       const winner = await approvals.get(approval.approvalId);
       if (winner) return winner; // a concurrent create with the same id won
       throw new Error(`${approval.kind ?? 'run-proposal'} approval ${approval.approvalId} could not be created.`);
     }
   } else {
-    await approvals.put(approval);
+    await approvals.put(asked(approval));
   }
   await indexApproval(approval);
   return approval;
@@ -894,6 +904,8 @@ export async function createCompensationApproval(input: {
   nodeId?: string;
   compensationNodeTypeId: string;
   requestedBy?: string;
+  /** The people behind a run that acts as a key. They may not decide either. */
+  submitterCauses?: readonly string[];
   proposal: string;
 }): Promise<PendingApproval> {
   const approval: PendingApproval = {
@@ -911,10 +923,11 @@ export async function createCompensationApproval(input: {
       compensationNodeTypeId: input.compensationNodeTypeId,
       ...(input.requestedBy !== undefined ? { requestedBy: input.requestedBy } : {}),
     },
+    ...(input.submitterCauses?.length ? { submitterCauses: [...input.submitterCauses] } : {}),
     status: 'pending',
     createdAt: nowIso(),
   };
-  await approvals.put(approval);
+  await approvals.put(asked(approval));
   await indexApproval(approval);
   return approval;
 }
@@ -1154,6 +1167,17 @@ export async function applyApprovalRedactorsForSubject(
       await approvals.put(redacted);
       touched += 1;
       // Continue the walk over the UPDATED row so per-kind logic still applies.
+      a = redacted;
+    }
+
+    // Any kind may name the people behind the run that asked (`asked`), so this is universal
+    // too, except where the kind's own map lists the field: that map also clears its text.
+    const own = approvalRedactors.get(kind);
+    const mapped = own?.idFields.includes('submitterCauses') === true && !own.preserveMatchedIds;
+    if (!mapped && a.submitterCauses?.some((s) => forms.has(s))) {
+      const redacted: PendingApproval = { ...a, submitterCauses: a.submitterCauses.map((s) => (forms.has(s) ? ERASED_SUBJECT_SENTINEL : s)) };
+      await approvals.put(redacted);
+      touched += 1;
       a = redacted;
     }
 
@@ -1484,7 +1508,7 @@ export async function createCampaignSpendApproval(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  await approvals.put(approval);
+  await approvals.put(asked(approval));
   await indexApproval(approval);
   return approval;
 }
@@ -1511,7 +1535,7 @@ export async function insertCreativeReviewApproval(input: {
     ...(input.campaignId ? { campaignId: input.campaignId } : {}),
     proposal: input.proposal, policy: input.policy, status: 'pending', createdAt: nowIso(),
   };
-  if (await approvals.compareAndSwap(null, approval)) {
+  if (await approvals.compareAndSwap(null, asked(approval))) {
     await indexApproval(approval);
     return approval;
   }
@@ -1553,7 +1577,7 @@ export async function createCommerceSpendApproval(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  await approvals.put(approval);
+  await approvals.put(asked(approval));
   await indexApproval(approval);
   return approval;
 }
@@ -1601,7 +1625,7 @@ export async function createWarehouseLoadApproval(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  await approvals.put(approval);
+  await approvals.put(asked(approval));
   await indexApproval(approval);
   return approval;
 }
@@ -1698,11 +1722,11 @@ export async function createContentApprovalOnce(
     createdAt: nowIso(),
   };
   if (input.approvalId === undefined) {
-    await approvals.put(approval);
+    await approvals.put(asked(approval));
     await indexApproval(approval);
     return { approval, created: true };
   }
-  if (await approvals.compareAndSwap(null, approval)) {
+  if (await approvals.compareAndSwap(null, asked(approval))) {
     await indexApproval(approval);
     return { approval, created: true };
   }
@@ -1775,7 +1799,7 @@ export async function createEmailSendApprovalOnce(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  if (await approvals.compareAndSwap(null, approval)) {
+  if (await approvals.compareAndSwap(null, asked(approval))) {
     await indexApproval(approval);
     return { approval, created: true };
   }
@@ -1804,7 +1828,7 @@ export async function repinEmailSendApproval(
     const cur = await approvals.get(approvalId);
     if (!cur || cur.kind !== 'email-campaign-send' || cur.status !== 'pending') return null;
     const submitters = [...new Set([...(cur.submitters ?? []), ...patch.submitters])];
-    const submitterCauses = [...new Set([...(cur.submitterCauses ?? []), ...(patch.submitterCauses ?? [])])];
+    const submitterCauses = [...new Set([...(cur.submitterCauses ?? []), ...withRunCauses(patch.submitterCauses)])];
     const refs = emailSendPolicy(patch);
     const { policy: _old, ...rest } = cur;
     const next: PendingApproval = { ...rest, emailSend: patch.emailSend, emailSendRevision: randomUUID(), proposal: patch.proposal, ...(submitters.length ? { submitters } : {}), ...(submitterCauses.length ? { submitterCauses } : {}), ...(refs ? { policy: refs } : {}) };
@@ -1864,7 +1888,7 @@ export async function createFunnelPublishApprovalOnce(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  if (await approvals.compareAndSwap(null, approval)) {
+  if (await approvals.compareAndSwap(null, asked(approval))) {
     await indexApproval(approval);
     return { approval, created: true };
   }
@@ -1954,7 +1978,7 @@ export async function createAnonSurfaceWriteApproval(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  const created = await approvals.compareAndSwap(null, approval);
+  const created = await approvals.compareAndSwap(null, asked(approval));
   if (!created) return (await approvals.get(approvalId)) ?? approval; // lost create race → the winner's row
   await indexApproval(approval);
   return approval;
@@ -2001,7 +2025,7 @@ export async function createCollabProposalApproval(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  if (!(await approvals.compareAndSwap(null, approval))) {
+  if (!(await approvals.compareAndSwap(null, asked(approval)))) {
     return { approval: (await approvals.get(approvalId)) ?? approval, created: false };
   }
   await indexApproval(approval);
@@ -2066,7 +2090,7 @@ export async function createComposedWorkflowApproval(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  await approvals.put(approval);
+  await approvals.put(asked(approval));
   await indexApproval(approval);
   return approval;
 }
@@ -2098,7 +2122,7 @@ export async function createCommerceListingApproval(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  await approvals.put(approval);
+  await approvals.put(asked(approval));
   await indexApproval(approval);
   return approval;
 }
@@ -2184,7 +2208,7 @@ export async function createStrategyActivationApproval(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  await approvals.put(approval);
+  await approvals.put(asked(approval));
   await indexApproval(approval);
   return approval;
 }
@@ -2277,7 +2301,7 @@ export async function createChangeSetApprovalOnce(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  if (await approvals.compareAndSwap(null, approval)) {
+  if (await approvals.compareAndSwap(null, asked(approval))) {
     await indexApproval(approval);
     return { approval, created: true };
   }
@@ -2333,7 +2357,7 @@ export async function createPlaybookRolloutApprovalOnce(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  if (await approvals.compareAndSwap(null, approval)) {
+  if (await approvals.compareAndSwap(null, asked(approval))) {
     await indexApproval(approval);
     return { approval, created: true };
   }
@@ -2383,7 +2407,7 @@ export async function createStrategyCheckInApproval(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  await approvals.put(approval);
+  await approvals.put(asked(approval));
   await indexApproval(approval);
   return approval;
 }
@@ -2447,7 +2471,7 @@ export async function createScenarioSelectApproval(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  await approvals.put(approval);
+  await approvals.put(asked(approval));
   await indexApproval(approval);
   return approval;
 }
@@ -2521,7 +2545,7 @@ export async function createEnvironmentPromotionApproval(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  await approvals.put(approval);
+  await approvals.put(asked(approval));
   await indexApproval(approval);
   return approval;
 }
@@ -2583,7 +2607,7 @@ export async function createContactMergeApproval(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  await approvals.put(approval);
+  await approvals.put(asked(approval));
   await indexApproval(approval);
   return approval;
 }
@@ -2639,7 +2663,7 @@ export async function createDealerRegistrationApproval(input: {
   // ADR 1034 (grade-code H3) — insert-if-absent, not get-then-put: the workflow surface now
   // reaches this too, and a `put` racing a decide could write `pending` over a card that had
   // just been resolved.
-  if (!(await approvals.putIfAbsent(approval))) {
+  if (!(await approvals.putIfAbsent(asked(approval)))) {
     const existing = await approvals.get(approval.approvalId);
     if (!existing) throw new OpenwopError('conflict', 'Could not open a review for this registration. Try again.', 409, { regId: input.regId });
     // Closing grade-code I4 — the winner may have crashed between its insert and its index
@@ -2701,7 +2725,7 @@ export async function createTerritoryTransitionApproval(input: {
       status: 'pending',
       createdAt: nowIso(),
     };
-    if (await approvals.putIfAbsent(approval)) {
+    if (await approvals.putIfAbsent(asked(approval))) {
       await indexApproval(approval);
       return approval;
     }
@@ -2744,7 +2768,7 @@ export async function createCommissionStatementApproval(input: {
     status: 'pending',
     createdAt: nowIso(),
   };
-  await approvals.put(approval);
+  await approvals.put(asked(approval));
   await indexApproval(approval);
   return approval;
 }
@@ -2928,9 +2952,8 @@ export async function repinContentApproval(
   if (patch.submitters && patch.submitters.length > 0) {
     next.submitters = [...new Set([...(cur.submitters ?? []), ...patch.submitters])];
   }
-  if (patch.submitterCauses && patch.submitterCauses.length > 0) {
-    next.submitterCauses = [...new Set([...(cur.submitterCauses ?? []), ...patch.submitterCauses])];
-  }
+  const causes = [...new Set([...(cur.submitterCauses ?? []), ...withRunCauses(patch.submitterCauses)])];
+  if (causes.length > 0) next.submitterCauses = causes;
   // ADR 0672 D4 (`CMSAWF-13`) — the pending check above is check-then-act, and this used
   // to `put()` blind: no CAS, and OUTSIDE `withApprovalLock`, while this function's own
   // header promised "it refuses anything that is not still `pending`". A submit/repin
@@ -2982,7 +3005,7 @@ export async function addCampaignSpendRequesters(approvalId: string, add: { subm
       const cur = await approvals.get(approvalId);
       if (!cur || cur.kind !== 'campaign-spend' || cur.status !== 'pending') return;
       const submitters = [...new Set([...(cur.submitters ?? []), ...(add.submitters ?? [])])];
-      const submitterCauses = [...new Set([...(cur.submitterCauses ?? []), ...(add.submitterCauses ?? [])])];
+      const submitterCauses = [...new Set([...(cur.submitterCauses ?? []), ...withRunCauses(add.submitterCauses)])];
       if (submitters.length === (cur.submitters?.length ?? 0) && submitterCauses.length === (cur.submitterCauses?.length ?? 0)) return;
       const next: PendingApproval = { ...cur, ...(submitters.length ? { submitters } : {}), ...(submitterCauses.length ? { submitterCauses } : {}) };
       if (await approvals.compareAndSwap(cur, next)) { await indexApproval(next, cur.status); return; }
@@ -3371,7 +3394,11 @@ export async function exportApprovalSubject(tenantId: string, subjectKey: string
     if (!redactor) continue;
     if (approverRefLists(a).some((list) => list.some((r) => forms.has(r)))) asApprover.push(ref);
     const hit = (v: unknown): boolean => isSubject(v) || (Array.isArray(v) && v.some(isSubject));
-    if (!redactor.idFields.some((p) => hit(getPath(a, p)))) continue;
+    if (!redactor.idFields.some((p) => hit(getPath(a, p)))) {
+      // Named only as someone behind the run that asked: the row itself is not about them.
+      if (hit(a.submitterCauses)) submitted.push({ ...ref, fields: { submitterCauses: maskIds(a.submitterCauses) } });
+      continue;
+    }
     const fields: Record<string, unknown> = {};
     for (const p of redactor.idFields) { const v = getPath(a, p); if (v !== undefined) fields[p] = hit(v) ? maskIds(v) : 'other-participant'; }
     for (const p of redactor.textFields) { const v = getPath(a, p); if (v !== undefined) fields[p] = v; }

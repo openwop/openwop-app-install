@@ -46,6 +46,9 @@ import { getPendingAction } from '../src/host/actionQueue/store.js';
 import { getApproval } from '../src/host/approvalService.js';
 import { ASSISTANT_LIST_COMMITMENTS_TOOL_ID, ASSISTANT_COMPOSE_BRIEFING_TOOL_ID } from '../src/features/assistant/agentTools.js';
 import { ASSISTANT_LOOPS } from '../src/features/assistant/loops.js';
+import { upsertCommitmentBySource } from '../src/features/assistant/assistantService.js';
+import { buildAssistantSurface } from '../src/features/assistant/surface.js';
+import { createMember, listMembers, updateMember } from '../src/host/accessControlService.js';
 import { seedDemoAssistant } from '../src/features/assistant/demoAssistantSeed.js';
 
 const REPO = join(__dirname, '..', '..', '..');
@@ -166,6 +169,84 @@ describe('1. a build without the assistant (boots first)', () => {
 });
 
 describe('with the assistant in the build', () => {
+  // Issue 7364 — one person's commitments are theirs; an admin sees all and may only close them.
+  it('a commitment kept for a member is private to them, on the routes and in the chat tools', async () => {
+    const tenant = `ws:w2b3-${Date.now()}-${n++}`;
+    // Someone else owns the workspace, so each seat below can hold just its role.
+    await createMember({ tenantId: tenant, orgId: tenant, subject: 'user:w2b3-founder', displayName: 'Founder', roles: ['owner'] });
+    const seat = async (role: string) => {
+      const c = client();
+      const r = await c('POST', '/host/openwop-app/test/login', { email: `${role}-${n++}@w2b3.test`, tenantId: tenant });
+      expect(r.status, JSON.stringify(r.body)).toBe(201);
+      const userId = (r.body.user as { userId: string }).userId;
+      // The sign-in seats a tester; this row is the one role under test.
+      for (const m of (await listMembers(tenant, tenant)).filter((x) => x.subject === userId)) await updateMember(m.memberId, { roles: [role] });
+      if (!(await listMembers(tenant, tenant)).some((x) => x.subject === userId)) await createMember({ tenantId: tenant, orgId: tenant, subject: userId, displayName: role, roles: [role] });
+      const call = (inChat: boolean) => async (name: string, input: Record<string, unknown> = {}) =>
+        JSON.parse((await createAgentToolProvider({ tenantId: tenant, runId: `run-w2b3-${n++}`, actingUserId: userId, ...(inChat ? { conversationId: 'conv-w2b3', privateTurn: true as const } : { conversationId: 'conv-room' }) }).executeTool({ name: `openwop:assistant.${name}`, input })).content) as Record<string, unknown>;
+      const listed = async () => ((await c('GET', '/host/openwop-app/assistant/commitments')).body.commitments as Array<{ commitmentId: string }>).map((x) => x.commitmentId).sort();
+      return { c, userId, run: call(true), step: call(false), listed };
+    };
+    const [ann, ben, boss] = [await seat('editor'), await seat('editor'), await seat('admin')];
+    const source = { kind: 'gmail', externalId: 'same-mail', contentHash: 'same' };
+    type Kept = { commitment: { commitmentId: string; owner: unknown } };
+    // Both owe the same thing from the same mail: two rows, and naming someone else does not work.
+    const a = (await ann.run('upsert-commitment', { description: 'Call Greenleaf', source, owner: { kind: 'member', subject: ben.userId } }) as unknown as Kept).commitment;
+    const b = (await ben.run('upsert-commitment', { description: 'Call Greenleaf', source }) as unknown as Kept).commitment;
+    expect([a.owner, b.owner]).toEqual([{ kind: 'member', subject: ann.userId }, { kind: 'member', subject: ben.userId }]);
+    const shared = (await upsertCommitmentBySource(tenant, { owner: { kind: 'self' }, description: 'Renew the lease', source: { kind: 'manual', externalId: 'x', contentHash: 'x', capturedAt: '2026-01-01T00:00:00.000Z' } })).commitment;
+
+    expect(await ann.listed()).toEqual([a.commitmentId, shared.commitmentId].sort());
+    expect(await ben.listed()).toEqual([b.commitmentId, shared.commitmentId].sort());
+    expect(await boss.listed()).toEqual([a.commitmentId, b.commitmentId, shared.commitmentId].sort());
+    const viaTool = (await ann.run('list-commitments')).commitments as Array<{ commitmentId: string }>;
+    expect(viaTool.map((x) => x.commitmentId).sort()).toEqual([a.commitmentId, shared.commitmentId].sort());
+    expect(JSON.stringify(await ann.run('compose-briefing'))).not.toContain(b.commitmentId);
+    expect(JSON.stringify((await ann.c('GET', '/host/openwop-app/assistant/briefing')).body)).not.toContain(b.commitmentId);
+    // A workflow run started for Ann (a loop she switched on) serves everyone: it records shared
+    // commitments, its briefing holds them, and nothing private reaches its output.
+    const run = buildAssistantSurface({ tenantId: tenant, actingUserId: ann.userId });
+    const ingested = (await run.upsertCommitment!({ owner: { kind: 'self' }, description: 'Prepare for the board', source: { kind: 'calendar', externalId: 'ev', contentHash: 'ev' } }) as unknown as Kept).commitment;
+    expect(ingested.owner).toEqual({ kind: 'self' });
+    for (const out of [await run.composeBriefing!({ notify: true }), await run.composeBriefing!({}), await run.listCommitments!({})]) {
+      expect(JSON.stringify(out)).toContain(ingested.commitmentId);
+      expect(JSON.stringify(out)).not.toMatch(new RegExp(`${a.commitmentId}|${b.commitmentId}`));
+    }
+    expect(await ben.listed()).toContain(ingested.commitmentId);
+    // An agent step inside a run, or a turn others can post in or read, has the same tools and
+    // the same acting person. The transports decide which it is (`adr1195-chat-tool-user-turn`).
+    const step = (await ann.step('upsert-commitment', { description: 'Send the minutes', source: { kind: 'drive', externalId: 'd', contentHash: 'd' } }) as unknown as Kept).commitment;
+    expect(step.owner).toEqual({ kind: 'self' });
+    for (const out of [await boss.step('list-commitments'), await boss.step('compose-briefing')]) {
+      expect(JSON.stringify(out)).toContain(step.commitmentId);
+      expect(JSON.stringify(out)).not.toMatch(new RegExp(`${a.commitmentId}|${b.commitmentId}`));
+    }
+    // An announced briefing asked for in chat goes to everyone too.
+    expect(JSON.stringify(await buildAssistantSurface({ tenantId: tenant, actingUserId: ann.userId }, { asPerson: true }).composeBriefing!({ notify: true }))).not.toContain(a.commitmentId);
+
+    const at = `/host/openwop-app/assistant/commitments/${encodeURIComponent(b.commitmentId)}`;
+    // To another member it does not exist.
+    for (const [m, body] of [['GET', undefined], ['PATCH', { status: 'done' }], ['DELETE', undefined]] as const) expect((await ann.c(m, at, body)).status, m).toBe(404);
+    expect(await ann.run('populate-board', { commitmentId: b.commitmentId, ownerUserId: ann.userId })).toMatchObject({ card: null });
+    // An admin may close it, and nothing else.
+    expect((await boss.c('PATCH', at, { dueAt: '2027-01-01T00:00:00Z' })).status).toBe(403);
+    expect((await boss.c('PATCH', at, { status: 'done', dueAt: '2027-01-01T00:00:00Z' })).status).toBe(403);
+    expect((await boss.c('DELETE', at)).status).toBe(403);
+    expect(await ben.run('populate-board', { commitmentId: b.commitmentId })).toMatchObject({ error: 'validation_error' });
+    expect(await boss.run('populate-board', { commitmentId: b.commitmentId, ownerUserId: boss.userId })).toMatchObject({ card: null });
+    expect((await boss.c('PATCH', at, { status: 'done' })).status).toBe(200);
+    expect((await ben.c('PATCH', at, { dueAt: '2027-01-01T00:00:00Z' })).status).toBe(200);
+    expect((await ben.c('DELETE', at)).status).toBe(204);
+  });
+
+  it('what a shared row already records stays one shared row', async () => {
+    const tenant = `ws:w2b3-${Date.now()}-${n++}`;
+    const input = { description: 'Send the deck', source: { kind: 'gmail' as const, externalId: 'm', contentHash: 'm', capturedAt: '2026-01-01T00:00:00.000Z' } };
+    const shared = (await upsertCommitmentBySource(tenant, { ...input, owner: { kind: 'self' } })).commitment;
+    const again = await upsertCommitmentBySource(tenant, { ...input, owner: { kind: 'member', subject: 'user:someone' } });
+    expect([again.created, again.commitment.commitmentId, again.commitment.owner]).toEqual([false, shared.commitmentId, { kind: 'self' }]);
+  });
+
   beforeAll(async () => { await boot(); }, 60_000);
 
   it('2a. bundles.json lists `assistant` in `agents` and not in core; the G2 ledger records the move', () => {

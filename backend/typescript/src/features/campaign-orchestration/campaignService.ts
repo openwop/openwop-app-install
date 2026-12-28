@@ -12,6 +12,7 @@
  * @see docs/adr/0941-campaign-studio-program-and-canonical-campaign.md
  */
 
+import { isDeepStrictEqual } from 'node:util';
 import { createHash, randomBytes } from 'node:crypto';
 import { assertPlanRoom } from '../../host/planLimitsSeam.js';
 import { OpenwopError } from '../../types.js';
@@ -26,6 +27,7 @@ import { createLogger } from '../../observability/logger.js';
 import { emitHostEvent } from '../../host/hostEventDispatcher.js';
 import { clearUsageForRef, getAsset, syncUsageRefs } from '../media/mediaService.js';
 import type { CampaignBrief } from '../campaign-brief/types.js';
+import { sameAdTarget, type CampaignAdTarget } from './adTarget.js';
 import { isStoppedStatus, stopOf, type CampaignAdPause, type CampaignChannel, type CampaignGoal, type CampaignSchedule, type CampaignStatus, type CampaignVersion, type ChannelOutcome, type ChannelOutcomeState, type MarketingCampaign } from './types.js';
 
 /** ADR 0941 D2 — the brief → campaign index row (replaces the O(tenant) scan). */
@@ -40,10 +42,10 @@ type CampaignRow = MarketingCampaign | RetiredCampaign;
 const activeCampaign = (c: CampaignRow): c is MarketingCampaign => !('retired' in c && c.retired === true);
 const campaigns = new DurableCollection<CampaignRow>('campaign-orchestration:campaign', (c) => `${c.tenantId}::${c.id}`);
 declareCollection('campaign-orchestration:campaignversion', { // ADR 1169 P2
-  owner: 'campaign-orchestration', description: 'An immutable revision snapshot of a campaign with the acting user and time', tenantKey: 'id-prefix', pii: ['actor'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the newest 50 revisions per campaign are kept; a campaign delete deletes them all' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
+  owner: 'campaign-orchestration', description: 'An immutable revision snapshot of a campaign with the acting user and time', tenantKey: 'id-prefix', pii: ['actor'], erasure: 'eraser', eraser: 'eraseCampaignVariantSetSubject', retention: { kind: 'permanent', reason: 'the newest 50 revisions per campaign are kept; a campaign delete deletes them all' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
 });
 declareCollection('campaign-orchestration:campaign', { // ADR 1169 P2
-  owner: 'campaign-orchestration', description: 'A marketing campaign of an org: brief, name, objective, brand, personas, channels, kernel, budget, UTM schema, goal, product refs, autonomy binding, attention flags, channel state, ads not confirmed paused, the creating user and the owning user, or a retired marker', tenantKey: 'id-prefix', pii: ['createdBy', 'ownerUserId'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'a delete replaces the row with a retired marker naming a successor id and fires the campaign delete hooks' },
+  owner: 'campaign-orchestration', description: 'A marketing campaign of an org: brief, name, objective, brand, personas, channels, kernel, budget, UTM schema, goal, product refs, autonomy binding, attention flags, channel state, ads not confirmed paused, the creating user and the owning user, or a retired marker', tenantKey: 'id-prefix', pii: ['createdBy', 'ownerUserId'], erasure: 'eraser', eraser: 'eraseCampaignVariantSetSubject', retention: { kind: 'permanent', reason: 'a delete replaces the row with a retired marker naming a successor id and fires the campaign delete hooks' },
   rowKey: { kind: 'tenant-id', separator: '::' }, // ADR 1188 grade fix DEL-5: `${tenantId}::${id}`
   retiredField: 'retired', // ADR 1222 D8 — the retired marker is gone for the scan too, not only the engine
 });
@@ -342,6 +344,25 @@ export async function ensureDraftCampaign(tenantId: string, brief: CampaignBrief
   throw new OpenwopError('conflict', 'The campaign changed during ignition; retry.', 409, { reason: 'campaign_write_conflict' });
 }
 
+/**
+ * ADR 1154 D3 — a campaign made with its brief copied that brief while it was
+ * still empty, so a confirmed brief left it with no channels, persona or budget.
+ * Confirming brings the campaign up to date until it is finalized. After that its
+ * content is pinned and only a finalize changes it. The name stays: a person may
+ * have renamed the campaign. A core message that is out of date is not copied.
+ */
+export async function refreshDraftFromBrief(brief: CampaignBrief, actor: string): Promise<void> {
+  const campaign = await getCampaignByBrief(brief.tenantId, brief.id);
+  if (!campaign || campaign.orgId !== brief.orgId) return;
+  const { name: _name, status: _status, kernel, ...content } = buildCampaignFromBrief(brief);
+  const written = await mutateCampaign(brief.tenantId, campaign.id, (c) => {
+    if (isFinalized(c) || c.briefId !== brief.id) return null;
+    const next: MarketingCampaign = { ...c, ...content, ...(brief.kernelStale ? {} : { kernel }) };
+    return isDeepStrictEqual(JSON.parse(JSON.stringify(next)), JSON.parse(JSON.stringify(c))) ? null : { ...next, updatedAt: new Date().toISOString() };
+  });
+  if (written && written.after !== written.before) recordCampaignAction('refreshed-from-brief', written.after, actor, { channels: written.after.channels });
+}
+
 /** A pre-0941 row (no `ignitedAt`) was finalized when it was created. */
 export function isFinalized(c: MarketingCampaign): boolean {
   return Boolean(c.finalizedAt) || !c.ignitedAt;
@@ -596,6 +617,23 @@ export async function setCampaignSchedule(tenantId: string, campaignId: string, 
   if (!written) return null;
   const { before, after } = written;
   if (after !== before) recordCampaignAction('schedule-changed', after, actor, { startDate: after.schedule?.startDate ?? null, endDate: after.schedule?.endDate ?? null });
+  return after;
+}
+
+/** ADR 0167 (addition 2026-12-26) — set or clear the ad account approved ads are
+ *  created in. Shape validation is the route's (`parseCampaignAdTarget`). The same
+ *  choice again writes nothing. The audit entry names the platform and account: this
+ *  is where the campaign's money would go. */
+export async function setCampaignAdTarget(tenantId: string, campaignId: string, target: CampaignAdTarget | null, actor = 'system'): Promise<MarketingCampaign | null> {
+  const written = await mutateCampaign(tenantId, campaignId, (existing) => {
+    if (sameAdTarget(existing.adTarget, target)) return null;
+    const next: MarketingCampaign = { ...existing, updatedAt: new Date().toISOString() };
+    if (target) next.adTarget = { ...target }; else delete next.adTarget;
+    return next;
+  });
+  if (!written) return null;
+  const { before, after } = written;
+  if (after !== before) recordCampaignAction('ad-target-changed', after, actor, { platform: after.adTarget?.platform ?? null, adAccountId: after.adTarget?.adAccountId ?? null });
   return after;
 }
 

@@ -267,3 +267,22 @@ ADR 0064 (CMS content localization) landed on `main` **before** #421, so the imp
 into the i18n'd `SectionsEditor` and localized its strings, rather than the two landing
 independently as the Dependency note anticipated. The "0064 must land first or together"
 expectation held — 0064 first — with the host UI reconciled at merge.
+
+## Addition: a build may offer fewer languages than it ships (2026-12-26, issue 5887)
+
+`SUPPORTED_LOCALES` decided three things at once: key parity, what the switcher lists, and
+what the browser's language selects. A distribution whose own strings are not reviewed yet
+could narrow the last two only by editing source. Two build values now do it, contributed by
+CasaVoga, which carried them as a patch:
+
+- `VITE_OPENWOP_ADVERTISED_LOCALES`: what the switcher lists and the browser can select.
+- `VITE_OPENWOP_CHOOSABLE_LOCALES`: listed in the switcher too, never selected by the browser.
+
+Both unset is every supported language, as before. English is always offered and unknown
+names are ignored, so a typo narrows and never widens. The catalogs stay in the build and
+under the parity check. `?preview=1` (and dev) still lists every supported language. A stored
+choice that is no longer offered shows English and is kept, so it applies again if the
+language comes back.
+
+`Accept-Language` is unchanged: it carries the visitor's CONTENT preference (ADR 0064),
+which is not the same as the languages the interface has been reviewed in.

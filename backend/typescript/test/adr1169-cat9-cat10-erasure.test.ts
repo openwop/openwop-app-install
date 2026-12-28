@@ -41,7 +41,7 @@ import { createCanvasForTenant } from '../src/host/canvasSurface.js';
 import { createEnvironment, movePointer, snapshotLiveConfig } from '../src/features/environments/environmentsService.js';
 import { recordObligation, resolveObligation, obligationsForRun } from '../src/host/compensationLedger.js';
 import { appendDecision, tallyDecisions, type ReviewDecision } from '../src/host/reviewDecisionLedger.js';
-import { freeTextMentionForms, mentionsSubject, subjectKeyForms, subjectMentionForms } from '../src/host/subjectErasureRedaction.js';
+import { freeTextMentionForms, mentionsSubject, redactMentioningStrings, subjectKeyForms, subjectMentionForms } from '../src/host/subjectErasureRedaction.js';
 
 let server: http.Server;
 beforeAll(async () => {
@@ -270,6 +270,12 @@ describe('ADR 1169/1170 — free-text mention matching (ADR 0582 §13)', () => {
     expect(mentionsSubject('write to jim.bob@x.com', bob)).toBe(false);
     expect(mentionsSubject('write to bob@x.com.au', bob)).toBe(false);
     expect(mentionsSubject('<bob@x.com>, carol@x.com', bob)).toBe(true);
+    // Inside an object the same text is found, at the start of a line and as a key too.
+    expect(mentionsSubject({ brief: ['Contact:\nbob@x.com'] }, bob)).toBe(true);
+    expect(mentionsSubject({ brief: 'Contact:\n\tjimbob@x.com' }, bob)).toBe(false);
+    expect(mentionsSubject({ byPerson: { 'bob@x.com': 3 } }, bob)).toBe(true);
+    expect(redactMentioningStrings({ to: 'Hi\nBob@x.com', 'bob@x.com': 1, 'user:bob@x.com': [2, 'carol@x.com'] }, bob))
+      .toEqual({ to: ERASED, [ERASED]: 1, [`${ERASED} 2`]: [2, 'carol@x.com'] });
     expect(freeTextMentionForms(new Set(['dana', 'user:dana', 'a@b']))).toEqual(['user:dana']);
   });
 });

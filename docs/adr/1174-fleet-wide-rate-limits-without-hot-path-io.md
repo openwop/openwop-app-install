@@ -65,7 +65,7 @@ On by default when `OPENWOP_STORAGE_DSN` is Postgres, the only multi-instance
 backend. `OPENWOP_RATELIMIT_SHARED=on|off` overrides. On SQLite and memory there
 is one instance, so the shared layer would only add writes.
 
-The scopes are `mw.ip-read`, `mw.ip-write`, `mw.key-write`, `mw.api-key`,
+The scopes are `mw.ip-read`, `mw.ip-write`, `mw.ip-site-file`, `mw.ip-site-call` (ADR 0295), `mw.key-write`, `mw.api-key`,
 `mw.mcp-principal`, `mw.a2a-principal` and `mw.channel-inbound`. Keys are hashed
 before storage, as `takeShared` does. Rows age out after a day through the
 existing KV age-out lane.

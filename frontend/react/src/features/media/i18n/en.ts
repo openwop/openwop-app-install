@@ -118,6 +118,7 @@ export const messages = {
   usedByKindCampaign: 'Campaign',
   usedByKindCreativeBrief: 'Creative brief',
   usedByKindCreativeRender: 'Creative render',
+  usedByKindProject: 'Project',
   usedByKindOther: 'Other',
   chooseImage: "Choose image",
   replaceImage: "Replace image",

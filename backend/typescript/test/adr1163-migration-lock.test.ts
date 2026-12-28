@@ -19,7 +19,8 @@
  *    share a faithful advisory-lock table (pg-mem has no advisory locks);
  *  - `runAppMigrations`: the real runner on the real SQLite adapter;
  *  - ADR 1169 F6 (2026-12-20, at the end of the file): the contract grant —
- *    the runner stops before an ungranted contract.
+ *    the runner skips an ungranted contract and, since ADR 1374, still runs
+ *    every step after it that does not declare `after=` on a skipped step.
  *
  * NOT covered here: Postgres's own advisory-lock semantics. That is the
  * `adr1163-migration-lock-postgres-live` file, which needs a real server.
@@ -39,7 +40,11 @@ import {
   contractGranted,
   parseContractGrant,
   withAdvisoryLock,
+  parseDeferredVersions,
+  stepApplied,
   LATEST_SCHEMA_VERSION,
+  MIGRATIONS,
+  PG_AFTER,
   PG_CONTRACTS,
   MIGRATION_LOCK_CLASS,
   SCHEMA_MIGRATION_LOCK_ID,
@@ -135,7 +140,7 @@ describe('ADR 1163 — applyMigrations stamps each step atomically (pg-mem)', ()
       await expect(applyMigrations(client, steps)).rejects.toThrow(/boom/);
       failThree = false;
       const out = await applyMigrations(client, steps);
-      expect(out).toEqual({ from: 2, to: 3, applied: [3], deferred: null });
+      expect(out).toEqual({ from: 2, to: 3, applied: [3], pending: [], deferred: null });
       expect(ran).toEqual([1, 2, 3, 3]);
       expect(await version(client)).toBe(3);
     } finally {
@@ -367,21 +372,30 @@ describe('ADR 1163 — runAppMigrations (real SQLite adapter)', () => {
  * stops BEFORE the first declared contract the revision was not granted
  * (OPENWOP_PG_CONTRACT_GRANT), and the next deploy grants it.
  *
+ * > CORRECTED 2026-12-25 (ADR 1374): the runner now SKIPS an ungranted contract
+ * > (and the steps that declare `after=` on it) and still runs every later step;
+ * > the skipped versions live in `__schema_version.deferred_versions`, and the
+ * > boot that is granted the contract runs it exactly once. A "stop" left every
+ * > later expand blocked for the contract window (KickTodo, pg 62–64 after 61).
+ *
  * What is asserted, and on what:
  *  - the grant parser: unset/'all' keeps the old behaviour, a typo never widens it;
  *  - the REAL `applyMigrations` on pg-mem with injected steps: an ungranted
- *    contract stops the loop (and everything after it), a granted one runs, the
- *    default runs everything;
- *  - the REAL migrations, the ADR 1008 case: grant 60 boots at 60 with
- *    envelope_correlations still there; grant 61 drops it;
- *  - PG_CONTRACTS (what the runner reads) equals the `migration-kind: contract`
- *    declarations (what the deploy scripts read), and the scripts' prediction of
- *    the reached version equals the runner's.
+ *    contract is skipped while the steps after it run; a declared dependent waits
+ *    with it; the granted boot runs only the skipped ones, once; the default runs
+ *    everything; an older runner's contiguous row is read as before;
+ *  - the REAL migrations, the ADR 1008 case: grant 60 skips 61 and runs 62–64 with
+ *    envelope_correlations still there; grant 61 then drops it and runs nothing else;
+ *  - PG_CONTRACTS / PG_AFTER (what the runner reads) equal the `migration-kind`
+ *    declarations (what the deploy scripts read), the scripts' prediction equals
+ *    the runner's, and every step after a contract is declared or disjoint from it.
  *
- * Kills: backend/typescript/src/storage/postgres/schema.ts — make `applyMigrations` ignore the contract grant (drop the `contractGranted` stop) and an ungranted contract runs at boot (ADR 1008: grant 60 drops envelope_correlations); this file turns red and no other pg-mem test passes a grant.
+ * Kills: backend/typescript/src/storage/postgres/schema.ts — make `applyMigrations` ignore the contract grant (drop the `contractGranted` skip) and an ungranted contract runs at boot (ADR 1008: grant 60 drops envelope_correlations); or put back the pre-ADR-1374 `break` and the steps after a skipped contract never run; this file turns red and no other pg-mem test passes a grant.
  *
- * Red when: the runner ignores the grant (the sabotage witness), the default
- * stops being 'all', or a contract is declared in one place and not the other.
+ * Red when: the runner ignores the grant (the sabotage witness), stops at the
+ * contract instead of skipping it (ADR 1374 witness), runs a declared dependent
+ * early, the default stops being 'all', or a contract / dependency is declared in
+ * one place and not the other.
  */
 const SCHEMA_SRC = readFileSync(join(import.meta.dirname, '../src/storage/postgres/schema.ts'), 'utf8');
 
@@ -426,7 +440,12 @@ describe('the contract grant parser', () => {
   });
 });
 
-describe('applyMigrations stops before an ungranted contract (pg-mem, injected steps)', () => {
+async function deferredList(client: Queryable): Promise<string> {
+  const r = await client.query<{ deferred_versions: string }>(`SELECT deferred_versions FROM __schema_version WHERE id = 1`);
+  return r.rows[0]?.deferred_versions ?? '';
+}
+
+describe('applyMigrations skips an ungranted contract and runs the steps after it (ADR 1374; pg-mem, injected steps)', () => {
   const contracts = { 3: { expands: 2 } };
   function steps(ran: number[]): Record<number, Step> {
     return {
@@ -437,32 +456,95 @@ describe('applyMigrations stops before an ungranted contract (pg-mem, injected s
     };
   }
 
-  it('grant below the contract: boots at the version under it, runs nothing after it, names it', async () => {
+  it('grant below the contract: the contract is skipped, the step AFTER it runs, and the next boot with the grant runs the contract exactly once', async () => {
     const { client, end } = await pgMemGrant();
     const ran: number[] = [];
     try {
       const out = await applyMigrations(client, steps(ran), { contractGrant: 2, contracts });
-      expect(out).toEqual({ from: 0, to: 2, applied: [1, 2], deferred: { version: 3, expands: 2 } });
-      expect(ran).toEqual([1, 2]);
-      expect(await version(client)).toBe(2);
-      // The same boot again changes nothing.
-      expect((await applyMigrations(client, steps(ran), { contractGrant: 2, contracts })).applied).toEqual([]);
-      // The next deploy grants it: the contract and the step after it run, in order.
+      expect(out).toEqual({
+        from: 0, to: 4, applied: [1, 2, 4],
+        pending: [{ version: 3, reason: 'contract-not-granted', expands: 2, waitsFor: [] }],
+        deferred: { version: 3, expands: 2 },
+      });
+      expect(ran).toEqual([1, 2, 4]);
+      expect(await version(client)).toBe(4);
+      expect(await deferredList(client)).toBe('3');
+      expect(stepApplied(out, 4)).toBe(true);
+      expect(stepApplied(out, 3)).toBe(false);
+      // The same boot again changes nothing and runs nothing.
+      const again = await applyMigrations(client, steps(ran), { contractGrant: 2, contracts });
+      expect(again.applied).toEqual([]);
+      expect(again.pending.map((p) => p.version)).toEqual([3]);
+      // The next deploy grants it: ONLY the contract runs; nothing re-runs.
       const next = await applyMigrations(client, steps(ran), { contractGrant: 4, contracts });
-      expect(next).toEqual({ from: 2, to: 4, applied: [3, 4], deferred: null });
-      expect(ran).toEqual([1, 2, 3, 4]);
+      expect(next).toEqual({ from: 4, to: 4, applied: [3], pending: [], deferred: null });
+      expect(ran).toEqual([1, 2, 4, 3]);
+      expect(await deferredList(client)).toBe('');
+      // And it never runs again.
+      expect((await applyMigrations(client, steps(ran), { contractGrant: 'all', contracts })).applied).toEqual([]);
+      expect(ran).toEqual([1, 2, 4, 3]);
     } finally {
       await end();
     }
   });
 
-  it('an invalid grant (0) runs no contract even on a fresh database', async () => {
+  it('a step that declares after= the skipped contract waits with it (transitively), and runs right after it once granted', async () => {
+    const { client, end } = await pgMemGrant();
+    const ran: number[] = [];
+    const more: Record<number, Step> = {
+      ...steps(ran),
+      5: async (c) => { ran.push(5); await c.query(`CREATE TABLE s5 (id INT)`); },
+      6: async (c) => { ran.push(6); await c.query(`CREATE TABLE s6 (id INT)`); },
+    };
+    const after = { 5: [3], 6: [5] };
+    try {
+      const out = await applyMigrations(client, more, { contractGrant: 2, contracts, after });
+      expect(out.applied).toEqual([1, 2, 4]);
+      expect(out.pending).toEqual([
+        { version: 3, reason: 'contract-not-granted', expands: 2, waitsFor: [] },
+        { version: 5, reason: 'after-pending', expands: null, waitsFor: [3] },
+        { version: 6, reason: 'after-pending', expands: null, waitsFor: [5] },
+      ]);
+      // 5 and 6 trail the last step that ran, and are recorded all the same.
+      expect(await version(client)).toBe(4);
+      expect(await deferredList(client)).toBe('3,5,6');
+      const next = await applyMigrations(client, more, { contractGrant: 'all', contracts, after });
+      expect(next.applied).toEqual([3, 5, 6]);
+      expect(next.to).toBe(6);
+      expect(ran).toEqual([1, 2, 4, 3, 5, 6]);
+      expect(await deferredList(client)).toBe('');
+    } finally {
+      await end();
+    }
+  });
+
+  it('a skipped contract records the expand it is waiting on when that expand is itself skipped', async () => {
+    const { client, end } = await pgMemGrant();
+    const ran: number[] = [];
+    const s: Record<number, Step> = {
+      ...steps(ran),
+      5: async (c) => { ran.push(5); await c.query(`CREATE TABLE s5 (id INT)`); },
+      6: async (c) => { ran.push(6); await c.query(`DROP TABLE s5`); },
+    };
+    try {
+      // 5 waits for 3 (declared); 6 contracts 5. The grant is a ceiling, so 6 is
+      // above it too; its waitsFor still names 5 (the implicit expand dependency).
+      const out = await applyMigrations(client, s, { contractGrant: 2, contracts: { 3: { expands: 2 }, 6: { expands: 5 } }, after: { 5: [3] } });
+      expect(out.pending.map((p) => [p.version, p.reason])).toEqual([[3, 'contract-not-granted'], [5, 'after-pending'], [6, 'contract-not-granted']]);
+      expect(out.pending[2]!.waitsFor).toEqual([5]);
+    } finally {
+      await end();
+    }
+  });
+
+  it('an invalid grant (0) runs no contract even on a fresh database, and still runs the steps after it', async () => {
     const { client, end } = await pgMemGrant();
     const ran: number[] = [];
     try {
       const out = await applyMigrations(client, steps(ran), { contractGrant: parseContractGrant('pg:3').grant, contracts });
       expect(out.deferred).toEqual({ version: 3, expands: 2 });
-      expect(await version(client)).toBe(2);
+      expect(ran).toEqual([1, 2, 4]);
+      expect(await version(client)).toBe(4);
     } finally {
       await end();
     }
@@ -473,7 +555,8 @@ describe('applyMigrations stops before an ungranted contract (pg-mem, injected s
     const ran: number[] = [];
     try {
       const out = await applyMigrations(client, steps(ran), { contracts });
-      expect(out).toEqual({ from: 0, to: 4, applied: [1, 2, 3, 4], deferred: null });
+      expect(out).toEqual({ from: 0, to: 4, applied: [1, 2, 3, 4], pending: [], deferred: null });
+      expect(await deferredList(client)).toBe('');
     } finally {
       await end();
     }
@@ -485,7 +568,50 @@ describe('applyMigrations stops before an ungranted contract (pg-mem, injected s
     try {
       await applyMigrations(client, steps(ran), { contracts });
       const out = await applyMigrations(client, steps(ran), { contractGrant: 0, contracts });
-      expect(out).toEqual({ from: 4, to: 4, applied: [], deferred: null });
+      expect(out).toEqual({ from: 4, to: 4, applied: [], pending: [], deferred: null });
+    } finally {
+      await end();
+    }
+  });
+
+  it('an existing contiguous database (no deferred_versions column, written by an older runner) is read as before', async () => {
+    const { client, end } = await pgMemGrant();
+    const ran: number[] = [];
+    try {
+      // The table exactly as every runner before ADR 1374 created and stamped it.
+      // (`IF NOT EXISTS` so the pg-mem shim drops the runner's repeat of it.)
+      await client.query(`CREATE TABLE IF NOT EXISTS __schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, applied_at TIMESTAMPTZ NOT NULL)`);
+      await client.query(`CREATE TABLE s1 (id INT)`);
+      await client.query(`CREATE TABLE s2 (id INT)`);
+      await client.query(`INSERT INTO __schema_version (id, version, applied_at) VALUES (1, 2, NOW())`);
+      const out = await applyMigrations(client, steps(ran), { contractGrant: 2, contracts });
+      expect(out.from).toBe(2);
+      expect(out.applied).toEqual([4]);
+      expect(ran).toEqual([4]);
+      expect(await deferredList(client)).toBe('3');
+      // An older binary's stamp (it names three columns, sets two) keeps the row valid
+      // and leaves the skipped list alone.
+      await client.query(`UPDATE __schema_version SET version = $1, applied_at = NOW() WHERE id = 1`, [4]);
+      expect(await deferredList(client)).toBe('3');
+      // An older binary reading `version` sees 4: it has nothing to apply, and never runs 3.
+      expect(await version(client)).toBe(4);
+    } finally {
+      await end();
+    }
+  });
+
+  it('a step recorded as skipped that this binary does not know (a rollback to an older binary) is kept, not dropped', async () => {
+    const { client, end } = await pgMemGrant();
+    const ran: number[] = [];
+    try {
+      await applyMigrations(client, steps(ran), { contracts });
+      await client.query(`UPDATE __schema_version SET version = 9, deferred_versions = '7' WHERE id = 1`);
+      const out = await applyMigrations(client, steps(ran), { contracts });
+      expect(out.applied).toEqual([]);
+      expect(out.pending).toEqual([{ version: 7, reason: 'unknown-step', expands: null, waitsFor: [] }]);
+      expect(await deferredList(client)).toBe('7');
+      expect(parseDeferredVersions(' 7 , 9')).toEqual([7, 9]);
+      expect(() => parseDeferredVersions('7,x')).toThrow(/corrupt/);
     } finally {
       await end();
     }
@@ -503,31 +629,42 @@ describe('the ADR 1008 case on the REAL migrations (pg-mem)', () => {
     }
   };
 
-  it('grant 60 boots at 60 with envelope_correlations still there; grant 61 drops it', async () => {
-    expect(LATEST_SCHEMA_VERSION).toBeGreaterThanOrEqual(61);
+  it('grant 60 skips the DROP and still runs 62–64 (envelope_correlations stays); grant 61 runs ONLY the drop', async () => {
+    expect(LATEST_SCHEMA_VERSION).toBeGreaterThanOrEqual(62);
     const { client, end } = await pgMemGrant();
     try {
       const first = await applyMigrations(client, undefined, { contractGrant: 60 });
       expect(first.deferred).toEqual({ version: 61, expands: 60 });
-      expect(await version(client)).toBe(60);
+      // Both contracts are above grant 60: 61 and 66 wait, 62–65 run.
+      expect(first.pending.map((p) => p.version)).toEqual([61, 66, 67]);
+      expect(first.applied).toEqual(expect.arrayContaining([62, 63, 64, 65]));
+      expect(first.applied).not.toContain(61);
+      expect(first.applied).not.toContain(66);
+      expect(await version(client)).toBe(65);
+      expect(await deferredList(client)).toBe('61,66,67');
       expect(await tableExists(client)).toBe(true);
       const second = await applyMigrations(client, undefined, { contractGrant: 61 });
-      expect(second.applied[0]).toBe(61);
-      // Grant 61 runs up to the next contract (pg 66, MSG-2's CHECK) and stops before it.
+      expect(second.applied).toEqual([61]);
+      // pg 66 (MSG-2's CHECK) is a contract too, above grant 61: it stays pending, and
+      // the highest step run is 65.
       expect(second.deferred).toEqual({ version: 66, expands: 59 });
+      expect(second.pending.map((p) => p.version)).toEqual([66, 67]);
       expect(await version(client)).toBe(65);
+      expect(await deferredList(client)).toBe('66,67');
       expect(await tableExists(client)).toBe(false);
       const third = await applyMigrations(client, undefined, { contractGrant: 66 });
-      expect(third.applied[0]).toBe(66);
+      expect(third.applied).toEqual([66, 67]);
+      expect(third.pending).toEqual([]);
       expect(await version(client)).toBe(LATEST_SCHEMA_VERSION);
+      expect(await deferredList(client)).toBe('');
     } finally {
       await end();
     }
   });
 });
 
-describe('a boot stopped below the contract still registers webhooks', () => {
-  it('grant 60: the adapter writes the row without the creator column it does not have yet', async () => {
+describe('a boot that skipped the contract registers webhooks with their creator (ADR 1374)', () => {
+  it('grant 60: 61 is skipped, 63 (webhooks.created_by) runs, and the adapter writes the column', async () => {
     const saved = process.env.OPENWOP_PG_CONTRACT_GRANT;
     const adapters = newDb().adapters.createPg();
     vi.resetModules();
@@ -540,9 +677,7 @@ describe('a boot stopped below the contract still registers webhooks', () => {
       await storage.insertWebhook({ subscriptionId: 'wh-60', tenantId: 't-60', url: 'https://x.test/h', events: ['*'], secret: 's', createdAt: '2026-12-23T00:00:00.000Z', createdBy: 'user:someone' });
       const row = await storage.getWebhook('wh-60');
       expect(row?.url).toBe('https://x.test/h');
-      expect(row).not.toHaveProperty('createdBy');
-      expect(await storage.setWebhookCreator('t-60', 'wh-60', null, 'user:someone')).toBe(false);
-      // No notice is sent that an admin could not answer yet.
+      expect(row?.createdBy).toBe('user:someone');
       expect(await storage.listTenantsWithUnknownWebhookCreators()).toEqual([]);
     } finally {
       await storage?.close();
@@ -550,6 +685,13 @@ describe('a boot stopped below the contract still registers webhooks', () => {
       vi.doUnmock('pg');
       vi.resetModules();
     }
+  });
+
+  it('stepApplied: a skipped step below the recorded version has NOT run (the writer gate must not read `to >= v`)', () => {
+    const skipped = { to: 64, pending: [{ version: 63, reason: 'after-pending' as const, expands: null, waitsFor: [61] }] };
+    expect(stepApplied(skipped, 63)).toBe(false);
+    expect(stepApplied(skipped, 64)).toBe(true);
+    expect(stepApplied({ to: 60, pending: [] }, 63)).toBe(false);
   });
 });
 
@@ -571,11 +713,62 @@ describe('one list of contracts: the runner map equals the declarations the guar
     }
   });
 
-  it('the scripts predict the version the runner reaches', () => {
-    expect(scriptGrant.pgReached(SCHEMA_SRC, 60)).toEqual({ reached: 60, deferred: 61, latest: LATEST_SCHEMA_VERSION });
+  it('the scripts predict what the runner does (ADR 1374: the contract is skipped, later steps run)', async () => {
+    expect(scriptGrant.pgReached(SCHEMA_SRC, 60)).toEqual({ reached: 65, deferred: 61, pending: [61, 66, 67], latest: LATEST_SCHEMA_VERSION });
     expect(scriptGrant.pgReached(SCHEMA_SRC, 'all').reached).toBe(LATEST_SCHEMA_VERSION);
-    // Past 61, grant 60 still stops before the next contract (pg 66); grant 66 reaches the head.
-    expect(scriptGrant.pgReached(SCHEMA_SRC, 60, 61)).toEqual({ reached: 65, deferred: 66, latest: LATEST_SCHEMA_VERSION });
+    // Past 61, grant 60 still holds the next contract (pg 66); grant 66 reaches the head.
+    expect(scriptGrant.pgReached(SCHEMA_SRC, 60, 61)).toEqual({ reached: 65, deferred: 66, pending: [66, 67], latest: LATEST_SCHEMA_VERSION });
     expect(scriptGrant.pgReached(SCHEMA_SRC, 66, 61).reached).toBe(LATEST_SCHEMA_VERSION);
+    expect(scriptGrant.pgReached(SCHEMA_SRC, 61, 65, [61])).toEqual({ reached: 65, deferred: 66, pending: [66, 67], latest: LATEST_SCHEMA_VERSION });
+    expect(scriptGrant.pgReached(SCHEMA_SRC, 'all', 65, [61, 66, 67])).toEqual({ reached: LATEST_SCHEMA_VERSION, deferred: null, pending: [], latest: LATEST_SCHEMA_VERSION });
+    // And the runner agrees, on the real migrations.
+    const { client, end } = await pgMemGrant();
+    try {
+      const out = await applyMigrations(client, undefined, { contractGrant: 60 });
+      const predicted = scriptGrant.pgReached(SCHEMA_SRC, 60);
+      expect(out.to).toBe(predicted.reached);
+      expect(out.pending.map((p) => p.version)).toEqual(predicted.pending);
+    } finally {
+      await end();
+    }
+  });
+});
+
+describe('ADR 1374 — what may run past a contract: declared dependencies and disjoint objects', () => {
+  it('PG_AFTER ⇔ `after=pg:N` declarations, and every declared dependency is an EARLIER existing step', () => {
+    const declared = scriptGrant.pgAfter(SCHEMA_SRC);
+    const fromMap = new Map(Object.entries(PG_AFTER).map(([v, deps]) => [Number(v), [...deps].sort((a, b) => a - b)]));
+    expect([...declared].sort((a, b) => a[0] - b[0])).toEqual([...fromMap].sort((a, b) => a[0] - b[0]));
+    for (const [v, deps] of fromMap) for (const d of deps) {
+      expect(Number.isInteger(d) && d < v && d in MIGRATIONS, `pg ${v} after=pg:${d}`).toBe(true);
+    }
+  });
+
+  it('every step after a declared contract either declares after= on it or names no SQL object the contract names (both readable)', () => {
+    // The guard refuses this at deploy time; holding it here makes the check fire in
+    // the PR that adds the step, not on an adopter's deploy days later.
+    const entries = scriptGrant.pgEntries(SCHEMA_SRC);
+    for (const [cv] of Object.entries(PG_CONTRACTS).map(([v, c]) => [Number(v), c] as const)) {
+      const cObjects = scriptGrant.touchedObjects(entries.get(cv)!);
+      for (const [v, text] of entries) {
+        if (v <= cv) continue;
+        // A later contract never runs past an earlier pending one: the grant is a
+        // ceiling, so while cv waits every contract above it waits too (§2).
+        if (v in PG_CONTRACTS) continue;
+        // Declared, directly or through a chain of declared steps: it waits, no check needed.
+        const waits = (step: number, seen = new Set<number>()): boolean => {
+          if (seen.has(step)) return false;
+          seen.add(step);
+          const deps = scriptGrant.stepDeps(step, scriptGrant.pgContracts(SCHEMA_SRC), scriptGrant.pgAfter(SCHEMA_SRC));
+          return deps.includes(cv) || deps.some((d) => d > cv && waits(d, seen));
+        };
+        if (waits(v)) continue;
+        const objects = scriptGrant.touchedObjects(text);
+        expect(cObjects, `pg ${cv}'s objects must be readable for pg ${v} to run past it`).not.toBeNull();
+        expect(objects, `pg ${v} runs past contract pg ${cv}: its objects must be readable, or it must declare after=pg:${cv}`).not.toBeNull();
+        const shared = [...objects!].filter((o) => cObjects!.has(o));
+        expect(shared, `pg ${v} runs past contract pg ${cv} and names ${shared.join(', ')}: declare after=pg:${cv}`).toEqual([]);
+      }
+    }
   });
 });

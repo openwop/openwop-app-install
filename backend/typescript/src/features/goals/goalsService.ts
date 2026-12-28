@@ -44,7 +44,7 @@ const goals = new DurableCollection<GoalRow>(
   (g) => g.owner.tenant,
 );
 declareCollection('goals', { // ADR 1169 P2
-  owner: 'goals', description: 'A standing goal: objective, state, completion judge and last verdict, continuation and its armed scheduler job, bounds, progress with contributing runs, and the owning tenant, workspace and principal', tenantKey: 'indexed', pii: ['owner.principal', 'objective'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'no delete path in code; deleted by subject erasure or tenant teardown' }, references: [{ field: 'host.armedJobRef', target: 'scheduler:job', onDelete: 'keep' }, { field: 'progress.contributingRunIds', target: 'run', onDelete: 'keep' }, { field: 'owner.workspace', target: 'access-orgs', onDelete: 'keep' }],
+  owner: 'goals', description: 'A standing goal: objective, state, completion judge and last verdict, continuation and its armed scheduler job, bounds, progress with contributing runs, and the owning tenant, workspace and principal', tenantKey: 'indexed', pii: ['owner.principal', 'objective'], erasure: 'eraser', eraser: 'eraseGoalsForSubject', retention: { kind: 'permanent', reason: 'no delete path in code; deleted by subject erasure or tenant teardown' }, references: [{ field: 'host.armedJobRef', target: 'scheduler:job', onDelete: 'keep' }, { field: 'progress.contributingRunIds', target: 'run', onDelete: 'keep' }, { field: 'owner.workspace', target: 'access-orgs', onDelete: 'keep' }],
 });
 // CHAN-F19 follow-up C (ADR 0464 §9) — the owner principal and the free-text objective; eraseGoalsForSubject deletes the subject's goals.
 declarePiiFields('goals', ['owner.principal', 'objective'], { maskGloballyByFieldName: false });

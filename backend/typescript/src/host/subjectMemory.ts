@@ -390,7 +390,7 @@ export const CLIENT_SUMMARY_TTL_DAYS = 180;
 
 const notesStore = new DurableCollection<DurableNote>('subject-memory:note', (r) => r.key);
 declareCollection('subject-memory:note', { // ADR 1169 P2
-  owner: 'host', description: 'A note the app remembers about a person, with its source and trust level', tenantKey: 'id-prefix', pii: ['content', 'scope', 'authoredBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the person removes it or is erased' },
+  owner: 'host', description: 'A note the app remembers about a person, with its source and trust level', tenantKey: 'id-prefix', pii: ['content', 'scope', 'authoredBy'], erasure: 'eraser', eraser: 'eraseSubjectMemory', retention: { kind: 'permanent', reason: 'kept until the person removes it or is erased' },
 });
 
 
@@ -431,7 +431,7 @@ export function normalizeFactText(text: string): string {
 interface ForgottenFact { key: string; tenantId: string; scope: string; hash: string; at: string }
 const forgottenStore = new DurableCollection<ForgottenFact>('subject-memory:forgotten', (r) => r.key, undefined, (r) => r.tenantId);
 declareCollection('subject-memory:forgotten', { // ADR 1169 P2
-  owner: 'host', description: 'A hash of a fact a person asked the app to forget, so it is not learned again', tenantKey: 'indexed', pii: ['scope'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept so the fact stays forgotten; removed when the person is erased' },
+  owner: 'host', description: 'A hash of a fact a person asked the app to forget, so it is not learned again', tenantKey: 'indexed', pii: ['scope'], erasure: 'eraser', eraser: 'eraseSubjectMemory', retention: { kind: 'permanent', reason: 'kept so the fact stays forgotten; removed when the person is erased' },
 });
 
 const factHashOf = (text: string): string => createHash('sha256').update(normalizeFactText(text)).digest('hex');

@@ -21,6 +21,7 @@ export {
   SEALED_INPUT_MAX_CHARS,
   openSealedInput,
   toolInputDigest,
+  askedTurnDigest,
   summarizeRequestedInput,
   type RecordToolApprovalResult,
   recordToolApprovalRequested,

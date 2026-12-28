@@ -27,7 +27,9 @@ import {
   resolveSubjectScopesUnion,
   resolveTenantLevelScopes,
 } from '../src/host/accessControlService.js';
-import { __issueUndeclaredLegacyKeyForTest, issueApiKey, revokeApiKey, verifyApiKey } from '../src/features/developer-keys/apiKeyService.js';
+import { __issueUndeclaredLegacyKeyForTest, issueApiKey, rotateApiKey, revokeApiKey, verifyApiKey } from '../src/features/developer-keys/apiKeyService.js';
+import { isListedSuperadmin, isSuperadmin } from '../src/host/superadmin.js';
+import { credentialScopesIn } from '../src/host/protocolAuthorization.js';
 import { envKeyPrincipalId } from '../src/middleware/envKeyPrincipal.js';
 
 const PERSONAL = 'user:adr0795personal';
@@ -190,5 +192,61 @@ describe('ADR 0795 — the switch', () => {
     expect((await resolveEffectiveAccess(PERSONAL, { subject: 'user:anyone' })).roles).toEqual(['owner']);
     delete process.env.OPENWOP_DEMO_MODE;
     expect((await resolveEffectiveAccess(SHARED, { subject: 'user:stranger' })).scopes).toEqual([]);
+  });
+});
+
+// ADR 0270 (issue 7227) — a key limited to some orgs.
+describe('a key limited to organizations', () => {
+  const H = '/host/openwop-app';
+  const call = async (token: string, path: string, method = 'GET', body?: unknown) => {
+    const r = await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}${path}`, {
+      method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: r.status, body: (await r.json().catch(() => ({}))) as { code?: string; details?: { code?: string }; key?: { orgIds?: string[] }; previous?: unknown } };
+  };
+  const codeOf = (b: { code?: string; details?: { code?: string } }) => b.details?.code ?? b.code;
+
+  it('works in its own org and holds nothing anywhere else, in every resolver', async () => {
+    const T = 'ws:adr0270-orgs';
+    const [a, b] = [await createOrg({ tenantId: T, name: 'A', createdBy: 'user:iss' }), await createOrg({ tenantId: T, name: 'B', createdBy: 'user:iss' })];
+    for (const orgId of [T, a.orgId, b.orgId]) await createMember({ tenantId: T, orgId, subject: 'user:iss', displayName: 'I', roles: ['owner'] });
+    const { key, token } = await issueApiKey({ tenantId: T, name: 'k', createdBy: 'user:iss', scopes: ['workspace:read', 'workspace:write'], orgIds: [a.orgId] });
+    const subject = `apikey:${key.keyId}`;
+    expect((await resolveEffectiveAccess(T, { subject, orgId: a.orgId })).scopes).toContain('workspace:write');
+    expect((await resolveEffectiveAccess(T, { subject, orgId: b.orgId })).scopes).toEqual([]);
+    expect((await resolveEffectiveAccess(T, { subject })).scopes).toEqual([]);
+    expect((await resolveTenantLevelScopes(T, subject)).scopes).toEqual([]);
+    expect((await resolveSubjectScopesUnion(T, subject)).scopes).toEqual([]);
+
+    const own = await call(token, `${H}/orgs/${a.orgId}/members`);
+    expect(own.status, JSON.stringify(own.body)).toBe(200);
+    // Another org, no org, the protocol, MCP, and spellings of a path that only look like its own.
+    for (const [method, path] of [
+      ['GET', `${H}/orgs/${b.orgId}/members`], ['GET', `${H}/orgs`], ['GET', `${H}/agents`], ['GET', '/runs'], ['POST', `${H}/mcp`],
+      ['GET', `${H}/orgs/${a.orgId}x/members`], ['GET', `${H}/orgs/${b.orgId}/orgs/${a.orgId}`], ['GET', `${H}/orgs/${a.orgId}%2F..%2F${b.orgId}/members`],
+      ['GET', `${H}/agents?orgId=${a.orgId}`],
+    ] as const) {
+      const r = await call(token, path, method, method === 'POST' ? { orgId: a.orgId } : undefined);
+      expect([r.status, codeOf(r.body)], `${method} ${path}`).toEqual([403, 'key_org_bound']);
+    }
+    // CONTROL: the same key without the limit reaches the other org.
+    const free = await issueApiKey({ tenantId: T, name: 'k2', createdBy: 'user:iss', scopes: ['workspace:read'] });
+    expect((await call(free.token, `${H}/orgs/${b.orgId}/members`)).status).toBe(200);
+    // Declaring everything widens nothing: not host administration, not the workspace-wide scopes.
+    const star = await issueApiKey({ tenantId: T, name: 'k4', createdBy: 'user:iss', scopes: ['*'], orgIds: [a.orgId] });
+    await createMember({ tenantId: T, orgId: b.orgId, subject: 'user:only-b', displayName: 'Only B', roles: ['viewer'] });
+    process.env.OPENWOP_SUPERADMIN_TENANTS = T;
+    try {
+      const as = (auth: Record<string, unknown>) => ({ tenantId: T, principal: { principalId: `apikey:${star.key.keyId}`, tenants: [T], token: '', auth: { kind: 'api-key', issuer: 'user:iss', scopes: ['*'], ...auth } } }) as unknown as Parameters<typeof isSuperadmin>[0];
+      expect([isSuperadmin(as({})), isListedSuperadmin(as({}))], 'control: without the limit').toEqual([true, true]);
+      expect([isSuperadmin(as({ orgIds: [a.orgId] })), isListedSuperadmin(as({ orgIds: [a.orgId] }))]).toEqual([false, false]);
+      expect(await credentialScopesIn(as({ orgIds: [a.orgId] }).principal!, T, undefined)).toEqual([]);
+      const people = await call(star.token, `${H}/orgs/${a.orgId}/member-candidates`);
+      expect(JSON.stringify(people.body), 'a person who is only in the other org').not.toContain('only-b');
+      expect((await call(star.token, `${H}/orgs/${a.orgId}/members/add-existing`, 'POST', { subject: 'user:only-b', roles: ['owner'] })).status).toBeGreaterThanOrEqual(400);
+    } finally { delete process.env.OPENWOP_SUPERADMIN_TENANTS; }
+    // Rotation keeps the limit, and an empty list is never "no limit".
+    expect((await rotateApiKey(T, key.keyId, ADMIN, { rotatedBy: 'user:iss' }))!.key.orgIds).toEqual([a.orgId]);
+    await expect(issueApiKey({ tenantId: T, name: 'k3', createdBy: 'user:iss', scopes: ['*'], orgIds: [] })).rejects.toMatchObject({ code: 'validation_error' });
   });
 });

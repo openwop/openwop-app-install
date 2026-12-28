@@ -43,7 +43,7 @@ import { signSession, COOKIE_TTL_SECONDS } from '../src/middleware/cookieSession
 import { createMember, createOrg, createWorkspace } from '../src/host/accessControlService.js';
 import { upsertFromPrincipal } from '../src/features/users/usersService.js';
 import { createBrief } from '../src/features/campaign-brief/briefService.js';
-import { ensureDraftCampaign } from '../src/features/campaign-orchestration/campaignService.js';
+import { setCampaignAdTarget, ensureDraftCampaign } from '../src/features/campaign-orchestration/campaignService.js';
 import type { MarketingCampaign } from '../src/features/campaign-orchestration/types.js';
 import { __setConnectionStatusForTests, createSecretConnection, revokeConnection } from '../src/features/connections/connectionsService.js';
 import { adAccountsForOrg } from '../src/host/adsAdapter.js';
@@ -185,6 +185,14 @@ describe('ADR 0961 P1 — the preflight checklist card', () => {
     // The client connects its own ad account; "Check again" now proceeds.
     const conn = await createSecretConnection({ tenantId: TENANT, provider: 'meta-ads', kind: 'bearer', secret: 'test-token', scope: 'org', orgId: c.orgId });
     try {
+      // ADR 0167 (addition 2026-12-26) — connected but not chosen warns, and never blocks.
+      const adItem = async () => (await call<{ preflight: { items: Array<{ id: string }> } }>('GET', `/host/openwop-app/campaign-autopilot/campaigns/${c.id}/preflight`)).body.preflight.items.find((i) => i.id === 'ad-account');
+      expect(await adItem()).toEqual({ id: 'ad-account', status: 'warn', blocking: false, missing: ['choose_ad_account'], source: 'plan' });
+      const pick = { landingUrl: 'https://acme.test/', dailyBudgetMinor: 1000, currency: 'USD', adAccountId: '777' };
+      await setCampaignAdTarget(TENANT, c.id, { ...pick, platform: 'linkedin' });
+      expect(await adItem()).toMatchObject({ status: 'warn', blocking: false, missing: ['reconnect:linkedin'] });
+      await setCampaignAdTarget(TENANT, c.id, { ...pick, platform: 'meta', pageId: '9' });
+      expect(await adItem()).toMatchObject({ status: 'ok' });
       await checkAgain(must(third[0], 'the third card').token);
       const done = await until(() => storage.getRun(bareRunId(runId)), (r) => r?.status === 'completed' || r?.status === 'failed');
       expect(done?.status, JSON.stringify({ status: done?.status, error: done?.error })).toBe('completed');

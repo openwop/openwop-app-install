@@ -17,6 +17,7 @@ import { Navigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useHub } from '../../chrome/hubContext.js';
 import { Button } from '../../ui/Button.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
 import { Notice } from '../../ui/Notice.js';
 import { Skeleton } from '../../ui/Skeleton.js';
 import { StateCard } from '../../ui/StateCard.js';
@@ -24,17 +25,21 @@ import { SignInButton } from '../../auth/SignInButton.js';
 import { copyToClipboard } from '../../ui/copyToClipboard.js';
 import { confirm } from '../../ui/confirm.js';
 import { announce } from '../../ui/announce.js';
-import { CopyIcon, KeyIcon, RotateCwIcon, TerminalIcon, TrashIcon } from '../../ui/icons/index.js';
+import { CopyIcon, KeyIcon, PlusIcon, RotateCwIcon, TerminalIcon, TrashIcon } from '../../ui/icons/index.js';
 import { classifyHttpError } from '../../client/classifyHttpError.js';
 import { useWorkspaceOnlySession } from '../../client/useWorkspaceOnlySession.js';
 import { loadErrorMessage } from '../../client/loadErrorMessage.js';
 import { useScopeWriteAccess, writeErrorMessage } from '../../lib/writeAccess.js';
 import { KeyPolicyCard } from './KeyPolicyCard.js';
 import { CliLoginCard } from './CliLoginCard.js';
+import { listOrgs } from '../../client/accessClient.js';
+import { OrgSelectionState } from '../../ui/OrgSelectionState.js';
+import { useOrgSelection } from '../../ui/useOrgSelection.js';
 import { useFormat } from '../../i18n/useFormat.js';
 import {
   API_KEY_PRESETS,
   MCP_KEY_PREFIX,
+  ORG_KEY_SCOPES,
   cliSetupSnippet,
   createDeveloperKey,
   daysUntilExpiry,
@@ -76,7 +81,14 @@ export function ApiKeysPage(): JSX.Element {
   const [preset, setPreset] = useState<ApiKeyPreset>('run');
   // `undefined` = the deployment's default (whatever the server says it is).
   const [lifetime, setLifetime] = useState<number | null | undefined>(undefined);
-  const [busy, setBusy] = useState(false);
+  const { orgs, orgsFailed, retry: retryOrgs } = useOrgSelection(listOrgs);
+  const [onlyOrgs, setOnlyOrgs] = useState<string[]>([]);
+  const [orgAccess, setOrgAccess] = useState<keyof typeof ORG_KEY_SCOPES>('orgRead');
+  const [createOpen, setCreateOpen] = useState(false);
+  // A key just minted in the dialog. It is shown when the dialog closes, so the
+  // dialog's focus return does not take the keyboard off the Copy button.
+  const minted = useRef<{ token: string; name: string; keyId: string } | null>(null);
+  const createRef = useRef<HTMLButtonElement>(null);
   const [issued, setIssued] = useState<{ token: string; name: string; keyId: string } | null>(null);
   const [writeError, setWriteError] = useState<string | null>(null);
 
@@ -138,31 +150,37 @@ export function ApiKeysPage(): JSX.Element {
   const chosenLifetime = lifetime === undefined ? policy.defaultLifetimeDays : lifetime;
   const baseUrl = publicApiBaseUrl();
 
-  const create = async (): Promise<void> => {
+  const limited = onlyOrgs.length > 0;
+  const orgName = (id: string): string => orgs?.find((o) => o.orgId === id)?.name ?? t('orgUnknown');
+
+  const create = async (): Promise<void | false> => {
     const name = label.trim();
     if (!name) {
       setLabelError(true);
       labelRef.current?.focus();
-      return;
+      return false;
     }
-    setBusy(true);
     setWriteError(null);
     try {
-      const out = await createDeveloperKey(name, API_KEY_PRESETS[preset], chosenLifetime);
-      setIssued({ token: out.token, name, keyId: out.key.keyId });
+      const out = await createDeveloperKey(name, limited ? ORG_KEY_SCOPES[orgAccess] : API_KEY_PRESETS[preset], chosenLifetime, onlyOrgs);
+      minted.current = { token: out.token, name, keyId: out.key.keyId };
       setLabel('');
+      setOnlyOrgs([]);
       announce(`${t('keyCreated', { name })}. ${t('issuedOnce', { name })}`, { assertive: true });
       reload(false);
     } catch (err) {
-      setWriteError(writeErrorMessage(t, err));
-    } finally {
-      setBusy(false);
+      throw new Error(writeErrorMessage(t, err));
     }
+  };
+  const closeCreate = (): void => {
+    setCreateOpen(false);
+    if (minted.current) setIssued(minted.current);
+    minted.current = null;
   };
 
   const dismissIssued = (): void => {
     setIssued(null);
-    labelRef.current?.focus(); // Done removes itself; return the keyboard to the form.
+    createRef.current?.focus(); // Done removes itself; keep the keyboard on the page.
   };
 
   const revoke = async (k: DeveloperKey): Promise<void> => {
@@ -242,7 +260,13 @@ export function ApiKeysPage(): JSX.Element {
         {policy.disabled && <Notice variant="warning">{t('disabledNotice')}</Notice>}
         {workspaceOnly && !policy.disabled && <Notice variant="info">{t('workspaceOnlyNotice')}</Notice>}
 
-        <form className="mcp-key-form" hidden={policy.disabled === true || workspaceOnly} noValidate onSubmit={(e) => { e.preventDefault(); void create(); }}>
+        {policy.disabled !== true && !workspaceOnly && (
+          <div className="action-bar">
+            <Button ref={createRef} variant="primary" size="sm" onClick={() => { setLabelError(false); setCreateOpen(true); }}><PlusIcon size={13} /> {t('createKey')}</Button>
+          </div>
+        )}
+        {createOpen && (
+        <CreateDialog title={t('createKey')} submitLabel={t('createKey')} canSubmit={orgs !== null || orgsFailed} onSubmit={create} onClose={closeCreate} errorFallback={writeErrorMessage(t, null)}>
           <div className="field">
             <label htmlFor={labelId}>{t('keyLabel')}</label>
             <input
@@ -257,9 +281,37 @@ export function ApiKeysPage(): JSX.Element {
             />
             {labelError && <p id={labelErrorId} className="field-error" role="alert">{t('keyLabelRequired')}</p>}
           </div>
+          {/* A failed read is said, not hidden: a key made without the choice works everywhere. */}
+          {(orgsFailed || (orgs?.length ?? 0) > 1) && (
+            <OrgSelectionState orgs={orgs} orgsFailed={orgsFailed} retry={retryOrgs} variant="inline" emptyBody={t('orgLimitHelp')} failedBody={t('orgLimitFailed')}>
+            <fieldset className="mcp-presets">
+              <legend>{t('orgLimitLegend')}</legend>
+              <p className="muted u-fs-13">{t('orgLimitHelp')}</p>
+              {orgs?.map((o) => (
+                <label key={o.orgId} className="mcp-preset">
+                  <input
+                    type="checkbox"
+                    checked={onlyOrgs.includes(o.orgId)}
+                    onChange={(e) => setOnlyOrgs(e.target.checked ? [...onlyOrgs, o.orgId] : onlyOrgs.filter((id) => id !== o.orgId))}
+                  />
+                  <span className="mcp-preset-text">{o.name}</span>
+                </label>
+              ))}
+            </fieldset>
+            </OrgSelectionState>
+          )}
           <fieldset className="mcp-presets">
             <legend>{t('presetLegend')}</legend>
-            {PRESET_ORDER.map((p) => (
+            {limited ? (['orgRead', 'orgWrite'] as const).map((a) => (
+              <label key={a} className="mcp-preset">
+                <input type="radio" name="api-key-org-access" value={a} checked={orgAccess === a} onChange={() => setOrgAccess(a)} />
+                <span className="mcp-preset-text">
+                  {t(a)}
+                  <span className="muted u-fs-13 u-block">{t(`${a}Help`)}</span>
+                  <code className="muted u-fs-12 u-block">{ORG_KEY_SCOPES[a].join(' · ')}</code>
+                </span>
+              </label>
+            )) : PRESET_ORDER.map((p) => (
               <label key={p} className="mcp-preset">
                 <input type="radio" name="api-key-preset" value={p} checked={preset === p} onChange={() => setPreset(p)} />
                 <span className="mcp-preset-text">
@@ -284,10 +336,8 @@ export function ApiKeysPage(): JSX.Element {
             </select>
             <p className="muted u-fs-12">{t('lifetimeHelp')}</p>
           </div>
-          <div className="action-bar">
-            <Button type="submit" variant="primary" loading={busy}>{t('createKey')}</Button>
-          </div>
-        </form>
+        </CreateDialog>
+        )}
 
         {writeError && <Notice variant="error" announce={writeError}>{writeError}</Notice>}
 
@@ -317,6 +367,7 @@ export function ApiKeysPage(): JSX.Element {
                       {k.lastUsedIp ? ` · ${t('usedFrom', { ip: k.lastUsedIp })}` : ''}
                       {k.expiresAt ? ` · ${t('expiresOn', { date: fmt.date(k.expiresAt) })}` : ` · ${t('noExpiry')}`}
                     </span>
+                    {k.orgIds && <span className="muted u-fs-12 u-block">{t('orgLimitedTo', { names: fmt.list(k.orgIds.map(orgName)) })}</span>}
                     {k.rotatedTo && <span className="muted u-fs-12 u-block">{t('replacedNote')}</span>}
                   </div>
                   <div className="u-flex u-gap-2">

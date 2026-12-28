@@ -234,3 +234,29 @@ describe('from-chain reports what the copy still needs', () => {
     expect(body.incompleteNodes).toBeUndefined();
   });
 });
+
+describe('OPENWOP_WORKFLOW_CHAIN_CATALOG_PACKS: which host packs the template list offers', () => {
+  it('offers only the named packs, and a chain it hides is still instantiable by id', async () => {
+    const c = await cookie();
+    const all = (await (await fetch(url('/workflow-chains'), { headers: { cookie: c } })).json()) as { chains: { chainId: string; packName: string }[] };
+    const mi = all.chains.find((x) => x.chainId === 'market-intel.digest')!;
+    const other = all.chains.find((x) => x.packName !== mi.packName && !x.packName.startsWith(mi.packName))!;
+    expect(other, 'a chain from another pack').toBeTruthy();
+    process.env.OPENWOP_WORKFLOW_CHAIN_CATALOG_PACKS = ` ${mi.packName} , `;
+    try {
+      const some = (await (await fetch(url('/workflow-chains'), { headers: { cookie: c } })).json()) as { chains: { chainId: string; packName: string }[] };
+      expect(some.chains.length).toBeGreaterThan(0);
+      expect(some.chains.every((x) => x.packName === mi.packName)).toBe(true);
+      expect(some.chains.map((x) => x.chainId)).toContain('market-intel.digest');
+      expect(some.chains.map((x) => x.chainId)).not.toContain(other.chainId);
+      // Presentational only: the hidden chain still makes a workflow by id.
+      const made = await fetch(url('/workflows/from-chain'), { method: 'POST', headers: { cookie: c, 'content-type': 'application/json' }, body: JSON.stringify({ chainId: other.chainId }) });
+      expect(made.status).toBe(201);
+    } finally {
+      delete process.env.OPENWOP_WORKFLOW_CHAIN_CATALOG_PACKS;
+    }
+    const again = (await (await fetch(url('/workflow-chains'), { headers: { cookie: c } })).json()) as { chains: unknown[] };
+    expect(again.chains.length).toBe(all.chains.length);
+  });
+});
+

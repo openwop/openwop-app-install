@@ -141,7 +141,7 @@ export interface User {
 
 const store = new DurableCollection<User>('users:user', (u) => u.userId);
 declareCollection('users:user', { // ADR 1169 P2
-  owner: 'users', description: 'An account: login identity, email, display name, IdP groups, status and session epoch', tenantKey: 'field', pii: ['email', 'displayName', 'principalId', 'groups'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'the auth join record; an erasure scrubs email and name and keeps the opaque skeleton for replay' },
+  owner: 'users', description: 'An account: login identity, email, display name, IdP groups, status and session epoch', tenantKey: 'field', pii: ['email', 'displayName', 'principalId', 'groups'], erasure: 'eraser', eraser: 'userEraser', retention: { kind: 'permanent', reason: 'the auth join record; an erasure scrubs email and name and keeps the opaque skeleton for replay' },
 });
 
 

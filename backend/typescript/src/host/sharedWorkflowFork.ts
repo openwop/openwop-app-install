@@ -23,6 +23,7 @@
  */
 import type { WorkflowDefinition } from '../executor/types.js';
 import { registerWorkflowDurable, getRegisteredWorkflowAsync, runWorkflowForkHooks } from './workflowsRegistry.js';
+import type { WorkflowWriter } from './workflowWriter.js';
 import { recordRevision, getRevision, markRevisionPublished } from './workflowRevisions.js';
 import { OpenwopError } from '../types.js';
 import { recordOwnership, removeOwnership, getOwned, listOwned, claimForkOf, setRepointPending } from './workflowOwnership.js';
@@ -74,7 +75,7 @@ export interface ForkResult {
 export async function forkSharedWorkflow(
   tenantId: string,
   def: WorkflowDefinition,
-  opts: { createdBy?: string; declaredFields?: readonly string[] } = {},
+  opts: { writer?: WorkflowWriter; createdBy?: string; declaredFields?: readonly string[] } = {},
 ): Promise<ForkResult> {
   const sharedId = def.workflowId;
   let candidate = forkWorkflowId(sharedId);
@@ -109,8 +110,8 @@ export async function forkSharedWorkflow(
       publishedRevision = (await recordRevision(tenantId, { ...pub.definition, workflowId })) ?? undefined;
     }
   }
-  await registerWorkflowDurable(forked);
-  await recordRevision(tenantId, forked, {
+  const stored = await registerWorkflowDurable(forked, opts.writer);
+  await recordRevision(tenantId, stored, {
     ...(opts.createdBy ? { createdBy: opts.createdBy } : {}),
     ...(opts.declaredFields ? { declaredFields: [...opts.declaredFields] } : {}),
   });

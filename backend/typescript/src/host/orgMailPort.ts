@@ -26,6 +26,7 @@ export interface OrgMailMessage {
   to: string;
   subject: string;
   body: string;
+  html?: string;
   /** Deterministic per logical message: a retry with the same key never double-sends. */
   idempotencyKey: string;
 }

@@ -74,6 +74,7 @@ import {
   readAuthoredWorkflow,
   listAuthoredWorkflows,
 } from './workflowAuthorService.js';
+import { writerOfScope } from '../../host/workflowWriter.js';
 
 export const WORKFLOW_AUTHOR_DRAFT_TOOL_ID = 'openwop:feature.workflow-author.nodes.draft';
 export const WORKFLOW_AUTHOR_GET_TOOL_ID = 'openwop:feature.workflow-author.nodes.get';
@@ -291,6 +292,7 @@ export function registerWorkflowAuthorAgentTools(): void {
         const baseRevision = str(input.baseRevision);
         const out = await persistAuthoredWorkflow(definition, {
           tenantId: scope.tenantId,
+        writer: writerOfScope(scope),
           ...(baseRevision ? { baseRevision } : {}),
           requireBaseRevision: true,
           ...(declaredFields ? { declaredFields } : {}),

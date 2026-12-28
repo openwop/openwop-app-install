@@ -44,6 +44,51 @@ export const PREVIEW_ENABLED: boolean =
   (typeof import.meta !== 'undefined' && import.meta.env?.DEV === true) ||
   (typeof location !== 'undefined' && new URLSearchParams(location.search).has('preview'));
 
+/**
+ * The ADVERTISED subset of `SUPPORTED_LOCALES` (ADR 0065, issue 5887; contributed
+ * by CasaVoga): what this build offers without being asked. A distribution
+ * narrows it at build time with `VITE_OPENWOP_ADVERTISED_LOCALES` (a comma list,
+ * e.g. `en`) when it has not had a fluent reader check a catalog yet. Unset, it
+ * is every supported locale. The default locale
+ * is always advertised, and a name that is not a supported locale is ignored,
+ * so a typo narrows to the default and never widens the set.
+ *
+ * `SUPPORTED_LOCALES` is untouched: the catalogs stay in the build, loadable,
+ * and held to key parity by check-i18n.
+ */
+export function advertisedFrom(raw: string | undefined): readonly SupportedLocale[] {
+  const named = (raw ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (!named.length) return SUPPORTED_LOCALES;
+  return SUPPORTED_LOCALES.filter((l) => l === DEFAULT_LOCALE || named.includes(l.toLowerCase()));
+}
+export const ADVERTISED_LOCALES: readonly SupportedLocale[] = advertisedFrom(
+  typeof import.meta !== 'undefined' ? import.meta.env?.VITE_OPENWOP_ADVERTISED_LOCALES : undefined,
+);
+
+/**
+ * CHOOSE-ONLY locales: supported locales a person may pick
+ * from the switcher although the browser's language never selects them. Read from
+ * `VITE_OPENWOP_CHOOSABLE_LOCALES` (a comma list). Unset or empty, none: the
+ * offered set is the advertised set, as before. Unknown names are ignored.
+ */
+export function choosableFrom(raw: string | undefined): readonly SupportedLocale[] {
+  const named = (raw ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  return SUPPORTED_LOCALES.filter((l) => named.includes(l.toLowerCase()));
+}
+export const CHOOSABLE_LOCALES: readonly SupportedLocale[] = choosableFrom(
+  typeof import.meta !== 'undefined' ? import.meta.env?.VITE_OPENWOP_CHOOSABLE_LOCALES : undefined,
+);
+
+/**
+ * What a person may CHOOSE right now: the advertised locales plus the choose-only
+ * ones, or every supported one under `?preview=1` (and in dev), so a reviewer can
+ * read a catalog that is not advertised yet. The switcher lists these, and a
+ * stored choice is honoured only while it is one of them.
+ */
+export const offeredFrom = (advertised: readonly SupportedLocale[], preview: boolean, choosable: readonly SupportedLocale[] = []): readonly SupportedLocale[] =>
+  (preview ? SUPPORTED_LOCALES : SUPPORTED_LOCALES.filter((l) => advertised.includes(l) || choosable.includes(l)));
+export const OFFERED_LOCALES: readonly SupportedLocale[] = offeredFrom(ADVERTISED_LOCALES, PREVIEW_ENABLED, CHOOSABLE_LOCALES);
+
 /** Base languages written right-to-left (drives `<html dir>` + logical-CSS mirroring). */
 const RTL_LANGUAGES = new Set(['ar', 'he', 'fa', 'ur', 'ps', 'dv']);
 
@@ -60,29 +105,34 @@ export function directionFor(locale: string): 'ltr' | 'rtl' {
 /**
  * Resolve an arbitrary BCP-47 candidate to a supported locale: exact match,
  * then base-language match (`fr-CA` → `fr`), then the default. Never returns an
- * undeclared locale.
+ * undeclared locale. `among` narrows the answer further (the advertised or the
+ * offered set); a candidate outside it resolves to the default, never an error.
  */
-export function resolveLocale(candidate: string | null | undefined): SupportedLocale {
+export function resolveLocale(candidate: string | null | undefined, among: readonly SupportedLocale[] = SUPPORTED_LOCALES): SupportedLocale {
   if (!candidate) return DEFAULT_LOCALE;
   const lower = candidate.toLowerCase();
-  const exact = SUPPORTED_LOCALES.find((l) => l.toLowerCase() === lower);
+  const exact = among.find((l) => l.toLowerCase() === lower);
   if (exact) return exact;
   const base = baseLanguage(candidate);
-  const byBase = SUPPORTED_LOCALES.find((l) => baseLanguage(l) === base);
+  const byBase = among.find((l) => baseLanguage(l) === base);
   return byBase ?? DEFAULT_LOCALE;
 }
 
 /**
- * Negotiate the active UI locale at boot: an explicit stored choice wins, then
- * `navigator.language`, then the default — always a declared locale.
+ * Negotiate the active UI locale at boot: an explicit stored choice wins while
+ * it is still OFFERED, then `navigator.language` among the ADVERTISED locales,
+ * then the default. A stored choice of a locale that is no longer offered falls
+ * back to the default; the stored value is left alone, so it is honoured again
+ * if the locale is advertised later. The browser's language never selects a
+ * locale that is only offered for preview: a reviewer chooses it in the switcher.
  */
-export function detectLocale(): SupportedLocale {
+export function detectLocale(advertised: readonly SupportedLocale[] = ADVERTISED_LOCALES, offered: readonly SupportedLocale[] = OFFERED_LOCALES): SupportedLocale {
   if (typeof localStorage !== 'undefined') {
     const stored = localStorage.getItem(LOCALE_STORAGE_KEY);
-    if (stored) return resolveLocale(stored);
+    if (stored) return resolveLocale(stored, offered);
   }
   if (typeof navigator !== 'undefined' && navigator.language) {
-    return resolveLocale(navigator.language);
+    return resolveLocale(navigator.language, advertised);
   }
   return DEFAULT_LOCALE;
 }

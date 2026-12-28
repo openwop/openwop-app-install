@@ -12,8 +12,9 @@
  *     waiting and its downstream node never runs.
  *  2. The shared resolve choke point (token, /reviews, email and MCP all go through it): refused.
  *  3. The MCP `resumeInterrupt` lane: refused with the reason, and the interrupt stays open.
- *  4. Today's nested-gate behaviour is unchanged: the CHILD's gate is decidable and
- *     completes the child; the parent stays waiting (stranded until the planned resume cascade); cancel works.
+ *  4. Cancelling the waiting parent works, and the host's default approval timeout never
+ *     rejects the mirror. (Deciding the child's gate resumes the parent:
+ *     `adr0964-p2-subworkflow-replay.test.ts`, Witness B.)
  *  5. Precision: a plain `core.interrupt` whose author copied the marker data is still
  *     resolvable (no real child run points back at it).
  *
@@ -34,6 +35,7 @@ import type { Principal } from '../src/types.js';
 import { tryDurableStorage } from '../src/host/durable/durableStore.js';
 import { createHostAdapterSuite } from '../src/host/index.js';
 import { __resolveAndResumeForTests } from '../src/routes/interrupts.js';
+import { approvalGateDeadlineMs } from '../src/executor/approvalGateTimeout.js';
 import { resumeInterrupt } from '../src/host/mcpSemantics.js';
 import { bareRunId } from './support/bareRunId.js';
 import { toWireRunId } from '../src/host/v2Ids.js';
@@ -145,13 +147,16 @@ describe('SECURITY — the parent mirror of a sub-workflow gate is not decidable
     expect((await storage.getInterrupt(mirrorId))?.resolvedAt ?? null, 'the interrupt must stay open').toBeNull();
   });
 
-  it('leg 4: the child\'s own gate is decidable; the parent stays waiting (stranded until the planned resume cascade); cancel works', async () => {
+  it('leg 4: a waiting parent can be cancelled, and it has no approval deadline of its own', async () => {
     const c = await owner();
-    const { runId, childRunId } = await suspendedParent(c);
-    const approve = await c.post(`/runs/${childRunId}/interrupts/gate`, { resumeValue: { action: 'approve' } });
-    expect(approve.status, JSON.stringify(approve.body)).toBeLessThan(300);
-    expect(await waitFor(c, childRunId, (s) => TERMINAL.includes(s))).toBe('completed');
-    expect(await status(c, runId), 'today: nothing resumes the parent (the planned resume cascade)').toBe('waiting-approval');
+    const { runId, mirrorId, childRunId } = await suspendedParent(c);
+    const storage = tryDurableStorage()!;
+    process.env.OPENWOP_APPROVAL_GATE_DEFAULT_TIMEOUT_SEC = '1';
+    try {
+      const childGate = (await storage.listOpenInterrupts(bareRunId(childRunId)))[0]!;
+      expect(approvalGateDeadlineMs(childGate), 'control: the real gate has one').not.toBeNull();
+      expect(approvalGateDeadlineMs((await storage.getInterrupt(mirrorId))!)).toBeNull();
+    } finally { delete process.env.OPENWOP_APPROVAL_GATE_DEFAULT_TIMEOUT_SEC; }
     const cancel = await c.post(`/runs/${runId}/cancel`, {});
     expect(cancel.status, JSON.stringify(cancel.body)).toBeLessThan(300);
     expect(await waitFor(c, runId, (s) => TERMINAL.includes(s))).toBe('cancelled');

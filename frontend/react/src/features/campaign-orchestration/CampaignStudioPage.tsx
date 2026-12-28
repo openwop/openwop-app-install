@@ -12,7 +12,7 @@ import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
 import { Button } from '../../ui/Button.js';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router-dom';
+import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { PageHeader } from '../../ui/PageHeader.js';
 import { Notice } from '../../ui/Notice.js';
 import { RefusalText } from '../../ui/Refusal.js';
@@ -34,7 +34,19 @@ import { UnconfirmedAdsList } from './UnconfirmedAdsList.js';
 
 type TFn = ReturnType<typeof useTranslation>['t'];
 
+/** Budget and spend-cap alerts sent before 2026-12-26 link here with
+ *  `?tab=campaign-intelligence`. They open that page, with the action they staged. */
 export function CampaignStudioPage(): JSX.Element {
+  const [search] = useSearchParams();
+  if (search.get('tab') === 'campaign-intelligence') {
+    const rest = new URLSearchParams(search);
+    rest.delete('tab');
+    return <Navigate replace to={`/campaign-intelligence?${rest.toString()}`} />;
+  }
+  return <CampaignList />;
+}
+
+function CampaignList(): JSX.Element {
   const { t } = useTranslation('campaign-orchestration');
   const { t: tc } = useTranslation('common');
   const navigate = useNavigate();

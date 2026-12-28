@@ -314,7 +314,7 @@ const CLIENT_APPROVER_PREFIX = 'client-approver:';
 async function selfApprovalBlocked(tenantId: string, approval: PendingApproval, decider: DeciderIdentity): Promise<boolean> {
   const orgId = approval.orgId ?? '';
   const req = approval.changeSetRequestId ? await getRequest(tenantId, orgId, approval.changeSetRequestId) : null;
-  const submitters = [approval.changeSetProposedBy, req?.createdBy].filter((s): s is string => typeof s === 'string' && s !== '');
+  const submitters = [approval.changeSetProposedBy, req?.createdBy, ...(req?.createdFor ?? []), ...(approval.submitterCauses ?? [])].filter((s): s is string => typeof s === 'string' && s !== '');
   return selfApprovalBlockedCore({
     tenantId,
     approvalId: approval.approvalId,
@@ -329,7 +329,7 @@ async function selfApprovalBlocked(tenantId: string, approval: PendingApproval, 
 async function isChangeRequester(tenantId: string, approval: PendingApproval, decider: DeciderIdentity): Promise<boolean> {
   const orgId = approval.orgId ?? '';
   const req = approval.changeSetRequestId ? await getRequest(tenantId, orgId, approval.changeSetRequestId) : null;
-  const submitters = [approval.changeSetProposedBy, req?.createdBy].filter((s): s is string => typeof s === 'string' && s !== '');
+  const submitters = [approval.changeSetProposedBy, req?.createdBy, ...(req?.createdFor ?? []), ...(approval.submitterCauses ?? [])].filter((s): s is string => typeof s === 'string' && s !== '');
   return isAnyOfThem(tenantId, decider, submitters);
 }
 

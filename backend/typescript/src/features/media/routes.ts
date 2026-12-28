@@ -38,10 +38,9 @@ import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { requireCmsScope, type CmsScopeCtx } from '../cms/cmsScope.js';
 import { requireFeatureEnabled, requireString, optionalString as optString } from '../featureRoute.js';
 import type { Scope } from '../../host/accessControlService.js';
-import { isAllowedUploadMime, allowedUploadMimeList, storableContentType } from '../../host/allowedUploadMime.js';
+import { storeUpload, validateUpload } from './uploadIntake.js';
 import * as mediaStorage from './mediaStorage.js';
 import { getVerdict } from '../../host/creativeFidelity/verdictStore.js';
-import { createLogger } from '../../observability/logger.js';
 import {
   withOrgCapacity,
   createAsset,
@@ -72,45 +71,6 @@ import {
   type MediaAsset,
 } from './mediaService.js';
 import { callerSubject } from '../../host/requestSubject.js';
-
-const log = createLogger('features.media.routes');
-
-// Decoded-bytes cap for an inline upload. Default 32 MiB (was 8 MiB) so
-// NotebookLM-style audio/video transcription sources (ADR 0085) fit — a short
-// recording or a compressed podcast clip routinely exceeds 8 MiB. Overridable via
-// OPENWOP_MAX_UPLOAD_DECODED_BYTES for operators with larger media; very long
-// recordings should still ride the URL-served path / be segmented (ADR 0085 OQ-3).
-const MAX_DECODED_BYTES = process.env.OPENWOP_MAX_UPLOAD_DECODED_BYTES
-  ? Math.max(1024 * 1024, Number(process.env.OPENWOP_MAX_UPLOAD_DECODED_BYTES) || 0)
-  : 32 * 1024 * 1024;
-const MAX_DECODED_MIB = Math.round(MAX_DECODED_BYTES / (1024 * 1024));
-const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
-
-/** Validate an upload's bytes + type; return the decoded size and the type to
- *  STORE. Rejects non-base64 input, oversize content (on DECODED bytes), any MIME
- *  outside the shared allowlist, and bytes that are not the type they claim
- *  (ADR 0818 §2 — a mislabelled image is relabelled, HTML labelled as one is
- *  refused). The serve route's headers are the other half (ADR 0818 §1). */
-function validateUpload(contentBase64: string, declaredType: string): { decodedBytes: number; contentType: string } {
-  if (!BASE64_RE.test(contentBase64) || contentBase64.length % 4 !== 0) {
-    throw new OpenwopError('validation_error', 'Field `contentBase64` must be valid base64.', 400, { field: 'contentBase64' });
-  }
-  const decodedBytes = Buffer.byteLength(contentBase64, 'base64');
-  if (decodedBytes > MAX_DECODED_BYTES) {
-    // `validation_error` is the closest canonical code; the 413 status carries the size semantics.
-    throw new OpenwopError('validation_error', `Asset exceeds the maximum size (${MAX_DECODED_MIB} MiB).`, 413, { maxBytes: MAX_DECODED_BYTES });
-  }
-  if (!isAllowedUploadMime(declaredType)) {
-    throw new OpenwopError('validation_error', `contentType must be one of: ${allowedUploadMimeList()}`, 415, { contentType: declaredType });
-  }
-  const contentType = storableContentType(declaredType, Buffer.from(contentBase64, 'base64'));
-  if (!contentType) {
-    log.warn('media_upload_type_mismatch', { declaredType });
-    throw new OpenwopError('validation_error', `The file's contents are not a valid ${declaredType}.`, 415, { contentType: declaredType, reason: 'type_mismatch' });
-  }
-  if (contentType !== declaredType) log.info('media_upload_relabelled', { declaredType, storedType: contentType });
-  return { decodedBytes, contentType };
-}
 
 /** Org-scoped RBAC gate. ADR 0027: Media is always-on, so there is no toggle
  *  gate — only the org-scoped RBAC. ADR 0817: the CMS guard, so the reserved
@@ -189,46 +149,20 @@ export function registerMediaRoutes(deps: RouteDeps): void {
       const name = requireString(body.name, 'name');
       // ADR 1211 D5.1 — an optional owning project, validated before anything is stored.
       const ownerSubject = await resolveAssetOwnerSubject(tenantId, orgId, body.ownerSubject, { subject: user.userId });
-      // Validate bytes + MIME, then check the org has capacity — BOTH before
-      // storing, so a rejected upload never orphans bytes.
-      const { decodedBytes, contentType } = validateUpload(contentBase64, requireString(body.contentType, 'contentType'));
-      // ADR 0352 P2 — SHA-256 dedup BEFORE storing: identical bytes return the
-      // existing asset (200 + deduplicated) instead of a copy. Hash the decoded
-      // bytes so re-encoding differences can't defeat it.
-      const contentHash = createHash('sha256').update(Buffer.from(contentBase64, 'base64')).digest('hex');
-      const existing = await findAssetByContentHash(tenantId, orgId, contentHash, optString(body.collectionId), ownerSubject);
-      if (existing) {
-        // MEDIA-CODE-5 / CS-DATA-8 — a dedup hit merges the caller's NEW tags +
-        // missing marketing-facet fields into the existing row (existing values
-        // and name win) instead of silently discarding them.
-        const merged = await mergeAssetMetadataOnDedup(existing, { tags: body.tags, marketing: body.marketing });
-        res.status(200).json({ ...viewAsset(merged), deduplicated: true });
-        return;
-      }
-      const asset = await withOrgCapacity(tenantId, orgId, decodedBytes, async () => {
-        const stored = await mediaStorage.put(tenantId, { contentBase64, contentType, owner: { orgId, ...(ownerSubject ? { ownerSubject } : {}) } }); // ADR 1211 D4/D5.1
-        return createAsset({
-          tenantId,
-          orgId,
-          ...(optString(body.collectionId) ? { collectionId: optString(body.collectionId) } : {}),
-          ...(ownerSubject ? { ownerSubject } : {}),
-          name,
-          contentType,
-          sizeBytes: stored.sizeBytes,
-          storageRef: stored.storageRef,
-          serveToken: stored.serveToken,
-          tags: body.tags,
-          uploadedBy: user.userId,
-          contentHash,
-          bytes: Buffer.from(contentBase64, 'base64'), // #5928 ask 4 — width/height from the header
-          // ADR 0229 — optional provenance (derivedFrom / generatedBy:'ai' /
-          // prompt / model / rightsNote); sanitized + bounded in the service.
-          ...(body.lineage !== undefined ? { lineage: body.lineage } : {}),
-          // ADR 0352 P1 — optional typed marketing facet.
-          ...(body.marketing !== undefined ? { marketing: body.marketing } : {}),
-        });
+      const { asset, deduplicated } = await storeUpload({
+        tenantId, orgId, userId: user.userId, contentBase64, name,
+        contentType: requireString(body.contentType, 'contentType'),
+        ...(optString(body.collectionId) ? { collectionId: optString(body.collectionId) } : {}),
+        ...(ownerSubject ? { ownerSubject } : {}),
+        tags: body.tags,
+        // ADR 0229 — optional provenance (derivedFrom / generatedBy:'ai' /
+        // prompt / model / rightsNote); sanitized + bounded in the service.
+        ...(body.lineage !== undefined ? { lineage: body.lineage } : {}),
+        // ADR 0352 P1 — optional typed marketing facet.
+        ...(body.marketing !== undefined ? { marketing: body.marketing } : {}),
       });
-      res.status(201).json(viewAsset(asset));
+      if (deduplicated) res.status(200).json({ ...viewAsset(asset), deduplicated: true });
+      else res.status(201).json(viewAsset(asset));
     } catch (err) {
       next(err);
     }

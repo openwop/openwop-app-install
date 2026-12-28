@@ -38,6 +38,15 @@ export const RUN_CHILD_TABLES = [
   'dispatch_outbox',
 ] as const;
 
+/** Issue 7539 — child tables counted for a tenant through their parent, the way the
+ *  teardown deletes them: `[table, key, parent]`. */
+export const TENANT_COUNT_CHILDREN: ReadonlyArray<readonly [table: string, key: string, parent: string]> = [
+  ...RUN_CHILD_TABLES.map((t) => [t, 'run_id', 'runs'] as const),
+  ['chat_messages', 'session_id', 'chat_sessions'],
+  ['webhook_deliveries', 'subscription_id', 'webhooks'],
+  ['relay_outbound', 'relay_id', 'relay_devices'],
+];
+
 export type RunChildTable = (typeof RUN_CHILD_TABLES)[number];
 
 /** Tables with a `run_id` that deliberately outlives the run (a nullable pointer). */

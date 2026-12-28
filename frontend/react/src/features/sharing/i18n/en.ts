@@ -86,6 +86,9 @@ export const messages = {
   typeAppBuilderCanvas: 'App design',
 
   typeSlidesCanvas: "Slide deck",
+  typeCanvas: 'Canvas',
+  publicNoViewerTitle: 'This canvas can’t be shown here',
+  publicNoViewerBody: 'The link works, but this app has no viewer for this kind of canvas. Ask whoever shared it for a file instead.',
 
   // Public read-only viewer (ADR 0122 Phase 6)
   publicReadOnly: 'Read-only shared view',

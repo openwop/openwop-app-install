@@ -5,8 +5,8 @@
  * (`chat/reviews/ReviewCard.tsx`), portal sections (`features/collab/CollabPages.tsx`),
  * org-members sections (`orgs/MembersPanel.tsx`),
  * chat run-header workflow names
- * (`chat/hooks/chatSession/useTurnTransport.ts`), card-owned BYOK ref prefixes
- * (`byok/KeysPage.tsx`), agent Instructions- and Overview-tab panels (`agents/AgentWorkspacePage.tsx`),
+ * (`chat/hooks/chatSession/useTurnTransport.ts`), Keys page cards, providers and
+ * card-owned ref prefixes (`byok/KeysPage.tsx`), agent Instructions- and Overview-tab panels (`agents/AgentWorkspacePage.tsx`),
  * chat-header actions (`chat/ChatHeaderFeatureActions.tsx`), (core-shrink W2c)
  * project tabs (`features/projects/ProjectDetailPage.tsx`), "Record as decision"
  * recorders (`chat/decisions/useRecordDecision.tsx`) and channel members-pane panels
@@ -36,11 +36,15 @@ import {
   type AgentOverviewPanel,
   type FeatureChatHeaderAction,
   type FeatureChatMount,
+  type FeatureKeysPageCard,
+  type FeatureKeysPageProvider,
   type FeatureLazyExtensions,
   type FeatureOrgMemberSection,
   type FeaturePortalSection,
   type FeatureProfileTab,
+  type FeatureApprovalArtifactEditor,
   type FeatureReviewArtifactRenderer,
+  type FeatureSharedCanvasViewer,
   type FeatureReviewCardSection,
   type FrontendFeature,
   type ProjectTab,
@@ -77,6 +81,16 @@ export function featureReviewArtifactRenderers(): FeatureReviewArtifactRenderer[
   return LOADED.flatMap(({ feature, ext }) => [...(feature.reviewArtifactRenderers ?? []), ...(ext.reviewArtifactRenderers ?? [])]);
 }
 
+/** Issue 7222 — the editors a gate's draft can be changed with, in registry order. */
+export function featureApprovalArtifactEditors(): FeatureApprovalArtifactEditor[] {
+  return LOADED.flatMap(({ ext }) => [...(ext.approvalArtifactEditors ?? [])]);
+}
+
+/** ADR 1380 — the public viewers of shareable canvas types, for `sharing/SharedCanvasView`. */
+export function featureSharedCanvasViewers(): FeatureSharedCanvasViewer[] {
+  return LOADED.flatMap(({ ext }) => [...(ext.sharedCanvasViewers ?? [])]);
+}
+
 /** ADR 1031 P2 — review-card sections, rendered after the host's own. */
 export function featureReviewCardSections(): FeatureReviewCardSection[] {
   return LOADED.flatMap(({ ext }) => [...(ext.reviewCardSections ?? [])]);
@@ -110,9 +124,23 @@ export function featureWorkflowName(workflowId: string, lng: string): string {
   return '';
 }
 
-/** ADR 1031 P2 — BYOK ref prefixes owned by a feature's card. */
-export function featureCardOwnedCredentialRefPrefixes(): string[] {
-  return LOADED.flatMap(({ ext }) => [...(ext.cardOwnedCredentialRefPrefixes ?? [])]);
+/** ADR 1031 — what each feature adds to the Keys page: the ref prefixes its card owns,
+ *  its cards and its providers, with their owner. `loaded` is a test seam. */
+export function featureKeysPageParts(
+  loaded: ReadonlyArray<{ feature: Pick<FrontendFeature, 'id'>; ext: FeatureLazyExtensions }> = LOADED,
+): FeatureKeysPageParts[] {
+  return loaded.map(({ feature, ext }) => ({
+    featureId: feature.id,
+    ownedPrefixes: ext.cardOwnedCredentialRefPrefixes ?? [],
+    cards: ext.keysPageCards ?? [],
+    providers: ext.keysPageProviders ?? [],
+  })).filter((p) => p.ownedPrefixes.length + p.cards.length + p.providers.length > 0);
+}
+export interface FeatureKeysPageParts {
+  featureId: string;
+  ownedPrefixes: readonly string[];
+  cards: readonly FeatureKeysPageCard[];
+  providers: readonly FeatureKeysPageProvider[];
 }
 
 /** Core-shrink Wave 1 (ADR 1241) — the agent Instructions-tab panels, with their owner,

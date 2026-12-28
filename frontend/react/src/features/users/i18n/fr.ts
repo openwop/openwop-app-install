@@ -40,7 +40,7 @@ export const messages = {
   colStatus: 'Statut',
 
   // Empty state
-  noUsers: 'Aucun utilisateur pour le moment — ajoutez-en un ci-dessus, ou connectez-vous pour créer votre fiche.',
+  noUsers: 'Aucun utilisateur pour le moment — ajoutez-en un, ou connectez-vous pour créer votre fiche.',
 
   // Toasts
   userAdded: 'Utilisateur ajouté.',

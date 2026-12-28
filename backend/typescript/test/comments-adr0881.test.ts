@@ -13,6 +13,9 @@
  *  D8  host events for an org-visible target, none for a restricted one.
  *  D9  model-facing prose names every resource type (generated or pinned).
  *  D10 erasure strips a subject from other rows' mentions.
+ *  D11 a feature's registered type: its rule decides who reads and who is told, its toggle
+ *      gates it, and the chat tools name it. Red when `resolveCommentTarget` stops asking
+ *      the owner's toggle, or a registered type may take a name outside its feature.
  *
  * TST-CFD-1. Red when: the member check on mentions is dropped; a mention is
  * notified without resolving the target for that person; a reply stops notifying
@@ -26,7 +29,7 @@ import http from 'node:http';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const events = vi.hoisted(() => [] as Array<{ type: string; tenantId: string; payload: Record<string, unknown> }>);
 vi.mock('../src/host/hostEventDispatcher.js', async (orig) => ({
@@ -39,7 +42,9 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { getNotificationEmitter } from '../src/notifications/emitter.js';
 import type { NotificationRecord } from '../src/types.js';
-import { RESOURCE_TYPES, __targetFeatureIds, deleteSubjectComments, getComment, type Comment } from '../src/features/comments/commentsService.js';
+import { RESOURCE_TYPES, __targetFeatureIds, registerCanvasComments, registerCommentTarget, __resetCommentTargets, deleteSubjectComments, getComment, type Comment } from '../src/features/comments/commentsService.js';
+import { exportCommentsData } from '../src/features/comments/dataExport.js';
+import { createCanvasForTenant, deleteCanvasForTenant } from '../src/host/canvasSurface.js';
 import { registerCommentsAgentTools, COMMENTS_LIST_TOOL_ID, COMMENTS_POST_TOOL_ID } from '../src/features/comments/agentTools.js';
 import { builtinAgentTool } from '../src/host/agentToolProvider.js';
 import { createAsset } from '../src/features/media/mediaService.js';
@@ -253,6 +258,84 @@ describe('D9 — model-facing prose names every resource type', () => {
       expect(prompt, `prompt omits ${type}`).toContain(type);
       for (const t of tools) expect(t.def.description, `${t.def.name} omits ${type}`).toContain(type);
     }
+  });
+});
+
+describe('D11 — a feature registers its own commentable type', () => {
+  afterEach(() => __resetCommentTargets());
+
+  it('its own rule decides who reads and who is told; its toggle gates the type', async () => {
+    const { owner, ownerUserId, tenantId, orgId, editors: [a, b], base } = await workspace(2);
+    const may = new Set([ownerUserId, a!.userId]);
+    registerCommentTarget('crm.decision', {
+      featureId: 'crm',
+      validate: async (t, o, id, caller) => (t === tenantId && o === orgId && id === 'd1' && may.has(caller.subject ?? '')
+        ? { title: 'Oak floor', ownerId: ownerUserId, restricted: true, path: '/crm?decision=d1' } : null),
+    });
+    const crm = getToggleDefault('crm')!;
+    const thread = { resourceType: 'crm.decision', resourceId: 'd1' };
+    const read = `${base}?resourceType=crm.decision&resourceId=d1`;
+    await saveConfig({ ...crm, status: 'off' }, 'test');
+    expect((await a!.c.post<ErrBody>(base, { ...thread, body: 'x' })).status, 'owning feature off').toBe(404);
+    await saveConfig({ ...crm, status: 'on' }, 'test');
+
+    const before = events.length;
+    const { out, got } = await capture(tenantId, () => a!.c.post<Posted>(base, { ...thread, body: 'Is this the final one?', mentions: [b!.userId] }));
+    expect(out.status).toBe(201);
+    expect(out.body.unnotifiedMentions, 'someone the record refuses is not told').toEqual([b!.userId]);
+    expect(got.map((g) => [g.recipientUserId, g.actionUrl])).toEqual([[ownerUserId, '/crm?decision=d1']]);
+    expect(events.length, 'a restricted record emits no host event').toBe(before);
+    expect((await owner.get<{ comments: Comment[] }>(read)).body.comments.map((c) => c.body)).toEqual(['Is this the final one?']);
+    expect((await b!.c.get<ErrBody>(read)).status).toBe(404);
+    expect((await a!.c.post<ErrBody>(base, { ...thread, resourceId: 'd2', body: 'x' })).status).toBe(404);
+
+    registerCommentsAgentTools();
+    expect(JSON.stringify(builtinAgentTool(COMMENTS_POST_TOOL_ID)!.def.inputSchema)).toContain('crm.decision');
+    __resetCommentTargets();
+    expect((await owner.get<ErrBody>(read)).status, 'an uninstalled type is not a type').toBe(400);
+    expect(await getComment(tenantId, orgId, out.body.commentId, { subject: ownerUserId, audience: 'member' })).toBeNull();
+  });
+
+  it('D12 — any canvas type takes comments pinned to an element or a point; only its readers see them', async () => {
+    const { owner, ownerUserId, tenantId, orgId, editors: [a], base } = await workspace(1);
+    await saveConfig({ ...getToggleDefault('crm')!, status: 'on' }, 'test');
+    registerCanvasComments({
+      resourceType: 'crm.board', featureId: 'crm', canvasTypeId: 'canvas.board',
+      elementIds: (st) => (st.items as Array<{ id: string }>).map((i) => i.id), path: (c) => `/boards/${c.canvasId}`,
+    });
+    const state = { title: 'Living room', items: [{ id: 'sofa' }] };
+    const board = (await createCanvasForTenant(tenantId, { canvasTypeId: 'canvas.board', orgId, initialState: state })).canvasId!;
+    const mine = (await createCanvasForTenant(tenantId, { canvasTypeId: 'canvas.board', orgId, initialState: state, ownerSubject: { kind: 'user', id: ownerUserId } })).canvasId!;
+    const post = (c: typeof owner, resourceId: string, target?: unknown, subjectVersion = '1') =>
+      c.post<Posted & ErrBody>(base, { resourceType: 'crm.board', resourceId, body: 'Too dark', ...(target ? { anchor: { subjectVersion, target } } : {}) });
+
+    expect((await post(a!.c, board, { kind: 'element', sectionId: 'sofa' })).status).toBe(201);
+    expect((await post(owner, board, { kind: 'point', x: 0.25, y: 0.5 })).status).toBe(201);
+    expect((await post(owner, board)).status, 'the whole canvas').toBe(201);
+    expect((await post(owner, board, { kind: 'element', sectionId: 'lamp' })).status, 'not on the canvas').toBe(400);
+    expect((await post(owner, board, { kind: 'region', x: 0, y: 0, w: 1, h: 1 })).status).toBe(400);
+    expect((await post(owner, board, { kind: 'point', x: 0, y: 0 }, '2')).status, 'a version it never had').toBe(400);
+
+    const read = (id: string): string => `${base}?resourceType=crm.board&resourceId=${id}`;
+    const seen = await a!.c.get<{ comments: Comment[] }>(read(board));
+    expect(seen.body.comments.map((c) => c.anchor?.target.kind).sort()).toEqual(['element', 'point', undefined]);
+    expect((await post(owner, mine)).status).toBe(201);
+    expect((await a!.c.get<ErrBody>(read(mine))).status, 'someone else\'s private canvas').toBe(404);
+    expect((await post(a!.c, mine)).status).toBe(404);
+    const other = (await createCanvasForTenant(tenantId, { canvasTypeId: 'canvas.drawing', orgId, initialState: state })).canvasId!;
+    expect((await post(owner, other)).status, 'a canvas of another type').toBe(404);
+
+    const rows = async (): Promise<number> => ((await exportCommentsData(tenantId)).comments as unknown[]).length;
+    const before = await rows();
+    expect(await deleteCanvasForTenant(tenantId, board)).toBe(true);
+    await vi.waitFor(async () => expect(await rows()).toBe(before - 3));
+  });
+
+  it('refuses a name outside its feature, and a feature with no toggle', () => {
+    const validate = async (): Promise<null> => null;
+    expect(() => registerCommentTarget('cms.page', { featureId: 'crm', validate })).toThrow(/must be named 'crm\./);
+    expect(() => registerCommentTarget('crm.', { featureId: 'crm', validate })).toThrow(/must be named/);
+    expect(() => registerCommentTarget('no-such-feature.x', { featureId: 'no-such-feature', validate })).toThrow(/not a registered feature toggle/);
   });
 });
 

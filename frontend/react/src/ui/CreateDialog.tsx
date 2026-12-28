@@ -39,6 +39,7 @@ export function CreateDialog({
   onSubmit,
   onClose,
   errorFallback,
+  noValidate,
   children,
 }: {
   /** The dialog's heading and accessible name, e.g. "New project". */
@@ -56,6 +57,9 @@ export function CreateDialog({
   onClose: () => void;
   /** Shown when the thrown value carries no message. */
   errorFallback: string;
+  /** The page checks its fields itself and shows the error on the field, so the
+   *  browser's own unstyled bubble must not run first. */
+  noValidate?: boolean;
   children: ReactNode;
 }): JSX.Element {
   const { t } = useTranslation('common');
@@ -79,7 +83,7 @@ export function CreateDialog({
   return (
     <Modal label={title} onClose={busy ? () => undefined : onClose} error={error} errorAnnounce={error ?? undefined}>
       <h2 className="u-mt-0">{title}</h2>
-      <form className="u-flex u-flex-col u-gap-3" onSubmit={(e) => void submit(e)} aria-busy={busy || undefined}>
+      <form className="u-flex u-flex-col u-gap-3" noValidate={noValidate} onSubmit={(e) => void submit(e)} aria-busy={busy || undefined}>
         {children}
         <div className="action-bar u-justify-end">
           <Button variant="secondary" type="button" onClick={onClose} disabled={busy}>{ready ? t('cancel') : t('close')}</Button>

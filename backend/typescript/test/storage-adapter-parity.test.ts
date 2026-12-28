@@ -993,6 +993,7 @@ const CONTRACT_PG_MEM_INCOMPAT: ReadonlyMap<string, string> = new Map([
   ['kvExpiredPage / kvCountExpired: one selection, holds excluded, untenanted kept, keyset by (expires_at, key)', 'pg-mem returns no rows for `ns = $1 AND expires_at < $2 AND <the hold term>`, though each term alone matches, and with no held tenant too (measured 2026-12-22); SQLite and real Postgres run it'],
   ['kvNamespaceStats groups by the longest registered prefix', 'pg-mem cannot parse the grouped `unnest(ARRAY[…])` statement'],
   ['stamp backfill: unstamped page, stamp batch, count drops to zero', 'pg-mem cannot parse the keyset page (`ORDER BY k USING ~<~`)'],
+  ['JSON copy verification sweep (Postgres only): pages rows that have a copy, keeps a true copy, writes nothing', 'pg-mem cannot parse the `~>~` keyset page with `IS DISTINCT FROM` on jsonb; SQLite asserts the method is absent and the real-Postgres lane runs it'],
   ['JSON copy backfill (Postgres only): list, count over cap, fill, count', 'pg-mem cannot parse the size-capped page (`null::bigint` CASE)'],
   ['listHostExtTenantActivity anchors tenants on a JSON tenantId', 'pg-mem has no `timestamptz AT TIME ZONE text`'],
   ['relay outbound queue: oldest first, ack, delete, prune honours legal hold', 'pg-mem silently matches nothing for `= ANY($2)` (the ack)'],

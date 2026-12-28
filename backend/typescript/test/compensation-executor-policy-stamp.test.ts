@@ -52,6 +52,11 @@ import {
   compensationStatusForRunTree,
   markPlanRequested,
 } from '../src/host/compensationLedger.js';
+import { assertApprovalEligibility, getApproval } from '../src/host/approvalService.js';
+import { registerCompensationApprovalEligibility } from '../src/host/compensationRuntime.js';
+import { registerKeyIssuerLookup } from '../src/host/delegatedSubject.js';
+import { RUN_LIMITS_METADATA_KEY } from '../src/host/runLimits.js';
+import { actor } from './helpers/deciderIdentity.js';
 import type { WorkflowDefinition } from '../src/executor/types.js';
 import { COMPENSATION_TRIGGERS, type CompensationPolicy, type CompensationTrigger } from '../src/host/compensationUnwind.js';
 import type { Storage } from '../src/storage/storage.js';
@@ -374,6 +379,21 @@ describe('RFC 0151 §E — an operator START is a start, not a resume', () => {
       definition: def('wf.resume.existing', { triggers: ['node-failure'] }),
     });
     expect(out, 'a requested plan must still be resumable by an operator').not.toBeNull();
+  });
+
+  // ADR 0787 point 8. Sabotage: drop `submitterCauses` from `gateCompensationApproval`.
+  it('whoever was behind a limited run cannot approve the undo an operator asks for', async () => {
+    registerCompensationApprovalEligibility();
+    registerKeyIssuerLookup(async (id) => (id === 'k1' ? { issuer: 'user:carol', tenantId: T } : null));
+    const policy: CompensationPolicy = { triggers: ['operator-request'], approvalScope: 'all' };
+    const run = await newRun('wf.start.limited');
+    expect((await executeRun(storage, run, def('wf.start.limited', policy))).status).toBe('completed');
+    const limited = { ...run, status: 'failed' as const, metadata: { [RUN_LIMITS_METADATA_KEY]: { keys: ['apikey:k1'], people: ['user:alice'] } } };
+    await resumeUnwindForOperator({ storage, run: limited, definition: def('wf.start.limited', policy) });
+    const approval = await getApproval((await obligationsForRunTree(T, run.runId))[0]!.approvalId!);
+    expect(approval?.status).toBe('pending');
+    for (const who of ['user:alice', 'user:carol']) await expect(assertApprovalEligibility(T, actor(who), approval!), who).rejects.toThrow(/Separation of duties/);
+    await expect(assertApprovalEligibility(T, actor('user:bob'), approval!)).resolves.toBeUndefined();
   });
 });
 

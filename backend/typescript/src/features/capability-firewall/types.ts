@@ -19,6 +19,9 @@ export interface ToolCapabilityDescriptor {
   egress?: 'none' | 'safe-fetch' | 'host-mediated' | 'host-owned';
   scopes?: string[];
   kind?: 'fan-out';
+  /** Issue 7459 — what the tool does with a message to someone outside the workspace:
+   *  prepares it for a person, or sends it. Declared on the tool (`outboundMessage`). */
+  effect?: 'draft' | 'send';
 }
 
 /** One capability class — the unit a rule matches on. `{ kind: 'fan-out' }` is the
@@ -27,7 +30,8 @@ export type CapabilityClass =
   | { safetyTier: 'pure' | 'read' | 'write' | 'exec' }
   | { egress: 'none' | 'safe-fetch' | 'host-mediated' | 'host-owned' }
   | { scope: string }
-  | { kind: 'fan-out' };
+  | { kind: 'fan-out' }
+  | { effect: 'draft' | 'send' };
 
 /** A count-based predicate (ADR 0135 Phase 5): fires when the number of tool calls in a
  *  class this turn (prior + the call about to run) reaches `threshold`. `window` is

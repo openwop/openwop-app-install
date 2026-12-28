@@ -72,6 +72,13 @@ export interface AdopterItemOverride extends Omit<ItemOverride, 'tier'> {
   labelKey?: string;
   hint?: string;
   hintKey?: string;
+  /** Issue 7256 — more pages that light this entry, ADDED to the feature's own
+   *  `activeFor` (e.g. an adopter's setup pages light "Projects"). A path covers
+   *  every page under it. Highlight only: it opens and hides nothing. */
+  activeFor?: string[];
+  /** Issue 7256 — pages that must NOT light this entry, added to its own `notUnder`.
+   *  `notUnder` wins over `activeFor`. */
+  notUnder?: string[];
 }
 
 /** ADR 1106 D2 — an adopter-layer header. Adds a catalog key for the header's

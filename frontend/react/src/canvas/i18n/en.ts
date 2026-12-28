@@ -123,6 +123,11 @@ export const messages = {
   emptyCollection: 'Nothing here yet — add one from the palette.',
   back: 'Back',
   workspaceModes: 'Workspace modes',
+  // ADR 0510 §9 — the small-screen statement of a type's declared `touchSupport`.
+  // The key is built at run time (`touchLevel_${level}`); canvasTouchAndCap.test pins all three.
+  touchLevel_view: 'On a small touch screen you can look at this, but not change it. Open it on a larger screen to edit.',
+  touchLevel_present: 'On a small touch screen you can look at this and present it. Open it on a larger screen to edit.',
+  'touchLevel_light-edit': 'On a small touch screen you can make simple changes here. Open it on a larger screen for every tool.',
   workspaceStatus: 'Canvas status',
 
   // Type-gallery vocabulary (ADR 0314) — display names for picking a canvas

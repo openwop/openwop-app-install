@@ -169,6 +169,8 @@ export interface NotificationPreferences {
    *  dims them + suppresses counters. ABSENT (not `[]`) when never set — the
    *  backend PUT is merge-on-absent, so older blobs can't wipe mutes. */
   mutedConversations?: string[];
+  /** Requests this person put off: notification id → when it comes back (ISO). */
+  snoozed?: Record<string, string>;
   /** Schema version for future migration. */
   version: 1;
 }

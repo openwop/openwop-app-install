@@ -6368,7 +6368,7 @@ a.chip:hover { background: var(--paper); }
  * wrap; only this pin prevented it. Found by measuring at 360px (CT-CC-2), not
  * by reading — the cluster looks fine at every width a desktop review uses. */
 @media (max-width: 640px) {
-  .page-header__actions { flex-shrink: 1; min-width: 0; }
+  .page-header__actions, .page-header__actions > .action-bar { flex-shrink: 1; min-width: 0; }
 }
 
 @media (max-width: 640px) {
@@ -7206,6 +7206,8 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
 .board-head-trigger { display: inline-flex; align-items: center; gap: 5px; color: var(--ink-2); font-size: var(--text-sm); }
 .board-head-trigger strong { color: var(--ink); font-weight: var(--weight-head); }
 .board-head-spacer { flex: 1; }
+.board-head-due { display: inline-flex; flex-wrap: wrap; gap: var(--space-2); }
+.board-due-note { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); margin: 0 0 var(--space-3); color: var(--ink-2); font-size: var(--text-sm); }
 .board-menu { position: relative; }
 .board-menu-pop {
   position: absolute;
@@ -7502,6 +7504,13 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
 .u-flex { display: flex; }
 .u-iflex { display: inline-flex; }
 .u-grid { display: grid; }
+/* Issue 7640 — a grid child is never narrower than its longest unbreakable content (a
+ * no-wrap name, a select's longest option), so on a phone one long name made the whole
+ * page scroll sideways, and .u-truncate could not cut it. Zero specificity: any class wins. */
+@media (max-width: 839px) {
+  :where(.u-grid) > * { min-width: 0; }
+  :where(.action-bar) > * { max-width: 100%; }
+}
 /* Strip native button chrome to wrap a non-button-looking clickable (e.g. a
  * card whose whole body is the open-trigger). Inherits font/color; adds no look. */
 .u-button-bare { background: none; border: 0; padding: 0; font: inherit; color: inherit; cursor: pointer; text-align: inherit; }
@@ -7591,6 +7600,7 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
 /* sizing */
 .u-w-full { width: 100%; }
 .u-w-auto { width: auto; }
+:where(input, select, textarea):where(.u-w-auto) { max-width: 100%; } /* a long option never leaves its row (issue 7640) */
 .u-minw-0 { min-width: 0; }
 .u-minh-0 { min-height: 0; }
 
@@ -8532,6 +8542,8 @@ a.btn-accent-solid:hover { color: var(--color-on-scrim); }
 .notifprefs-section-title { margin: 0 0 var(--space-1-5); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-3); }
 
 /* NotificationsPage.tsx */
+/* One column that may shrink below its content's widest line, so a card fits a phone and its own content wraps or scrolls. */
+.notifpage-list { grid-template-columns: minmax(0, 1fr); }
 .notifpage-card-message { margin: 0 0 8px 0; }
 /* ADR 1125 D3 — unread is weight plus a dot, not a chip. */
 .notifpage-unread-dot { flex: 0 0 auto; width: 8px; height: 8px; border-radius: 50%; background: var(--clay-text); }
@@ -8969,8 +8981,6 @@ button.teampage-skill-chip:not(:disabled):hover { background: var(--clay-soft); 
 .publishing-links { display: grid; gap: 2px; }
 
 /* SharingPage.tsx (ADR 0013) */
-.sharing-layout { display: grid; grid-template-columns: minmax(260px, 360px) 1fr; gap: var(--space-4); align-items: start; }
-@media (max-width: 760px) { .sharing-layout { grid-template-columns: 1fr; } }
 .sharing-link { padding: var(--space-2); display: grid; gap: 2px; }
 .sharing-link-title { font-size: 0.9em; }
 .sharing-link-url { font-size: 0.8em; color: var(--ink-2); word-break: break-all; }
@@ -8981,8 +8991,7 @@ button.teampage-skill-chip:not(:disabled):hover { background: var(--clay-soft); 
 @media (max-width: 760px) {
   .media-layout,
   .kbase-layout,
-  .publishing-layout,
-  .sharing-layout {
+  .publishing-layout {
     grid-template-columns: 1fr;
   }
 }
@@ -13240,7 +13249,10 @@ a.dash-activity__row:hover .dash-activity__name { color: var(--clay-text); text-
   display: grid; place-items: center; min-height: 34px; border-radius: var(--radius);
   font-size: var(--text-sm);
 }
-.booking-month__day--off { color: var(--ink-3); opacity: 0.45; }
+/* #7813: no opacity — at 0.45 the date read 1.9:1 (light) / 2.64:1 (dark).
+   Muted ink keeps it legible; the strike-through and the missing cell border
+   are the non-colour cues that the day is off. */
+.booking-month__day--off { color: var(--ink-3); text-decoration: line-through; }
 .booking-month__day--on {
   border: 1px solid var(--rule); background: var(--paper); color: var(--ink);
   cursor: pointer; font-weight: var(--weight-head);

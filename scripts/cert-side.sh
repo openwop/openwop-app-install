@@ -40,6 +40,10 @@ SA_NAME=openwop-cert-side
 SA="$SA_NAME@$PROJECT.iam.gserviceaccount.com"
 SECRETS=(openwop-cert-session-secret openwop-cert-byok-key openwop-cert-storage-dsn openwop-cert-api-keys openwop-cert-sql-role-key)
 ACCOUNT_EMAILS=(cert-approver@openwop-cert.invalid cert-second@openwop-cert.invalid)
+# The tenant the operator key (keyA) is bound to: the ONE source for the api-key
+# binding, the bound people's workspace, and the side's UI-plugin operator trust.
+OPERATOR_TENANT=default
+TENANT_B=cert-tenant-b
 GC=(--project "$PROJECT" --account "$OPENWOP_DEPLOY_ACCOUNT")
 # Outside the repo, so no log, env file or bundle can be staged by accident.
 OUT_DIR="${OPENWOP_CERT_OUT_DIR:-$HOME/.openwop-cert/out}"
@@ -65,6 +69,8 @@ cleanup() {
 trap cleanup EXIT
 mkwork() { WORK="$(mktemp -d "${TMPDIR:-/tmp}/cert-side.XXXXXX")"; chmod 700 "$WORK"; }
 rnd() { openssl rand -hex "$1"; }
+# macOS ships LibreSSL as `openssl`, whose genpkey has no ed25519, so node makes the key.
+ed25519_pem() { node -e 'require("fs").writeFileSync(process.argv[1], require("crypto").generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 })' "$1"; }
 
 token() { gcloud auth print-access-token --account "$OPENWOP_DEPLOY_ACCOUNT"; }
 # The deploy account's token goes to curl in a 0600 header FILE (`-H @file`), never on
@@ -163,12 +169,12 @@ cmd_up() {
   put_secret openwop-cert-session-secret "$(rnd 32)"
   put_secret openwop-cert-byok-key "$(rnd 32)"
   put_secret openwop-cert-storage-dsn "postgres://postgres:$dbpass@/openwop?host=/cloudsql/$conn"
-  put_secret openwop-cert-api-keys "$keyA:default,$keyB:cert-tenant-b"
+  put_secret openwop-cert-api-keys "$keyA:$OPERATOR_TENANT,$keyB:$TENANT_B"
   put_secret openwop-cert-sql-role-key "$(rnd 32)"
 
   say "deploy $SERVICE at prod's digest (no build, min 0, max 1, no tags)"
   guard_name "$SERVICE"
-  node "$ROOT/scripts/lib/cert-side-env.mjs" --prod "$WORK/prod.json" --service "$SERVICE" > "$WORK/env.yaml"
+  node "$ROOT/scripts/lib/cert-side-env.mjs" --prod "$WORK/prod.json" --service "$SERVICE" --operator-tenant "$OPERATOR_TENANT" > "$WORK/env.yaml"
   gcloud run deploy "$SERVICE" --image "$digest" --region "$REGION" "${GC[@]}" --quiet \
     --service-account "$SA" --min-instances 0 --max-instances 1 --cpu 1 --memory 1Gi --no-cpu-throttling \
     --allow-unauthenticated --add-cloudsql-instances "$conn" --env-vars-file "$WORK/env.yaml" \
@@ -226,16 +232,25 @@ secret_value() { gcloud secrets versions access latest --secret "$1" "${GC[@]}";
 # Two script defects each cost a real attempt; each would have failed here in seconds.
 IDT_ORIGIN="${OPENWOP_CERT_IDT_ORIGIN:-https://identitytoolkit.googleapis.com}"
 WEB_KEY_REFERER='https://app.openwop.dev/'
+# The Identity Toolkit redirect is a TEST hook: the admin calls carry the deploy
+# account's bearer token, so any value but Google's own origin must be loopback.
+idt_origin_ok() { # origin
+  [ "$1" = https://identitytoolkit.googleapis.com ] || [[ "$1" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?$ ]]
+}
 cmd_preflight() {
   [ -n "$WORK" ] || mkwork
   say "preflight (read-only)"
+  idt_origin_ok "$IDT_ORIGIN" || die "preflight: OPENWOP_CERT_IDT_ORIGIN must be Google's origin or loopback (http://127.0.0.1:<port> / http://localhost:<port>); refusing $IDT_ORIGIN, which would receive the deploy account's token"
+  # A certification cut pins the webhook receiver's port (the tunnel), and the suite
+  # refuses more than one worker then (MEASURED 2026-12-26, the third attempt).
+  [ "${OPENWOP_CERT_MAX_WORKERS:-1}" = 1 ] || die "preflight: OPENWOP_CERT_MAX_WORKERS=${OPENWOP_CERT_MAX_WORKERS} — a certification cut with a pinned receiver port must run one worker"
   # 1. local tools the cut needs.
   cloudflared --version >/dev/null 2>&1 || die "preflight: cloudflared is not runnable (the webhook tunnel needs it)"
-  openssl genpkey -algorithm ed25519 -out "$WORK/pf.pem" 2>/dev/null && node -e 'require("crypto").createPrivateKey(require("fs").readFileSync(process.argv[1]))' "$WORK/pf.pem" \
-    || die "preflight: openssl cannot make an ed25519 key node can read (the dry cut's throwaway key)"
+  ed25519_pem "$WORK/pf.pem" && node -e 'require("crypto").createPrivateKey(require("fs").readFileSync(process.argv[1]))' "$WORK/pf.pem" \
+    || die "preflight: node cannot make an ed25519 key it can read (the dry cut's throwaway key)"
   rm -f "$WORK/pf.pem"
   [ -x "$ROOT/backend/typescript/node_modules/.bin/openwop-conformance" ] || die "preflight: no suite CLI (npm ci in backend/typescript)"
-  echo "  tools: cloudflared, openssl ed25519, suite CLI"
+  echo "  tools: cloudflared, node ed25519, suite CLI"
   # 2. the browser sign-in, with the SPA's Referer, on an address that does not exist:
   #    a 400 credential error means the key accepted the call; a 403 means it did not.
   local key code msg; key="$(firebase_web_key)"; [ -n "$key" ] || die "preflight: no VITE_FIREBASE_API_KEY in frontend/react/.env.production"
@@ -285,6 +300,14 @@ cmd_cut() {
   local keyA keyB
   keyA="$(cut -d, -f1 "$WORK/binding" | cut -d: -f1)"; keyB="$(cut -d, -f2 "$WORK/binding" | cut -d: -f1)"
   [ -n "$keyA" ] && [ -n "$keyB" ] || die "the api-key binding is malformed"
+  [ "$(cut -d, -f1 "$WORK/binding" | cut -d: -f2-)" = "$OPERATOR_TENANT" ] || die "the operator key is not bound to $OPERATOR_TENANT"
+  # RFC 0158: the suite must observe for at least the host's declared recovery bound,
+  # or 0158.kill-during-execution is BLOCKED and the cut cannot be signed (attempt 4).
+  curl -fsS --max-time 20 -H "Authorization: Bearer $keyA" -H 'OpenWOP-Version: 2' "$url/host/durability/bound" > "$WORK/bound.json" \
+    || die "could not read the side service's declared recovery bound ($url/host/durability/bound)"
+  DURABILITY_CEILING_MS="$(node "$ROOT/scripts/lib/cert-side-durability.mjs" < "$WORK/bound.json")" \
+    || die "the side service declares no readable recovery bound; refusing to guess the observation ceiling"
+  echo "  durability observation ceiling: ${DURABILITY_CEILING_MS} ms (the declared bound plus margin)"
   mkdir -p -m 700 "$OUT_DIR"
   local gate_rc dry real
   dry="$OUT_DIR/v2-side-openwop-app-cert-side-${sha:0:12}-DRYRUN.json"
@@ -322,10 +345,10 @@ cmd_cut() {
 
 run_one() { # url keyA keyB sha out tag [signing.pem kid]
   local url="$1" keyA="$2" keyB="$3" sha="$4" out="$5" tag="$6" pem="${7:-}" kid="${8:-}"
-  OPENWOP_CERT_OPERATOR_KEY="$keyA" node "$ROOT/scripts/cert-side-driver.mjs" --base "$url" --out "$WORK/bound-$tag.env" \
+  OPENWOP_CERT_OPERATOR_KEY="$keyA" node "$ROOT/scripts/cert-side-driver.mjs" --base "$url" --out "$WORK/bound-$tag.env" --operator-tenant "$OPERATOR_TENANT" \
     --firebase-api-key "$(firebase_web_key)" --emails "${ACCOUNT_EMAILS[0]},${ACCOUNT_EMAILS[1]}" \
     --set-passwords "$PROJECT" --admin-token-cmd "gcloud auth print-access-token --account $OPENWOP_DEPLOY_ACCOUNT"
-  if [ -z "$pem" ]; then pem="$WORK/throwaway.pem"; kid=dryrun-throwaway-not-a-host-key; openssl genpkey -algorithm ed25519 -out "$pem" 2>/dev/null; fi
+  if [ -z "$pem" ]; then pem="$WORK/throwaway.pem"; kid=dryrun-throwaway-not-a-host-key; ed25519_pem "$pem"; fi
   start_tunnel
   local optouts; optouts="$(node "$ROOT/scripts/lib/conformance-opt-outs.mjs" --major 2 --discovery-url "$url/.well-known/openwop")"
   echo "  opt-outs: $optouts"
@@ -333,8 +356,9 @@ run_one() { # url keyA keyB sha out tag [signing.pem kid]
   ( cd "$ROOT/backend/typescript" && set -a && . "$WORK/bound-$tag.env" && set +a && \
     OPENWOP_API_KEY="$keyA" OPENWOP_TEST_SECONDARY_API_KEY="$keyB" OPENWOP_TEST_TENANT_B_API_KEY="$keyB" \
     OPENWOP_OPTED_OUT_PROFILES="$optouts" OPENWOP_IMPLEMENTATION_VERSION="$version" \
+    OPENWOP_DURABILITY_OBSERVATION_CEILING_MS="${DURABILITY_CEILING_MS:?derived in cmd_cut}" \
     node node_modules/.bin/openwop-conformance --base-url "$url" --target-major 2 --bundle-version 3 --require-behavior \
-      --max-workers "${OPENWOP_CERT_MAX_WORKERS:-2}" --impl openwop-app-cert-side \
+      --max-workers "${OPENWOP_CERT_MAX_WORKERS:-1}" --impl openwop-app-cert-side \
       --host-build "image-digest:sha256:$sha" --signing-key "$pem" --signing-key-id "$kid" --certify "$out" ) \
     > "$OUT_DIR/certify-$tag.log" 2>&1 || true
   tail -4 "$OUT_DIR/certify-$tag.log"

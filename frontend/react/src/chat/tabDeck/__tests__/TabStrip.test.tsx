@@ -8,6 +8,7 @@
  */
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
+import axe from 'axe-core';
 import { TabStrip } from '../TabStrip.js';
 
 function setup(overrides: Partial<Parameters<typeof TabStrip>[0]> = {}) {
@@ -25,8 +26,8 @@ function setup(overrides: Partial<Parameters<typeof TabStrip>[0]> = {}) {
     onNewTab: vi.fn(),
     ...overrides,
   };
-  render(<TabStrip {...props} />);
-  return props;
+  const { container } = render(<TabStrip {...props} />);
+  return { ...props, container };
 }
 
 describe('TabStrip — APG tablist (ADR 0140 P4)', () => {
@@ -42,6 +43,21 @@ describe('TabStrip — APG tablist (ADR 0140 P4)', () => {
     // Literal ids — the scheme is the claim (the deck's panels use the same ids).
     expect(a.id).toBe('tab-a');
     expect(a.getAttribute('aria-controls')).toBe('tabpanel-a');
+  });
+
+  it('#7639: the tablist owns only the tabs — axe passes with pin/close buttons in each cell', async () => {
+    const { container } = setup({ onRename: vi.fn(), onPopOut: vi.fn() });
+    const failures = async (): Promise<string[]> => {
+      const res = await axe.run(container, { runOnly: { type: 'rule', values: ['aria-required-children'] } });
+      return res.violations.flatMap((v) => v.nodes.map((n) => n.target.join(' ')));
+    };
+    expect(screen.getAllByRole('button', { name: /^(Pin|Unpin|Close) / }).length).toBe(4);
+    expect(await failures()).toEqual([]);
+    expect(screen.getByRole('tablist').getAttribute('aria-owns')).toBe('tab-a tab-b');
+    // A tab being renamed is an input, not a tab: it leaves aria-owns.
+    fireEvent.doubleClick(screen.getAllByRole('tab')[0]!);
+    expect(screen.getByRole('tablist').getAttribute('aria-owns')).toBe('tab-b');
+    expect(await failures()).toEqual([]);
   });
 
   it('roving tabindex: only the active tab is in the tab order', () => {

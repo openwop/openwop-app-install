@@ -12,6 +12,7 @@
  *   - `dispatchRunInBackground(...)` — the `setImmediate(executeRun)` tail.
  */
 
+import { RUN_LIMITS_METADATA_KEY } from './runLimits.js';
 import { randomUUID } from 'node:crypto';
 import type { RunOwnerStamp } from './runOwner.js';
 import type { RunRecord } from '../types.js';
@@ -110,9 +111,12 @@ const log = createLogger('run-dispatch');
 // experiment promotion). Reserved so no caller can pick that person.
 // `orgScopeSubjectStartedRun` (ADR 1211 D5.1) says that person started the run in
 // person, which lets it open the project files they can open. Host-stamped only.
+// `openwop-app.runLimits` (ADR 0787, 2026-12-26) lists the keys whose limits bind the
+// run (`host/runLimits.ts`). Only that module writes it: a caller who could set it could
+// pick, or drop, the limits of their own run.
 // `openwop-app.parentStep` (ADR 1011) says which step of the parent run started a
 // sub-workflow child. The dispatcher writes it after this strip.
-const RESERVED_RUN_METADATA_KEYS = ['definitionRevision', 'definitionResolvedFrom', 'launchResolved', 'costUsd', 'costTokens', 'costByNode', 'costStampV', 'costInheritedUsd', 'costByModel', 'debug', 'eval', 'redriveOf', 'onlineEvalScored', 'compaction', 'personalTenant', 'owner', 'traceContext', 'nodePinMismatches', 'teamLedger', 'orgScopeSubject', 'orgScopeSubjectStartedRun', 'intentLedger', 'intentLedgerApprovals', 'campaignGoal', 'campaignAutonomy', 'campaignForkPosture', 'openwop-app.experiments', 'openwop-app.agentBindings', 'clientContext', 'openwop-app.playbook', 'openwop-app.clientReportPeriod', 'openwop-app.agentClarification', 'planExempt', 'planExemptPersonalTenant', 'openwop-app.keyIssuer', PARENT_STEP_KEY] as const;
+const RESERVED_RUN_METADATA_KEYS = ['definitionRevision', 'definitionResolvedFrom', 'launchResolved', 'costUsd', 'costTokens', 'costByNode', 'costStampV', 'costInheritedUsd', 'costByModel', 'debug', 'eval', 'redriveOf', 'onlineEvalScored', 'compaction', 'personalTenant', 'owner', 'traceContext', 'nodePinMismatches', 'teamLedger', 'orgScopeSubject', 'orgScopeSubjectStartedRun', 'intentLedger', 'intentLedgerApprovals', 'campaignGoal', 'campaignAutonomy', 'campaignForkPosture', 'openwop-app.experiments', 'openwop-app.agentBindings', 'clientContext', 'openwop-app.playbook', 'openwop-app.clientReportPeriod', 'openwop-app.agentClarification', 'planExempt', 'planExemptPersonalTenant', 'openwop-app.keyIssuer', RUN_LIMITS_METADATA_KEY, PARENT_STEP_KEY] as const;
 /**
  * The run-attribution blocks (`heartbeat`/`schedule`/`kanban`/`approval`) are
  * host-written: the scheduler, the kanban trigger, the heartbeat and approval

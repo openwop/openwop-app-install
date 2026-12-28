@@ -30,6 +30,7 @@
  * @see scheduler.ts for the trigger-rule + condition evaluation.
  */
 
+import { applyRunLimits, runLimitsOf, withRunLimits } from '../host/runLimits.js';
 import { APPROVAL_DATA_LOOPBACK_FIELD, LOOPBACK_CAP_KIND, LOOPBACK_LIMIT_ERROR_CODE, LOOPBACK_LIMIT_EVENT } from './loopbackWire.js';
 import { runAiDefaultFor, runCredentialRefFor } from '../host/runAiDefault.js';
 import { multiAgentPhaseGates } from '../host/multiAgentPhases.js';
@@ -66,6 +67,8 @@ import {
 import { resolveUserNamedSecret } from '../byok/userNamedSecret.js';
 import { persistRunArtifact } from '../host/runArtifactStore.js';
 import { buildInterruptRequestedPayload, GATE_PREVIEW_ARTIFACT_TYPE } from './interruptRequestedPayload.js';
+import { SUBWORKFLOW_WAIT_KEY } from '../host/subWorkflowMirrorGuard.js';
+import { answeredSubWorkflowWait } from '../host/dispatchWaitAll.js';
 import { unwrapDerived, deriveRecordedResolutions, isRecordedRejection, parentResolutionForKey, derivedResolvedValue } from './forkReplayResolutions.js';
 import { AGENT_CLARIFICATION_PROFILE } from '../host/clarificationLift.js';
 import { ensureApprovalPreview } from './gatePreview.js';
@@ -125,7 +128,7 @@ import { armRunAbort, isDeadlineAbort, notifyRunTerminal, runAbortSignal, runPau
 // exactly here, so both halves of the cancel story read one definition.
 import { isTerminalRunStatus } from '@openwop/openwop';
 import { emitRunFailureNotification } from '../notifications/notify.js';
-import { snapshotRunVariables, setRunVariable, hydrateRunVariables, seedRunVariables, deferredConfigurableInputs, applyForwardedParams, redactCompletedRunVariables } from '../host/variablesRuntime.js';
+import { snapshotRunVariables, setRunVariable, hydrateRunVariables, refreshRunVariables, saveRunVariables, seedRunVariables, deferredConfigurableInputs, applyForwardedParams, redactCompletedRunVariables } from '../host/variablesRuntime.js';
 import { stampRunCostOnTerminal } from '../observability/costEmitter.js';
 import { foldWorkflowSpendOnTerminal } from '../host/workflowBudgets.js';
 import { scoreOnlineEvalsOnTerminal } from '../host/workflowEvalOnline.js';
@@ -1357,6 +1360,7 @@ async function runOneNodeBody(input: {
   // and used by BOTH placements: the in-process path wraps `module.execute` in
   // it, and the isolated path hands the very same object to the dispatch record
   // so the broker can re-establish it around each host-call.
+  const runLimits = runLimitsOf(run.metadata as Record<string, unknown> | undefined);
   const effectCtx: RunEffectContext = {
     runId: run.runId,
     replaying: Boolean(input.sourceOutcomes),
@@ -1369,6 +1373,7 @@ async function runOneNodeBody(input: {
     tenantId: run.tenantId,
     attempt: input.attempt ?? 1,
     startedSeq: started.sequence,
+    ...(runLimits ? { runLimits } : {}),
     ...(input.childInDoubt !== undefined ? { childInDoubt: input.childInDoubt } : {}),
     // ADR 1002 D4 — where a replay fork's agent tools read recorded results.
     ...(input.replayInvocationsFromRunId ? { replaySourceRunId: input.replayInvocationsFromRunId } : {}),
@@ -1926,9 +1931,12 @@ export function executeRun(
   rawDefinition: WorkflowDefinition,
   options: ExecuteRunOptions = {},
 ): Promise<ExecuteRunResult> {
+  // A run whose pinned definition is gone resolves to the current head, which may have a
+  // different writer than the one stamped at creation.
+  applyRunLimits(run, rawDefinition);
   // ADR 1189 (ISO-5) — the run's database transactions carry the run's tenant
   // (`app.tenant_id`), whichever request or daemon launched it.
-  return runUnderWorkerContract(async () => {
+  return withRunLimits(run.metadata, () => runUnderWorkerContract(async () => {
     // RFC 0256 §D (ADR 1011 P2g) — the sweeper reclaims a run this process lost
     // only once no execution of it is still in flight here.
     const endLocal = beginLocalExecution(run.runId);
@@ -1952,7 +1960,7 @@ export function executeRun(
     } finally {
       endLocal();
     }
-  }, { tenantId: run.tenantId });
+  }, { tenantId: run.tenantId }));
 }
 
 /**
@@ -2232,7 +2240,9 @@ async function executeRunBody(input: ExecuteRunBodyInput): Promise<ExecuteRunRes
   // before executing. No-ops when already cached (the common in-process path);
   // on a sweeper re-dispatch to another instance they recover the state the
   // crashed instance wrote, instead of running with empty state.
-  await hydrateRunVariables(run.runId);
+  // A run that already started may have gone on elsewhere since it was cached here.
+  if (run.status === 'pending' && !isResume) await hydrateRunVariables(run.runId);
+  else await refreshRunVariables(run.runId);
   // The durable run/outbox may commit before the starter seeds its variable
   // bag, then lose the process (or the insert acknowledgement). Only a fresh,
   // never-started run may reconstruct that initial bag from accepted inputs.
@@ -2644,6 +2654,30 @@ async function executeRunBody(input: ExecuteRunBodyInput): Promise<ExecuteRunRes
       suspendedIds = suspendedIds.filter((id) => !done.has(id));
       log.info('fork_gate_derived_from_source', { runId: run.runId, parentRunId: run.parentRunId, gates: derived.map((d) => ({ nodeId: d.nodeId, decision: d.payload['decision'], ...(d.conflict ? { conflict: true } : {}) })) });
     }
+    // ADR 0964 D3 — a fork taken while a step waited for its child. That child belongs to the
+    // source and resumes only the source. A replay has no recorded outcome to serve, so it
+    // fails; a branch starts a child of its own. A wait this fork opened itself is kept.
+    if (run.forkMode !== undefined) {
+      const ownOpen = new Set((await suspend.listOpen(run.runId)).map((i) => i.nodeId));
+      for (const id of suspendedIds.filter((s) => !ownOpen.has(s) && definition.nodes.find((n) => n.nodeId === s)?.typeId === 'core.subWorkflow')) {
+        // This fork's own answered wait, or for a replay the source's, when the cut falls after
+        // the answer (one answered later was derived above).
+        const last = await answeredSubWorkflowWait(storage, run.runId, id, suspendedKinds.get(id) ?? 'approval');
+        const own = last && (last.runId === run.runId || run.forkMode === 'replay') ? last : null;
+        if (!own && run.forkMode === 'replay') {
+          await emitTerminalFailure({
+            storage, runId: run.runId, nodeId: id, failedNodeId: id,
+            error: { code: 'replay_source_missing', message: `Replay fork: the sub-workflow step '${id}' was still waiting for its child in the source run, so there is no recorded outcome to replay.` },
+          });
+          return { status: 'failed' };
+        }
+        const ownKey = (own?.data as { __resumeKey?: unknown } | undefined)?.__resumeKey;
+        if (own) reinvokeResolutions.set(id, { resumeKey: typeof ownKey === 'string' ? ownKey : SUBWORKFLOW_WAIT_KEY, value: own.resolvedValue });
+        snapshot.nodeState.set(id, 'ready');
+        suspendedKinds.delete(id);
+        suspendedIds = suspendedIds.filter((s) => s !== id);
+      }
+    }
     const forked = await ensureForkInterrupts({ storage, suspend, run, suspendedNodeIds: suspendedIds });
     if (forked.unrecoverable.length > 0) {
       await emitTerminalFailure({
@@ -2876,7 +2910,8 @@ async function executeRunBody(input: ExecuteRunBodyInput): Promise<ExecuteRunRes
       // A seeded resolution is served only to the visit it belongs to, under the
       // node's own key (the host key carries `#v<n>` past visit 0).
       const seeded = reinvokeResolutions.get(nodeId);
-      const seededKey = seeded && loopVisits ? nodeResumeKey(seeded.resumeKey, visit) : seeded?.resumeKey;
+      // A sub-workflow wait opened before its key existed carries it without a round suffix.
+      const seededKey = seeded && loopVisits && seeded.resumeKey !== SUBWORKFLOW_WAIT_KEY ? nodeResumeKey(seeded.resumeKey, visit) : seeded?.resumeKey;
       const suspendResolution = seeded && seededKey !== undefined ? { resumeKey: seededKey, value: seeded.value } : undefined;
       const loopback = suspendResolution ? loopbackFor(nodeId, suspendResolution.value) : undefined;
       const inputsByPort = buildNodeInputs(nodeId, graph, snapshot, run.inputs);
@@ -3055,6 +3090,7 @@ async function executeRunBody(input: ExecuteRunBodyInput): Promise<ExecuteRunRes
             nodeId,
             role: 'gate-preview',
             output: inputsByPort,
+            ...(typeof nodeRef.config?.artifactType === 'string' ? { declaredType: nodeRef.config.artifactType } : {}),
             now: new Date().toISOString(),
           });
         }
@@ -3657,6 +3693,8 @@ async function finalizeRun(input: {
         /* best-effort, like the live write */
       }
     }
+    // ADR 0964 D3 — a parent on another instance reads the child's variables from the store.
+    if (run.parentRunId && run.forkMode === undefined) await saveRunVariables(run.runId);
     await eventLog.append({
       runId: run.runId,
       type: 'run.completed',

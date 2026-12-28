@@ -15,6 +15,7 @@ import { useNotificationStore } from './notifications/notificationStore.js';
 // with no model vendor), so an eager import made every visitor pay for a
 // component almost nobody sees. Found when main's ENTRY went 6 B over budget.
 const InMemoryHostBanner = lazy(() => import('./builder/InMemoryHostBanner.js').then((m) => ({ default: m.InMemoryHostBanner })));
+const WriteQueueNotice = lazy(() => import('./sw/writeQueue.js').then((m) => m.loadWriteQueueNotice()).then((m) => ({ default: m.WriteQueueNotice })));
 const VendorSetupPrompt = lazy(() => import('./chrome/VendorSetupPrompt.js').then((m) => ({ default: m.VendorSetupPrompt })));
 const NetworkInspectorMount = lazy(() => import('./devtools/NetworkInspectorMount.js').then((m) => ({ default: m.NetworkInspectorMount })));
 const NotificationPanel = lazy(() => import('./notifications/NotificationPanel.js').then((m) => ({ default: m.NotificationPanel })));
@@ -88,7 +89,7 @@ import { matchBlogRoute } from './features/site/blogRoute.js';
 import { matchPricingRoute } from './features/site/pricingRoute.js';
 import { matchPrivacyRoute, privacyRedirect } from './features/site/privacyRoute.js';
 import { PRIVACY_HREF } from './brand/privacyHref.js';
-import { FRONTEND_FEATURES, featureGlobalOverlays, findFeaturePublicRoute, lastKnownEntitlementFeatureIds } from './features/registry.js';
+import { FRONTEND_FEATURES, featureGlobalOverlays, findFeaturePublicRoute, anyWriteQueue, lastKnownEntitlementFeatureIds } from './features/registry.js';
 import { resolvePublicChrome } from './chrome/publicChrome.js';
 import { config } from './client/config.js';
 import { AutoSeedExampleData } from './chrome/AutoSeedExampleData.js';
@@ -110,6 +111,7 @@ const entitlementKeyOf = (f: FeatureRoute): string | undefined => f.ownerFeature
 /** ADR 0873 D12 — the features whose online entitlement answers are kept as
  *  last-known offline grants. Fixed for the build, so computed once. */
 const LAST_KNOWN_ENTITLEMENT = lastKnownEntitlementFeatureIds();
+const WRITE_QUEUE = anyWriteQueue();
 import { Toaster } from './ui/toast.js';
 const WalkthroughOverlayHost = lazy(() => import('./walkthroughs/WalkthroughOverlayHost.js').then((m) => ({ default: m.WalkthroughOverlayHost })));
 // ADR 0378 P4 — boot-eager triggers for the core-page walkthrough packs (each
@@ -491,6 +493,8 @@ export function App() {
         <Suspense fallback={null}><InMemoryHostBanner /></Suspense>
         {/* ADR 0640 — a rate limit presents as many unrelated failures; say so once. */}
         <RateLimitBanner />
+        {/* ADR 0873 D14 — only in a build where a feature may queue writes offline. */}
+        {WRITE_QUEUE ? <Suspense fallback={null}><WriteQueueNotice /></Suspense> : null}
         {/* ADR 1217 D6 — superadmins only: a Data Health check needs an operator. */}
         <DataHealthBanner />
         <NavTelemetry />

@@ -41,7 +41,7 @@ import { declarePiiFields } from '../../host/dataClassification.js';
 import { onCanvasDeleted } from '../../host/canvasLifecycle.js';
 import { onConversationDeleted } from '../../host/conversationLifecycle.js';
 import { vendorPublicBase } from '../featureRoute.js';
-import { RESOURCE_TYPES, shareResolverFor, registeredShareResourceTypes, shareResourceNotFound, type ResourceType, type ShareCard, type ShareResolver } from './shareResolverRegistry.js';
+import { BUILTIN_CANVAS_SHARE_TYPES, RESOURCE_TYPES, isShareResourceType, shareResolverFor, registeredShareResourceTypes, shareResourceNotFound, type CanvasShareType, type ResourceType, type ShareCard, type ShareResolver } from './shareResolverRegistry.js';
 import './coreShareResolvers.js'; // S2 — registers sharing's own `conversation` + `collab_invite` resolvers
 
 const MAX = {
@@ -562,8 +562,8 @@ export async function createLink(
   access: ShareMintAccess = { lane: 'member' },
 ): Promise<ShareLink & { token: string }> {
   const resourceType = input.resourceType;
-  if (typeof resourceType !== 'string' || !(RESOURCE_TYPES as readonly string[]).includes(resourceType)) {
-    throw new OpenwopError('validation_error', `\`resourceType\` MUST be one of: ${RESOURCE_TYPES.join(', ')}.`, 400, { field: 'resourceType' });
+  if (!isShareResourceType(resourceType)) {
+    throw new OpenwopError('validation_error', `\`resourceType\` MUST be one of: ${[...new Set<string>([...RESOURCE_TYPES, ...registeredShareResourceTypes()])].join(', ')}.`, 400, { field: 'resourceType' });
   }
   // A resourceId is an OPAQUE REFERENCE, not free text: the free-text secret
   // scrub would mangle any >=40-char id (it silently redacted `canvas-<uuid>`
@@ -594,7 +594,7 @@ export async function createLink(
   // per-resolver `validate` checks booking/sign used to carry). A tenant with
   // the owning feature OFF cannot mint a public link to it; uniform 404, same
   // shape as a missing resource. ADR 0820 G4: a member mint also needs the plan.
-  await assertMintAccess(resourceType as ResourceType, tenantId, actor, resourceId, access);
+  await assertMintAccess(resourceType, tenantId, actor, resourceId, access);
 
   // The resource MUST exist in THIS (tenant, org) — cross-org/tenant id 404s — in a
   // mintable status, AND the MINTER must be entitled to publish it (ADR 0887 D1:
@@ -610,7 +610,7 @@ export async function createLink(
     tokenHash: minted.hash,
     tenantId,
     orgId,
-    resourceType: resourceType as ResourceType,
+    resourceType,
     resourceId,
     ...(label !== undefined ? { label } : {}),
     createdBy: actor,
@@ -712,12 +712,14 @@ export async function backfillLinkDeadAt(): Promise<number> {
  *  public URL to a deleted resource forever, which is precisely the permanent
  *  orphan WF-SHARE-3/4 exist to remove. So this is back to the complete scan +
  *  exact filter, the same completeness-over-speed trade teardown takes, and for
- *  the same reason. It runs on resource DELETE (rare), not on a hot path. */
-export async function purgeLinksForResource(tenantId: string, resourceType: ResourceType, resourceId: string): Promise<number> {
+ *  the same reason. It runs on resource DELETE (rare), not on a hot path.
+ *  `keepToken` spares one link: the replacement just minted (an invite sent again). */
+export async function purgeLinksForResource(tenantId: string, resourceType: ResourceType, resourceId: string, keepToken?: string): Promise<number> {
   if (!tenantId) return 0; // fail-closed — never a global purge
   let purged = 0;
+  const keep = keepToken !== undefined ? keyOf(keepToken) : undefined;
   for (const l of await links.list()) {
-    if (l.tenantId === tenantId && l.resourceType === resourceType && l.resourceId === resourceId) {
+    if (l.tenantId === tenantId && l.resourceType === resourceType && l.resourceId === resourceId && l.tokenHash !== keep) {
       // The frame-view cascade rides `links`' own delete hook now (one choke).
       await links.delete(l.tokenHash);
       schedulePublicAssetResync('share-link', l.tenantId, l.tokenHash); // ADR 1122 P1b
@@ -1459,10 +1461,8 @@ registerSubjectExporter(exportSharingSubject, { mirrors: ['eraseSharingSubject',
 // Registered from the feature into the host seam — the sanctioned inversion; the
 // host never imports features.
 onCanvasDeleted('sharing', async ({ tenantId, canvasId, canvasTypeId }) => {
-  const type: ResourceType | null = canvasTypeId === 'canvas.app-builder' ? 'app_builder_canvas'
-    : canvasTypeId === 'canvas.slides' ? 'slides_canvas'
-      : null;
-  if (!type) return; // other canvas types are not shareable
+  // Not conditional on the type being registered: a link minted while it was must go too.
+  const type = BUILTIN_CANVAS_SHARE_TYPES[canvasTypeId] ?? (canvasTypeId as CanvasShareType);
   await purgeLinksForResource(tenantId, type, canvasId);
 });
 

@@ -20,7 +20,7 @@ import { messages as en } from '../i18n/en.js';
 type StoreState = ReturnType<typeof RealStore.getState>;
 const store = vi.hoisted(() => ({ notifications: [] as unknown[] }));
 const storeState = (): Partial<StoreState> => ({
-  notifications: store.notifications, unreadCount: store.notifications.length, loading: false, error: null,
+  notifications: store.notifications, unreadCount: store.notifications.length, preferences: { globalMute: false, types: [], quietHours: { enabled: false, start: '22:00', end: '08:00', days: [], allowUrgent: true }, version: 1 }, snooze: vi.fn(), loading: false, error: null,
   refresh: vi.fn(), markAllRead: vi.fn(), markAsRead: vi.fn(), markAsUnread: vi.fn(), archive: vi.fn(), delete: vi.fn(),
 } as Partial<StoreState>);
 vi.mock('../notificationStore.js', () => ({

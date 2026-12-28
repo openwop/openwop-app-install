@@ -291,4 +291,9 @@ DEPLOY.md under step 12. It is not part of this ADR's scope.
   adds two triggers with the same effect. Existing rows are not checked, and a
   rebuild with a CHECK would abort the boot on any bad row. A contract case covers
   insert and update on SQLite and real Postgres; pg-mem cannot parse `NOT VALID`.
-- [ ] MSG-2 `VALIDATE CONSTRAINT`: a later migration, once PROBE-28 reads 0.
+- [x] MSG-2 `VALIDATE CONSTRAINT` (2026-12-26): Postgres mig 67 (`migration-kind: expand`)
+  validates the check, but only when no row breaks it. One install's PROBE-28 cannot vouch for
+  every install, and a failed VALIDATE would stop the boot. Otherwise the check stays NOT VALID
+  and the boot warns. SQLite mig 69 is a no-op (the mig 68 triggers have no validated state),
+  kept so the ladders stay in step. Both outcomes are witnessed on real Postgres
+  (`storage-contract-postgres-live.test.ts`). PROBE-28 on openwop-dev read 0.

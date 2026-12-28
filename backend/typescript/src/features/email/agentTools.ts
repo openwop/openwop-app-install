@@ -161,6 +161,7 @@ export function registerEmailAgentTools(): void {
   registerFeatureAgentTool({
     contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
+    outboundMessage: 'draft',
     def: {
       name: EMAIL_SAVE_DRAFT_TOOL_ID,
       description:
@@ -280,6 +281,7 @@ export function registerEmailAgentTools(): void {
   registerFeatureAgentTool({
     contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
+    outboundMessage: 'draft',
     def: {
       name: EMAIL_SUBMIT_FOR_REVIEW_TOOL_ID,
       description:
@@ -327,6 +329,7 @@ export function registerEmailAgentTools(): void {
   registerFeatureAgentTool({
     contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
+    outboundMessage: 'send',
     safeModeApproval: { reason: 'Scheduling a campaign sends real email later. The person confirms each schedule on the approval card.' },
     describeApproval: (input) => {
       const campaignId = str(input.campaignId) ?? '(no campaign named)';

@@ -76,7 +76,7 @@ const markers = new DurableCollection<ReadMarker>(
   (m) => `${m.tenantId}:${m.conversationId}:${m.subjectRef}`,
 );
 declareCollection('chat:read-state', { // ADR 1169 P2
-  owner: 'host', description: 'How far one person has read a conversation, and their unread mention count', tenantKey: 'id-prefix', pii: ['subjectRef'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept with the conversation; removed when it is deleted or the reader is erased' },
+  owner: 'host', description: 'How far one person has read a conversation, and their unread mention count', tenantKey: 'id-prefix', pii: ['subjectRef'], erasure: 'eraser', eraser: 'eraseSubjectReadState', retention: { kind: 'permanent', reason: 'kept with the conversation; removed when it is deleted or the reader is erased' },
   references: [{ field: 'conversationId', target: 'chat:conversation', onDelete: 'cascade' }],
 });
 

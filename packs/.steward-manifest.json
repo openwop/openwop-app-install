@@ -332,9 +332,9 @@
       "digest": "9b2ea1cfd9f6d7a630aef7a65e586b7f870b7b16eefb9b3dc10d1fc59c80096b"
     },
     "feature.campaign-channels.nodes": {
-      "version": "1.30.1",
+      "version": "1.31.0",
       "files": 6,
-      "digest": "b2f7fa219d846866bd08c34b9079659a6e03069d3babf3e5eec3ee636fc8aca4"
+      "digest": "a19028f07df7318cc1b44931cd6687a4e028b270b13423d5f0e3774c6a1399d3"
     },
     "feature.campaign-connectors.nodes": {
       "version": "1.8.0",
@@ -722,9 +722,9 @@
       "digest": "41a77b7930d4e593e368ebdc337a8d205a7b28a334211e39c8e5a0a66b584dca"
     },
     "vendor.myndhyve.chat": {
-      "version": "1.5.0",
+      "version": "1.5.1",
       "files": 22,
-      "digest": "0eae50d4ead5ace9b355f6b33f577d5356654f491471ab1e760bc185ecaa1181"
+      "digest": "68188c47cbb4af4eae8a5b1bf7421a59383e90be6e0ce238fdc11f8ffe90c22b"
     },
     "vendor.myndhyve.data-integration": {
       "version": "1.0.2",
@@ -842,9 +842,9 @@
       "digest": "96a00101b6ff1f6c22823d1bb2e5feb62ae5cfc7a1e5c8e9601805aeec2d79b5"
     },
     "vendor.openwop-app.assistant.agents": {
-      "version": "1.0.8",
+      "version": "1.0.9",
       "files": 4,
-      "digest": "1ee6fc65542b6f515fc98632f9bccb3173efb62a105c64fc8f523b3b62773394"
+      "digest": "0c2370e06d5c374a09c414ceb73be8cf67bba3928e2721828cd0ac148cda6e9c"
     },
     "vendor.openwop-app.brand.agents": {
       "version": "1.0.4",

@@ -57,6 +57,20 @@ export function ownsKeyGate(method: string, rest: string): boolean {
     || OWN_GATE_ROUTES.some((r) => r.method === method && r.path.test(rest));
 }
 
+/**
+ * ADR 0270 (issue 7227) — may a key limited to `orgIds` call this path? Only a vendor
+ * route that NAMES one of them (`…/orgs/<orgId>…`). A route that does not name its org,
+ * the protocol and MCP included, cannot be judged here, and many never ask which org they
+ * act in, so it is refused rather than trusted to check. Exact segments, no prefix match.
+ */
+export function orgBoundKeyMayCall(path: string, orgIds: readonly string[]): boolean {
+  if (!isVendorPath(path)) return false;
+  let segments: string[];
+  try { segments = path.split('/').map(decodeURIComponent); } catch { return false; }
+  const named = segments.flatMap((s, i) => (s === 'orgs' ? [segments[i + 1] ?? ''] : []));
+  return named.length > 0 && named.every((id) => orgIds.includes(id));
+}
+
 function vendorRest(path: string): string | null {
   return isVendorPath(path) ? path : null;
 }
@@ -72,6 +86,10 @@ export function keyVendorGate(): RequestHandler {
     // every path, before anything reads the header.
     if (req.header(ACT_AS_HEADER) !== undefined && keyAuthorityRefuses('act-as', id, { path: req.path.split('/').slice(0, 5).join('/') })) {
       next(new OpenwopError('forbidden', 'An API key cannot act as another member.', 403, { code: 'key_cannot_act_as' }));
+      return;
+    }
+    if (auth.orgIds !== undefined && !orgBoundKeyMayCall(req.path, auth.orgIds)) {
+      next(new OpenwopError('forbidden', 'This API key works only in the organizations it was created for, on routes that name one of them.', 403, { code: 'key_org_bound' }));
       return;
     }
     const mode = keyPolicyMode('OPENWOP_KEY_VENDOR_GATE');

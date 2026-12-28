@@ -48,6 +48,8 @@ describe('ADR 1154 bug 6 — campaign goal', () => {
   it('sets a goal on the campaign PATCH and shows the saved goal', async () => {
     show(BASE);
     expect(screen.getByText('No goal yet.')).toBeTruthy();
+    // `planStep` (progress.ts) needs both; the text once said a goal was enough.
+    expect(screen.getByText(/finishes once the campaign has a goal and a production plan/)).toBeTruthy();
     fireEvent.change(screen.getByLabelText('Metric'), { target: { value: 'revenue' } });
     fireEvent.change(screen.getByLabelText(/^Target/), { target: { value: '5000' } });
     fireEvent.change(screen.getByLabelText('By (optional)'), { target: { value: '2027-01-31' } });

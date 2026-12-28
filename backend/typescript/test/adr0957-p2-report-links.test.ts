@@ -46,12 +46,17 @@ import { setTransactionalEmailTransport, type TransactionalEmail } from '../src/
 import type { ClientReport, ReportDefinition } from '../src/features/campaign-ops/reports/types.js';
 import type { ClientApprover } from '../src/features/campaign-ops/types.js';
 
+import { getJob } from '../src/host/schedulingService.js';
+import { reportJobId } from '../src/features/campaign-ops/reports/schedule.js';
+
 let BASE: string;
 let server: http.Server;
 let TENANT: string;
 let editorId: string;
 let adminId: string;
 let editorCookie: string;
+let viewerId: string;
+let viewerCookie: string;
 let adminCookie: string;
 let orgA: string;
 let editorMemberOnA: string;
@@ -127,7 +132,9 @@ beforeAll(async () => {
   TENANT = (await createWorkspace({ name: 'Northwind Agency', ownerSubject: 'oidc:rlink-owner' })).tenantId;
   editorId = (await upsertFromPrincipal({ tenantId: TENANT, principalId: 'oidc:rlink-editor', source: 'oidc' })).userId;
   adminId = (await upsertFromPrincipal({ tenantId: TENANT, principalId: 'oidc:rlink-admin', source: 'oidc' })).userId;
-  for (const subject of [editorId, adminId]) await createMember({ tenantId: TENANT, orgId: TENANT, subject, displayName: subject, roles: ['viewer'] });
+  viewerId = (await upsertFromPrincipal({ tenantId: TENANT, principalId: 'oidc:rlink-viewer', source: 'oidc' })).userId;
+  for (const subject of [editorId, adminId, viewerId]) await createMember({ tenantId: TENANT, orgId: TENANT, subject, displayName: subject, roles: ['viewer'] });
+  viewerCookie = cookieFor(viewerId, 'ws:home-rlink-vw');
   editorCookie = cookieFor(editorId, 'ws:home-rlink-ed');
   adminCookie = cookieFor(adminId, 'ws:home-rlink-ad');
 }, 120_000);
@@ -286,5 +293,41 @@ describe('ADR 0957 P2 — every view re-checks', () => {
     const out = await eraseCampaignOpsSubject(TENANT, editorId);
     expect(out.rowsTouched).toBeGreaterThan(0);
     expect((await readShared(tokenOf(link.url))).status).toBe(404);
+  });
+});
+
+describe('issue 6235 — deleting a report definition', () => {
+  it('stops its schedule and drops its drafts; issued reports, and the client\'s link, stay', async () => {
+    await freshClient();
+    const published = await reportIn('published');
+    const path = ops(`/report-definitions/${published.definitionId}`);
+    const def = (await getDefinition(TENANT, orgA, published.definitionId))!;
+    const scheduled = await call<{ definition: ReportDefinition }>(editorCookie, 'PATCH', path, {
+      title: def.title, sections: [{ kind: 'kpi' }], period: def.period, schedule: { cron: '0 9 1 * *' },
+    });
+    expect(scheduled.status, scheduled.raw).toBe(200);
+    const jobId = reportJobId(TENANT, orgA, def.definitionId);
+    expect(await getJob(jobId), 'control: the schedule is armed').toBeTruthy();
+    const period = { periodStart: '2026-09-01', periodEnd: '2026-09-30' };
+    const draft = await createReport(def, period, editorId);
+    const waiting = await createReport(def, period, editorId, { runId: 'run_6235' });
+    const other = await reportIn('draft');
+    const sent = await send(editorCookie, published.reportId);
+    const token = tokenOf(sent.body.links![0]!.url);
+
+    // Someone who may only read the client cannot delete.
+    await createMember({ tenantId: TENANT, orgId: orgA, subject: viewerId, displayName: 'Viewer', roles: ['viewer'] });
+    expect((await call(viewerCookie, 'DELETE', path)).status).toBe(403);
+
+    const gone = await call<{ draftsDeleted: number }>(editorCookie, 'DELETE', path);
+    expect([gone.status, gone.body]).toEqual([200, { draftsDeleted: 1 }]);
+    expect((await call(editorCookie, 'GET', path)).status).toBe(404);
+    expect((await call(editorCookie, 'DELETE', path)).status).toBe(404);
+    expect(await getJob(jobId)).toBeFalsy();
+    const left = (await call<{ reports: ClientReport[] }>(editorCookie, 'GET', ops('/reports'))).body.reports.map((r) => r.reportId);
+    expect(left.sort()).toEqual([published.reportId, waiting.reportId, other.reportId].sort());
+    expect(left).not.toContain(draft.reportId);
+    expect((await readShared(token)).status, 'the client can still open the report').toBe(200);
+    expect((await publishReport(TENANT, orgA, waiting.reportId, waiting.snapshotHash, adminId)).status).toBe('published');
   });
 });

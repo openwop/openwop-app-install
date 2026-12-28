@@ -204,6 +204,24 @@ export async function updateDefinition(existing: ReportDefinition, input: Defini
   return next;
 }
 
+/**
+ * Issue 6235 — delete a definition. A report carries its own title and frozen figures,
+ * so every issued one (published or withdrawn), and one in review, stays with its links.
+ * Drafts that were never issued go too: without a definition nothing can be done with
+ * them. The caller removes the schedule FIRST, so a failure here can be retried.
+ */
+export async function deleteDefinition(existing: ReportDefinition, actor: string): Promise<{ draftsDeleted: number }> {
+  if (!(await definitions.compareAndDelete(existing))) {
+    throw new OpenwopError('conflict', 'This report definition changed since you opened it. Reload and try again.', 409, { reason: 'report_definition_stale' });
+  }
+  let draftsDeleted = 0;
+  for (const r of await listReports(existing.tenantId, existing.orgId, existing.definitionId)) {
+    if (r.status === 'draft' && await reports.compareAndDelete(r)) draftsDeleted += 1;
+  }
+  recordAction('definition.deleted', existing.tenantId, existing.orgId, actor, existing.definitionId, { definitionId: existing.definitionId, version: existing.version, draftsDeleted });
+  return { draftsDeleted };
+}
+
 /** The report window for `kind`: the last complete month or week (UTC
  *  calendar dates), or the explicit dates for `custom`. */
 export function resolvePeriod(kind: ReportPeriodKind, explicit: { start?: unknown; end?: unknown }, now = new Date()): { periodStart: string; periodEnd: string } {

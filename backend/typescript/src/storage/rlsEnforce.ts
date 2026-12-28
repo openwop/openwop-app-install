@@ -178,7 +178,16 @@ function callScoped(method: string, entry: StorageMethodScopeEntry, args: readon
     return methodContext.run({ method, declared }, fn);
   }
   noteObserved(method, tables);
-  return methodContext.run({ method, declared }, fn);
+  // The scope this call was admitted with is the scope its statements carry. A
+  // statement resolves its scope again after it waited for a pooled connection.
+  // When the response finished during that wait, the ambient tenant was gone, the
+  // statement went out with no setting, and the policy answered "no rows": a run
+  // that exists read as missing, with no error (prod 2026-12-27).
+  const admitted: DeclaredTxScope = {
+    ...(scope.tenantId ? { tenantId: scope.tenantId } : {}),
+    ...(scope.hostJob !== undefined ? { hostJob: scope.hostJob } : {}),
+  };
+  return methodContext.run({ method, declared: admitted }, fn);
 }
 
 // ── the census (in process) ─────────────────────────────────────────────────

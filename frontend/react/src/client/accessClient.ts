@@ -216,6 +216,22 @@ export async function listMembers(orgId: string): Promise<OrgMember[]> {
   return (await asJson<{ members: OrgMember[] }>(res, 'listMembers')).members;
 }
 
+/** ADR 0815 D7 — someone whose access to this org ended and whom the org kept on its list. */
+export type DeactivatedMember = Omit<OrgMember, 'updatedAt'> & { deactivatedAt: string; /** Would come back as an owner, by role or group. */ owner: boolean };
+
+export async function listDeactivatedMembers(orgId: string): Promise<DeactivatedMember[]> {
+  const res = await fetch(`${base}/orgs/${encodeURIComponent(orgId)}/members/deactivated`, fetchOpts({ headers: acHeaders() }));
+  return (await asJson<{ members: DeactivatedMember[] }>(res, 'listDeactivatedMembers')).members;
+}
+
+export async function setMemberActive(orgId: string, memberId: string, active: boolean): Promise<void> {
+  const res = await fetch(
+    `${base}/orgs/${encodeURIComponent(orgId)}/members/${encodeURIComponent(memberId)}/${active ? 'reactivate' : 'deactivate'}`,
+    fetchOpts({ method: 'POST', headers: jsonHeaders(), body: '{}' }),
+  );
+  await expectOk(res, 'setMemberActive');
+}
+
 export async function createMember(
   orgId: string,
   input: { displayName: string; email?: string; subject?: string; roles?: string[]; teamIds?: string[] },

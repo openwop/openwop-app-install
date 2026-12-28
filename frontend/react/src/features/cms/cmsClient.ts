@@ -388,8 +388,9 @@ export async function listPageTemplates(orgId: string): Promise<PageTemplateLibr
 /** ADR 0592 §1 — `expectedVersion` is the optimistic-concurrency pin (the
  *  loaded `Page.version`). The editor ALWAYS sends it; a stale pin 409s with
  *  code `conflict` + `{currentVersion, expectedVersion}` instead of silently
- *  clobbering a sibling writer's locale overlays. */
-export async function savePage(orgId: string, pageId: string, patch: { title?: string; slug?: string; sections?: Section[]; tags?: string[]; kind?: 'page' | 'post'; authorId?: string | null; category?: string | null; siteNav?: PageSiteNav | null; expectedVersion?: number }): Promise<Page> {
+ *  clobbering a sibling writer's locale overlays. `expectedStatus` is the status the
+ *  editor shows: publishing moves no version, so without it a draft's save goes live. */
+export async function savePage(orgId: string, pageId: string, patch: { title?: string; slug?: string; sections?: Section[]; tags?: string[]; kind?: 'page' | 'post'; authorId?: string | null; category?: string | null; siteNav?: PageSiteNav | null; expectedVersion?: number; expectedStatus?: PageStatus }): Promise<Page> {
   const res = await fetch(`${base(orgId)}/pages/${encodeURIComponent(pageId)}`, fetchOpts({ method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify(patch) }));
   return asJson<Page>(res, 'savePage');
 }

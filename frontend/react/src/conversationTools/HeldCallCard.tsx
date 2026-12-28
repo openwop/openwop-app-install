@@ -16,7 +16,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '../ui/Button.js';
 import { Notice } from '../ui/Notice.js';
 import { CheckIcon } from '../ui/icons/index.js';
-import { ApprovalConflictError, getCapabilityScope, isExpiredApproval, resolveToolApproval, type ApprovalLine, type CapabilityScopeView, type ToolApproval } from './capabilityScopeClient.js';
+import { ApprovalConflictError, getCapabilityScope, isExpiredApproval, resolveToolApproval, type ApprovalLine, type CapabilityScopeView, type ToolApproval, notifyLedgerChanged, onLedgerChanged } from './capabilityScopeClient.js';
 
 export interface HeldCall {
   askId: string;
@@ -92,6 +92,8 @@ export default function HeldCallCard({ sessionId, held, refreshKey, onContinue, 
     finally { setLoaded(true); }
   }, [sessionId]);
   useEffect(() => { void load(); }, [load, refreshKey, held.outcome]);
+  // #7727 — a decision made in the scope dialog (or on another card) reaches this one.
+  useEffect(() => onLedgerChanged(sessionId, () => { void load(); }), [sessionId, load]);
 
   const row = rowFor(view, held);
   const state = stateOf(held, row, loaded, local);
@@ -104,6 +106,7 @@ export default function HeldCallCard({ sessionId, held, refreshKey, onContinue, 
     try {
       await resolveToolApproval(sessionId, held.toolName, decision, row.requestedAt, 'call');
       setLocal(decision === 'approved' ? 'approved' : 'declined');
+      notifyLedgerChanged(sessionId); // #7727 — the chip shows the same ledger
       if (decision === 'approved') onContinue(t('continueMessage'));
     } catch (err) {
       setError(err instanceof ApprovalConflictError ? t('approvalChanged') : t('decisionFailed'));

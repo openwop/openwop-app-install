@@ -69,7 +69,8 @@ export const hostCanvasIdemSeed: PrivacySeed = {
   },
 };
 
-/** Both `tenant-only`: they survive the subject erasure and go at teardown. */
+/** The receipt is `tenant-only`: it survives the subject erasure and goes at teardown. The
+ *  work item is erased: who asked for it, and what it is started with when that names them. */
 export const hostKanbanWorkSeed: PrivacySeed = {
   id: 'host-kanban-work',
   owner: 'host',
@@ -82,13 +83,17 @@ export const hostKanbanWorkSeed: PrivacySeed = {
     await kanban.completeKanbanOperation(r.receiptId, r.claimToken, { previousAssigneeId: userId, ref: ctx.probe('kanban:operation-receipt') });
     // A work item the subject requested, with run input they supplied.
     const board = await kanban.createBoard({ tenantId, name: 'PRV-5 intake' });
-    await kanban.applyBoardCommand({
+    const made = await kanban.applyBoardCommand({
       type: 'work-items.materialize', tenantId, boardId: board.id,
       scope: { kind: 'prv5.tasks' }, source: { kind: 'prv5.record', id: ctx.probe('work-source') },
       idempotencyKey: ctx.probe('work-idem'), requestedBy: userId,
-      items: [{ key: 'k1', title: 'Prepare the brief', columnId: 'todo', input: { note: `call back ${ctx.canary('kanban:work-item')}` } }],
+      items: [{ key: 'k1', title: 'Prepare the brief', columnId: 'todo', input: { note: `call back ${userId} ${ctx.canary('kanban:work-item')}` } }],
     });
-    return [subjectEvidence(ctx, 'kanban:operation-receipt'), canary(ctx, 'kanban:work-item')];
+    const item = made.workItems[0];
+    if (!item) throw new Error('seed kanban work item: none made');
+    // The export returns a reference to the item, never its input, so its id is the probe.
+    // The canary in the input is still a marker the scan after erasure must not find.
+    return [subjectEvidence(ctx, 'kanban:operation-receipt'), { namespace: 'kanban:work-item', kind: 'subject', probe: item.workItemId }];
   },
 };
 

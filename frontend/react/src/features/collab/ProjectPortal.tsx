@@ -22,9 +22,9 @@ import { Button } from '../../ui/Button.js';
 import { InlineState } from '../../ui/InlineState.js';
 import { confirm } from '../../ui/confirm.js';
 import { featurePortalSections } from '../featureExtensions.js';
-import type { FeaturePortalSection } from '../registry.js';
+import type { FeaturePortalSection, PortalSectionProps } from '../registry.js';
 import {
-  clearPortalTurns, CollabError, listPortalSections, listPortalTurns, readPortalSection, sendPortalTurn, type PortalTurn,
+  clearPortalTurns, CollabError, listPortalSections, listPortalTurns, portalSectionAssetUrl, readPortalSection, sendPortalAction, sendPortalTurn, type ListedPortalSection, type PortalTurn,
   PORTAL_ATTACH_ACCEPT, PORTAL_ATTACH_MAX_BYTES, PORTAL_ATTACH_MAX_PER_TURN, portalAttachType, uploadPortalAttachment,
 } from './collabClient.js';
 import type { ComposerFileLane } from '../../chat/ChatInput.js';
@@ -60,7 +60,7 @@ function sectionError(e: unknown, t: TFn): string {
   return t('portalSectionFailed');
 }
 
-function PortalSection({ grantId, def, nonce }: { grantId: string; def: FeaturePortalSection; nonce: number }): JSX.Element {
+function PortalSection({ grantId, def, nonce, actions }: { grantId: string; def: FeaturePortalSection; nonce: number; actions: readonly string[] | undefined }): JSX.Element {
   const { t } = useTranslation('collab');
   const [s, setS] = useState<SectionState>({ state: 'loading' });
   const [own, setOwn] = useState(0);
@@ -72,7 +72,13 @@ function PortalSection({ grantId, def, nonce }: { grantId: string; def: FeatureP
     return () => { live = false; };
   }, [grantId, def.id, nonce, own, t]);
   const refresh = useCallback(() => setOwn((n) => n + 1), []);
-  return <PortalSectionFrame grantId={grantId} def={def} state={s} refresh={refresh} />;
+  // D12 — a sent answer can change what is due, so the section is read again.
+  const onAction = useCallback(async (actionId: string, input: Record<string, unknown>) => {
+    const sent = await sendPortalAction(grantId, def.id, actionId, input);
+    refresh();
+    return sent;
+  }, [grantId, def.id, refresh]);
+  return <PortalSectionFrame grantId={grantId} def={def} state={s} refresh={refresh} actions={actions ?? []} onAction={onAction} />;
 }
 
 /**
@@ -81,9 +87,9 @@ function PortalSection({ grantId, def, nonce }: { grantId: string; def: FeatureP
  * with fixture data exactly as the portal page will:
  * `<PortalSectionFrame grantId="g" def={mySection} state={{ state: 'ok', data }} refresh={() => {}} />`.
  */
-export function PortalSectionFrame({ grantId, def, state: s, refresh }: {
+export function PortalSectionFrame({ grantId, def, state: s, refresh, actions, onAction }: {
   grantId: string; def: FeaturePortalSection; state: SectionState; refresh: () => void;
-}): JSX.Element {
+} & Pick<PortalSectionProps, 'actions' | 'onAction'>): JSX.Element {
   const { t } = useTranslation('collab');
   const { t: tf } = useTranslation(def.i18nNamespace);
   const headingId = `portal-section-${def.id.replace(/[^a-z0-9-]/gi, '-')}`;
@@ -92,7 +98,7 @@ export function PortalSectionFrame({ grantId, def, state: s, refresh }: {
   if (s.state === 'loading') body = <InlineState kind="loading" message={t('loading')} />;
   else if (s.state === 'failed') body = <InlineState kind="failed" message={s.message} action={<Button variant="secondary" size="sm" onClick={refresh}>{t('retry')}</Button>} />;
   else if (s.data.available === false) body = <p className="u-text-muted u-m-0">{typeof s.data.message === 'string' && s.data.message ? s.data.message : t('portalSectionNothing')}</p>;
-  else body = <Component grantId={grantId} data={s.data} refresh={refresh} />;
+  else body = <Component grantId={grantId} data={s.data} refresh={refresh} {...(actions ? { actions } : {})} {...(onAction ? { onAction } : {})} assetUrl={(id) => portalSectionAssetUrl(grantId, def.id, id)} />;
   return (
     <section className="surface-card u-grid u-gap-3" aria-labelledby={headingId} data-portal-section={def.id}>
       <h2 id={headingId} className="u-m-0 u-fs-16">{tf(def.titleKey)}</h2>
@@ -109,7 +115,7 @@ export function PortalSections({ grantId, kind, nonce, registered }: {
   grantId: string; kind: string; nonce: number; registered?: readonly FeaturePortalSection[];
 }): JSX.Element | null {
   const defs = useMemo(() => (registered ?? featurePortalSections()).filter((d) => d.kind === kind), [registered, kind]);
-  const [listed, setListed] = useState<Array<{ id: string; order: number }> | null>(null);
+  const [listed, setListed] = useState<ListedPortalSection[] | null>(null);
   const [returnNonce, setReturnNonce] = useState(0);
   useRefreshOnReturn(useCallback(() => setReturnNonce((n) => n + 1), []));
   useEffect(() => {
@@ -122,9 +128,9 @@ export function PortalSections({ grantId, kind, nonce, registered }: {
   }, [grantId, defs.length, nonce, returnNonce]);
   if (defs.length === 0 || !listed) return null;
   const byId = new Map(defs.map((d) => [d.id, d]));
-  const shown = listed.map((l) => byId.get(l.id)).filter((d): d is FeaturePortalSection => !!d);
+  const shown = listed.flatMap((l) => { const def = byId.get(l.id); return def ? [{ def, actions: l.actions }] : []; });
   if (shown.length === 0) return null;
-  return <>{shown.map((d) => <PortalSection key={d.id} grantId={grantId} def={d} nonce={nonce + returnNonce} />)}</>;
+  return <>{shown.map(({ def, actions }) => <PortalSection key={def.id} grantId={grantId} def={def} actions={actions} nonce={nonce + returnNonce} />)}</>;
 }
 
 // ── the chat ──

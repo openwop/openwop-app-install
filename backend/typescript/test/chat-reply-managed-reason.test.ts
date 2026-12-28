@@ -28,12 +28,24 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { createApp } from '../src/index.js';
 import { projectBoundId } from '../src/host/boundIdProjection.js';
-import { managedTierReason } from '../src/host/conversationExchange.js';
+import { failedTurnReason, managedTierReason } from '../src/host/conversationExchange.js';
 import { AiProviderError } from '../src/aiProviders/aiProvidersHost.js';
 import { ManagedProviderError, _clearManagedCacheForTests, bootstrapManagedProvider, configureManagedProvider } from '../src/providers/managedProvider.js';
 import { getAgentRegistry } from '../src/executor/agentRegistry.js';
+import { setSecret } from '../src/byok/secretResolver.js';
 import { resetCachedMasterKey } from '../src/byok/encryption.js';
 import type { Storage } from '../src/storage/storage.js';
+
+describe('failedTurnReason (unit)', () => {
+  it('passes a provider failure through on the user\'s own key, and as an outage of the free tier behind it', () => {
+    for (const code of ['provider_rate_limited', 'provider_unavailable', 'provider_timed_out']) {
+      expect(failedTurnReason(code, false)).toBe(code);
+      expect(failedTurnReason(code, true)).toBe('managed_unavailable');
+    }
+    expect(failedTurnReason('daily_limit_reached', true)).toBe('daily_limit_reached');
+    expect([failedTurnReason('invalid_request', false), failedTurnReason('provider_auth_failed', false), failedTurnReason(undefined, false)]).toEqual([undefined, undefined, undefined]);
+  });
+});
 
 describe('managedTierReason (unit)', () => {
   it('reads the managed code from details.managedCode, never the folded err.code', () => {
@@ -78,15 +90,16 @@ afterAll(async () => {
 
 /** The SPA's anonymous chat turn (see anon-chat-owner-resolve.test.ts); returns the turn's status + body. */
 interface TurnError { error?: string; message?: string; details?: { reason?: string } }
-async function anonTurn(to?: string): Promise<{ status: number; body: TurnError; runId: string }> {
+async function anonTurn(to?: string, ownKey?: { provider: string; model: string; credentialRef: string }): Promise<{ status: number; body: TurnError; runId: string }> {
   const me = await fetch(`${base}/host/openwop-app/users/me`);
   const cookie = (me.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
   const v2 = { cookie, 'OpenWOP-Version': '2', 'content-type': 'application/json', accept: 'application/json' };
   const sess = await fetch(`${base}/host/openwop-app/chat/sessions`, { method: 'POST', headers: { cookie, 'content-type': 'application/json' }, body: JSON.stringify({ title: 't' }) });
   const { sessionId } = (await sess.json()) as { sessionId: string };
-  const run = await fetch(`${base}/runs`, { method: 'POST', headers: v2, body: JSON.stringify({ workflowId: 'openwop-app.conversation', inputs: {}, metadata: { chatSessionId: sessionId } }) });
+  const run = await fetch(`${base}/runs`, { method: 'POST', headers: v2, body: JSON.stringify({ workflowId: 'openwop-app.conversation', inputs: ownKey ?? {}, metadata: { chatSessionId: sessionId } }) });
   const bound = ((await run.json()) as { runId: string }).runId;
   const bare = bound.slice(bound.lastIndexOf('/') + 1);
+  if (ownKey) await setSecret(ownKey.credentialRef, 'sk-own-key', { tenantId: (await storage.getRun(bare))!.tenantId });
   for (let i = 0; i < 100; i++) {
     const l = await fetch(`${base}/host/openwop-app/runs/${encodeURIComponent(bare)}/interrupts`, { headers: { cookie } });
     const b = (await l.json()) as { interrupts?: Array<{ nodeId: string }> } | Array<{ nodeId: string }>;
@@ -163,14 +176,14 @@ describe('the chat turn carries the managed refusal as details.reason (HTTP, rea
     const real = globalThis.fetch; // before any spy: one test sends two turns
     let upstream = 0;
     /** The failure as the run event the chat's card is drawn from. */
-    const failedTurn = async (status: number): Promise<Record<string, unknown>> => {
+    const failedTurn = async (status: number, ownKey?: Parameters<typeof anonTurn>[1]): Promise<Record<string, unknown>> => {
       upstream = 0;
       vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
         if (String(input).startsWith(base)) return real(input, init);
         upstream++;
-        return new Response('MiniMax-M3 says no', { status });
+        return new Response('MiniMax-M3 says no', { status, headers: { 'retry-after': '0' } });
       });
-      const { runId } = await anonTurn(to);
+      const { runId } = await anonTurn(to, ownKey);
       return vi.waitFor(async () => {
         const ev = (await storage.listEvents(runId)).find((e) => e.type === 'openwop-app.ai.message-error');
         expect(ev).toBeDefined();
@@ -233,6 +246,17 @@ describe('the chat turn carries the managed refusal as details.reason (HTTP, rea
       expect(made.message).toBe(`${prefix}The free tier could not answer right now. Try again in a minute, or add your own API key.${to ? ' (openwop-free/openwop-free)' : ''}`);
       expect(made).not.toHaveProperty('modelsCalled');
       expect(upstream).toBeGreaterThan(0);
+    });
+
+    // Issue 7729 — three chats on one shared key all said "Something went wrong".
+    it('a rate limit names its cause: the user\'s own key, or the free tier behind it', async () => {
+      const own = await failedTurn(429, { provider: 'openai', model: 'gpt-5.4-mini', credentialRef: 'byok:openai' });
+      expect(upstream, 'the provider was really called').toBeGreaterThan(0);
+      if (to) expect(own.reason, JSON.stringify(own)).toBe('provider_rate_limited');
+      // The plain lane keeps the provider's own marker, which the card already reads.
+      else expect(own.message).toContain('openai_429:');
+      vi.restoreAllMocks();
+      expect((await failedTurn(429)).reason).toBe('managed_unavailable');
     });
   });
 });

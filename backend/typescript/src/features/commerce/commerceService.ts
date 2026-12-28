@@ -1052,6 +1052,9 @@ export interface Order {
   items: OrderItem[];
   subtotal: number; discount: number; total: number; currency: string;
   couponCode?: string;               // applied coupon (Phase 3)
+  /** Issue 7217 — the project this order is for. Checked by the route; kept when the
+   *  project is deleted (an order is a financial record). */
+  projectId?: string;
   /** MERCH-B (ADR 0274) — the rule-based promotions that fired on this order, snapshot
    *  at create for replay/:fork determinism + refund/basket-margin attribution. The
    *  promoted total is already frozen in `discount`/`total`; this is the explainable
@@ -1220,7 +1223,7 @@ const orderRows = new DurableCollection<Order>('commerce:order', (o) => o.orderI
 declareCollection('commerce:order', { // ADR 1169 P2
   owner: 'commerce', description: 'A commerce order: CRM contact, line snapshots, totals, tax, shipping address, payment and fulfillment status, refunds and the creating user', tenantKey: 'indexed', pii: ['contactId', 'shippingAddress', 'createdBy', 'source'], erasure: 'eraser', eraser: 'eraseCommerce', retention: { kind: 'permanent', reason: 'a financial record kept for tax law and never deleted by a route; erasure and the guest-shipping retention pass anonymize the shipping address, but createdBy is not scrubbed' },
   // ADR 1222 D9 — a contact delete keeps the order (the `commerce-saved-pm` hook only clears pmSaveRequested).
-  references: [{ field: 'contactId', target: 'crm:contact', onDelete: 'keep' }],
+  references: [{ field: 'contactId', target: 'crm:contact', onDelete: 'keep' }, { field: 'projectId', target: 'projects:project', onDelete: 'keep' }],
 });
 
 // ── ADR 1110 P5 — the declared order index (systemIndex over commerce's own store) ──
@@ -1538,7 +1541,7 @@ async function createOrderInner(input: Parameters<typeof createOrderCore>[0]): P
   return order;
 }
 
-async function createOrderCore(input: { tenantId: string; orgId: string; createdBy: string; contactId?: string; /** ADR 0875 D1 — `false` on the PUBLIC lanes: the contact came from a typed email nobody verified, so it is LINKED (CRM, receipt) but never used to price, to unlock an exclusive assortment, or to target a promotion. Default `true` (every authenticated lane). */ buyerVerified?: boolean; /** ADR 0875 D7 — the public storefront sells only ACTIVE, LISTED products (ADR 1098; operator lanes may still order an archived or unlisted one, and a quote converts without it). */ activeOnly?: boolean; couponCode?: string; affiliateCode?: string; funnelRef?: { funnelId?: unknown; stepId?: unknown }; /** ROUTE-derived, consent already decided (`checkoutSourceOf`). */ source?: OrderSource; parentOrderId?: string; pmSaveRequested?: boolean; /** ADR 0877 M5 — ROUTE-derived from `resolveStorefrontSettlement`, never client input. */ settlement?: OrderSettlementStamp; lines: { productId: string; quantity: number; /** INTERNAL (quote conversion, C3): honor a negotiated snapshot price instead of resolving. Route callers never populate this. */ unitPriceOverride?: number; /** ADR 0296 — line provenance; ROUTE-derived (from the separate `bumps` array / the one-click path), never client-marked. */ origin?: 'bump' | 'upsell' }[]; requireApprovalOverThreshold?: boolean; shippingAddress?: { name?: unknown; line1?: unknown; line2?: unknown; city?: unknown; region?: unknown; postalCode?: unknown; country?: unknown } }, holds: { ids: string[] } = { ids: [] }): Promise<Order> {
+async function createOrderCore(input: { tenantId: string; orgId: string; createdBy: string; contactId?: string; /** Issue 7217 — checked by the route or copied from the quote. */ projectId?: string; /** ADR 0875 D1 — `false` on the PUBLIC lanes: the contact came from a typed email nobody verified, so it is LINKED (CRM, receipt) but never used to price, to unlock an exclusive assortment, or to target a promotion. Default `true` (every authenticated lane). */ buyerVerified?: boolean; /** ADR 0875 D7 — the public storefront sells only ACTIVE, LISTED products (ADR 1098; operator lanes may still order an archived or unlisted one, and a quote converts without it). */ activeOnly?: boolean; couponCode?: string; affiliateCode?: string; funnelRef?: { funnelId?: unknown; stepId?: unknown }; /** ROUTE-derived, consent already decided (`checkoutSourceOf`). */ source?: OrderSource; parentOrderId?: string; pmSaveRequested?: boolean; /** ADR 0877 M5 — ROUTE-derived from `resolveStorefrontSettlement`, never client input. */ settlement?: OrderSettlementStamp; lines: { productId: string; quantity: number; /** INTERNAL (quote conversion, C3): honor a negotiated snapshot price instead of resolving. Route callers never populate this. */ unitPriceOverride?: number; /** ADR 0296 — line provenance; ROUTE-derived (from the separate `bumps` array / the one-click path), never client-marked. */ origin?: 'bump' | 'upsell' }[]; requireApprovalOverThreshold?: boolean; shippingAddress?: { name?: unknown; line1?: unknown; line2?: unknown; city?: unknown; region?: unknown; postalCode?: unknown; country?: unknown } }, holds: { ids: string[] } = { ids: [] }): Promise<Order> {
   // ADR 0875 D7 — the cap counts LIVE orders. Counting canceled rows let ~5000
   // abandoned public checkouts disable a store for good.
   await assertOrderCap(input.tenantId, input.orgId); // ADR 1110 P5 — counted, never a list
@@ -1726,6 +1729,7 @@ async function createOrderCore(input: { tenantId: string; orgId: string; created
     orderId, tenantId: input.tenantId, orgId: input.orgId,
     ...(ship ? { shippingAddress: ship } : {}),
     ...(input.contactId ? { contactId: input.contactId } : {}),
+    ...(input.projectId ? { projectId: input.projectId } : {}),
     items, subtotal, discount, total, currency,
     ...(taxLines.length ? { taxLines } : {}),
     ...(taxTotal > 0 ? { taxTotal } : {}),
@@ -2474,6 +2478,19 @@ export async function sweepExpiredReservations(now = Date.now()): Promise<number
   } catch (err) { log.warn('reservation sweep failed', { error: err instanceof Error ? err.message : String(err) }); }
   return released;
 }
+
+/** Issue 7217 — file an order under a project, or null to take it out. The route checks it. */
+export async function setOrderProject(tenantId: string, orgId: string, orderId: string, projectId: string | null, actor: string): Promise<Order | null> {
+  if (!(await getOrder(tenantId, orgId, orderId))) return null;
+  const filed = await rewriteOrder(tenantId, orderId, (o) => {
+    if (o.orgId !== orgId || (o.projectId ?? null) === projectId) return null;
+    const { projectId: _old, ...rest } = o;
+    return { ...rest, ...(projectId ? { projectId } : {}), updatedAt: nowIso() };
+  });
+  if (filed) recordCommerceAction('order.project-changed', filed, actor, { orderId, projectId });
+  return getOrder(tenantId, orgId, orderId);
+}
+
 /** Advance fulfillment (paid orders). Reaching `delivered` flips order status→fulfilled. */
 export async function updateFulfillment(tenantId: string, orgId: string, orderId: string, fulfillmentStatus: FulfillmentStatus, opts: { actor?: string } = {}): Promise<Order | null> {
   const o = await getOrder(tenantId, orgId, orderId);

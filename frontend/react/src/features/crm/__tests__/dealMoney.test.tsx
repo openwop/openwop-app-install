@@ -19,6 +19,7 @@
  */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
+import { createSubmit, openCreate } from '../__testing__/createDialog.js';
 import { MemoryRouter } from 'react-router-dom';
 import { formatDealAmount, formatGroupedSums } from '../dealMoney.js';
 import { formatNumber } from '../../../i18n/format.js';
@@ -100,10 +101,11 @@ describe('deal forms finally SET currency (it was agent-only)', () => {
     listCompanies.mockResolvedValue([]);
     createDeal.mockResolvedValue({ dealId: 'd9', title: 'X', pipelineId: 'p1', stageId: 's1' });
     render(<MemoryRouter><DealsTab orgId="org:1" /></MemoryRouter>);
-    fireEvent.change(await screen.findByLabelText(/^title$/i), { target: { value: 'X' } });
+    await openCreate('New deal');
+    fireEvent.change(screen.getByLabelText(/^title$/i), { target: { value: 'X' } });
     fireEvent.change(screen.getByLabelText(/^amount$/i), { target: { value: '900' } });
     fireEvent.change(screen.getByLabelText(/^currency$/i), { target: { value: 'eur' } });
-    fireEvent.click(screen.getByRole('button', { name: /add deal/i }));
+    fireEvent.click(createSubmit(/add deal/i));
     await waitFor(() => expect(createDeal).toHaveBeenCalled());
     expect(createDeal.mock.calls[0]![1]).toMatchObject({ amount: 900, currency: 'EUR' });
   });

@@ -458,3 +458,40 @@ var.
   - `src/features/__tests__/requireTenantScope.test.ts` seated its members in a
     sub-org of a root-less `ws:` tenant. They are now root members, and the gate
     assertions are unchanged.
+
+## D7 — a deactivated member (added 2026-12-26, issue 7223, asked for by CasaVoga CV-0197 P2)
+
+A firm needs a state between removing someone and disabling their whole account: no access
+to THIS org, still on its member list, and able to come back with the same roles.
+
+- **A deactivated membership is not a member row.** It moves to its own collection
+  (`access-deactivated-members`). The issue suggested a `status` on the row. About 25
+  readers decide authority from a row being there, so a status would make each of them, and
+  every later one, responsible for checking it. One that forgot would let the person in.
+  Moved out, all of them fail closed without knowing the state exists.
+- **Deactivating runs the removal.** It uses `deleteMember`, so the last-owner refusal and
+  every cascade apply (keys, sessions, pending invites, schedules, open assignments).
+  Reactivating restores the roles, teams and groups that still exist. It does not restore
+  what the cascades ended.
+- **There is one way back.** While the record exists, an invite, a direct add, a link, a
+  sign-on provider and auto-join are refused with `member_deactivated`. Otherwise each would
+  undo the deactivation, with whatever role it hands out. Two recovery paths are exempt: the
+  operator's shared sign-on owner seat, and time-limited operator access.
+- **Who.** `host:members:manage`. An owner is needed when the person was an owner, or would
+  be one on return: a group they were in may have become an owner group since.
+- **Trail.** `security.org.member-deactivated`, `security.org.member-reactivated` and
+  `security.org.deactivated-member-removed` in the audit chain, and the host events
+  `host.orgs.member.deactivated` (in place of `removed`) and `host.orgs.member.reactivated`.
+  A workflow bound to `removed` does not run on a deactivation; bind it to both if it should.
+- **Data.** Erasure redacts the name and email as it does on a member row, the subject
+  export lists them (`orgMembershipsDeactivated`), and account deletion and org deletion
+  remove them. A record follows its person when their sign-in id changes. That move runs
+  before auto-join at sign-in, and the subject migration covers people whose only
+  membership is deactivated.
+- **One person under two sign-in ids.** A live row about to move onto an id the org
+  deactivated is ended, unless it is the last owner. A record about to move onto an id that
+  is an active member is dropped: the org can see that person is active.
+- **Not done:** in-app lists of past work still resolve names from active members.
+  `GET /host/openwop-app/orgs/:orgId/members/deactivated` gives an adopter the names.
+
+Witness: `adr0815-orgs-residual.test.ts` § D7 and `adr0815-owner-tier.test.tsx` § D7.

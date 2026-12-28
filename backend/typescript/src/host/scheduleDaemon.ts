@@ -220,6 +220,8 @@ export async function fireJob(
       // the scheduler route strips the key from client metadata.
       ...(typeof job.metadata?.orgScopeSubject === 'string' ? { orgScopeSubject: job.metadata.orgScopeSubject } : {}),
       ...(personalTenant !== undefined ? { personalTenant } : {}),
+      ...(opts.triggeredBy !== undefined ? { startedBy: opts.triggeredBy } : {}),
+      ...(job.runLimits !== undefined ? { limits: job.runLimits } : {}),
       // `ScheduledJob.metadata` is free-form attribution carried onto the run.
       // The assistant loops (ADR 0023 §12 T2) rely on it to carry
       // `actingUserId`, which the Connections resolver keys per-user credentials

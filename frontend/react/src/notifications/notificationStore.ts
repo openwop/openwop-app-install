@@ -170,6 +170,9 @@ interface NotificationStoreActions {
    *  group). Rides `updatePreferences` (same optimistic-local + durable-PUT +
    *  dirty-marker machinery). */
   toggleConversationMute: (conversationId: string) => void;
+  /** Put a request off until then, or bring it back now (`null`). Only this person's
+   *  inbox changes; the request stays open. */
+  snooze: (notificationId: string, until: Date | null) => void;
   /** Pull the authoritative server preferences (cross-device) and adopt them,
    *  replacing the localStorage bootstrap value. Silent no-op for an anonymous
    *  caller (401) or when offline — the local cache stays in effect. */
@@ -730,6 +733,15 @@ export const useNotificationStore = create<NotificationStore>((set, get) => ({
         const message = err instanceof Error ? err.message : String(err);
         set({ error: message, preferencesSaveFailed: !message.endsWith('→ 401') });
       });
+  },
+
+  snooze(notificationId, until) {
+    const prefs = get().preferences;
+    const now = Date.now();
+    // One that is already due is dropped here, so the list does not grow for ever.
+    const snoozed = Object.fromEntries(Object.entries(prefs.snoozed ?? {}).filter(([id, at]) => id !== notificationId && Date.parse(at) > now));
+    if (until) snoozed[notificationId] = until.toISOString();
+    get().updatePreferences({ ...prefs, snoozed });
   },
 
   toggleConversationMute(conversationId) {

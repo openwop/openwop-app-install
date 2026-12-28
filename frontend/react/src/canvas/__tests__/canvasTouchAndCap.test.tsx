@@ -33,6 +33,10 @@ vi.mock('../canvasClient.js', async (importOriginal) => {
 import { CanvasEditorPage, type CanvasEditorDefinition } from '../CanvasEditorPage.js';
 import type { InteractivePreviewProps, CanvasNode } from '../types.js';
 import type { FrameBase } from '../frameOps.js';
+import { messages as canvasEn } from '../i18n/en.js';
+import { messages as canvasEs } from '../i18n/es.js';
+import { messages as canvasFr } from '../i18n/fr.js';
+import { messages as canvasPtBR } from '../i18n/pt-BR.js';
 
 afterEach(cleanup);
 beforeEach(() => { state.saveCanvas = vi.fn<SaveCanvas>().mockResolvedValue({ canvasId: 'c1', newVersion: 2, warnings: [] }); });
@@ -75,6 +79,31 @@ function mount(): ReturnType<typeof render> {
     </MemoryRouter>,
   );
 }
+
+// #7638 — the editor renders t(`touchLevel_${level}`), a key built at run time,
+// so no literal-key check sees it. The Record makes the list exhaustive: adding
+// a `touchSupport` value fails the typecheck here until it has a string.
+describe('declared touch level copy (ADR 0510 §9, #7638)', () => {
+  type Level = Exclude<NonNullable<CanvasEditorDefinition<TinyDoc, FrameBase, CanvasNode>['touchSupport']>, 'full'>;
+  const LEVELS: Record<Level, true> = { view: true, present: true, 'light-edit': true };
+  const CATALOGS: Record<string, Record<string, string>> = { en: canvasEn, es: canvasEs, fr: canvasFr, 'pt-BR': canvasPtBR };
+
+  it.each(Object.keys(CATALOGS))('%s has a sentence for every level but full', (locale) => {
+    const missing = Object.keys(LEVELS).filter((level) => !(CATALOGS[locale]![`touchLevel_${level}`] ?? '').trim());
+    expect(missing).toEqual([]);
+  });
+
+  it('the editor shows the sentence, not the key', async () => {
+    state.record = { canvasId: 'c1', canvasTypeId: 'canvas.tiny', version: 1, state: { shapes: [{ kind: 'dot' }] } };
+    const { container } = render(
+      <MemoryRouter initialEntries={['/x/c1']}>
+        <Routes><Route path="/x/:canvasId" element={<CanvasEditorPage definition={{ ...tinyDef, touchSupport: 'light-edit' }} />} /></Routes>
+      </MemoryRouter>,
+    );
+    await screen.findByText('add-three');
+    expect(container.querySelector('.cv-editor__touchlevel')!.textContent).toBe(canvasEn['touchLevel_light-edit']);
+  });
+});
 
 describe('chassis addElements cap atomicity (DRAW-D5/R2)', () => {
   beforeEach(() => { state.record = { canvasId: 'c1', canvasTypeId: 'canvas.tiny', version: 1, state: { shapes: [{ kind: 'dot' }] } }; }); // 1 of max 3

@@ -96,7 +96,8 @@ interface Body {
   version?: number;
   title?: string;
   error?: string;
-  details?: { currentVersion?: number; expectedVersion?: number };
+  status?: string;
+  details?: { reason?: string; currentStatus?: string; currentVersion?: number; expectedVersion?: number };
   sections?: SectionBody[];
   autoTranslated?: Record<string, number>;
 }
@@ -200,6 +201,48 @@ describe('page PATCH expectedVersion precondition (CMSL-1)', () => {
     const created = await owner.post(u(orgId, '/pages'), { title: 'Bad pin', sections: [] });
     const r = await owner.patch(u(orgId, `/pages/${created.body.pageId}`), { title: 'X', expectedVersion: 'one' });
     expect(r.status, JSON.stringify(r.body)).toBe(400);
+  });
+});
+
+// Publishing and submitting move the status and not the version, so a draft's autosave matched
+// and went into the live page. Sabotage: drop `assertExpectedStatus` from `updatePage`, or from
+// `putSeo`; run it after `authorize`.
+describe('page PATCH expectedStatus precondition', () => {
+  it.each(['publish', 'submit'] as const)('a save meant for a draft is refused after %s, with the version unmoved, and changes nothing', async (action) => {
+    const { owner, orgId } = await ownerOrg();
+    const page = (await owner.post(u(orgId, '/pages'), { title: 'Home', sections: [{ type: 'hero', data: { heading: 'Welcome' } }] })).body;
+    const at = u(orgId, `/pages/${page.pageId}`);
+    const seoAt = `/host/openwop-app/publishing/orgs/${encodeURIComponent(orgId)}/pages/${page.pageId}/seo`;
+    const own = await owner.patch(at, { title: 'Home 2', expectedVersion: page.version, expectedStatus: 'draft' });
+    expect(own.status, JSON.stringify(own.body)).toBe(200);
+    const moved = await owner.post(`${at}/${action}`);
+    expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    expect(moved.body.version, 'the version check cannot see this').toBe(own.body.version);
+    const status = moved.body.status!;
+
+    const late = await owner.patch(at, { title: 'Half a sente', expectedVersion: own.body.version, expectedStatus: 'draft' });
+    expect(late.status, JSON.stringify(late.body)).toBe(409);
+    expect(late.body.error).toBe('conflict');
+    expect(late.body.details).toMatchObject({ reason: 'status_changed', currentStatus: status, currentVersion: own.body.version });
+    const lateSeo = await owner.put(seoAt, { metaTitle: 'Half a ti', expectedStatus: 'draft' });
+    expect([lateSeo.status, lateSeo.body.details?.reason]).toEqual([409, 'status_changed']);
+    expect((await owner.get(at)).body).toMatchObject({ title: 'Home 2', version: own.body.version, status });
+
+    // The status it has now, or none at all, saves as before.
+    expect((await owner.put(seoAt, { metaTitle: 'Whole', expectedStatus: status })).status).toBe(200);
+    const chosen = await owner.patch(at, { title: 'On purpose', expectedVersion: own.body.version, expectedStatus: status });
+    expect(chosen.status, JSON.stringify(chosen.body)).toBe(200);
+    expect((await owner.patch(at, { title: 'An API client' })).status).toBe(200);
+  });
+
+  it('is asked before permission, and has to be a status', async () => {
+    const { owner, orgId, tenantId } = await ownerOrg();
+    const page = (await owner.post(u(orgId, '/pages'), { title: 'Home', sections: [] })).body;
+    expect((await owner.patch(u(orgId, `/pages/${page.pageId}`), { title: 'X', expectedStatus: 'live' })).status).toBe(400);
+    expect((await owner.post(u(orgId, `/pages/${page.pageId}/publish`))).status).toBe(200);
+    const mayNotPublish = vi.fn(async () => { throw new Error('may not write to a live page'); });
+    await expect(updatePage(tenantId, orgId, page.pageId!, { title: 'X' }, 'u', { expectedStatus: 'draft', authorize: mayNotPublish })).rejects.toMatchObject({ code: 'conflict' });
+    expect(mayNotPublish).not.toHaveBeenCalled();
   });
 });
 

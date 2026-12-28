@@ -539,7 +539,7 @@ describe('ADR 0551 P1 — forward migration onto a real pre-outbox database', ()
     // no-op for postgres mig 61). ADR 1221 P2: 64 (`host_ext_kv_ns_expires`).
     // ADR 0755 correction: 65 (`webhooks.created_by`). ADR 1226 P5a: 66
     // (`idx_runs_completed`). ADR 1219 P4: 67 (`media_bytes`). MSG-2: 68
-    // (routing-rule target triggers).
-    expect(LATEST_SCHEMA_VERSION).toBe(68);
+    // (routing-rule target triggers). MSG-2 VALIDATE: 69 (the no-op twin of postgres 67).
+    expect(LATEST_SCHEMA_VERSION).toBe(69);
   });
 });

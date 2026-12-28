@@ -29,9 +29,10 @@ import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, cleanup, act, fireEvent, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 
-const { listOrgs, listDomainPage, retryDomain, forceRemoveDomain, getSiteLook, saveSiteLookDraft, publishSiteLook, discardSiteLookDraft, listPages, useFeatureAccess, toast } = vi.hoisted(() => ({
+const { addDomain, listOrgs, listDomainPage, retryDomain, forceRemoveDomain, getSiteLook, saveSiteLookDraft, publishSiteLook, discardSiteLookDraft, listPages, useFeatureAccess, toast } = vi.hoisted(() => ({
   listOrgs: vi.fn<typeof import('../domainsClient.js').listOrgs>(),
   listDomainPage: vi.fn<typeof import('../domainsClient.js').listDomainPage>(),
+  addDomain: vi.fn<typeof import('../domainsClient.js').addDomain>(),
   retryDomain: vi.fn<typeof import('../domainsClient.js').retryDomain>(),
   forceRemoveDomain: vi.fn<typeof import('../domainsClient.js').forceRemoveDomain>(),
   getSiteLook: vi.fn<typeof import('../domainsClient.js').getSiteLook>(async () => ({ version: 0, live: { brandId: null, style: {} }, draft: null, canUndo: false, brands: [] })),
@@ -45,7 +46,7 @@ const { listOrgs, listDomainPage, retryDomain, forceRemoveDomain, getSiteLook, s
 import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
 vi.mock('../domainsClient.js', async (orig) => ({
   ...(await orig<typeof import('../domainsClient.js')>()),
-  listOrgs, listDomainPage, retryDomain, forceRemoveDomain, getSiteLook, saveSiteLookDraft, publishSiteLook, discardSiteLookDraft,
+  addDomain, listOrgs, listDomainPage, retryDomain, forceRemoveDomain, getSiteLook, saveSiteLookDraft, publishSiteLook, discardSiteLookDraft,
 }));
 vi.mock('../../cms/cmsClient.js', async (orig) => ({ ...(await orig<typeof import('../../cms/cmsClient.js')>()), listPages }));
 vi.mock('../../../featureToggles/FeatureAccessContext.js', async (orig) => ({
@@ -118,6 +119,26 @@ beforeEach(() => {
   // vitest 4 `mockReset` restores the impl given to `vi.fn(impl)`, so a case's
   // look never leaks into the next one.
   for (const m of [getSiteLook, saveSiteLookDraft, publishSiteLook, discardSiteLookDraft]) m.mockReset();
+});
+
+describe('DomainsPage — adding a domain (issue 5921)', () => {
+  it('opens from the header button; a refusal stays in the dialog, a good add closes it', async () => {
+    await mount([base('shop.example.com')], GCP);
+    expect(screen.queryByLabelText('Hostname'), 'no form sits above the list').toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Add domain' }));
+    const dialog = screen.getByRole('dialog', { name: 'Add domain' });
+    const send = within(dialog).getByRole<HTMLButtonElement>('button', { name: 'Add domain' });
+    expect(send.disabled).toBe(true);
+    fireEvent.change(within(dialog).getByLabelText('Hostname'), { target: { value: ' new.example.com ' } });
+    addDomain.mockRejectedValueOnce(new Error('That hostname is taken.'));
+    await act(async () => { fireEvent.click(send); });
+    expect(within(dialog).getByText('That hostname is taken.')).toBeTruthy();
+    addDomain.mockResolvedValueOnce(base('new.example.com'));
+    await act(async () => { fireEvent.click(send); });
+    expect(addDomain).toHaveBeenLastCalledWith('o1', 'new.example.com');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(listDomainPage, 'the list is read again').toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('DomainsPage — HTTPS axis', () => {

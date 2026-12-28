@@ -117,6 +117,11 @@ export const messages = {
   emptyCollection: 'Aún no hay nada — añade uno desde la paleta.',
   back: 'Atrás',
   workspaceModes: 'Modos del espacio de trabajo',
+  // ADR 0510 §9 — the small-screen statement of a type's declared `touchSupport`.
+  // The key is built at run time (`touchLevel_${level}`); canvasTouchAndCap.test pins all three.
+  touchLevel_view: 'En una pantalla táctil pequeña puedes ver esto, pero no cambiarlo. Ábrelo en una pantalla más grande para editarlo.',
+  touchLevel_present: 'En una pantalla táctil pequeña puedes ver esto y presentarlo. Ábrelo en una pantalla más grande para editarlo.',
+  'touchLevel_light-edit': 'En una pantalla táctil pequeña puedes hacer cambios sencillos aquí. Ábrelo en una pantalla más grande para usar todas las herramientas.',
   workspaceStatus: 'Estado del lienzo',
 
   // Vocabulario de la galería de tipos (ADR 0314).

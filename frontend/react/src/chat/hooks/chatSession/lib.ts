@@ -48,6 +48,25 @@ export function conversationMessageId(wireId: string): string {
   return `cm_${(h >>> 0).toString(36)}_${sanitized.slice(-40)}`;
 }
 
+type HeldCalls = NonNullable<NonNullable<ChatMessage['meta']>['heldCalls']>;
+const HELD_OUTCOMES: ReadonlySet<string> = new Set(['ran', 'refused', 'superseded']);
+/** The well-formed held calls in a row's meta (at most 20), or nothing. */
+function heldCallsFromRowMeta(raw: unknown): { heldCalls?: HeldCalls } {
+  if (!Array.isArray(raw)) return {};
+  const calls: HeldCalls = [];
+  for (const entry of raw.slice(0, 20)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const h = entry as Record<string, unknown>;
+    if (typeof h.askId !== 'string' || typeof h.toolName !== 'string' || typeof h.requestedAt !== 'string') continue;
+    calls.push({
+      askId: h.askId, toolName: h.toolName, requestedAt: h.requestedAt,
+      ...(typeof h.outcome === 'string' && HELD_OUTCOMES.has(h.outcome) ? { outcome: h.outcome as 'ran' | 'refused' | 'superseded' } : {}),
+      ...(typeof h.reason === 'string' ? { reason: h.reason } : {}),
+    });
+  }
+  return calls.length ? { heldCalls: calls } : {};
+}
+
 /** Decode persisted rows (each `content` is a JSON-encoded ChatMessage minus its
  *  id — the id is the row's messageId) back into ChatMessages, dropping any row
  *  that fails to parse. Shared by the initial load + the load-earlier path. */
@@ -76,6 +95,12 @@ export function parsePersistedMessages(rows: readonly ChatMessagePersisted[]): C
         // ADR 0992 D9 — the import provenance the importer writes into the ROW meta.
         // It only ever ADDS a caution label, so a row that claims it costs nothing.
         ...(rowMeta.source === 'import' ? { imported: true as const } : {}),
+        // #7814 — the held tool calls this reply asked approval for. They are
+        // saved in the ROW meta with the rest of `meta`, and without this line a
+        // reload dropped them, so the approval card vanished while the request
+        // was still pending. A card's STATE comes from the ledger, never from
+        // this row, so a row that claims a call it never made draws "gone".
+        ...heldCallsFromRowMeta(rowMeta.heldCalls),
       };
       const withLifecycle = (m: ChatMessage): ChatMessage =>
         projectFailedRow(Object.keys(lifecycle).length ? { ...m, meta: { ...m.meta, ...lifecycle } } : m, p.meta);

@@ -86,6 +86,9 @@ export const messages = {
   typeAppBuilderCanvas: 'Maquette d’application',
 
   typeSlidesCanvas: "Pr\u00e9sentation",
+  typeCanvas: 'Canevas',
+  publicNoViewerTitle: 'Ce canevas ne peut pas être affiché ici',
+  publicNoViewerBody: 'Le lien fonctionne, mais cette application n’a pas de visionneuse pour ce type de canevas. Demandez un fichier à la personne qui l’a partagé.',
 
   // Visionneuse publique en lecture seule (ADR 0122 Phase 6)
   publicReadOnly: 'Vue partagée en lecture seule',

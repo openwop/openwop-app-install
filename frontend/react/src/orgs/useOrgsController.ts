@@ -32,6 +32,9 @@ import {
   getEffectiveAccess,
   listGroups,
   listMembers,
+  listDeactivatedMembers,
+  setMemberActive,
+  type DeactivatedMember,
   listOrgRoles,
   listOrgs,
   listRoles,
@@ -74,6 +77,7 @@ export function useOrgsController() {
   });
   const [teams, setTeams] = useState<Team[]>([]);
   const [members, setMembers] = useState<OrgMember[]>([]);
+  const [deactivated, setDeactivated] = useState<DeactivatedMember[]>([]);
   const [groups, setGroups] = useState<Group[]>([]);
   const [roles, setRoles] = useState<AccessRole[]>([]);
   const [customRoles, setCustomRoles] = useState<CustomRole[]>([]);
@@ -161,9 +165,10 @@ export function useOrgsController() {
 
   const loadOrgDetail = useCallback(async (orgId: string) => {
     try {
-      const [t, m, g, r] = await Promise.all([listTeams(orgId), listMembers(orgId), listGroups(orgId), listOrgRoles(orgId)]);
+      const [t, m, d, g, r] = await Promise.all([listTeams(orgId), listMembers(orgId), listDeactivatedMembers(orgId), listGroups(orgId), listOrgRoles(orgId)]);
       setTeams(t);
       setMembers(m);
+      setDeactivated(d);
       setGroups(g);
       setCustomRoles(r.customRoles);
       setError(null);
@@ -330,6 +335,42 @@ export function useOrgsController() {
     } catch (err) {
       fail(err);
     }
+  };
+
+  /** ADR 0815 D7 — one change to a member, then the same refresh a removal does. */
+  const changeMember = async (run: (orgId: string) => Promise<void>, done: string) => {
+    if (!selectedOrgId) return;
+    try {
+      await run(selectedOrgId);
+      invalidateOrgMembers(selectedOrgId);
+      toast.success(done);
+      await loadOrgDetail(selectedOrgId);
+    } catch (err) {
+      fail(err);
+    }
+  };
+
+  const onDeactivateMember = async (m: OrgMember) => {
+    if (!(await confirm({
+      title: t('confirmDeactivateMember', { name: m.displayName }),
+      body: t(m.tenantId.startsWith('ws:') && m.orgId === m.tenantId ? 'confirmDeactivateMemberBody' : 'confirmDeactivateOrgMemberBody'),
+      danger: true,
+      confirmLabel: t('deactivateMember'),
+    }))) return;
+    await changeMember((orgId) => setMemberActive(orgId, m.memberId, false), t('memberDeactivated', { name: m.displayName }));
+  };
+
+  const onReactivateMember = (m: DeactivatedMember) =>
+    changeMember((orgId) => setMemberActive(orgId, m.memberId, true), t('memberReactivated', { name: m.displayName }));
+
+  const onRemoveDeactivated = async (m: DeactivatedMember) => {
+    if (!(await confirm({
+      title: t('confirmRemoveMember', { name: m.displayName }),
+      body: t('confirmRemoveDeactivatedBody'),
+      danger: true,
+      confirmLabel: t('removeMemberConfirm'),
+    }))) return;
+    await changeMember((orgId) => deleteMember(orgId, m.memberId), t('memberRemoved', { name: m.displayName }));
   };
 
   const onShowAccess = async (m: OrgMember) => {
@@ -511,6 +552,10 @@ export function useOrgsController() {
     isSuperadmin,
     startEdit,
     onSaveRoles,
+    onDeactivateMember,
+    deactivated,
+    onReactivateMember,
+    onRemoveDeactivated,
     onDeleteMember,
     onShowAccess,
     onCreateGroup,

@@ -85,7 +85,7 @@ export const invitationStatusOf = (inv: Pick<OrgInvitation, 'status'>): Invitati
 
 const invites = new DurableCollection<OrgInvitation>('orgs:invite', (i) => i.inviteId);
 declareCollection('orgs:invite', { // ADR 1169 P2
-  owner: 'orgs', description: 'One email invitation to join an org: recipient email, role, token hash, expiry, status and the inviter', tenantKey: 'field', pii: ['email', 'createdBy', 'createdByName'], erasure: 'eraser', retention: { kind: 'operational', days: 30 }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'cascade' }],
+  owner: 'orgs', description: 'One email invitation to join an org: recipient email, role, token hash, expiry, status and the inviter', tenantKey: 'field', pii: ['email', 'createdBy', 'createdByName'], erasure: 'eraser', eraser: 'eraseOrgInvitationsSubject', retention: { kind: 'operational', days: 30 }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'cascade' }],
 });
 /** grade-data (ADR 0448 §8) — hash→inviteId index so `acceptInvitation` is a
  *  point-get, honoring the capability-token "verify = hash then point-get"

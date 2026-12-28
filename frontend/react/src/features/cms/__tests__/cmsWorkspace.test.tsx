@@ -225,6 +225,55 @@ describe('the page editor', () => {
     await waitFor(() => expect(ui.savePage).toHaveBeenCalledTimes(1));
   });
 
+  // Publishing moves no version, so only the status can tell a draft's autosave that the page
+  // is live now. Sabotage: send no `expectedStatus`; or ignore `status_changed` in `save`.
+  it.each([
+    ['published', 'This page went live while you were writing.', 'Save to the live page', true],
+    ['in_review', 'This page was sent for review while you were writing.', 'Save', true],
+    ['published', 'This page went live while you were writing.', 'Save to the live page', false],
+  ])('a draft that became %s elsewhere stops saving itself, keeps the words and says so (%#)', async (status, title, saveLabel, canReadAgain) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    renderDetail();
+    const card = await openEditor('The story we were sold');
+    fireEvent.change(within(card).getByDisplayValue('The story we were sold'), { target: { value: 'Words of mine' } });
+    ui.page.status = status;
+    if (!canReadAgain) ui.getPage.mockRejectedValueOnce(new Error('offline')); // the refusal alone has to stop it
+    ui.savePage.mockRejectedValueOnce(new CmsApiError('moved', 'conflict', 409, { reason: 'status_changed', currentStatus: status, expectedStatus: 'draft', currentVersion: 1 }));
+    await runAutosave();
+    const notice = await screen.findByTestId('status-moved');
+    expect(ui.savePage.mock.calls[0]![2]).toMatchObject({ expectedVersion: 1, expectedStatus: 'draft' });
+    expect(within(notice).getByText(title)).toBeTruthy();
+    expect(within(notice).queryByRole('button', { name: 'Put my changes in a draft' }) !== null).toBe(status === 'published');
+    expect(within(card).getByDisplayValue('Words of mine')).toBeTruthy();
+    fireEvent.change(within(card).getByDisplayValue('Words of mine'), { target: { value: 'Words of mine, and more' } });
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(ui.savePage).toHaveBeenCalledTimes(1);
+    fireEvent.click(within(notice).getByRole('button', { name: saveLabel }));
+    await waitFor(() => expect(ui.savePage).toHaveBeenCalledTimes(2));
+    expect(ui.savePage.mock.calls[1]![2]).toMatchObject({ expectedStatus: status, sections: [{ data: { heading: 'Words of mine, and more' } }, {}] });
+    await waitFor(() => expect(screen.queryByTestId('status-moved')).toBeNull());
+  });
+
+  // The server refuses a writer's save of a page that is no draft. Sabotage: offer Save to everyone.
+  it.each(['published', 'in_review'])('a writer whose page became %s is offered no Save it would refuse, and is told what to do', async (status) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const { getEffectiveAccess } = await import('../../../client/accessClient.js');
+    vi.mocked(getEffectiveAccess).mockResolvedValue({ roles: ['editor'], scopes: ['workspace:read', 'workspace:write'], basis: 'member' } as never);
+    try {
+      renderDetail();
+      const card = await openEditor('The story we were sold');
+      fireEvent.change(within(card).getByDisplayValue('The story we were sold'), { target: { value: 'Words of mine' } });
+      ui.page.status = status;
+      ui.savePage.mockRejectedValueOnce(new CmsApiError('moved', 'conflict', 409, { reason: 'status_changed', currentStatus: status, expectedStatus: 'draft', currentVersion: 1 }));
+      await runAutosave();
+      const notice = await screen.findByTestId('status-moved');
+      expect(within(notice).getAllByRole('button').map((b) => b.textContent)).toEqual([...(status === 'published' ? ['Put my changes in a draft'] : []), 'Discard them']);
+      expect(within(notice).queryByText(/ask someone who may publish/) !== null).toBe(status === 'in_review');
+    } finally {
+      vi.mocked(getEffectiveAccess).mockResolvedValue({ roles: ['owner'], scopes: ['workspace:read', 'workspace:write', 'host:members:manage', 'host:content:publish'], basis: 'member' } as never);
+    }
+  });
+
   it('"+" after a section inserts there, through the picker, and opens the new section', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     renderDetail();
@@ -580,7 +629,7 @@ describe('the Page tab', () => {
       const notice = await refused();
       fireEvent.click(within(notice).getByRole('button', { name: 'Overwrite with mine' }));
       await waitFor(() => expect(seoApi.putSeo).toHaveBeenCalledTimes(2));
-      expect(seoApi.putSeo.mock.calls[1]!.slice(2)).toEqual([{ metaDescription: 'Mine', canonicalUrl: 'https://example.com/new', noindex: false, etag: 's2' }, 's2']);
+      expect(seoApi.putSeo.mock.calls[1]!.slice(2)).toEqual([{ metaDescription: 'Mine', canonicalUrl: 'https://example.com/new', noindex: false, etag: 's2' }, 's2', 'draft']);
       await waitFor(() => expect(screen.queryByTestId('seo-conflict')).toBeNull());
     });
 
@@ -693,7 +742,7 @@ describe('the Page tab', () => {
       fireEvent.change(second, { target: { value: 'New p9' } });
       await runAutosave();
       await waitFor(() => expect(seoApi.putSeo).toHaveBeenCalledTimes(2));
-      expect(seoApi.putSeo.mock.calls[1]!.slice(1)).toEqual(['p9', { metaDescription: 'New p9', noindex: false, etag: 'b1' }, 'b1']);
+      expect(seoApi.putSeo.mock.calls[1]!.slice(1)).toEqual(['p9', { metaDescription: 'New p9', noindex: false, etag: 'b1' }, 'b1', 'draft']);
     });
   });
 

@@ -550,6 +550,7 @@ export const messages = {
   dhTenantContextAborted_other: "{{count}} se sont exécutées pour des requêtes dont le client s’est déconnecté avant la fin de la réponse (requêtes interrompues, locataire conservé).",
   dhTenantContextNotEnforced: "Rien n’applique encore le locataire ; ces comptes sont l’écart que comble la prochaine étape du déploiement.",
   dhTenantContextForeignLatched: "La base de données propre d'un backend de surface a refusé le réglage du locataire : ces sites ouvrent donc des transactions sans lui sur cette instance : {{sites}}. Lisez la ligne de journal pg_tenant_context_foreign_latched_off.",
+  dhTenantContextForeignCounts: "Sur la base de données propre d'un backend de surface, comptées à part des totaux ci-dessus. Avec un locataire : {{tenant}} ; comme tâche de l'hôte : {{bypass}} ; sans l'un ni l'autre : {{none}} ; après la fin de la réponse : {{afterResponse}} ; avec un id de locataire contenant un octet NUL : {{unbindable}} ; pour un client déconnecté : {{aborted}}.",
   dhTenantContextRevision: "Compté sur la révision {{revision}}, sur cette instance uniquement.",
   dhCollectionSchemas: "Schémas des collections",
   dhCollectionSchemasOff: "Les schémas des collections ne sont pas vérifiés (OPENWOP_HOSTEXT_SCHEMA_MODE=off).",

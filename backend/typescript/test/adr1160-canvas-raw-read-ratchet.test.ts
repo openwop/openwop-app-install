@@ -45,10 +45,10 @@ const HOST_REVIEWED: Record<string, [number, string]> = {
   'routes/presentRemote.ts': [1, 'authorizePresentRemote: the token org must be the canvas org, then canvasWriteAllowed'],
   'routes/uiPlugins.ts': [1, 'resolveArtifact: type pin, then canvasReadAllowed'],
   // Core-shrink S2: the 7 reads that were in sharingService.ts moved with the resolvers (1 + 3 + 3, same count).
-  'features/sharing/shareResolverRegistry.ts': [1, 'canvasEntitlement checks existence, then getCanvasForCaller plus the link-org match'],
+  'features/sharing/shareResolverRegistry.ts': [2, 'canvasEntitlement checks existence, then getCanvasForCaller plus the link-org match; registerCanvasShare (ADR 1380) serves, through the type\'s audience view, links whose publisher canvasEntitlement re-checks'],
   'features/app-builder/shareResolver.ts': [3, 'the public app_builder_canvas resolver serves links whose publisher canvasEntitlement re-checks'],
   'features/slides/shareResolver.ts': [3, 'the public slides_canvas resolver serves links whose publisher canvasEntitlement re-checks'],
-  'features/comments/commentsService.ts': [2, 'canvas_document / canvas_slides: the path-org match, then canvasReadAllowed'],
+  'features/comments/commentsService.ts': [1, 'readableCanvas, for every canvas target: the path-org match, then canvasReadAllowed'],
   'features/campaign-studio/routes.ts': [1, 'loadPlan: canvasReadAllowed and the project-org check, then canvasWriteAllowed'],
   'features/campaign-studio/planLinks.ts': [1, 'setPlanLink re-check after loadPlan authorized the caller (type only)'],
   'features/app-builder/renderCore.ts': [1, 'after applyRepair (getCanvasForCaller + canvasWriteAllowed) wrote it: reads its org for the link'],

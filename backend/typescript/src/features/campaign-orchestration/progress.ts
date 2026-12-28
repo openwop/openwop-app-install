@@ -35,6 +35,7 @@ import { listPlansForCampaign } from '../campaign-studio/planLinks.js';
 import { setupOf } from './agentTools.js';
 import { listCampaignRuns } from './campaignRunTag.js';
 import { runPreflight, type PreflightResult } from './preflight.js';
+import { isRejectionError, withRejectedChannels } from './channelRejection.js';
 import { launchEstimate, type LaunchEstimate } from './launchEstimate.js';
 import type { ChannelOutcomeState, MarketingCampaign } from './types.js';
 
@@ -298,10 +299,9 @@ export interface CampaignProgressDetail {
 }
 
 /**
- * A chain notes `awaiting-review` and `approved` (ADR 1154 D4). It cannot note
- * a rejection: a rejected approval gate fails the run and a chain has no step
- * that runs after a failure. So an unsettled note is checked against its own
- * run, one point read per such channel (five at most), for this campaign only.
+ * Channels whose newest run ended before its draft was approved. A rejection is
+ * recorded when the run ends (`channelRejection.ts`); any other end is not, so an
+ * unsettled note is checked against its own run, one point read per such channel.
  */
 async function endedChannelRuns(campaign: MarketingCampaign): Promise<Array<{ channel: CampaignChannel; how: 'rejected' | 'stopped' }>> {
   const ended: Array<{ channel: CampaignChannel; how: 'rejected' | 'stopped' }> = [];
@@ -321,11 +321,12 @@ async function endedChannelRuns(campaign: MarketingCampaign): Promise<Array<{ ch
  */
 export async function channelRunEnd(campaign: MarketingCampaign, channel: CampaignChannel): Promise<{ how: 'rejected' | 'stopped'; runId: string } | null> {
   const o = campaign.channelState?.[channel];
+  if (o?.state === 'rejected') return { how: 'rejected', runId: o.runId };
   if (!o || (o.state !== 'awaiting-review' && o.state !== 'drafting')) return null;
   const run = await hostExtStorage().getRun(o.runId);
   if (!run || run.tenantId !== campaign.tenantId) return { how: 'stopped', runId: o.runId };
   if (run.status !== 'failed' && run.status !== 'cancelled') return null;
-  return { how: run.error?.code === 'approval_rejected' ? 'rejected' : 'stopped', runId: o.runId };
+  return { how: isRejectionError(run.error) ? 'rejected' : 'stopped', runId: o.runId };
 }
 
 async function detail<T>(name: string, campaignId: string, enabled: boolean, read: () => Promise<T>): Promise<Detail<T>> {
@@ -348,7 +349,7 @@ export async function readCampaignProgress(
   inputs: ProgressInputs,
   isEnabled: (featureId: string) => Promise<boolean>,
 ): Promise<CampaignProgress & { detail: CampaignProgressDetail }> {
-  const { campaign } = inputs;
+  const campaign = await withRejectedChannels(inputs.campaign, inputs.waiting);
   const { tenantId, orgId, id } = campaign;
   const plansOn = await isEnabled('campaign-studio');
   const [preflight, plans, reviewWindows, runs, channelRuns, estimate] = await Promise.all([
@@ -359,5 +360,5 @@ export async function readCampaignProgress(
     detail('channelRuns', id, true, async () => ({ ended: await endedChannelRuns(campaign) })),
     detail('estimate', id, true, () => launchEstimate(campaign.channels)),
   ]);
-  return { ...foldProgress(inputs), detail: { preflight, plans, reviewWindows, runs, channelRuns, estimate } };
+  return { ...foldProgress({ ...inputs, campaign }), detail: { preflight, plans, reviewWindows, runs, channelRuns, estimate } };
 }

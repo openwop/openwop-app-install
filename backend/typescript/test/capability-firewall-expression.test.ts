@@ -118,6 +118,14 @@ describe('validateRules — Phase 5/6', () => {
     expect(rule.when.with).toEqual([{ kind: 'fan-out' }]);
   });
 
+  it('the message effect is a class in a rule and in an expression; any other value is refused (issue 7459)', () => {
+    const [listed] = validateRules([{ ...base, when: { with: [{ effect: 'send' }] } }]);
+    expect(listed!.when.with).toEqual([{ effect: 'send' }]);
+    expect(validateRules([{ ...base, when: { expression: 'next.effect:send' } }])[0]!.when.expression).toBe('next.effect:send');
+    expect(() => validateRules([{ ...base, when: { with: [{ effect: 'post' }] } }])).toThrow(/unknown capability class/);
+    expect(() => validateRules([{ ...base, when: { expression: 'next.effect:post' } }])).toThrow(/invalid/);
+  });
+
   it('rejects a non-positive / non-integer threshold', () => {
     expect(() => validateRules([{ ...base, when: { countAtLeast: { class: { kind: 'fan-out' }, threshold: 0, window: 'turn' } } }])).toThrow(/threshold MUST be a positive integer/);
     expect(() => validateRules([{ ...base, when: { countAtLeast: { class: { kind: 'fan-out' }, threshold: 1.5, window: 'turn' } } }])).toThrow(/threshold MUST be a positive integer/);

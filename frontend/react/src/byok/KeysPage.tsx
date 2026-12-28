@@ -17,7 +17,7 @@
  */
 
 import { Button } from '../ui/Button.js';
-import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
+import { Fragment, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { deleteKey, getActiveConfig, listStoredRefs, putActiveConfig, storeKey, type ActiveConfigEnvelope } from './lib/byokClient.js';
@@ -46,7 +46,8 @@ import { byokErrorMessage, deleteConflictOf, useByokWriteAccess, type DeleteConf
 import { confirm } from '../ui/confirm.js';
 import { SubscriptionCredentialCard } from './SubscriptionCredentialCard.js';
 import { isCardOwnedRef, parseCredentialRef, WEB_SEARCH_REF } from './lib/credentialRef.js';
-import { featureCardOwnedCredentialRefPrefixes } from '../features/featureExtensions.js';
+import { featureKeysPageParts, type FeatureKeysPageParts } from '../features/featureExtensions.js';
+import { useFeatureLocked, useFeatureVisible } from '../featureToggles/FeatureAccessContext.js';
 import { detectProviderByKeyPrefix } from './keyPrefix.js';
 import { listSpeechProviders, type SpeechProviderDescriptor } from './lib/speechProvidersClient.js';
 
@@ -59,8 +60,9 @@ const BYOK_PROVIDER_IDS: readonly string[] = PROVIDERS.filter((p) => !p.managed 
 
 /** The fields a provider card + its add-key form read. A chat provider is a full
  *  `ProviderConfig`; a speech-only one (ADR 1212 A3) is built from the host's
- *  speech-provider descriptor and carries `speech: true`. */
-type KeyCardProvider = Pick<ProviderConfig, 'id' | 'label' | 'apiKeyPrefix' | 'apiKeyPlaceholder' | 'apiKeyHelpText' | 'apiKeyConsoleUrl' | 'searchSuitability'> & { speech?: true };
+ *  speech-provider descriptor and carries `speech: true`; one a feature declares
+ *  (ADR 1031 `keysPageProviders`) carries `feature: true`. Neither can run the chat. */
+type KeyCardProvider = Pick<ProviderConfig, 'id' | 'label' | 'apiKeyPrefix' | 'apiKeyPlaceholder' | 'apiKeyHelpText' | 'apiKeyConsoleUrl' | 'searchSuitability'> & { speech?: true; feature?: true };
 
 /** ADR 1212 A3 — the speech providers that need their OWN card: a user key is
  *  accepted, no managed key serves them, and no chat card already covers them
@@ -73,7 +75,20 @@ export function speechOnlyKeyCards(descriptors: readonly SpeechProviderDescripto
 
 const LEGACY = '__legacy__';
 
-export function KeysPage(): JSX.Element {
+const FEATURE_PARTS = featureKeysPageParts();
+
+/** A feature's card, scrolled to when the page opened on its `#keys-card-<id>` link
+ *  (the card mounts after the keys are read, too late for the browser to do it). */
+function FeatureCardAnchor({ id, children }: { id: string; children: ReactNode }): JSX.Element {
+  const el = useRef<HTMLDivElement>(null);
+  const anchor = `keys-card-${id}`;
+  useEffect(() => {
+    if (window.location.hash === `#${anchor}`) el.current?.scrollIntoView?.({ block: 'start' });
+  }, [anchor]);
+  return <div id={anchor} ref={el}>{children}</div>;
+}
+
+export function KeysPage({ featureParts = FEATURE_PARTS }: { featureParts?: readonly FeatureKeysPageParts[] } = {}): JSX.Element {
   const { t } = useTranslation('byok');
   const { embedded } = useHub();
   const [refs, setRefs] = useState<readonly string[] | null>(null);
@@ -150,8 +165,22 @@ export function KeysPage(): JSX.Element {
     () => (Array.isArray(speechProviders) ? speechOnlyKeyCards(speechProviders, PROVIDERS.map((p) => p.id)) : []),
     [speechProviders],
   );
-  const allCards = useMemo<KeyCardProvider[]>(() => [...byokProviders, ...speechCards], [byokProviders, speechCards]);
-  const refProviderIds = useMemo(() => [...BYOK_PROVIDER_IDS, ...speechCards.map((p) => p.id)], [speechCards]);
+  // Only a feature that is on (and in the plan) shows its card, so only then may it
+  // claim refs: a claim without the card would leave a stored key shown nowhere.
+  const featureVisible = useFeatureVisible();
+  const featureLocked = useFeatureLocked();
+  const liveIds = featureParts.map((p) => p.featureId).filter((id) => featureVisible(id) && !featureLocked(id)).join('\n');
+  const liveParts = useMemo(() => {
+    const live = new Set(liveIds.split('\n'));
+    return featureParts.filter((p) => live.has(p.featureId));
+  }, [featureParts, liveIds]);
+  const featureProviders = useMemo<KeyCardProvider[]>(() => {
+    const taken = new Set([...PROVIDERS.map((p) => p.id), ...speechCards.map((p) => p.id)]);
+    return liveParts.flatMap((p) => p.providers).filter((p) => !taken.has(p.id) && !!taken.add(p.id)).map((p) => ({ ...p, feature: true as const }));
+  }, [liveParts, speechCards]);
+  const ownedPrefixes = useMemo(() => liveParts.flatMap((p) => [...p.ownedPrefixes]), [liveParts]);
+  const allCards = useMemo<KeyCardProvider[]>(() => [...byokProviders, ...speechCards, ...featureProviders], [byokProviders, speechCards, featureProviders]);
+  const refProviderIds = useMemo(() => [...BYOK_PROVIDER_IDS, ...speechCards.map((p) => p.id), ...featureProviders.map((p) => p.id)], [speechCards, featureProviders]);
 
   const entries = useMemo<CredentialEntry[]>(() => {
     return (refs ?? []).map((ref) => {
@@ -175,9 +204,13 @@ export function KeysPage(): JSX.Element {
 
   // Exclude card-owned refs from the "unscoped/legacy" warning list: the web-search
   // key (ADR 0101 P3, its own card below) and subscription / managed refs.
-  const legacy = (refs !== null ? grouped.get(LEGACY) ?? [] : []).filter((e) => !isCardOwnedRef(e.ref, featureCardOwnedCredentialRefPrefixes()));
+  const unprovidered = refs !== null ? grouped.get(LEGACY) ?? [] : [];
+  const legacy = unprovidered.filter((e) => !isCardOwnedRef(e.ref, ownedPrefixes));
   const webSearchConfigured = (refs ?? []).includes(WEB_SEARCH_REF);
   const totalKeys = entries.length;
+  // What this page lists, so Total equals the sum of the tiles beside it. A key a card
+  // owns is shown by that card and is not counted here.
+  const listedKeys = totalKeys - (unprovidered.length - legacy.length);
   const loading = refs === null;
   // ADR 0779 D7 (grade-ux BYOKUX-4) — a failed read is NOT an empty store. The
   // page used to show the error AND "No API keys yet / Add your first key", the
@@ -191,7 +224,7 @@ export function KeysPage(): JSX.Element {
   // provider. Total acts as the "clear filter" tile.
   const figures = useMemo<KeyFigureItem[]>(() => {
     const tiles: KeyFigureItem[] = [
-      { key: '__all__', label: t('totalKeys'), value: totalKeys },
+      { key: '__all__', label: t('totalKeys'), value: listedKeys },
     ];
     for (const p of allCards) {
       const count = grouped.get(p.id)?.length ?? 0;
@@ -201,7 +234,7 @@ export function KeysPage(): JSX.Element {
       tiles.push({ key: LEGACY, label: t('unscoped'), value: legacy.length, tone: 'attention' });
     }
     return tiles;
-  }, [allCards, grouped, totalKeys, legacy.length, t]);
+  }, [allCards, grouped, listedKeys, legacy.length, t]);
 
   const onToggleFigure = useCallback((key: string) => {
     setFilter((prev) => (key === '__all__' || prev === key ? null : key));
@@ -328,7 +361,7 @@ export function KeysPage(): JSX.Element {
       )}
 
       <div className="action-bar u-justify-end">
-        {!loading && totalKeys > 0 ? (
+        {!loading && listedKeys > 0 ? (
           <ViewToggle value={viewMode} onChange={setViewMode} labels={{ list: t('keysViewTable') }} />
         ) : null}
         <Button variant="secondary" onClick={() => { void refresh(); }}>
@@ -349,7 +382,7 @@ export function KeysPage(): JSX.Element {
         />
       )}
 
-      {!loading && totalKeys > 0 && (
+      {!loading && listedKeys > 0 && (
         <KeyFigureBand
           figures={figures}
           activeKey={filter ?? '__all__'}
@@ -407,12 +440,20 @@ export function KeysPage(): JSX.Element {
           const isAdding = adding === p.id;
           // ADR 1212 A3 — speech-only keys get their own heading, once.
           const firstSpeech = p.speech === true && shown.findIndex((x) => x.speech === true) === i;
+          const firstFeature = p.feature === true && shown.findIndex((x) => x.feature === true) === i;
+          const chatCapable = !p.speech && !p.feature;
           return (
             <Fragment key={p.id}>
             {firstSpeech && (
               <div>
                 <h2 className="u-fs-16 u-fw-600 u-m-0">{t('speechKeysHeading')}</h2>
                 <p className="muted u-m-0">{t('speechKeysLede')}</p>
+              </div>
+            )}
+            {firstFeature && (
+              <div>
+                <h2 className="u-fs-16 u-fw-600 u-m-0">{t('featureKeysHeading')}</h2>
+                <p className="muted u-m-0">{t('featureKeysLede')}</p>
               </div>
             )}
             <div className="surface-card">
@@ -448,7 +489,8 @@ export function KeysPage(): JSX.Element {
                 * active one makes removing the rest obviously safe; when we could not
                 * read the binding we say so rather than guessing. */}
               {(() => {
-                const notice = duplicateKeysNotice(list.map((e) => e.ref), activeRef, p.label);
+                // It speaks of the chat's binding, so only for a provider the chat can use.
+                const notice = chatCapable ? duplicateKeysNotice(list.map((e) => e.ref), activeRef, p.label) : null;
                 return notice ? <Notice variant="info">{t(notice.key, notice.params)}</Notice> : null;
               })()}
 
@@ -475,8 +517,8 @@ export function KeysPage(): JSX.Element {
                 viewMode={viewMode}
                 caption={t('storedProviderKeys', { provider: p.label })}
                 {...(canManage ? { onDelete: requestDelete } : {})}
-                // A speech-only key (ADR 1212 A3) cannot run the chat: no chat column.
-                {...(p.speech === true ? {} : { chat: {
+                // A speech-only (ADR 1212 A3) or feature key cannot run the chat: no chat column.
+                {...(!chatCapable ? {} : { chat: {
                   chatRef: activeRef === 'unknown' ? null : activeRef,
                   chatBusy: binding,
                   // An unread binding is not "none": offering the action then could
@@ -511,6 +553,12 @@ export function KeysPage(): JSX.Element {
             when the host does NOT advertise the `subscription` mode (dark by
             default). Gated behind a mandatory risk acknowledgement. */}
         <SubscriptionCredentialCard />
+
+        {readOk && liveParts.flatMap((p) => p.cards).map(({ id, component: Card }) => (
+          <FeatureCardAnchor key={id} id={id}>
+            <Suspense fallback={null}><Card refs={refs ?? []} canManage={canManage} onChanged={refresh} /></Suspense>
+          </FeatureCardAnchor>
+        ))}
 
         {/* Legacy refs (no `<provider>:` prefix) — surfaced separately
             so the user can clean them up. */}

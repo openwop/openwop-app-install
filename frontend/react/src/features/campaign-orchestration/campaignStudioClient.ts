@@ -29,6 +29,8 @@ export interface MarketingCampaign {
   goal?: CampaignGoal;
   /** CMP-01 — planned start and end dates (`YYYY-MM-DD`). Planning only: nothing runs on them. */
   schedule?: CampaignSchedule;
+  /** The ad account approved ads are created in, paused. Absent: they become a document. */
+  adTarget?: CampaignAdTarget;
   /** CMP-01 — the owning member's user id, when the campaign has an owner. */
   ownerUserId?: string;
   /** What pausing or archiving did to the campaign's ads. Absent on a stopped
@@ -56,6 +58,17 @@ export interface CampaignGoal {
 }
 /** What a goal edit sends: the server assigns the version; null clears the goal. */
 export type CampaignGoalInput = Omit<CampaignGoal, 'version'> | null;
+/** MIRRORS the backend's `CampaignAdTarget` (`campaign-orchestration/adTarget.ts`). */
+export interface CampaignAdTarget {
+  platform: 'meta' | 'google' | 'tiktok' | 'linkedin';
+  adAccountId: string;
+  landingUrl: string;
+  dailyBudgetMinor: number;
+  currency: string;
+  pageId?: string;
+  identityId?: string;
+  euPoliticalAdvertising?: 'contains' | 'does_not_contain';
+}
 export interface CampaignProductRef { productId: string; role: 'primary' | 'secondary' }
 export type CampaignAttention =
   | { reason: 'product_deleted'; productId: string; at: string }
@@ -152,7 +165,7 @@ export async function finalizeBrief(briefId: string): Promise<MarketingCampaign>
 }
 /** CMP-01 — a campaign's planned dates. Either may be set alone. */
 export interface CampaignSchedule { startDate?: string; endDate?: string }
-export async function updateCampaign(id: string, patch: { name?: string; status?: CampaignStatus; productRefs?: CampaignProductRef[]; attention?: []; goal?: CampaignGoalInput; schedule?: CampaignSchedule | null; ownerUserId?: string | null }): Promise<MarketingCampaign> {
+export async function updateCampaign(id: string, patch: { name?: string; status?: CampaignStatus; productRefs?: CampaignProductRef[]; attention?: []; goal?: CampaignGoalInput; schedule?: CampaignSchedule | null; adTarget?: CampaignAdTarget | null; ownerUserId?: string | null }): Promise<MarketingCampaign> {
   return (await asJson<{ campaign: MarketingCampaign }>(await fetch(`${base}/campaigns/${encodeURIComponent(id)}`, fetchOpts({ method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify(patch) })), 'updateCampaign')).campaign;
 }
 /** CMP-01 — a campaign's owner by name. `member: false` is an owner who has since

@@ -78,6 +78,9 @@ export const messages = {
   // SignInButton — account menu
   myProfile: 'My Profile',
   team: 'Team',
+  signOutUnsentTitle_one: 'Sign out and lose {{count}} unsent change?',
+  signOutUnsentTitle_other: 'Sign out and lose {{count}} unsent changes?',
+  signOutUnsentBody: 'Changes you made offline are only on this device. Signing out deletes them.',
   signOut: 'Sign Out',
   deleteAccount: 'Delete Account',
   // ADR 1170 — self-serve data export

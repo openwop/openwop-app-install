@@ -20,7 +20,7 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertIcon, SettingsIcon } from '../ui/icons/index.js';
-import { getCapabilityScope, isExpiredApproval, type CapabilityScopeView } from './capabilityScopeClient.js';
+import { getCapabilityScope, isExpiredApproval, onLedgerChanged, type CapabilityScopeView } from './capabilityScopeClient.js';
 
 const CapabilityScopeModal = lazy(() => import('./CapabilityScopeModal.js'));
 
@@ -45,6 +45,9 @@ export default function ConversationToolsControl({ sessionId, refreshKey, onView
     } catch { setView(null); /* a not-yet-persisted chat 404s — nothing is pending there */ }
   }, [sessionId, onViewer]);
   useEffect(() => { void load(); }, [load, refreshKey]);
+  // #7727 — a decision on a held-call card (Decline starts no turn, so
+  // `refreshKey` never moves) re-reads the chip's count at once.
+  useEffect(() => onLedgerChanged(sessionId, () => { void load(); }), [sessionId, load]);
 
   const pending = (view?.approvals ?? []).filter((a) => a.status === 'pending' && !isExpiredApproval(a)).length;
   const label = pending > 0 ? t('pendingChip', { count: pending }) : t('openTitle');

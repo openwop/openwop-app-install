@@ -49,7 +49,8 @@ function validateClass(c: unknown, where: string): CapabilityClass {
   if (typeof o.egress === 'string' && EGRESS.has(o.egress)) return { egress: o.egress } as CapabilityClass;
   if (typeof o.scope === 'string' && o.scope) return { scope: o.scope };
   if (o.kind === 'fan-out') return { kind: 'fan-out' };
-  throw new OpenwopError('validation_error', `${where}: unknown capability class (need safetyTier|egress|scope|kind).`, 400);
+  if (o.effect === 'draft' || o.effect === 'send') return { effect: o.effect };
+  throw new OpenwopError('validation_error', `${where}: unknown capability class (need safetyTier|egress|scope|kind|effect).`, 400);
 }
 
 const classList = (v: unknown, where: string): CapabilityClass[] | undefined =>

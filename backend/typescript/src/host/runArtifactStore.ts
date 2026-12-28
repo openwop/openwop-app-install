@@ -365,6 +365,20 @@ export interface PersistRunArtifactInput {
   now: string;
   /** ADR 1017 D2 — see `RunArtifactRecord.turnMessageId`. */
   turnMessageId?: string | undefined;
+  /** Issue 5844 — the type a gate declares for its `artifact` input (`config.artifactType`). */
+  declaredType?: string | undefined;
+}
+
+/** Issue 5844 — a gate that names its artifact's type gets that type's card without the
+ *  upstream node wrapping its output. Only when `artifact` is the gate's ONLY input (a
+ *  typed card would hide the others from the approver), it carries no type of its own,
+ *  and the payload fits: anything else keeps the untyped preview. */
+function declaredTypedArtifact(value: unknown, declaredType: string | undefined, nodeId: string): ReturnType<typeof detectTypedArtifact> {
+  const rec = asRecord(value);
+  if (!declaredType || !rec || Object.keys(rec).length !== 1 || rec.artifact === undefined) return null;
+  if (typeof asRecord(rec.artifact)?.artifactTypeId === 'string') return null;
+  const typed = detectTypedArtifact({ artifact: { artifactTypeId: declaredType, payload: rec.artifact } }, nodeId);
+  return typed && Buffer.byteLength(typed.content, 'utf8') <= MAX_INLINE_BYTES ? typed : null;
 }
 
 type PersistResult = { artifactId: string; revisionId: string } | null;
@@ -538,7 +552,7 @@ export async function persistRunArtifact(input: PersistRunArtifactInput): Promis
     //     payload as content, so the workbench renderer (which dispatches on
     //     artifactTypeId) receives it. After the doc/media/serve paths so a real
     //     document/asset still links; replay-safe (writeRow insert-only).
-    const typed = detectTypedArtifact(value, input.nodeId);
+    const typed = detectTypedArtifact(value, input.nodeId) ?? declaredTypedArtifact(value, input.declaredType, input.nodeId);
     if (typed) {
       // ADR 0333 grade pass DATA-D2: a typed artifact is STRUCTURED (schema-
       // validated JSON) — mid-string truncation would corrupt it into

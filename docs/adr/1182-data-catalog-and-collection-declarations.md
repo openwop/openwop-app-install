@@ -329,6 +329,54 @@ phase.
   > 34 `src/host/` stores.
   >
   > Ceiling 90 → 54.
+  >
+  > **UPDATED 2026-12-26 (P4b, batch nine):** the 51 left after batch eight, read one by
+  > one, each traced from the registered eraser to a write on the store:
+  > - the seven feature stores batch eight left (`manual-tests:run`, `kb:enrichcache` through
+  >   `eraseSubjectKb` → `deleteDocument` → `purgeEnrichCacheForDoc`, `goals`,
+  >   `marketplace:review`, `orgs:invite`, `users:user`, `notebook-source-summary`);
+  > - 35 `src/host/` stores, each to its host eraser (`eraseSubjectAccessControl`,
+  >   `eraseSubjectKanban`, `eraseCompensation` through `rewriteRowsWithCas`, …);
+  > - the four `autonomy:*` stores to `eraseAutonomyPolicySubject`, the four `collab:*`
+  >   stores to `eraseExternalCollaboratorSubject` (through the collaborator erase hooks'
+  >   `forget`), and `experiments:experiment` to `eraseExperimentCreatorSubject`
+  >   (`mutateExperimentRow` → `experiments.compareAndSwap`).
+  >
+  > **Left unnamed (3):** `analytics:replay-org-eligibility`,
+  > `campaign-orchestration:campaign` and `campaign-orchestration:campaignversion`. No write
+  > to them could be traced from an eraser; each needs a reading.
+  >
+  > Ceiling 54 → 3.
+  >
+  > **UPDATED 2026-12-26 (P4b, batch ten):** the last three, read:
+  > - `analytics:replay-org-eligibility` → `eraseReplayMemberSubject`, which tombstones
+  >   `attestedBy` (`tombstoneSubjectFields(eligibility, …)`);
+  > - `campaign-orchestration:campaign` and `campaign-orchestration:campaignversion` →
+  >   `eraseCampaignVariantSetSubject`, which calls `eraseCampaignAuthor`: `mutateCampaign`
+  >   for the campaign's `createdBy`/`ownerUserId`, and `tombstoneSubjectFields` for each
+  >   version's `actor`.
+  >
+  > Ceiling 3 → 0: every `erasure: 'eraser'` declaration names its eraser. What remains of
+  > P4b is the derivation (`EXPECTED_SUBJECT_ERASERS` read from the catalog).
+
+  > **CORRECTED 2026-12-26 (P4b, the derivation):** "derived from the catalog" now means
+  > CHECKED against it, not computed from it at runtime. A declaration is registered by
+  > the module that registers its eraser, so a module that was never imported drops both;
+  > a runtime list computed from the catalog would then expect nothing it could miss, which
+  > is exactly the WF-CONS-2 defect the literal manifest exists to catch (its LAYERS 2 and
+  > 3). So `EXPECTED_SUBJECT_ERASERS` stays literal, and `subject-eraser-manifest.test.ts`
+  > holds it EQUAL to (the erasers declarations name) ∪ `RESIDUAL_SUBJECT_ERASERS`.
+  > The residual list holds the 12 erasers no declaration names, each with its reason:
+  > 9 erase stores that are not catalog collections (the SQL tables `analytics_event_outbox`,
+  > `notifications`, `messaging_delivery_log`, `chat_messages`, the managed and media usage
+  > tables; object-storage analytics files and subject-export blobs; entity-kernel deals and
+  > tickets), and 3 are second erasers over declared stores whose declarations name another
+  > eraser or none (`eraseCliLoginSubject`, `eraseLeadIntelSubject`, `eraseProfileKnowledge`).
+  > A residual that a declaration starts naming reds the test. The test does not stop a new
+  > residual being added together with a new manifest entry, so each addition needs review.
+  > Open: `devkey:cli-login` declares `pii: ['approvedBy']` with `erasure: 'tenant-only'`
+  > while `eraseCliLoginSubject` deletes its rows by subject; whether it should declare
+  > `erasure: 'eraser'` is left to the developer-keys owner.
 - Act on `retention` (WS9) or `pii` for subject export (WS8). Both will read the
   declaration.
 
@@ -374,7 +422,7 @@ to their facts (2); re-declaration rules (3); malformed declarations refused (4)
 | P3 | Admin catalog page: `GET /host/openwop-app/data-catalog` (superadmin) and Settings → Deployment → Data catalog | Wave 2 — the PR after batch 1 |
 | P4 | Catalog-driven checks replace the hand-kept eraser and teardown lists | Wave 2 |
 | P4a | The teardown classification table is checked against the catalog, row by row (`teardown-reachability-coverage.test.ts`, "ADR 1182 P4 (MAN-9)") | implemented 2026-12-19 |
-| P4b | The eraser manifest: each `erasure: 'eraser'` declaration names its eraser id, and `EXPECTED_SUBJECT_ERASERS` is derived from the catalog | step one implemented 2026-12-20 (37 named, ceiling 292); batch two (CRM, campaign ops) 2026-12-23 (80 named, ceiling 249); batch three (channel ingress, WhatsApp, KB, assistant, commerce) 2026-12-25 (104 named, ceiling 225); batch four (campaign intel and playbooks, priority matrix, job search, campaign brief, email, team ledger) 2026-12-26 (148 named, ceiling 181); batch five (brand, creative briefs, strategy, podcasts, CMS, media, production, discovery, prompts) 2026-12-26 (175 named, ceiling 154); batches six and seven (analytics, CDP, Claude Code, connections, territories, consent, documents, forms, sharing; builder pair, commissions, dashboard, projects, journeys, computer use, creative video, profiles, settings and others) 2026-12-26 (238 named, ceiling 91); batch eight (36 single-store features) 2026-12-26 (ceiling 54); derivation open |
+| P4b | The eraser manifest: each `erasure: 'eraser'` declaration names its eraser id, and `EXPECTED_SUBJECT_ERASERS` is derived from the catalog | step one implemented 2026-12-20 (37 named, ceiling 292); batch two (CRM, campaign ops) 2026-12-23 (80 named, ceiling 249); batch three (channel ingress, WhatsApp, KB, assistant, commerce) 2026-12-25 (104 named, ceiling 225); batch four (campaign intel and playbooks, priority matrix, job search, campaign brief, email, team ledger) 2026-12-26 (148 named, ceiling 181); batch five (brand, creative briefs, strategy, podcasts, CMS, media, production, discovery, prompts) 2026-12-26 (175 named, ceiling 154); batches six and seven (analytics, CDP, Claude Code, connections, territories, consent, documents, forms, sharing; builder pair, commissions, dashboard, projects, journeys, computer use, creative video, profiles, settings and others) 2026-12-26 (238 named, ceiling 91); batch eight (36 single-store features) 2026-12-26 (ceiling 54); batch nine (the 51 host, autonomy, collab and remaining feature stores) 2026-12-26 (ceiling 3); batch ten (the last three) 2026-12-26 (ceiling 0, every eraser declaration named); derivation open; the derivation 2026-12-26: the manifest is held equal to the catalog-named erasers plus 12 listed residuals with reasons — **implemented** |
 | P5 | Row `schema` on the declaration, checked on write (warn by default, enforce under the test runner), reads log; Data Health `collection-schemas`; schemaless ratchet 607; `workflow:ownership` and `workflow:revision` declared (D6, plan DOC-7) | `feat/data-w3-collection-schemas-warn` — implemented |
 
 > **CORRECTED 2026-12-03 (stale-text audit):** rows P2+ and P3: both are done. The ceiling

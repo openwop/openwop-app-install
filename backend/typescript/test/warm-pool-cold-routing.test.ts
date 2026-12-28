@@ -176,6 +176,7 @@ describe('ADR 1237 P2 — warm/cold routing', () => {
     const fx = await import('../src/host/evals/fixtureSuites.js');
     const kms = await import('../src/byok/kmsEncryption.js');
     const real = ds.__delegationLookupForTests();
+    const issuerOf = ds.__keyIssuerLookupForTests();
     expect(real).toBeTypeOf('function');
     const counts = commerce.__orderObserverCounts();
     vi.stubEnv('OPENWOP_CONFORMANCE_EVAL_FIXTURES', 'true');
@@ -183,6 +184,7 @@ describe('ADR 1237 P2 — warm/cold routing', () => {
     const workerStart = await captureWorkerStartRegistrations();
     // An earlier file (chan-f1-broker-presence, order-concurrent-writes, adr0977-rfc0244-eval-counter):
     ds.registerDelegationLookup(async () => null);
+    ds.registerKeyIssuerLookup(async () => null);
     commerce.registerOrderPaidObserver(async () => {});
     commerce.registerOrderRefundObserver(async () => {});
     fx.registerFixtureSuite('warm-pool-probe', { id: 'warm-pool-probe' } as never);
@@ -190,6 +192,7 @@ describe('ADR 1237 P2 — warm/cold routing', () => {
     expect(fx.listFixtureSuiteIds()).toContain('warm-pool-probe');
     await resetPerFileRegistries(workerStart);
     expect(ds.__delegationLookupForTests()).toBe(real);
+    expect(ds.__keyIssuerLookupForTests()).toBe(issuerOf);
     expect(commerce.__orderObserverCounts()).toEqual(counts);
     expect(fx.listFixtureSuiteIds()).toEqual(fixtures);
     expect(kms.isKmsConfigured()).toBe(false);

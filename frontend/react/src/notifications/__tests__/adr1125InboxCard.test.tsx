@@ -30,7 +30,7 @@ const store = vi.hoisted(() => ({
   archiveRead: vi.fn(),
 }));
 const storeState = (): Partial<StoreState> => ({
-  notifications: store.notifications as Notification[], unreadCount: 0, loading: false, error: null,
+  notifications: store.notifications as Notification[], unreadCount: 0, preferences: { globalMute: false, types: [], quietHours: { enabled: false, start: '22:00', end: '08:00', days: [], allowUrgent: true }, version: 1 }, snooze: vi.fn(), loading: false, error: null,
   refresh: vi.fn(), markAllRead: vi.fn(), markAsRead: vi.fn(), markAsUnread: vi.fn(), markRead: vi.fn(),
   archive: store.archive, archiveRead: store.archiveRead, delete: vi.fn(),
 } as Partial<StoreState>);

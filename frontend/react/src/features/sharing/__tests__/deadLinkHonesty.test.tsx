@@ -22,7 +22,7 @@
  * SHARE-UX-3 leg.
  */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
-import { render, screen, cleanup, act, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, cleanup, act, fireEvent, waitFor, within } from '@testing-library/react';
 import type * as C from '../sharingClient.js';
 
 const { listOrgs, listLinks, listResources, createLink, revokeLink } = vi.hoisted(() => ({
@@ -54,6 +54,13 @@ const base: Omit<ShareLink, 'tokenHash'> = {
 const link = (over: Partial<ShareLink> = {}): ShareLink => ({ ...base, tokenHash: 'h', ...over });
 const PAST = '2026-08-03T00:00:00.000Z';
 const FUTURE = '2099-01-01T00:00:00.000Z';
+
+/** Issue 5921 — the form opens from the header button (closed again after each link). */
+async function openCreate(): Promise<void> {
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  fireEvent.click(screen.getByRole('button', { name: /create link/i }));
+  await screen.findByRole('dialog');
+}
 
 const mount = async (): Promise<void> => {
   render(<SharingPage />);
@@ -229,8 +236,9 @@ describe('SHARE-UX-3 — the copy claim depends on the copy', () => {
     listLinks.mockResolvedValue([]);
     copyMock.mockResolvedValue({ ok: false });
     await mount();
+    await openCreate();
     fireEvent.change(screen.getByLabelText(/resource$/i), { target: { value: 'r1' } });
-    fireEvent.click(screen.getByRole('button', { name: /create link/i }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /create link/i }));
 
     await waitFor(() => expect(toastWarning).toHaveBeenCalled());
     // R2 review F6 — the VARIANT is part of the claim. A failure reported through
@@ -251,8 +259,9 @@ describe('SHARE-UX-3 — the copy claim depends on the copy', () => {
     listLinks.mockResolvedValue([]);
     copyMock.mockResolvedValue({ ok: true });
     await mount();
+    await openCreate();
     fireEvent.change(screen.getByLabelText(/resource$/i), { target: { value: 'r1' } });
-    fireEvent.click(screen.getByRole('button', { name: /create link/i }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /create link/i }));
 
     await waitFor(() => expect(toastSuccess).toHaveBeenCalled());
     expect(String(toastSuccess.mock.calls[0]![0])).toMatch(/copied to your clipboard/i);

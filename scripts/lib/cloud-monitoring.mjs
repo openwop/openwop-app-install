@@ -34,6 +34,7 @@
  * ERROR count only sees app errors because the backend logger writes `severity`;
  * Cloud Logging ignores `level`, and before that fix every app line was DEFAULT.
  */
+import { readinessVerdict } from './cert-side-readiness.mjs';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { isEntryModule } from './entry-module.mjs';
@@ -80,6 +81,74 @@ export function isStreamRequest(httpRequest) {
   if (httpRequest?.requestMethod !== 'GET') return false;
   try { path = new URL(httpRequest?.requestUrl ?? '', 'http://x').pathname.replace(/^\/api(?=\/)/, ''); } catch { return false; }
   return STREAM_PATHS.some((re) => re.test(path));
+}
+
+/**
+ * A readiness probe that answered 503 (#6813). `/api/readiness` answers 503 while the
+ * host is `degraded` but serving, and the deploy's own verify step probes it. On a
+ * quiet host those probes were most of the canary's traffic: a84fc6ef was rolled back
+ * on 2 of 33 requests, both of them this.
+ *
+ * A 503 there is NOT always harmless: the same route answers 503 for a failed storage
+ * probe or missing session config (routes/health.ts). So `revisionStats` only COUNTS
+ * these probes (`readinessProbes`); they are left out of a verdict only by
+ * `withoutBenignReadiness`, which the canary calls only while every reading of the
+ * host's own readiness in this watch has been harmless and one named the accepted
+ * cause, a managed provider with no key (`readReadiness`). Only a GET that answered
+ * exactly 503 counts.
+ */
+export function isReadinessProbe503(httpRequest) {
+  if (httpRequest?.requestMethod !== 'GET' || Number(httpRequest?.status) !== 503) return false;
+  try { return new URL(httpRequest?.requestUrl ?? '', 'http://x').pathname.replace(/^\/api(?=\/)/, '') === '/readiness'; } catch { return false; }
+}
+
+/**
+ * How many of a window's 5xx and ERROR log entries the readiness probes can account for.
+ * The request log can be AHEAD of the metric (it is not only ever behind), so the probes
+ * may claim only what the metric counted beyond the OTHER 5xx the same log shows: a real
+ * 5xx is never the one left out.
+ */
+export function readinessProbeShare(entries, { r5xx, requestLogErrors }) {
+  let probes = 0; let other5xx = 0;
+  for (const e of entries) {
+    const h = e?.httpRequest;
+    if (isReadinessProbe503(h)) probes++;
+    else if (Number(h?.status) >= 500) other5xx++;
+  }
+  const share = Math.max(0, Math.min(probes, r5xx - other5xx));
+  return { r5xx: share, errorLogs: Math.max(0, Math.min(share, requestLogErrors - other5xx)) };
+}
+
+/** `stats` with its readiness probes left out. Call it only for a benign 503 (see above). */
+export function withoutBenignReadiness(stats) {
+  const p = stats?.readinessProbes;
+  if (!p || !(p.r5xx > 0)) return stats;
+  return { ...stats, requests: stats.requests - p.r5xx, r5xx: stats.r5xx - p.r5xx, errorLogs: Math.max(0, stats.errorLogs - p.errorLogs), readiness503: p.r5xx };
+}
+
+/**
+ * What the host's own readiness says right now, for the revision under judgement:
+ *   'ready'   200;
+ *   'keyless' 503 for the one accepted reason, a managed provider with no key, with the
+ *             config and storage checks passing (the certify side copy's verdict);
+ *   'bad'     anything else: another cause, another commit, or a host that did not
+ *             answer in three tries.
+ */
+export async function readReadiness({ base, sha, fetchImpl = fetch, retryMs = 1000 }) {
+  if (!base) return 'bad';
+  for (let i = 0; i < 3; i++) {
+    if (i) await new Promise((r) => setTimeout(r, retryMs));
+    try {
+      const res = await fetchImpl(`${String(base).replace(/\/$/, '')}/api/readiness?cb=${Date.now()}`, { signal: AbortSignal.timeout(15_000) });
+      const body = await res.json();
+      const commit = String(body?.build?.commit ?? '');
+      if (commit.length < 7 || !(sha.startsWith(commit) || commit.startsWith(sha))) return 'bad';
+      if (res.status === 200) return 'ready';
+      const v = readinessVerdict(res.status, body);
+      return v.ready && v.managedKeyless.length > 0 ? 'keyless' : 'bad';
+    } catch { /* no answer, or not JSON: try again */ }
+  }
+  return 'bad';
 }
 
 /** Nearest-rank p95 in ms of the non-stream requests, and how many there were. */
@@ -272,12 +341,17 @@ export function createMonitoringClient({ project, service, account, fetchImpl = 
         if (s.metric?.labels?.response_code_class === '5xx') r5xx += n;
       }
       let p95 = null;
+      let logEntries = null;
       if (requests > 0) {
         try {
-          const log = p95OfRequests(await requestLog(revision, startS, endS));
+          const entries = await requestLog(revision, startS, endS);
+          const log = p95OfRequests(entries);
           // Ingestion lags: a log that holds far fewer requests than the metric counted
           // is not the whole window yet, so it must not be the one that judges.
-          if (log.samples + log.streams >= requests * 0.9) p95 = { p95Ms: log.p95Ms, p95Samples: log.samples, streams: log.streams, p95Source: 'request-log' };
+          if (log.samples + log.streams >= requests * 0.9) {
+            p95 = { p95Ms: log.p95Ms, p95Samples: log.samples, streams: log.streams, p95Source: 'request-log' };
+            logEntries = entries;
+          }
         } catch { /* no logging.viewer, too many requests, or an outage: the metric below judges */ }
       }
       if (!p95) {
@@ -292,9 +366,15 @@ export function createMonitoringClient({ project, service, account, fetchImpl = 
       const logs = await series(`metric.type="logging.googleapis.com/log_entry_count" AND metric.labels.severity=one_of("ERROR","CRITICAL","ALERT","EMERGENCY") AND ${rev(revision)}`, startS, endS, {
         'aggregation.perSeriesAligner': 'ALIGN_DELTA',
         'aggregation.crossSeriesReducer': 'REDUCE_SUM',
+        'aggregation.groupByFields': 'metric.labels.log',
       });
-      const errorLogs = logs.flatMap((s) => s.points ?? []).reduce((a, p) => a + pointValue(p), 0);
-      return { requests, r5xx, errorLogs, ...p95 };
+      const sum = (ss) => ss.flatMap((s) => s.points ?? []).reduce((a, p) => a + pointValue(p), 0);
+      const errorLogs = sum(logs);
+      // #6813 — Cloud Run writes a 5xx request as an ERROR entry in its request log, so
+      // only that log's own ERROR count can be a probe's.
+      const requestLogErrors = sum(logs.filter((s) => s.metric?.labels?.log === 'run.googleapis.com/requests'));
+      const probes = logEntries ? readinessProbeShare(logEntries, { r5xx, requestLogErrors }) : null;
+      return { requests, r5xx, errorLogs, ...p95, ...(probes && probes.r5xx > 0 ? { readinessProbes: probes } : {}) };
     },
   };
 }
@@ -308,7 +388,7 @@ export function createFakeMonitoringClient(data, { newRev, prevRev } = {}) {
       const d = data?.[revision] ?? placeholder(revision);
       if (d === undefined) return null; // no data for that revision: an empty baseline
       if (d && typeof d === 'object' && d.error) throw new Error(String(d.error));
-      return { requests: Number(d.requests) || 0, r5xx: Number(d.r5xx) || 0, p95Ms: d.p95Ms ?? null, errorLogs: Number(d.errorLogs) || 0 };
+      return { requests: Number(d.requests) || 0, r5xx: Number(d.r5xx) || 0, p95Ms: d.p95Ms ?? null, errorLogs: Number(d.errorLogs) || 0, ...(d.readinessProbes ? { readinessProbes: d.readinessProbes } : {}) };
     },
   };
 }

@@ -22,7 +22,7 @@
 import type { Storage } from '../storage/storage.js';
 import { createLogger } from '../observability/logger.js';
 import { runUnderWorkerContract } from '../storage/eventEraAdapter.js';
-import { hostExtIndexName, type HostExtIndexSpec } from '../storage/hostExtIndexDdl.js';
+import { HOSTEXT_INDEX_STATE_KEY, hostExtIndexName, type HostExtIndexSpec } from '../storage/hostExtIndexDdl.js';
 import { buildDataCatalog } from './dataCatalog.js';
 import { hostExtNamespaceIndexed } from './hostExtPersistence.js';
 import { isBackfillPaused } from './backfill/backfillRunner.js';
@@ -31,7 +31,7 @@ import type { CatalogEntryLike } from './orphanScan.js';
 
 const log = createLogger('host.hostext-indexes');
 
-export const HOSTEXT_INDEX_STATE_KEY = 'hostext-index:state';
+export { HOSTEXT_INDEX_STATE_KEY };
 
 export type HostExtIndexMode = 'auto' | 'build-only' | 'off';
 

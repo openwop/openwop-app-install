@@ -35,7 +35,7 @@ interface StoredBinding {
 
 const store = new DurableCollection<StoredBinding>('subject-knowledge', (r) => r.key);
 declareCollection('subject-knowledge', { // ADR 1169 P2
-  owner: 'host', description: 'Which knowledge-base collections and retrieval tuning one subject (a user, agent or project) has bound', tenantKey: 'id-prefix', pii: ['scope', 'key'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until the binding is cleared or its subject is deleted' }, references: [{ field: 'scope', target: 'projects:project', onDelete: 'cascade' }, { field: 'collectionIds', target: 'kb:collection', onDelete: 'keep' }],
+  owner: 'host', description: 'Which knowledge-base collections and retrieval tuning one subject (a user, agent or project) has bound', tenantKey: 'id-prefix', pii: ['scope', 'key'], erasure: 'eraser', eraser: 'eraseSubjectKnowledge', retention: { kind: 'permanent', reason: 'kept until the binding is cleared or its subject is deleted' }, references: [{ field: 'scope', target: 'projects:project', onDelete: 'cascade' }, { field: 'collectionIds', target: 'kb:collection', onDelete: 'keep' }],
 });
 const keyOf = (tenantId: string, subject: Subject): string => `${tenantId}:${subjectScope(subject)}`;
 

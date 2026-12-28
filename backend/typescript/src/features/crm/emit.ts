@@ -66,7 +66,7 @@ export const CRM_EVENT_VERBS = {
   fielddef: ['created', 'deleted'],
   // ADR 0402 — booking links + e-signature depth.
   'booking-link': ['created'],
-  'sign-request': ['created', 'signed', 'completed', 'declined', 'voided'],
+  'sign-request': ['created', 'signed', 'completed', 'declined', 'voided', 'invite-resent'],
 } as const;
 
 export type CrmEntity = keyof typeof CRM_EVENT_VERBS;

@@ -40,7 +40,7 @@ import { dispatchBelongsToOrg, listTenantDispatchRecords, type AdPlatform, type 
 import { getCampaign, listCampaigns } from '../campaign-orchestration/campaignService.js';
 import { pauseCampaignAds, type AdPauseResult } from '../campaign-orchestration/campaignPause.js';
 import { getConnectorSettings } from '../campaign-connectors/syncService.js';
-import { alertActions } from './alertActions.js';
+import { CAMPAIGN_INTELLIGENCE_PATH, alertActions } from './alertActions.js';
 import { subjectEraserRowGuard } from '../../host/subjectErasure.js';
 
 const log = createLogger('campaign-intel.spend-caps');
@@ -432,7 +432,7 @@ async function notifyCap(cap: SpendCap, state: CapState, paused: number, pauseEr
       title: state.status === 'stale' ? 'Spend unreadable: campaigns paused' : 'Spend cap reached: campaigns paused',
       message,
       // ADR 0952 D4 — the actions that answer this alert; the first is the link.
-      actionUrl: actions[0]?.url ?? `/campaigns?tab=campaign-intelligence&org=${encodeURIComponent(cap.orgId)}`,
+      actionUrl: actions[0]?.url ?? `${CAMPAIGN_INTELLIGENCE_PATH}?org=${encodeURIComponent(cap.orgId)}`,
       metadata: { capId: cap.capId, status: state.status, reason: state.status === 'stale' ? 'spend_unreadable' : 'cap_reached', paused, pauseErrors, actions },
     }, { extraSubjects: [cap.createdBy] });
   } catch (e) {

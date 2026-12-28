@@ -100,23 +100,20 @@ describe('ADR 1242 P1c — instance alert tick', () => {
     ]);
   });
 
-  it('P4: pool pressure needs 3 windows inside 15 minutes; older ones and 2 do not count', () => {
+  it('P4: one pool-pressure window inside 15 minutes tickets on the first evaluation; an older one does not count', () => {
+    // Correction 2026-12-26 (ADR 1242 D5): was 3 windows and two consecutive
+    // passes. A window now means a caller waited >= 100 ms, and prod's real
+    // bursts each filled one window ~30 min apart, which the old rule never saw.
     countAlertLogEvent('pg_pool_pressure', T0 - 20 * MIN); // outside the 15-minute window
-    countAlertLogEvent('pg_pool_pressure', T0 - 4 * MIN);
-    countAlertLogEvent('pg_pool_pressure', T0 - 2 * MIN);
-    expect(alertLogCount('pg_pool_pressure', '15m', T0)).toBe(2);
-    const quiet = [tick(T0, clean()), tick(T0 + 15 * MIN, clean()), tick(T0 + 30 * MIN, clean())].flatMap((t) => t.lines);
-    expect(quiet).toEqual([]);
+    expect(alertLogCount('pg_pool_pressure', '15m', T0)).toBe(0);
+    expect(tick(T0, clean()).lines).toEqual([]);
 
     __resetInstanceAlertStateForTest();
     const t1 = T0 + 60 * MIN;
-    for (const ago of [1, 2, 3]) countAlertLogEvent('pg_pool_pressure', t1 - ago * MIN);
-    const fired: string[] = [];
-    for (let i = 0; i < 3 && fired.length === 0; i++) {
-      for (const k of [1, 2, 3]) countAlertLogEvent('pg_pool_pressure', t1 + i * 15 * MIN - k * MIN);
-      fired.push(...tick(t1 + i * 15 * MIN, clean()).lines.filter((l) => l.state === 'firing').map((l) => `${l.cond.signal}:${l.cond.severity}`));
-    }
-    expect(fired).toEqual(['data.pool.pressure:ticket']);
+    countAlertLogEvent('pg_pool_pressure', t1 - 2 * MIN); // one burst window
+    const fired = tick(t1, clean()).lines.filter((l) => l.state === 'firing')
+      .map((l) => `${l.cond.signal}:${l.cond.severity}:${l.cond.observed}:${l.cond.threshold}`);
+    expect(fired).toEqual(['data.pool.pressure:ticket:1:1']);
   });
 
   it('P4: the evaluation tier keeps pool pressure quiet; the window keeps at most its cap', () => {

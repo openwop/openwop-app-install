@@ -14,16 +14,18 @@
  */
 
 import { Button } from '../ui/Button.js';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { updateRosterEntry, type RosterEntry } from './rosterClient.js';
 import { updateUserAgent } from '../client/agentsClient.js';
 import { Notice } from '../ui/Notice.js';
-import { MarkdownEditor } from '../ui/MarkdownEditor.js';
+import { MarkdownEditor, dropDraft } from '../ui/MarkdownEditor.js';
 import { Markdown } from '../ui/Markdown.js';
 import { StructuredPromptEditor } from './StructuredPromptEditor.js';
 import { AgentGuardrailsPanel } from './AgentGuardrailsPanel.js';
+import { useDraftOwner } from '../auth/useDraftOwner.js';
+import { STORAGE_PREFIXES, prefixedSpec, removeUnderPrefix } from '../platform/storage.js';
 import { useAgentWriteAccess, writeErrorMessage } from './agentWriteAccess.js';
 
 export function AgentInstructionsPanel({ entry, onChanged }: { entry: RosterEntry; onChanged: () => void }): JSX.Element {
@@ -42,6 +44,17 @@ export function AgentInstructionsPanel({ entry, onChanged }: { entry: RosterEntr
 
   const [description, setDescription] = useState(entry.description ?? '');
   const [systemPrompt, setSystemPrompt] = useState('');
+  // What is typed now: text typed while a save runs is not saved, so it keeps its draft.
+  const typed = useRef({ description, systemPrompt });
+  typed.current = { description, systemPrompt };
+  // A draft stays after a sign-out, so its key names the person. No known person: no draft.
+  // `for:` comes first so that no person's id can make a key look like an old one, below.
+  const { person, mayWrite } = useDraftOwner();
+  const draftKey = (field: string): string | undefined => (person === null ? undefined : prefixedSpec(STORAGE_PREFIXES.agentDrafts, `for:${person}:${field}`).key);
+  const descriptionDraft = draftKey(`desc.${entry.rosterId}`);
+  const promptDraft = draftKey(`prompt.${agentId}`);
+  // Drafts from before that name nobody, whichever agent they are for: removed on sight, never offered.
+  useEffect(() => { for (const old of ['desc.', 'prompt.']) removeUnderPrefix(STORAGE_PREFIXES.agentDrafts, old); }, []);
   const [savedPrompt, setSavedPrompt] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -53,7 +66,7 @@ export function AgentInstructionsPanel({ entry, onChanged }: { entry: RosterEntr
     setNotice(null);
     try {
       await updateRosterEntry(entry.rosterId, { description });
-      try { window.localStorage.removeItem(`owp.draft.desc.${entry.rosterId}`); } catch { /* ignore */ }
+      if (descriptionDraft && typed.current.description === description) dropDraft(descriptionDraft);
       setNotice(t('instrSaved'));
       onChanged();
     } catch (err) {
@@ -70,7 +83,7 @@ export function AgentInstructionsPanel({ entry, onChanged }: { entry: RosterEntr
     setNotice(null);
     try {
       const updated = await updateUserAgent(agentId, { systemPrompt });
-      try { window.localStorage.removeItem(`owp.draft.prompt.${agentId}`); } catch { /* ignore */ }
+      if (promptDraft && typed.current.systemPrompt === systemPrompt) dropDraft(promptDraft);
       setSavedPrompt(updated.systemPrompt);
       setSystemPrompt('');
       setNotice(t('instrUpdated'));
@@ -99,7 +112,8 @@ export function AgentInstructionsPanel({ entry, onChanged }: { entry: RosterEntr
         onChange={setDescription}
         rows={3}
         maxLength={600}
-        autosaveKey={`owp.draft.desc.${entry.rosterId}`}
+        autosaveKey={descriptionDraft}
+        mayWriteDraft={mayWrite}
         placeholder={t('instrDescriptionPlaceholder', { persona: entry.persona })}
         ariaLabel={t('instrRoleDescriptionAria', { persona: entry.persona })}
       />
@@ -121,7 +135,8 @@ export function AgentInstructionsPanel({ entry, onChanged }: { entry: RosterEntr
           <StructuredPromptEditor
             value={systemPrompt}
             onChange={setSystemPrompt}
-            autosaveKey={`owp.draft.prompt.${agentId}`}
+            autosaveKey={promptDraft}
+            mayWriteDraft={mayWrite}
           />
           <div className="u-mt-1-5">
             <Button variant="primary" onClick={() => void onSavePrompt()} disabled={saving || !systemPrompt.trim()}>{t('instrSaveInstructions')}</Button>

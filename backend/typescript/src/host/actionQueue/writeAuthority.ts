@@ -65,3 +65,27 @@ export async function hasAssistantWriteAuthority(tenantId: string, subject?: str
   const { scopes } = await resolveSubjectScopesUnion(tenantId, subject);
   return scopes.includes(ASSISTANT_WRITE_SCOPE);
 }
+
+export const ASSISTANT_READ_SCOPE: Scope = 'workspace:read';
+
+/**
+ * True when `subject` may READ the assistant's shared work graph in `tenantId`
+ * (commitments, the briefing) — the access `wrapRead` asks on the routes
+ * (`requireTenantScope(req, 'workspace:read')`). Same three lines as the write
+ * predicate above, one scope down: no subject ⇒ false; the owner of their own
+ * personal workspace ⇒ true (subject lane); otherwise the tenant-wide scope
+ * union must include `workspace:read`, so a non-member reads nothing.
+ *
+ * #7214 — the chat read tools asked only for an acting user and the feature
+ * toggle, so a person who could open a turn in a workspace read through the
+ * tools what the routes refused them. Route and tool now share this helper's
+ * rule. The pending-actions read is NOT this predicate: it carries drafted
+ * message bodies and recipient addresses, and asks `hasAssistantWriteAuthority`
+ * like its route (`wrapWrite`).
+ */
+export async function hasAssistantReadAuthority(tenantId: string, subject?: string): Promise<boolean> {
+  if (!subject) return false;
+  if (tenantId === subject) return true;
+  const { scopes } = await resolveSubjectScopesUnion(tenantId, subject);
+  return scopes.includes(ASSISTANT_READ_SCOPE);
+}

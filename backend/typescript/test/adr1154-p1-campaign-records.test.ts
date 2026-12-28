@@ -31,7 +31,7 @@ import { signSession, COOKIE_TTL_SECONDS } from '../src/middleware/cookieSession
 import { createMember, createOrg, createWorkspace } from '../src/host/accessControlService.js';
 import { upsertFromPrincipal } from '../src/features/users/usersService.js';
 import { createBrief, listBriefs, setKernel, updateBrief } from '../src/features/campaign-brief/briefService.js';
-import { deleteCampaign, ensureDraftCampaign, getCampaign, getCampaignByBrief, listCampaigns, mutateCampaign, updateCampaignStatus } from '../src/features/campaign-orchestration/campaignService.js';
+import { setCampaignAdTarget, deleteCampaign, ensureDraftCampaign, getCampaign, getCampaignByBrief, listCampaigns, mutateCampaign, updateCampaignStatus } from '../src/features/campaign-orchestration/campaignService.js';
 import { listPredictions, saveForecast } from '../src/features/campaign-intel/predictions.js';
 import { campaignRunTagForBrief, readCampaignRunTag } from '../src/host/campaignRefs.js';
 import { stampCampaignRun } from '../src/features/campaign-orchestration/campaignRunTag.js';
@@ -143,6 +143,29 @@ describe('ADR 1154 D3 — a campaign exists from the first click', () => {
     // One row per brief: the stored campaign of that brief is this one.
     expect((await getCampaignByBrief(TENANT, r.body.brief!.id))?.id).toBe(r.body.campaign.id);
     expect((await get(`${ORCH}/campaigns/${r.body.campaign.id}`)).status).toBe(200);
+  });
+
+  it('confirming the brief brings its draft campaign up to date; a finalized one keeps its content', async () => {
+    const made = await post<Created>(`${ORCH}/campaigns`, { orgId: orgA, name: 'Guided' });
+    const { id, briefId } = made.body.campaign;
+    expect((await getCampaign(TENANT, id))?.channels).toEqual([]);
+    await mutateCampaign(TENANT, id, (c) => ({ ...c, name: 'Renamed by a person' }));
+    const channels = (type: string) => ({ channels: [{ type, enabled: true, config: {} }] });
+    // Editing alone changes nothing: the brief is still a draft.
+    await updateBrief(TENANT, briefId, { productName: 'Bottle', personaIds: ['p-1'], messaging: { primaryValueProp: 'Cold' }, ...channels('ad_variants') }, adminUser);
+    expect((await getCampaign(TENANT, id))?.channels).toEqual([]);
+
+    await updateBrief(TENANT, briefId, { status: 'confirmed' }, adminUser);
+    const synced = await getCampaign(TENANT, id);
+    expect(synced).toMatchObject({ channels: ['ad_variants'], personaIds: ['p-1'], name: 'Renamed by a person', status: 'draft', version: 1 });
+    // Confirming again writes nothing.
+    await updateBrief(TENANT, briefId, { status: 'confirmed' }, adminUser);
+    expect((await getCampaign(TENANT, id))?.updatedAt).toBe(synced?.updatedAt);
+
+    await mutateCampaign(TENANT, id, (c) => ({ ...c, finalizedAt: new Date().toISOString() }));
+    await updateBrief(TENANT, briefId, channels('email_sequence'), adminUser);
+    await updateBrief(TENANT, briefId, { status: 'confirmed' }, adminUser);
+    expect((await getCampaign(TENANT, id))?.channels).toEqual(['ad_variants']);
   });
 
   it('POST /campaigns needs a name and the brief toggle', async () => {
@@ -353,6 +376,16 @@ describe('ADR 1154 D5 — a review carries its campaign', () => {
 describe('ADR 1154 D4 — a channel run records its outcome on its own campaign', () => {
   const record = (runId: string | undefined, args: Record<string, unknown>): Promise<Record<string, unknown>> =>
     buildCampaignStudioSurface({ tenantId: TENANT, ...(runId ? { runId } : {}) }).recordChannelOutcome(args) as Promise<Record<string, unknown>>;
+
+  it('adTarget answers with the ad account of the run\'s own campaign, and only that one', async () => {
+    const target = { platform: 'linkedin' as const, adAccountId: '777', landingUrl: 'https://acme.test/', dailyBudgetMinor: 1000, currency: 'USD' };
+    const [mine, other] = [await campaignIn(orgA), await campaignIn(orgA)];
+    await setCampaignAdTarget(TENANT, mine.id, target, adminUser);
+    const read = async (runId?: string) => buildCampaignStudioSurface({ tenantId: TENANT, ...(runId ? { runId } : {}) }).adTarget({ campaignId: mine.id });
+    expect(await read(await taggedRun(mine))).toEqual({ found: true, target });
+    expect(await read(await taggedRun(other))).toEqual({ found: true, target: null });
+    expect(await read()).toMatchObject({ found: false, error: { code: 'not_a_campaign_run' } });
+  });
 
   it('writes the state under the run\'s own id, and never moves status', async () => {
     const c = await campaignIn(orgA);

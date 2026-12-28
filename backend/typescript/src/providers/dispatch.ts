@@ -432,6 +432,34 @@ function parseRetryAfterMs(header: string | null): number | null {
   return Math.max(0, epoch - Date.now());
 }
 
+/**
+ * The wait a provider put in a 429's BODY, in ms, or null (#7729).
+ *
+ * Google sends no `Retry-After` header. Its wait is in the error body, as a
+ * `google.rpc.RetryInfo` detail (`"retryDelay": "37s"`) and in the message
+ * ("Please retry in 37.2s."). Without it the retries below fell back to 1 s
+ * then 2 s, which a per-minute limit has not cleared, so three chats on one
+ * shared key failed together. Pure; unclamped like `parseRetryAfterMs` (the
+ * caller applies the wait budget).
+ */
+export function retryDelayFromErrorBody(body: string): number | null {
+  const m = /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/.exec(body) ?? /\bretry in (\d+(?:\.\d+)?)\s*s\b/i.exec(body);
+  if (!m) return null;
+  const ms = Math.ceil(Number(m[1]) * 1000);
+  return Number.isSafeInteger(ms) && ms >= 0 ? ms : null;
+}
+
+/** Read a 429's body for `retryDelayFromErrorBody` without consuming it: the
+ *  caller still reads `res` to build the canonical error. Bounded like every
+ *  refusal body (`readErrorBody`: `ERR_BODY_WAIT_MS` and the scan cap), because
+ *  the endpoint may be a tenant's own (`compat`) and a body that never ends or
+ *  never stops must not hold the call. Never throws. */
+export async function retryDelayFromResponse(res: Response): Promise<number | null> {
+  try {
+    return retryDelayFromErrorBody(await readErrorBody(res.clone()));
+  } catch { return null; }
+}
+
 /** Cancellable sleep that aborts on the upstream signal so the per-call
  *  AbortController can still terminate the turn mid-backoff. */
 async function delayAbortable(ms: number, signal: AbortSignal | undefined): Promise<void> {
@@ -453,8 +481,8 @@ async function delayAbortable(ms: number, signal: AbortSignal | undefined): Prom
 /** Wrap a fetch thunk with 429 backoff. Returns the FIRST non-429
  *  response, OR a 429 response with its body unread (the caller's `res.ok`
  *  check then throws the canonical `<provider>_429: <body>` error). Honors the
- *  upstream `Retry-After` header when present; falls back to exponential
- *  backoff (1s → 2s).
+ *  upstream `Retry-After` header when present, else the wait in the error body
+ *  (`retryDelayFromErrorBody`); falls back to exponential backoff (1s → 2s).
  *
  *  Per chat-improvements plan §2B.3 — caps retries at 3 attempts so a
  *  hard-blocked caller surfaces the failure promptly instead of
@@ -480,7 +508,13 @@ async function fetchWith429Retry(
   for (let attempt = 1; ; attempt++) {
     const res = await thunk();
     if (res.status !== 429) return answered(res);
-    const retryAfterMs = parseRetryAfterMs(res.headers.get('Retry-After'));
+    // The header first; else the wait the provider wrote in the body (#7729).
+    // The last attempt waits for nothing, so its body is not read here. The time a
+    // body read takes counts against the wait budget.
+    const readStarted = Date.now();
+    const retryAfterMs = parseRetryAfterMs(res.headers.get('Retry-After'))
+      ?? (attempt < RATE_LIMIT_MAX_ATTEMPTS ? await retryDelayFromResponse(res) : null);
+    waitedMs += Date.now() - readStarted;
     const waitMs = retryAfterMs ?? 1000 * Math.pow(2, attempt - 1);
     const floorLeftMs = progress?.floorEndsAt !== undefined ? progress.floorEndsAt - Date.now() : Infinity;
     const giveUp: LogReasonCode | undefined = attempt >= RATE_LIMIT_MAX_ATTEMPTS ? 'rate_limit_attempts_exhausted'

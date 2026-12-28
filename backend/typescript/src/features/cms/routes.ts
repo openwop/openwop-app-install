@@ -65,6 +65,7 @@ import {
   updatePage,
   updateSharedSection,
   PAGE_STATUSES,
+  expectedStatusOf,
   SECTION_TYPES,
   type PageStatus,
   type SectionType,
@@ -82,7 +83,7 @@ function resolveAuthorAlias(raw: unknown, callerUserId: string): unknown {
 /** Issue 5937 — a PATCH names only fields the route edits, and at least one of them.
  *  An unknown field used to be dropped while the row was still written (a new version,
  *  `updatedAt` and `updatedBy`), so a typo read as a successful, empty edit. */
-/** What `PATCH /pages/:pageId` edits (`expectedVersion` is a precondition, not an edit). */
+/** What `PATCH /pages/:pageId` edits (`expectedVersion` and `expectedStatus` are preconditions, not edits). */
 const PAGE_PATCH_FIELDS = ['title', 'slug', 'sections', 'tags', 'kind', 'authorId', 'category', 'docsNav', 'siteNav'] as const;
 
 function assertPatchFields(body: Record<string, unknown>, editable: readonly string[], meta: readonly string[] = []): void {
@@ -379,8 +380,8 @@ export function registerCmsRoutes(deps: RouteDeps): void {
       // The `published`-only STATE arm is deliberately NOT `isGatedLiveEditState` here, and
       // the reasoning is at `:196-199`: this lane bumps `page.version`, so an `in_review`
       // page is caught by the approval's version pin rather than by this refusal.
-      const body = (req.body ?? {}) as { title?: unknown; slug?: unknown; sections?: unknown; tags?: unknown; kind?: unknown; authorId?: unknown; category?: unknown; siteNav?: unknown; expectedVersion?: unknown };
-      assertPatchFields(body, PAGE_PATCH_FIELDS, ['expectedVersion']);
+      const body = (req.body ?? {}) as { title?: unknown; slug?: unknown; sections?: unknown; tags?: unknown; kind?: unknown; authorId?: unknown; category?: unknown; siteNav?: unknown; expectedVersion?: unknown; expectedStatus?: unknown };
+      assertPatchFields(body, PAGE_PATCH_FIELDS, ['expectedVersion', 'expectedStatus']);
       assertStringFields(body, ['title', 'slug', 'docsNav']);
       // ADR 0592 §1 (CMSL-1) — optional optimistic-concurrency pin. When sent
       // it must be a number; the mismatch 409 itself is thrown by `updatePage`
@@ -392,6 +393,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
         }
         expectedVersion = body.expectedVersion;
       }
+      const expectedStatus = expectedStatusOf(body.expectedStatus);
       const settings = await getContentLanguageSettings(tenantId, orgId);
       // ADR 0205 D1 — a translator grant NARROWS this member's write to the
       // granted locales' overlays: page chrome, structure, base data, and
@@ -417,6 +419,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
       // publish; anyone else's cancels it, visibly, in this same write.
       const updated = await updatePage(tenantId, orgId, req.params.pageId, patch, user.userId, {
         ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+        expectedStatus,
         ...personSaveRules(req, { tenantId, orgId }, grant, body.sections, settings.baseLocale),
       });
       if (!updated) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId: req.params.pageId });

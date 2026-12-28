@@ -620,6 +620,14 @@ record a footprint and cost seconds to "run".
 > (`@typescript/native` plus its per-platform optional binaries, linux-x64
 > included), 0 removed, and `@azure/core-rest-pipeline` is intact. The frontend's two tsc
 > passes run in the background and are not converted here.
+>
+> **ADDITION 2026-12-27 — the frontend's two passes run on it too** (`build`/`typecheck`
+> and `check:test-types`), by the same alias. They ran in the background, but on a
+> machine short of memory they set the length of the check: 5.9 needs about 2.6 GB, and
+> three separate runs that day swapped for 28 to 62 minutes without finishing. On the
+> same busy machine the native compiler took 26 s for `src/` (about 1.5 GB). A planted
+> type error reds both passes. The unit-test pass took 32 s. `typescript`
+> stays 5.9 for `typescript-eslint`, which uses its API. Lockfile: +22 entries, 0 removed.
 - [ ] Should conformance scenarios get footprints (their inputs are server-side)?
 - [x] Narrow the boot-time `pack.json` reads (one pack edit re-runs ~1,200 backend files).
       MEASURED 2026-10-15: confirmed (1,170–1,220 per description-only edit), but only 10% of merges touch one, and the dependence is real (every loader runs on every manifest at boot). Needs a 'boot outcome unchanged' design, not a diff rule. See the 2026-10-15 addendum.

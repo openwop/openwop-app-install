@@ -38,6 +38,7 @@ import { hasWorkflowScope } from '../../host/workflowWriteAuthority.js';
 import { resolveAgentForTenant } from '../../host/agentVisibility.js';
 import { createLogger } from '../../observability/logger.js';
 import { SCHEDULED_CHAT_TURN_WORKFLOW_ID, SCHEDULED_CHAT_CREDENTIAL_REF } from './scheduledChatTurnWorkflow.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 
 /** The owner a scheduled chat is scoped + authorized under. Exactly one arm:
  *  an ORG (RBAC `workspace:write`) or a CHANNEL (membership-gated, ADR 0202 D3). */
@@ -524,3 +525,9 @@ onWorkflowForked('schedchat:config', async (tenantId, from, to) => {
   }
   return n;
 });
+
+/** ADR 1227 P5 (ADR 0820 §7) — the workspace's scheduled agent chats, org and channel rows,
+ *  read only. Rows are keyed `<tenant>:…`; the tenant is re-checked on each row. */
+export async function exportScheduledChatsData(tenantId: string): Promise<FeatureDataSections> {
+  return { scheduledChats: (await chats.listByPrefix(`${tenantId}:`)).filter((c) => c.tenantId === tenantId) };
+}

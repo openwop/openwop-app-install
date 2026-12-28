@@ -27,6 +27,7 @@
  * always confirms (liar case); a job is `finished` on any confirmed step (partial
  * case); the reconcile read before a retry is skipped (timeout case).
  */
+import { RUN_LIMITS_METADATA_KEY, withRunLimits } from '../src/host/runLimits.js';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { randomBytes } from 'node:crypto';
@@ -40,7 +41,7 @@ import { upsertFromPrincipal } from '../src/features/users/usersService.js';
 import { createPage, getPage, transitionPage, updatePage } from '../src/features/cms/cmsService.js';
 import { createClient, updateClient } from '../src/features/campaign-ops/clientService.js';
 import { addAsset } from '../src/features/campaign-ops/assetService.js';
-import { createRequest, recordInterpretation } from '../src/features/campaign-ops/requestService.js';
+import { createRequest, eraseRequestActors, listRequests, recordInterpretation, requestActorRows } from '../src/features/campaign-ops/requestService.js';
 import { proposeChangeSet } from '../src/features/campaign-ops/changeSetService.js';
 import { cmsPageAdapter } from '../src/features/campaign-ops/adapters/cmsPage.js';
 import type { Job } from '../src/features/campaign-ops/execution.js';
@@ -84,8 +85,10 @@ async function livePageAsset(title: string): Promise<{ assetId: string; pageId: 
 }
 
 /** A proposed change set built through the services (no model involved). */
-async function proposed(targets: Array<{ assetId: string; field: string; find: string; replace: string }>): Promise<ChangeSet> {
-  const req = await createRequest({ tenantId: TENANT, orgId: orgA, text: `Change ${++n}: move the webinar`, assetIds: targets.map((t) => t.assetId), createdBy: operatorId });
+async function proposed(targets: Array<{ assetId: string; field: string; find: string; replace: string }>, person?: string): Promise<ChangeSet> {
+  const ask = () => createRequest({ tenantId: TENANT, orgId: orgA, text: `Change ${++n}: move the webinar`, assetIds: targets.map((t) => t.assetId), createdBy: operatorId });
+  // `person`: whoever is behind a run that acts as a key.
+  const req = person ? await withRunLimits({ [RUN_LIMITS_METADATA_KEY]: { keys: ['apikey:k'], people: [person] } }, ask) : await ask();
   await recordInterpretation(TENANT, orgA, req.requestId, 1, { intents: [{ kind: 'replace_text', find: 'Tuesday, Nov 3', replace: 'Thursday, Nov 5', evidence: 'move the webinar' }], questions: [] });
   const out = await proposeChangeSet({
     tenantId: TENANT, orgId: orgA, requestId: req.requestId, version: 1, idempotencyKey: `test:${req.requestId}`, createdBy: operatorId,
@@ -168,6 +171,22 @@ describe('ADR 0924 — an approval authorizes exactly one change set', () => {
     const r = await approve(operatorCookie, approvalId, cs.hash);
     expect(r.status, r.raw).toBe(403);
     expect(r.raw).toContain('separation-of-duties');
+  });
+
+  it('the person behind a run that asked as a key cannot approve it, and erasing them clears their name (ADR 0787)', async () => {
+    // Somebody else can approve, so the rule for an only approver does not apply.
+    await createMember({ tenantId: TENANT, orgId: orgA, subject: 'user:second-approver', displayName: 'Second', roles: ['admin'] });
+    const a = await livePageAsset('Asked by a run');
+    const cs = await proposed([{ assetId: a.assetId, field: a.field, find: 'Tuesday, Nov 3', replace: 'Thursday, Nov 5' }], approverId);
+    const approvalId = await toReview(cs);
+    const r = await approve(approverCookie, approvalId, cs.hash);
+    expect(r.status, r.raw).toBe(403);
+    expect(r.raw).toContain('separation-of-duties');
+    const named = async () => JSON.stringify((await listRequests(TENANT, orgA)).filter((q) => q.requestId === cs.requestId));
+    expect(await named()).toContain(approverId);
+    expect((await requestActorRows(TENANT, new Set([approverId]))).map((q) => q.requestId)).toContain(cs.requestId);
+    expect(await eraseRequestActors(TENANT, new Set([approverId]), 'user:[erased]')).toBeGreaterThan(0);
+    expect(await named()).not.toContain(approverId);
   });
 });
 

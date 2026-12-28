@@ -119,6 +119,7 @@ export function registerServiceDeskAgentTools(): void {
   registerFeatureAgentTool({
     contentTrust: 'untrusted', contentOrigin: 'workspace',
     effect: 'write',
+    outboundMessage: 'draft',
     def: {
       name: SD_DRAFT_TOOL_ID,
       description:

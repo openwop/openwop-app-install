@@ -14,7 +14,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import i18next from 'i18next';
 import { render, cleanup, screen, fireEvent, act, within } from '@testing-library/react';
 
-const h = vi.hoisted(() => ({ listDefinitions: vi.fn(), listReports: vi.fn(), createDefinition: vi.fn(), computeReport: vi.fn(), sendReportForReview: vi.fn() }));
+const h = vi.hoisted(() => ({ listDefinitions: vi.fn(), listReports: vi.fn(), createDefinition: vi.fn(), computeReport: vi.fn(), sendReportForReview: vi.fn(), deleteDefinition: vi.fn() }));
 vi.mock('../reportsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), ...h }));
 
 import { ClientReportsSection } from '../ClientReportsSection.js';
@@ -268,4 +268,22 @@ describe('ClientReportsSection', () => {
     expect(h.sendReportForReview).not.toHaveBeenCalled();
   });
 
+
+  it('deletes a definition after asking, and still lists its issued reports', async () => {
+    const issued = { ...REPORT, status: 'published' };
+    h.listDefinitions.mockResolvedValueOnce([DEF]).mockResolvedValue([]); h.listReports.mockResolvedValue([issued]);
+    h.deleteDefinition.mockRejectedValueOnce(new CampaignOpsError('wire text', 500)).mockResolvedValueOnce({ draftsDeleted: 0 });
+    render(<ClientReportsSection orgId="o1" />);
+    fireEvent.click(await screen.findByRole('button', { name: i18next.t('campaign-ops:reportsDeleteAria', { title: DEF.title }) }));
+    expect(screen.queryByText(label('reportsKeptHeading'))).toBeNull();
+    const dialog = await screen.findByRole('dialog');
+    expect(h.deleteDefinition).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole('button', { name: label('reportsDelete') }));
+    expect(await within(dialog).findByText(label('reportsDeleteFailed'))).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole('button', { name: label('reportsDelete') }));
+    const kept = await screen.findByRole('group', { name: label('reportsKeptHeading') });
+    expect(kept.textContent).toContain('Monthly results');
+    expect(h.deleteDefinition).toHaveBeenLastCalledWith('o1', 'rdef_1');
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
 });

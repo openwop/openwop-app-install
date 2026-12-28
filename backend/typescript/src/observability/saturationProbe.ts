@@ -41,23 +41,57 @@ export interface ProbeTimers {
 interface Stoppable { stop(): void }
 
 /**
- * Accumulates pool samples for one report window. Separate from the timers so
- * the arithmetic is tested directly: `sample()` on each tick, `flush()` at the
- * window edge returns the line to log, or null when nobody waited.
+ * A caller counts as having WAITED for a connection only when its `connect()`
+ * started while every connection was busy AND took at least this long to
+ * settle. Correction 2026-12-26 (ADR 1242 D5): a connect that merely STARTED
+ * while the pool was full is not a wait — a connection is often released
+ * microseconds later. Counting those made every prod window "pressured" (379
+ * of 379 lines, 262 of them with no sample ever seeing a queue). 100 ms is far
+ * above a release-to-acquire handoff and far below the 10 s connection timeout.
  */
-export function createPoolPressureWindow(poolMax: number): {
+export const POOL_WAIT_THRESHOLD_MS = 100;
+
+export interface PoolPressureWindowOptions {
+  /** A full-pool connect at least this slow counts as a wait. */
+  waitThresholdMs?: number;
+  /**
+   * Whether a 250 ms sample that saw `waitingCount > 0` makes the window
+   * pressured on its own. True only when `connect` is NOT instrumented: then the
+   * sampler is the only evidence there is. With `connect` timed, every queued
+   * caller is measured directly (pg-pool queues a caller only when no connection
+   * is idle and the pool is at max — exactly when the wrapper times it), and a
+   * sample landing on a queue that cleared within the threshold is not pressure.
+   * Measured 2026-12-26: 117 of 379 prod windows had a sample see 1–4 waiting,
+   * scattered through every hour; that rule alone would keep the alert firing.
+   */
+  sampledQueueCounts?: boolean;
+}
+
+/**
+ * Accumulates pool samples for one report window. Separate from the timers so
+ * the arithmetic is tested directly: `sample()` on each tick, `connectSettled()`
+ * when a full-pool connect settles, `flush()` at the window edge returns the
+ * line to log, or null when nobody really waited.
+ */
+export function createPoolPressureWindow(poolMax: number, opts: PoolPressureWindowOptions = {}): {
   sample(g: PoolGauges): void;
-  /** One connection request made while every connection was in use. */
-  callerWaited(signature: string): void;
+  /** A connection request made while every connection was in use has settled
+   *  after `waitedMs`; it counts as a wait only at or over the threshold. */
+  connectSettled(signature: string, waitedMs: number): void;
   flush(): {
     poolMax: number; maxWaiting: number; samplesWaiting: number; samples: number; maxInUse: number;
+    maxWaitMs: number; waitThresholdMs: number;
     topCallers?: Array<{ caller: string; waits: number }>;
   } | null;
 } {
-  let maxWaiting = 0; let samplesWaiting = 0; let samples = 0; let maxInUse = 0;
+  const waitThresholdMs = opts.waitThresholdMs ?? POOL_WAIT_THRESHOLD_MS;
+  const sampledQueueCounts = opts.sampledQueueCounts ?? true;
+  let maxWaiting = 0; let samplesWaiting = 0; let samples = 0; let maxInUse = 0; let maxWaitMs = 0;
   const callers = new Map<string, number>();
   return {
-    callerWaited(signature) {
+    connectSettled(signature, waitedMs) {
+      if (waitedMs > maxWaitMs) maxWaitMs = waitedMs;
+      if (!(waitedMs >= waitThresholdMs)) return; // a handoff, not a wait (also refuses NaN)
       // Bounded: a window keeps at most 64 distinct call sites; the rest are
       // counted under one bucket so a burst can never grow this map.
       const key = callers.has(signature) || callers.size < 64 ? signature : '(other)';
@@ -72,12 +106,17 @@ export function createPoolPressureWindow(poolMax: number): {
     },
     flush() {
       const top = [...callers.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([caller, waits]) => ({ caller, waits }));
-      // A caller that waited is pressure even if no 250 ms sample landed on it.
-      const pressured = maxWaiting > 0 || top.length > 0;
+      // A caller that waited at least the threshold is pressure even if no
+      // 250 ms sample landed on it; a sampled queue counts only when nothing
+      // times the callers (see `sampledQueueCounts`).
+      const pressured = top.length > 0 || (sampledQueueCounts && maxWaiting > 0);
       const line = pressured
-        ? { poolMax, maxWaiting, samplesWaiting, samples, maxInUse, ...(top.length > 0 ? { topCallers: top } : {}) }
+        ? {
+          poolMax, maxWaiting, samplesWaiting, samples, maxInUse, maxWaitMs: Math.round(maxWaitMs), waitThresholdMs,
+          ...(top.length > 0 ? { topCallers: top } : {}),
+        }
         : null;
-      maxWaiting = 0; samplesWaiting = 0; samples = 0; maxInUse = 0; callers.clear();
+      maxWaiting = 0; samplesWaiting = 0; samples = 0; maxInUse = 0; maxWaitMs = 0; callers.clear();
       return line;
     },
   };
@@ -111,21 +150,56 @@ export interface ProbedPool extends PoolGauges {
 }
 
 /** Sample the pool every `sampleMs`; log `pg_pool_pressure` once per `reportMs`
- *  when at least one sample saw a queued caller. When `pool.connect` is present
- *  it is wrapped so a request made while every connection is busy records its
- *  call path (a stack is captured ONLY then, so a healthy pool pays nothing);
- *  the window's top five ride the line as `topCallers`. */
-export function startPoolPressureProbe(pool: PoolGauges | ProbedPool, poolMax: number, t: ProbeTimers = {}): Stoppable {
-  const window = createPoolPressureWindow(poolMax);
+ *  when callers really queued. When `pool.connect` is present it is wrapped:
+ *  a request made while every connection is busy records its call path (a
+ *  stack is captured ONLY then, so a healthy pool pays nothing) and is timed
+ *  until it settles; only one that waited at least `waitThresholdMs` counts.
+ *  The window's top five such callers ride the line as `topCallers`. A wait
+ *  that spans a window edge is counted in the window where it settles; pg's
+ *  `connectionTimeoutMillis` bounds how long that can be. */
+export function startPoolPressureProbe(
+  pool: PoolGauges | ProbedPool, poolMax: number,
+  t: ProbeTimers & { waitThresholdMs?: number; /** Clock for wait timing (tests). */ now?: () => number } = {},
+): Stoppable {
+  const now = t.now ?? (() => performance.now());
+  const instrumented = 'connect' in pool && typeof pool.connect === 'function';
+  const window = createPoolPressureWindow(poolMax, { waitThresholdMs: t.waitThresholdMs, sampledQueueCounts: !instrumented });
   let restoreConnect: (() => void) | null = null;
-  if ('connect' in pool && typeof pool.connect === 'function') {
+  if (instrumented) {
     const probed = pool as ProbedPool;
     const original = probed.connect;
     const patchedConnect = function patchedConnect(this: unknown, ...args: never[]): unknown {
-      if (probed.idleCount === 0 && probed.totalCount >= poolMax) {
-        window.callerWaited(callerSignature(new Error().stack));
+      if (!(probed.idleCount === 0 && probed.totalCount >= poolMax)) return original.apply(probed, args);
+      const signature = callerSignature(new Error().stack);
+      const started = now();
+      let settled = false;
+      const settle = (): void => {
+        if (settled) return; // a callback and a promise from one call count once
+        settled = true;
+        window.connectSettled(signature, now() - started);
+      };
+      // pg.Pool#connect takes an optional callback (`query` uses that form) or
+      // returns a promise. Time whichever form this call used, and hand the
+      // caller exactly what it would have got. No timer is created.
+      const last = args.length > 0 ? (args[args.length - 1] as unknown) : undefined;
+      if (typeof last === 'function') {
+        const cb = last as (...a: unknown[]) => unknown;
+        const timed = function timedConnectCallback(this: unknown, ...cbArgs: unknown[]): unknown {
+          settle();
+          return cb.apply(this, cbArgs);
+        };
+        const wrapped = [...args.slice(0, -1), timed] as never[];
+        return original.apply(probed, wrapped);
       }
-      return original.apply(probed, args);
+      const result = original.apply(probed, args);
+      if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+        // Observe only: the caller keeps the ORIGINAL promise, and this branch
+        // handles rejection so it never adds an unhandled one.
+        (result as PromiseLike<unknown>).then(settle, settle);
+      } else {
+        settle();
+      }
+      return result;
     };
     probed.connect = patchedConnect;
     restoreConnect = () => { probed.connect = original; };

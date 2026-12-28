@@ -530,4 +530,16 @@ export const messages = {
   timelineAutonomy_rejected: "Rejeitado",
   timelineAutonomyWithRule: "{{label}} · {{ruleId}}",
   timelineAutonomyRule: "Regra da política de revisão {{ruleId}}",
+  // ADR 1381 — where the run came from
+  trailTitle: 'De onde isto veio',
+  trailHint: 'Só administradores veem isto. Fica guardado por 30 dias.',
+  trailEmpty: 'Nada foi registrado para esta execução.',
+  trailFailed: 'Não foi possível carregar de onde veio esta execução. Recarregue a página para tentar de novo.',
+  trailCopied: 'Fluxo de trabalho copiado',
+  trailStarted: 'Execução iniciada',
+  trailAnswered: 'Aprovação ou pergunta respondida',
+  trailByLink: 'Alguém com o link enviado por e-mail',
+  trailUnknown: 'Alguém que não está neste espaço de trabalho',
+  trailFrom: 'Endereço {{ip}}',
+  trailSession: 'Login {{code}}',
 } as const;

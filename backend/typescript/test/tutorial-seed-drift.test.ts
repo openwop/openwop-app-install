@@ -55,6 +55,30 @@ describe('ADR 0488 — backend seed ↔ frontend content drift', () => {
     expect(frontendTutorials().size).toBeGreaterThanOrEqual(6);
   });
 
+  it('every feature name a tutorial may quote is a feature switch label in the backend', () => {
+    // The frontend label test lets tutorials quote these names without finding
+    // them in a page's strings, because they are backend strings. This is the
+    // other half: each must be the `label` of a toggle some feature declares.
+    // Red when a feature is renamed and the tutorials still tell the reader to
+    // ask an admin for the old name.
+    const feTest = readFileSync(join(FE_CONTENT, '../__tests__/campaignTutorialLabels.test.ts'), 'utf8');
+    const list = feTest.match(/const FEATURE_NAMES = \[([^\]]*)\];/)?.[1] ?? '';
+    const names = [...list.matchAll(/'([^']+)'/g)].map((m) => m[1]!);
+    expect(names.length, 'FEATURE_NAMES not found in the frontend label test').toBeGreaterThanOrEqual(10);
+    const src = join(import.meta.dirname, '../src');
+    const files: string[] = [];
+    const walk = (dir: string): void => {
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        if (e.isDirectory()) walk(join(dir, e.name));
+        else if (e.name.endsWith('.ts')) files.push(join(dir, e.name));
+      }
+    };
+    walk(join(src, 'features'));
+    walk(join(src, 'host'));
+    const labels = new Set(files.flatMap((f) => [...readFileSync(f, 'utf8').matchAll(/\blabel: '([^']+)',\n\s+description:/g)].map((m) => m[1]!)));
+    expect(names.filter((n) => !labels.has(n)), 'quoted as a feature name, not a switch label').toEqual([]);
+  });
+
   it('the seed ships EXACTLY the tutorials the frontend authored', () => {
     expect([...SEED_TUTORIALS.map((t) => t.id)].sort()).toEqual([...frontendTutorials().keys()].sort());
   });

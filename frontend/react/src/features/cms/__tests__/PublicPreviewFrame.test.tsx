@@ -179,4 +179,68 @@ describe('SitePreview, editing on the page', () => {
     await waitFor(() => expect(doc().querySelector('h2')!.textContent).toBe('Drawn again'), { timeout: 2000 });
     expect(doc().activeElement, 'the reader keeps their place').toBe(doc().querySelector('h1'));
   });
+
+  // An autosave renders the editor again under an open box, and may give a new section its id.
+  // Sabotage: a new root object on each render; a rich box that closes without saving; the
+  // section's first key dropped.
+  it('keeps an open box, and what is typed in it, while the editor renders again', async () => {
+    const at = (id: string): Section[] => [
+      { sectionId: id, type: 'richText', data: { heading: 'One', text: 'A line.' } },
+    ] as unknown as Section[];
+    vi.mocked(renderEditedPage).mockReset().mockResolvedValue({
+      html: '<html><head><title>x</title></head><body><main><section data-cms-section="new:a"><h2 data-cms-field="heading">One</h2><p data-cms-field="text">A line.</p></section></main></body></html>',
+      fields: { 'new:a': { heading: 'One', text: 'A line.' } },
+    });
+    const field = vi.fn(() => true);
+    const drawn = (id: string, locale = 'en'): JSX.Element => {
+      const s = at(id);
+      return <SitePreview active orgId="o1" pageId="p1" title="T" sections={s} locale={locale} edit={{ sections: s, formOnly: new Set(), nameOf: () => 'Text', keyOf: () => 'new:a', onField: field }}><p>App</p></SitePreview>;
+    };
+    const view = render(drawn('new:a'));
+    await load();
+    await waitFor(() => expect(doc().querySelector<HTMLElement>('h2')!.tabIndex).toBe(0));
+
+    press(doc().querySelector('h2')!);
+    const box = doc().querySelector<HTMLElement>('.cms-cv-box')!;
+    box.textContent = 'One t';
+    view.rerender(drawn('new:a'));
+    view.rerender(drawn('sec:a'));
+    await act(async () => { await new Promise((r) => setTimeout(r, 5)); });
+    expect(doc().contains(box)).toBe(true);
+    expect(field, 'nothing is closed halfway').not.toHaveBeenCalled();
+    box.textContent = 'One two';
+    fireEvent.keyDown(box, { key: 'Enter' });
+    expect(field).toHaveBeenLastCalledWith('sec:a', 'heading', 'One two', 'One');
+
+    // jsdom measures no text; the rich editor asks where the caret is.
+    const none = { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) };
+    for (const view of [doc().defaultView as unknown as typeof globalThis, globalThis]) Object.assign(view.Range.prototype, { getClientRects: () => [], getBoundingClientRect: () => none });
+    type Live = HTMLElement & { editor: { commands: { insertContentAt: (at: number, text: string) => boolean } } };
+    const rich = async (): Promise<Live> => {
+      press(doc().querySelector('p[data-cms-field="text"]')!);
+      return waitFor(() => { const el = doc().querySelector<Live>('.cms-cv-box .cms-cv-rich'); expect(el?.editor).toBeTruthy(); return el!; });
+    };
+    let text = await rich();
+    act(() => { text.editor.commands.insertContentAt(1, 'New. '); });
+    view.rerender(drawn('sec:a'));
+    view.rerender(drawn('sec:a'));
+    expect(doc().contains(text)).toBe(true);
+    act(() => { text.editor.commands.insertContentAt(1, 'More. '); });
+    expect(field).toHaveBeenCalledTimes(1);
+    // Another text is opened: the words are saved, once, where they were typed.
+    await act(async () => { press(doc().querySelector('h2')!); await new Promise((r) => setTimeout(r, 5)); });
+    expect(field).toHaveBeenCalledTimes(2);
+    expect(field).toHaveBeenLastCalledWith('sec:a', 'text', 'More. New. A line.', 'A line.');
+    fireEvent.keyDown(doc().querySelector('.cms-cv-box')!, { key: 'Escape' });
+
+    // A read that fails does not take the page from under the typing.
+    text = await rich();
+    act(() => { text.editor.commands.insertContentAt(1, 'Last. '); });
+    vi.mocked(renderEditedPage).mockRejectedValue(new Error('down'));
+    view.rerender(drawn('sec:a', 'es'));
+    await act(async () => { await new Promise((r) => setTimeout(r, 700)); });
+    expect(doc().contains(text)).toBe(true);
+    view.unmount();
+    expect(field).toHaveBeenLastCalledWith('sec:a', 'text', 'Last. A line.', 'A line.');
+  });
 });

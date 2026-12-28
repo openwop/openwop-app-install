@@ -26,7 +26,7 @@ const policies = new DurableCollection<AutonomyPolicy>(
   (p) => p.tenantId,
 );
 declareCollection('autonomy:policy', { // ADR 1169 P2
-  owner: 'host', description: 'One immutable version of a custom campaign autonomy policy: name, base preset, action rules, hash and the user who saved it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'versions are append-only history; only tenant teardown removes them' },
+  owner: 'host', description: 'One immutable version of a custom campaign autonomy policy: name, base preset, action rules, hash and the user who saved it', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseAutonomyPolicySubject', retention: { kind: 'permanent', reason: 'versions are append-only history; only tenant teardown removes them' },
 });
 const bindings = new DurableCollection<AutonomyBinding>(
   'autonomy:binding',
@@ -35,7 +35,7 @@ const bindings = new DurableCollection<AutonomyBinding>(
   (b) => b.tenantId,
 );
 declareCollection('autonomy:binding', { // ADR 1169 P2
-  owner: 'host', description: 'Which autonomy policy version a client org or one of its campaigns uses, and the user who last changed it', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until its campaign or client is deleted' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
+  owner: 'host', description: 'Which autonomy policy version a client org or one of its campaigns uses, and the user who last changed it', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseAutonomyPolicySubject', retention: { kind: 'permanent', reason: 'kept until its campaign or client is deleted' }, references: [{ field: 'campaignId', target: 'campaign-orchestration:campaign', onDelete: 'cascade' }],
 });
 
 const nowIso = (): string => new Date().toISOString();

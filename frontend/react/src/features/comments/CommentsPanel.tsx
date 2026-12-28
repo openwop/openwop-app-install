@@ -102,7 +102,7 @@ import { useOrgEffectiveAccess } from '../../client/useEffectiveAccess.js';
 import { Notice } from '../../ui/Notice.js';
 import {
   readThread, postComment, updateComment, deleteComment, CommentsHttpError,
-  type Comment, type CommentAnchor, type CommentWrite, type ResourceType, type ThreadViewer,
+  type Comment, type CommentAnchor, type CommentWrite, type CommentableType, type ThreadViewer,
 } from './commentsClient.js';
 
 /** An org member the composer can mention (ADR 0881 D5) — from the cached directory. */
@@ -327,7 +327,7 @@ export interface CommentsPanelPins {
 export function CommentsPanel({
   orgId, resourceType, resourceId,
   anchor, filter, composer = true, composerLabel, emptyBody, pinLabel, onThread,
-}: { orgId: string; resourceType: ResourceType; resourceId: string } & CommentsPanelPins): JSX.Element {
+}: { orgId: string; resourceType: CommentableType; resourceId: string } & CommentsPanelPins): JSX.Element {
   const { t } = useTranslation('comments');
   const f = useFormat();
   // Locale-aware timestamp; falls back to the raw ISO if it can't be parsed.

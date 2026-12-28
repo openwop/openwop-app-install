@@ -46,6 +46,7 @@ export const messages = {
   editTextLabel: "Edit text",
   exportSvg: "Export SVG",
   exportPng: "Export PNG",
+  exportPdf: "Export PDF",
   copyPng: "Copy PNG",
   copiedPng: "Image copied",
   exportFailed: "Export failed",

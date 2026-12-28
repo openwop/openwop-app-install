@@ -57,6 +57,7 @@ export const ACKNOWLEDGED_UNSEEDED: Readonly<Record<string, string>> = {
   accessibility: 'authored-content a11y (ADR 0363) — alt text/checks ride EXISTING media/cms/document content; no standalone demo entity to seed',
   'tool-output-compaction': 'runtime tool-output behavior — no data',
   'agent-clarification': 'runtime agent behavior (a paused turn asks a person) — its only rows are a live run\'s interrupts and checkpoints, which a seed cannot fabricate',
+  'scene-composer': 'it stores nothing of its own: each picture is a media library image (ADR 1383), and a demo one would need a paid image call',
   'workspace-sso': "a workspace's own SAML provider (ADR-1345): a connection needs a real provider's address and certificate, and seeding one would open a sign-in nobody asked for",
   'twin-recall': 'runtime memory recall — no seeded corpus',
   // ADR 0820 §8 — these five regained a toggle (always-on → sellable). None owns seedable rows:

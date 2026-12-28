@@ -18,7 +18,7 @@
  * @see ../../../docs/adr/0387-environments-promotion-rollback.md
  */
 
-import { isSamePerson, type DeciderIdentity } from '../../host/approvalIdentity.js';
+import { isAnyOfThem, type DeciderIdentity } from '../../host/approvalIdentity.js';
 import { selfApprovalRefusal, selfApprovalVerdict } from '../../host/approvalSelfCheck.js';
 import { OpenwopError } from '../../types.js';
 import {
@@ -84,10 +84,10 @@ async function decideEnvironmentPromotion(
     log.warn('environment_promotion_proposer_unknown', {
       tenantId, approvalId, reason: 'pre-ADR-0732 row — self-approval cannot be detected',
     });
-  } else if (await isSamePerson(tenantId, decider, requestedBy)) {
+  } else if (await isAnyOfThem(tenantId, decider, [requestedBy, ...(approval.submitterCauses ?? [])])) {
     // ADR 1355 — the shared comparison, so the proposer's own key is the proposer.
     const verdict = await selfApprovalVerdict({
-      tenantId, approvalId, decider, submitters: [requestedBy], logTag: 'environment_promotion',
+      tenantId, approvalId, decider, submitters: [requestedBy, ...(approval.submitterCauses ?? [])], logTag: 'environment_promotion',
       otherApproverExists: (self, exclude) => hasDistinctScopeHolder(tenantId, 'host:members:manage', self, { alsoExclude: exclude }),
     });
     if (verdict !== 'allowed') {

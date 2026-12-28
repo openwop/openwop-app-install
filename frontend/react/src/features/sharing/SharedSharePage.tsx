@@ -19,7 +19,7 @@ import { StateCard } from '../../ui/StateCard.js';
 import { Skeleton } from '../../ui/Skeleton.js';
 import { LinkIcon } from '../../ui/icons/index.js';
 import { Button } from '../../ui/Button.js';
-import { resolveSharedPublic, type SharedResolveFailure, type SharedResource, type ShareVerifyPrompt } from './sharingClient.js';
+import { isCanvasShareType, resolveSharedPublic, type SharedResolveFailure, type SharedResource, type ShareVerifyPrompt } from './sharingClient.js';
 import { SharedLockedCard, SharedVerifyPanel } from './SharedVerifyPanel.js';
 import { SharedQuoteView } from './SharedQuoteView.js';
 
@@ -39,9 +39,13 @@ const SharedReleaseView = lazy(() => import('../cms/SharedReleaseView.js').then(
 // ADR 0328 P7 — the notes-free shared deck pager, same lazy posture.
 const SharedDeckViewer = lazy(() => import('../slides/SharedDeckViewer.js').then((m) => ({ default: m.SharedDeckViewer })));
 
+// ADR 1380 — a canvas type's own viewer, declared by the feature that owns the type.
+const SharedCanvasView = lazy(() => import('./SharedCanvasView.js').then((m) => ({ default: m.SharedCanvasView })));
+
 /** Centered reading column shared by the loading skeleton and the resolved view,
  *  so resolving the share doesn't shift the layout. */
 const COLUMN_STYLE: React.CSSProperties = { maxWidth: '46rem' };
+const WIDE_STYLE: React.CSSProperties = { maxWidth: '80rem' };
 
 const asString = (v: unknown): string => (typeof v === 'string' ? v : '');
 
@@ -74,14 +78,16 @@ function bodyFor(shared: SharedResource): { title: string; markdown: string } {
  * previously each carried their own copy of the header + footer, which is how a
  * new line (like the snapshot notice) gets added to three of four by accident.
  */
-function ShareFrame({ title, snapshotAt, expiresAt, children }: {
+function ShareFrame({ title, snapshotAt, expiresAt, wide, children }: {
+  /** A canvas needs more than a reading column. */
+  wide?: boolean;
   title: string; snapshotAt?: string | undefined; expiresAt?: string | undefined; children: ReactNode;
 }): JSX.Element {
   const { t } = useTranslation('sharing');
   const brand = useBrand();
   const fmt = useFormat();
   return (
-    <article className="u-p-4 u-mx-auto page-enter" style={COLUMN_STYLE}>
+    <article className="u-p-4 u-mx-auto page-enter" style={wide ? WIDE_STYLE : COLUMN_STYLE}>
       <header className="u-flex u-flex-col u-gap-2 u-mb-4">
         <span className="chip chip--muted u-fs-11 u-self-start">{t('publicReadOnly', { defaultValue: 'Read-only shared view' })}</span>
         {/* SHUX-10 — the quote branch passes `title=""` because `SharedQuoteView`
@@ -325,6 +331,17 @@ export function SharedSharePage({ token }: { token: string }): JSX.Element {
       >
         <Suspense fallback={<Skeleton />}>
           <SharedDeckViewer token={token} deck={deck} />
+        </Suspense>
+      </ShareFrame>
+    );
+  }
+
+  if (isCanvasShareType(shared.resourceType)) {
+    const title = asString(shared.resource.title) || shared.label || t('typeCanvas');
+    return (
+      <ShareFrame wide title={title} snapshotAt={shared.snapshotAt} expiresAt={shared.expiresAt}>
+        <Suspense fallback={<Skeleton />}>
+          <SharedCanvasView canvasTypeId={shared.resourceType} title={title} state={(shared.resource.state ?? {}) as Record<string, unknown>} />
         </Suspense>
       </ShareFrame>
     );

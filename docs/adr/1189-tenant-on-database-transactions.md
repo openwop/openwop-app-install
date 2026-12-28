@@ -309,6 +309,21 @@ round trips survive.
   > response is open still carries it, until ISO-5a's `exit()`. The rule for new
   > code is D8.3's: detached work enters `runUnderWorkerContract` with its own
   > scope.
+
+  > **CORRECTED 2026-12-27 (prod, an answered gate never resumed).** Two halves.
+  > (1) The gate resume (`dispatchGateResume`) is detached work and entered no
+  > scope of its own. It now runs in `withTenantScope(run.tenantId, …)`, like the
+  > async chat turn (ADR 1238), and keeps the request's contract. (2) A bound
+  > storage call was admitted with the request's tenant, then resolved its scope
+  > a second time after waiting for a pooled connection. When the response
+  > finished in between, the statement carried no setting, and the enforcing
+  > policy answered "no rows" instead of a refusal. `callScoped` now pins the
+  > scope it admitted for the statements of that call. A call that STARTS after
+  > the response is still refused loudly. Measured on `app.openwop.dev`: 2 of 2
+  > decisions from the Review page were recorded and their runs stayed at
+  > `waiting-approval` (`resume skipped, run record vanished`).
+  > One accounting change: on a bound table, an aborted request's statements now
+  > count under their tenant, not in the `aborted` bucket.
 - **Requests that never enter the negotiator's context** (the early returns
   for SPA pages, a 410 or a refused version) have no scope and count as
   untenanted if they reach storage.

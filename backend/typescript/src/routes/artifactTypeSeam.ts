@@ -365,7 +365,7 @@ export function registerArtifactTypeSeamRoutes(app: Express, deps?: RunProduceDe
         }],
         edges: [],
       } as unknown as WorkflowDefinition;
-      registerWorkflow(definition);
+      registerWorkflow(definition, 'host');
 
       const run = buildRunRecord({ workflowId, tenantId: SEAM_TENANT, inputs: {}, now: new Date().toISOString() });
       await insertRunWithStartContext(deps.storage, run, { definition, admission: { plan: 'exempt:conformance-seam' } });

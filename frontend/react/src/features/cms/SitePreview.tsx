@@ -10,7 +10,7 @@
  * ADR 1364 D7 — with `edit`, the words and pictures in it can be changed where they
  * stand. The page is then redrawn in place after a pause, never while a text box is open.
  */
-import { Suspense, lazy, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Notice } from '../../ui/Notice.js';
 import { renderEditedPage, type EditedPageHtml } from '../publishing/publishingClient.js';
@@ -30,6 +30,8 @@ export interface SiteEditing {
   /** Sections kept somewhere else (a shared section), which only their form changes. */
   formOnly: ReadonlySet<string>;
   nameOf: (section: Section) => string;
+  /** The id a section came with, which stays when its first save gives it another. */
+  keyOf?: ((sectionId: string) => string) | undefined;
   onField: CommitField;
   onImage?: PickImage | undefined;
   /** The frame's document, so the page's undo keys work inside it too. */
@@ -108,7 +110,7 @@ export function SitePreview({ active, orgId, pageId, title, sections, locale, lo
   /** What the frame loaded. A later drawing goes into the same document while editing. */
   const [html, setHtml] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
-  const [drawn, setDrawn] = useState<{ count: number; roots: Record<string, HTMLElement> }>({ count: 0, roots: {} });
+  const [drawn, setDrawn] = useState<{ count: number; roots: Record<string, RefObject<HTMLElement>> }>({ count: 0, roots: {} });
   const latest = useRef<EditedPageHtml | null>(null);
   const [deaf, setDeaf] = useState(false);
   const edit = deaf ? undefined : offered;
@@ -121,18 +123,20 @@ export function SitePreview({ active, orgId, pageId, title, sections, locale, lo
   /** Find what can be edited in the document as it stands. */
   const connect = useCallback((doc: Document): void => {
     noteForms(doc, shown.current, t('sitePreviewForm'));
-    const roots: Record<string, HTMLElement> = {};
+    const roots: Record<string, RefObject<HTMLElement>> = {};
     const e = now.current;
     const fields = latest.current?.fields ?? {};
     for (const s of e?.sections ?? []) {
-      const root = sectionIn(doc, s.sectionId);
+      const key = e!.keyOf?.(s.sectionId) ?? s.sectionId;
+      const root = sectionIn(doc, s.sectionId) ?? sectionIn(doc, key);
       if (!root) continue;
+      const drawnFields = fields[s.sectionId] ?? fields[key];
       root.querySelectorAll<HTMLElement>('[data-cms-field]').forEach((el) => {
         const path = el.getAttribute('data-cms-field') ?? '';
         // The server may leave out an unfinished item, so its places can differ from ours.
-        if (e!.formOnly.has(s.sectionId) || fields[s.sectionId]?.[path] !== getField(s.data, path)) el.removeAttribute('data-cms-field');
+        if (e!.formOnly.has(s.sectionId) || drawnFields?.[path] !== getField(s.data, path)) el.removeAttribute('data-cms-field');
       });
-      roots[s.sectionId] = root;
+      roots[key] = { current: root };
     }
     if (e) addEditingStyles(doc);
     setDrawn((d) => ({ count: d.count + 1, roots }));
@@ -176,7 +180,13 @@ export function SitePreview({ active, orgId, pageId, title, sections, locale, lo
           };
           show();
         } catch {
-          if (!abort.signal.aborted) { setHtml(null); setFailed(true); }
+          // Nor is the page taken away from somebody typing on it.
+          const fail = (): void => {
+            if (abort.signal.aborted) return;
+            if (editing && frame.current?.contentDocument?.querySelector('.cms-cv-box')) { timer = setTimeout(fail, SETTLE_MS); return; }
+            setHtml(null); setFailed(true);
+          };
+          fail();
         }
       })();
     }, SETTLE_MS);
@@ -208,11 +218,12 @@ export function SitePreview({ active, orgId, pageId, title, sections, locale, lo
       {/* eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions */}
       <iframe ref={frame} title={t('sitePreviewTitle')} className="cms-public-frame" sandbox="allow-same-origin" srcDoc={html} onLoad={() => { const doc = frame.current?.contentDocument; if (doc) { holdStill(doc); if (edit && !hears(doc)) { setDeaf(true); return; } connect(doc); edit?.onDocument?.(doc); } }} />
       {edit?.sections.map((s) => {
-        const root = drawn.roots[s.sectionId];
-        if (!root || edit.formOnly.has(s.sectionId)) return null;
+        const key = edit.keyOf?.(s.sectionId) ?? s.sectionId;
+        const root = drawn.roots[key];
+        if (!root?.current || edit.formOnly.has(s.sectionId)) return null;
         return (
-          <Suspense key={`${drawn.count}:${s.sectionId}`} fallback={null}>
-            <InlineFields root={{ current: root }} section={s} name={edit.nameOf(s)} onCommit={commit(root, s.type)} onImage={edit.onImage} bar={false} />
+          <Suspense key={`${drawn.count}:${key}`} fallback={null}>
+            <InlineFields root={root} section={s} name={edit.nameOf(s)} onCommit={commit(root.current, s.type)} onImage={edit.onImage} bar={false} />
           </Suspense>
         );
       })}

@@ -82,7 +82,7 @@ export const messages = {
   notEnabledTitle: 'Domínios personalizados não estão habilitados',
   notEnabledBody: 'Peça a um administrador para ativar o recurso em Admin → Alternâncias de recursos.',
   emptyTitle: 'Nenhum domínio ainda',
-  emptyBody: 'Adicione um hostname acima para iniciar a verificação.',
+  emptyBody: 'Adicione um hostname para iniciar a verificação.',
   loadFailed: 'Não foi possível carregar os domínios.',
   addFailed: 'Não foi possível adicionar o domínio.',
   verifyFailed: 'Falha na solicitação de verificação.',

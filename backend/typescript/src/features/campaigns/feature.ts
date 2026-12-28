@@ -26,6 +26,12 @@ export const campaignsFeature: BackendFeature = {
   id: 'campaigns',
   // Frontend-only: no HTTP surface. The console composes existing owners' routes.
   registerRoutes: () => {},
+  // A build that ships Campaign Studio ships its tutorials (user direction
+  // 2026-12-26): the per-page Campaign Studio tutorials live in the `tutorials`
+  // feature, which an include-mode distribution leaves out unless it is named.
+  // Build scope only (`buildRequires`): gen-distribution refuses a distribution
+  // with this and without `tutorials`; there is no disable-lock on its toggle.
+  buildRequires: ['tutorials'],
   toggleDefault: {
     id: 'campaigns',
     label: 'Campaign Studio console',

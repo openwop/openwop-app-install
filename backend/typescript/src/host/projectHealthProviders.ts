@@ -8,6 +8,14 @@
  * registration order, a failing provider is logged and skipped. The first
  * provider with a reading wins. A provider applies its own toggle and access,
  * and returns nothing for a project it does not know.
+ *
+ * NO CALLER MEANS NO READING (#6091). A request carries the person it is read
+ * for (`callerUserId`), or `system: true` from a trusted caller that reads for
+ * no person (a scheduled job). With neither, the host consults NO provider: a
+ * provider that took "no caller" to mean "the system" would hand a project's
+ * health and reason to whoever reached that path. A provider must still apply
+ * its own access to `callerUserId`, and must treat `system` as the only case
+ * with no person.
  */
 
 import { createLogger } from '../observability/logger.js';
@@ -25,7 +33,18 @@ export interface ComputedProjectHealth {
   /** The day the reading is for (YYYY-MM-DD). */
   asOf: string;
 }
-export interface ProjectHealthRequest { tenantId: string; project: Project; callerUserId?: string }
+export interface ProjectHealthRequest {
+  tenantId: string;
+  project: Project;
+  /** The person this is read for. A provider applies its own access to them. */
+  callerUserId?: string;
+  /** Set only by a trusted caller that reads for no person. Never from a request. */
+  system?: true;
+}
+/** True when a provider may be consulted at all: a named person, or an explicit system read. */
+export function hasProjectReader(req: ProjectHealthRequest): boolean {
+  return (typeof req.callerUserId === 'string' && req.callerUserId.length > 0) || req.system === true;
+}
 export type ProjectHealthProvider = (req: ProjectHealthRequest) => Promise<ComputedProjectHealth | undefined>;
 
 const LEVELS: readonly string[] = ['on-track', 'at-risk', 'off-track'];
@@ -54,6 +73,7 @@ function valid(h: unknown): h is ComputedProjectHealth {
 /** The first provider's reading for this project, and the providers that failed. */
 export async function resolveComputedProjectHealth(req: ProjectHealthRequest): Promise<{ computed?: ComputedProjectHealth & { providerId: string }; failed: string[] }> {
   const failed: string[] = [];
+  if (!hasProjectReader(req)) return { failed }; // #6091 — fail closed: no provider is asked
   for (const p of providers) {
     try {
       let timer: ReturnType<typeof setTimeout> | undefined;

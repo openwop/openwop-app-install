@@ -79,7 +79,7 @@ const budgets = new DurableCollection<WorkflowBudgetRecord>(
   (r) => r.tenantId,
 );
 declareCollection('workflow:budget', { // ADR 1169 P2
-  owner: 'host', description: 'The daily spend budget of one workflow in a tenant: USD limit, hard-cap flag and the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until a user changes it or the workflow is deleted' }, references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
+  owner: 'host', description: 'The daily spend budget of one workflow in a tenant: USD limit, hard-cap flag and the last editor', tenantKey: 'indexed', pii: ['updatedBy'], erasure: 'eraser', eraser: 'eraseSubjectWorkflowBudgets', retention: { kind: 'permanent', reason: 'kept until a user changes it or the workflow is deleted' }, references: [{ field: 'workflowId', target: 'wfreg', onDelete: 'cascade' }],
 });
 const spendDays = new DurableCollection<WorkflowSpendDayRecord>(
   'workflow:spend-day',

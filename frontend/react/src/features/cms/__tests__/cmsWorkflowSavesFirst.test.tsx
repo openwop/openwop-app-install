@@ -56,6 +56,7 @@ vi.mock('../cmsClient.js', () => ({
 }));
 // ADR 0836 — the editor reads the caller's org access (admin tier): an admin here.
 vi.mock('../../../client/accessClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), listMembers: vi.fn(async () => []), getEffectiveAccess: vi.fn(async () => ({ roles: ['owner'], scopes: ['workspace:read', 'workspace:write', 'workspace:admin', 'host:members:manage', 'host:content:publish'], basis: 'member' as const })) }));
+vi.mock('../../users/usersClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), getMeIfSignedIn: vi.fn(async () => null) }));
 vi.mock('../../media/mediaClient.js', () => ({ listAssets: vi.fn(async () => []), uploadAsset: vi.fn(), absoluteServeUrl: (u: string) => u }));
 vi.mock('../../sharing/sharingClient.js', () => ({ createLink: vi.fn(), listLinks: vi.fn(async () => []), revokeLink: vi.fn(), sharedPageUrl: (t: string) => `/shared/${t}` }));
 // The Page tab reads and writes the page's search and social record.
@@ -63,11 +64,16 @@ vi.mock('../../publishing/publishingClient.js', () => ({ getSeo: vi.fn(async () 
 vi.mock('../../site/siteConfigClient.js', () => ({ getSiteConfig: vi.fn(async () => { throw new Error('forbidden'); }), putSiteConfig: vi.fn(), invalidateFrontPage: vi.fn() }));
 
 import { CmsPage } from '../CmsPage.js';
+import { __resetBackendSessionForTest, setBackendSessionUser } from '../../../auth/backendSession.js';
+import { __resetStorageSubjectForTest, setStorageSubject } from '../../../platform/storage.js';
+import { getMeIfSignedIn, type User } from '../../users/usersClient.js';
 import { getSeo } from '../../publishing/publishingClient.js';
 import { toast } from '../../../ui/toast.js';
 
 // The page is one shared object: each case starts from the draft the workflow cases expect.
-beforeEach(() => { localStorage.clear(); ui.page.status = 'draft'; ui.page.title = 'Old title'; ui.page.version = 1; ui.confirm.mockResolvedValue(true); });
+afterEach(() => { __resetStorageSubjectForTest(); __resetBackendSessionForTest(); vi.mocked(getMeIfSignedIn).mockReset().mockResolvedValue(null); });
+const signIn = (userId: string): void => { act(() => setBackendSessionUser({ userId } as User)); };
+beforeEach(() => { localStorage.clear(); signIn('ana'); ui.page.status = 'draft'; ui.page.title = 'Old title'; ui.page.version = 1; ui.confirm.mockResolvedValue(true); });
 afterEach(() => { cleanup(); ui.savePage.mockClear(); ui.transition.mockClear(); ui.confirm.mockClear(); vi.mocked(toast.error).mockClear(); });
 
 async function editTitleThenPublish(): Promise<void> {
@@ -141,10 +147,10 @@ describe('a workflow action saves unsaved edits first', () => {
  * named; new edits overwrite an unanswered offer; one page's copy is offered on
  * another page or another org.
  */
-const KEY = 'cms-unsaved:o1:p1';
+const KEY = 'cms-unsaved:ana:o1:p1';
 const stored = (): (UnsavedCopy & Record<string, unknown>) | null => { const raw = localStorage.getItem(KEY); return raw === null ? null : JSON.parse(raw) as UnsavedCopy & Record<string, unknown>; };
 const content = (title: string): UnsavedCopy['content'] => ({ title, slug: 'p', sections: [] });
-const seed = (over: Partial<UnsavedCopy> = {}): void => localStorage.setItem(KEY, JSON.stringify({ baseVersion: 4, at: Date.now() - 60_000, content: content('Kept title'), seo: null, ...over }));
+const seed = (over: Partial<UnsavedCopy> = {}): void => localStorage.setItem(KEY, JSON.stringify({ baseVersion: 4, at: Date.now() - 60_000, who: 'ana', content: content('Kept title'), seo: null, ...over }));
 const offer = (): HTMLElement | null => screen.queryByTestId('unsaved-copy');
 
 async function openEditor(): Promise<HTMLInputElement> {
@@ -166,50 +172,154 @@ describe('the kept copy itself', () => {
   const NOW = 1_800_000_000_000;
   const copy = { baseVersion: 3, content: content('T'), seo: null };
   it('round-trips per org and page, and is removed on request', () => {
-    expect(keepUnsavedCopy('o1', 'p1', copy, NOW)).toBe(true);
-    expect(readUnsavedCopy('o1', 'p1', NOW)).toEqual({ ...copy, at: NOW });
-    expect(readUnsavedCopy('o1', 'p2', NOW)).toBeNull();
-    expect(readUnsavedCopy('o2', 'p1', NOW)).toBeNull();
-    dropUnsavedCopy('o1', 'p2');
-    expect(readUnsavedCopy('o1', 'p1', NOW)).not.toBeNull();
-    dropUnsavedCopy('o1', 'p1');
+    expect(keepUnsavedCopy('ana', 'o1', 'p1', copy, NOW)).toBe(true);
+    expect(readUnsavedCopy('ana', 'o1', 'p1', NOW)).toEqual({ ...copy, at: NOW });
+    expect(readUnsavedCopy('ana', 'o1', 'p2', NOW)).toBeNull();
+    expect(readUnsavedCopy('ana', 'o2', 'p1', NOW)).toBeNull();
+    expect(readUnsavedCopy('ben', 'o1', 'p1', NOW), 'nobody else').toBeNull();
+    expect(readUnsavedCopy(null, 'o1', 'p1', NOW), 'nobody known yet').toBeNull();
+    dropUnsavedCopy('ana', 'o1', 'p2');
+    expect(readUnsavedCopy('ana', 'o1', 'p1', NOW)).not.toBeNull();
+    dropUnsavedCopy('ana', 'o1', 'p1');
     expect(localStorage.length).toBe(0);
-    expect(keepUnsavedCopy('', 'p1', copy, NOW)).toBe(false);
-    expect(keepUnsavedCopy('o1', '', copy, NOW)).toBe(false);
+    expect(keepUnsavedCopy('ana', '', 'p1', copy, NOW)).toBe(false);
+    expect(keepUnsavedCopy(null, 'o1', 'p1', copy, NOW)).toBe(false);
+    expect(keepUnsavedCopy('ana', 'o1', '', copy, NOW)).toBe(false);
     expect(localStorage.length).toBe(0);
   });
 
   it('is good for seven days to the millisecond, then removed', () => {
-    keepUnsavedCopy('o1', 'p1', copy, NOW);
+    keepUnsavedCopy('ana', 'o1', 'p1', copy, NOW);
     expect(UNSAVED_COPY_MAX_AGE_MS).toBe(604_800_000);
-    expect(readUnsavedCopy('o1', 'p1', NOW + UNSAVED_COPY_MAX_AGE_MS)).not.toBeNull();
-    expect(readUnsavedCopy('o1', 'p1', NOW + UNSAVED_COPY_MAX_AGE_MS + 1)).toBeNull();
+    expect(readUnsavedCopy('ana', 'o1', 'p1', NOW + UNSAVED_COPY_MAX_AGE_MS)).not.toBeNull();
+    expect(readUnsavedCopy('ana', 'o1', 'p1', NOW + UNSAVED_COPY_MAX_AGE_MS + 1)).toBeNull();
     expect(localStorage.getItem(KEY)).toBeNull();
   });
 
   it('a copy too large to keep is refused and takes any older copy with it', () => {
-    keepUnsavedCopy('o1', 'p1', copy, NOW);
+    keepUnsavedCopy('ana', 'o1', 'p1', copy, NOW);
     expect(UNSAVED_COPY_MAX_CHARS).toBe(400_000);
-    expect(keepUnsavedCopy('o1', 'p1', { ...copy, content: content('x'.repeat(UNSAVED_COPY_MAX_CHARS)) }, NOW)).toBe(false);
+    expect(keepUnsavedCopy('ana', 'o1', 'p1', { ...copy, content: content('x'.repeat(UNSAVED_COPY_MAX_CHARS)) }, NOW)).toBe(false);
     expect(localStorage.getItem(KEY)).toBeNull();
   });
 
   it.each([
     ['not JSON', '{'],
     ['JSON null', 'null'],
-    ['no content', JSON.stringify({ baseVersion: 3, at: NOW, seo: null })],
-    ['a title that is not text', JSON.stringify({ baseVersion: 3, at: NOW, seo: null, content: { title: 5, slug: 'p', sections: [] } })],
-    ['no slug', JSON.stringify({ baseVersion: 3, at: NOW, seo: null, content: { title: 'T', sections: [] } })],
-    ['sections that are not a list', JSON.stringify({ baseVersion: 3, at: NOW, seo: null, content: { title: 'T', slug: 'p', sections: {} } })],
-    ['no version', JSON.stringify({ at: NOW, seo: null, content: content('T') })],
-    ['a fractional version', JSON.stringify({ baseVersion: 3.5, at: NOW, seo: null, content: content('T') })],
-    ['no time', JSON.stringify({ baseVersion: 3, seo: null, content: content('T') })],
-    ['a time in the future', JSON.stringify({ baseVersion: 3, at: NOW + 1, seo: null, content: content('T') })],
-    ['a search record that is not an object', JSON.stringify({ baseVersion: 3, at: NOW, seo: 'x', content: content('T') })],
+    ['no content', JSON.stringify({ who: 'ana', baseVersion: 3, at: NOW, seo: null })],
+    ['a title that is not text', JSON.stringify({ who: 'ana', baseVersion: 3, at: NOW, seo: null, content: { title: 5, slug: 'p', sections: [] } })],
+    ['no slug', JSON.stringify({ who: 'ana', baseVersion: 3, at: NOW, seo: null, content: { title: 'T', sections: [] } })],
+    ['sections that are not a list', JSON.stringify({ who: 'ana', baseVersion: 3, at: NOW, seo: null, content: { title: 'T', slug: 'p', sections: {} } })],
+    ['no version', JSON.stringify({ who: 'ana', at: NOW, seo: null, content: content('T') })],
+    ['a fractional version', JSON.stringify({ who: 'ana', baseVersion: 3.5, at: NOW, seo: null, content: content('T') })],
+    ['no time', JSON.stringify({ who: 'ana', baseVersion: 3, seo: null, content: content('T') })],
+    ['a time in the future', JSON.stringify({ who: 'ana', baseVersion: 3, at: NOW + 1, seo: null, content: content('T') })],
+    ['a search record that is not an object', JSON.stringify({ who: 'ana', baseVersion: 3, at: NOW, seo: 'x', content: content('T') })],
   ])('refuses and removes %s', (_name, raw) => {
     localStorage.setItem(KEY, raw);
-    expect(readUnsavedCopy('o1', 'p1', NOW)).toBeNull();
+    expect(readUnsavedCopy('ana', 'o1', 'p1', NOW)).toBeNull();
     expect(localStorage.getItem(KEY)).toBeNull();
+  });
+});
+
+describe('a browser that several people sign in on', () => {
+  const written = (): string[] => Object.keys(localStorage).filter((k) => k.startsWith('cms-unsaved:')).sort();
+
+  // Sabotage: leave the person out of the key.
+  it('one person\'s words are not offered to the next, whose own are kept beside them; the first finds hers again', async () => {
+    seed();
+    signIn('ben');
+    const title = await openEditor();
+    await settle();
+    expect(offer()).toBeNull();
+    fireEvent.change(title, { target: { value: 'Ben\'s title' } });
+    await settle();
+    expect(written()).toEqual([KEY, 'cms-unsaved:ben:o1:p1']);
+    cleanup();
+    signIn('ana');
+    await openEditor();
+    fireEvent.click(within(await screen.findByTestId('unsaved-copy')).getByRole('button', { name: 'Restore the changes' }));
+    expect(await screen.findByDisplayValue('Kept title')).toBeTruthy();
+  });
+
+  it('a copy stamped with another person is refused under any key', () => {
+    seed();
+    localStorage.setItem('cms-unsaved:ben:o1:p1', localStorage.getItem(KEY)!);
+    expect(readUnsavedCopy('ben', 'o1', 'p1', Date.now())).toBeNull();
+    expect(written()).toEqual([KEY]);
+  });
+
+  it('nothing is offered or kept until the person is known; then the offer appears', async () => {
+    seed();
+    act(() => __resetBackendSessionForTest());
+    await openEditor();
+    expect(offer()).toBeNull();
+    signIn('ana');
+    expect(await screen.findByTestId('unsaved-copy')).toBeTruthy();
+  });
+
+  // Sabotage: let a session without a user mean `anonymous` whatever the auth layer says.
+  it('somebody signed in whose session has no person yet is asked for again, not filed as nobody', async () => {
+    const kept = JSON.parse((seed(), localStorage.getItem(KEY)!)) as Record<string, unknown>;
+    localStorage.setItem('cms-unsaved:anonymous:o1:p1', JSON.stringify({ ...kept, who: 'anonymous' }));
+    vi.mocked(getMeIfSignedIn).mockResolvedValueOnce(null).mockResolvedValue({ userId: 'ana' } as User);
+    act(() => { setBackendSessionUser(null); setStorageSubject('auth-uid-1'); });
+    const title = await openEditor();
+    await waitFor(() => expect(getMeIfSignedIn).toHaveBeenCalledTimes(1));
+    await settle();
+    expect(offer()).toBeNull();
+    fireEvent.change(title, { target: { value: 'Typed before the answer' } });
+    expect(await screen.findByTestId('unsaved-copy')).toBeTruthy();
+    await settle();
+    expect(stored()?.content.title).toBe('Kept title');
+    expect(written()).toEqual([KEY, 'cms-unsaved:anonymous:o1:p1'].sort());
+  });
+
+  it('the next person leaving the page does not delete the copy of the one who opened it', async () => {
+    fireEvent.change(await openEditor(), { target: { value: 'Ana typed this' } });
+    await settle();
+    expect(written()).toEqual([KEY]);
+    signIn('ben');
+    fireEvent.click(screen.getByRole('button', { name: /Back to pages/ }));
+    await waitFor(() => expect(ui.confirm).toHaveBeenCalledTimes(1));
+    await settle();
+    expect(written()).toEqual([KEY]);
+  });
+
+  it('a visitor whom the auth layer calls signed out keeps a copy as nobody', async () => {
+    act(() => { setBackendSessionUser(null); setStorageSubject(null); });
+    fireEvent.change(await openEditor(), { target: { value: 'No account' } });
+    await settle();
+    expect(written()).toEqual(['cms-unsaved:anonymous:o1:p1']);
+  });
+
+  it('an open offer is hidden from the next person and returns with its owner', async () => {
+    seed();
+    await openEditor();
+    expect(await screen.findByTestId('unsaved-copy')).toBeTruthy();
+    signIn('ben');
+    expect(offer()).toBeNull();
+    signIn('ana');
+    expect(offer()).not.toBeNull();
+  });
+
+  it('what is on screen when somebody else signs in is not kept as theirs', async () => {
+    const title = await openEditor();
+    signIn('ben');
+    fireEvent.change(title, { target: { value: 'Ana typed this' } });
+    await settle();
+    expect(written()).toEqual([]);
+  });
+
+  it('a copy that names nobody, or is past its time, is removed when the editor opens; another person\'s fresh one stays', async () => {
+    const kept = JSON.parse((seed(), localStorage.getItem(KEY)!)) as Record<string, unknown>;
+    localStorage.clear();
+    localStorage.setItem('cms-unsaved:o1:p1', JSON.stringify({ ...kept, who: undefined }));
+    localStorage.setItem('cms-unsaved:cem:o1:p9', JSON.stringify({ ...kept, who: 'cem', at: Date.now() - UNSAVED_COPY_MAX_AGE_MS - 1 }));
+    localStorage.setItem('cms-unsaved:ben:o1:p9', JSON.stringify({ ...kept, who: 'ben' }));
+    await openEditor();
+    expect(offer()).toBeNull();
+    expect(written()).toEqual(['cms-unsaved:ben:o1:p9']);
   });
 });
 
@@ -337,12 +447,12 @@ describe('reopening a page that has a kept copy', () => {
 
   it('makes no offer for a copy that is too old, or that belongs to another page', async () => {
     seed({ at: Date.now() - UNSAVED_COPY_MAX_AGE_MS - 60_000 });
-    localStorage.setItem('cms-unsaved:o1:p2', JSON.stringify({ baseVersion: 1, at: Date.now(), content: content('Other page'), seo: null }));
-    localStorage.setItem('cms-unsaved:o2:p1', JSON.stringify({ baseVersion: 1, at: Date.now(), content: content('Other org'), seo: null }));
+    localStorage.setItem('cms-unsaved:ana:o1:p2', JSON.stringify({ who: 'ana', baseVersion: 1, at: Date.now(), content: content('Other page'), seo: null }));
+    localStorage.setItem('cms-unsaved:ana:o2:p1', JSON.stringify({ who: 'ana', baseVersion: 1, at: Date.now(), content: content('Other org'), seo: null }));
     await openEditor();
     await waitFor(() => expect(stored()).toBeNull());
     expect(offer()).toBeNull();
-    expect(localStorage.getItem('cms-unsaved:o1:p2')).not.toBeNull();
+    expect(localStorage.getItem('cms-unsaved:ana:o1:p2')).not.toBeNull();
   });
 });
 });

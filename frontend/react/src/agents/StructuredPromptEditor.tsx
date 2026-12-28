@@ -81,10 +81,12 @@ export function StructuredPromptEditor({
   value,
   onChange,
   autosaveKey,
+  mayWriteDraft,
 }: {
   value: string;
   onChange: (value: string) => void;
-  autosaveKey?: string;
+  autosaveKey?: string | undefined;
+  mayWriteDraft?: (() => boolean) | undefined;
 }): JSX.Element {
   const { t } = useTranslation('agents');
   // Parse once on mount — the parent re-seeds by remounting (key), not by
@@ -150,6 +152,7 @@ export function StructuredPromptEditor({
           rows={12}
           monospace
           autosaveKey={autosaveKey}
+          mayWriteDraft={mayWriteDraft}
           placeholder={'## Role\n\nYou are …\n\n## Responsibilities\n\n- …'}
           ariaLabel={t('promptSystemPromptAria')}
         />

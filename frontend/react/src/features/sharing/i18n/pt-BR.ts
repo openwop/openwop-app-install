@@ -86,6 +86,9 @@ export const messages = {
   typeAppBuilderCanvas: 'Design de aplicativo',
 
   typeSlidesCanvas: "Apresenta\u00e7\u00e3o",
+  typeCanvas: 'Quadro',
+  publicNoViewerTitle: 'Este quadro não pode ser exibido aqui',
+  publicNoViewerBody: 'O link funciona, mas este aplicativo não tem um visualizador para esse tipo de quadro. Peça um arquivo a quem o compartilhou.',
 
   // Visualizador público somente leitura (ADR 0122 Phase 6)
   publicReadOnly: 'Visualização compartilhada somente leitura',

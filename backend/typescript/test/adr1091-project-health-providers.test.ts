@@ -69,7 +69,7 @@ describe('ADR 1091 — project health providers', () => {
     try {
       registerProjectHealthProvider('hung', () => new Promise(() => undefined));
       registerProjectHealthProvider('next', async () => reading('on-track', 'All clear.'));
-      const pending = resolveComputedProjectHealth({ tenantId: 't', project: { id: 'p' } as never });
+      const pending = resolveComputedProjectHealth({ tenantId: 't', project: { id: 'p' } as never, callerUserId: 'u' });
       await vi.advanceTimersByTimeAsync(PROVIDER_TIMEOUT_MS + 1);
       const out = await pending;
       expect(out.failed).toEqual(['hung']);
@@ -77,9 +77,28 @@ describe('ADR 1091 — project health providers', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  // #6091 — a provider that read "no caller" as "the system" handed a project's
+  // health to whoever reached the path. The host now asks no provider at all.
+  it('#6091: no caller and no system flag consults no provider, for health and for phase', async () => {
+    const asked: string[] = [];
+    registerProjectHealthProvider('trusting', async (r) => { asked.push(`health:${r.callerUserId ?? (r.system ? 'system' : 'nobody')}`); return reading('off-track'); });
+    registerProjectPhaseProvider('trusting', async (r) => { asked.push(`phase:${r.callerUserId ?? (r.system ? 'system' : 'nobody')}`); return { phase: { id: 'design', label: 'Design', order: 2 } }; });
+    try {
+      const project = { id: 'p' } as never;
+      expect(await resolveComputedProjectHealth({ tenantId: 't', project })).toEqual({ failed: [] });
+      expect(await resolveComputedProjectHealth({ tenantId: 't', project, callerUserId: '' })).toEqual({ failed: [] });
+      expect(await resolveProjectPhase({ tenantId: 't', project })).toEqual({ failed: [] });
+      expect(asked).toEqual([]);
+      expect((await resolveComputedProjectHealth({ tenantId: 't', project, callerUserId: 'u1' })).computed).toMatchObject({ level: 'off-track' });
+      expect((await resolveComputedProjectHealth({ tenantId: 't', project, system: true })).computed).toMatchObject({ level: 'off-track' });
+      expect((await resolveProjectPhase({ tenantId: 't', project, system: true })).reading).toMatchObject({ providerId: 'trusting' });
+      expect(asked).toEqual(['health:u1', 'health:system', 'phase:system']);
+    } finally { __resetProjectPhaseProviders(); }
+  });
+
   it('trims and bounds a reason', async () => {
     registerProjectHealthProvider('long', async () => reading('at-risk', `  ${'x'.repeat(900)}  `));
-    const out = await resolveComputedProjectHealth({ tenantId: 't', project: { id: 'p' } as never });
+    const out = await resolveComputedProjectHealth({ tenantId: 't', project: { id: 'p' } as never, callerUserId: 'u' });
     expect(out.computed!.reason.length).toBe(500);
   });
 });
@@ -96,7 +115,7 @@ describe('adr1271-project-phase-providers', () => {
  */
 
 const H = '/host/openwop-app';
-const req = { tenantId: 't', project: { id: 'p' } as never };
+const req = { tenantId: 't', project: { id: 'p' } as never, callerUserId: 'u' };
 const design = { phase: { id: 'design', label: 'Design', order: 2 } };
 
 beforeEach(() => { __resetProjectPhaseProviders(); __resetProjectHealthProviders(); });

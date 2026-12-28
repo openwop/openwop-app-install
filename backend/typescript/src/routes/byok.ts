@@ -150,11 +150,15 @@ async function orgKeyAccess(req: import('express').Request, write: boolean): Pro
   return { tenantId, orgId, ...(actorId ? { actorId } : {}) };
 }
 
-export function registerByokRoutes(app: Express): void {
+export function registerOrgKeysOrgDeletedHook(): void {
   // ADR 1375 — a deleted org's own keys go with it (the tenant's erasure already removes every key in its store).
   // ADR 1191: the org's keys are byok_secrets rows whose ref carries the org's hash (`org-key:<hash>:`), so the org
   // link is in the row KEY.
   onOrgDeleted('byok.org-keys', (d) => removeAllOrgKeys(d.tenantId, d.orgId), { collections: ['sql:byok_secrets'], keyedByOrg: true });
+}
+
+export function registerByokRoutes(app: Express): void {
+  registerOrgKeysOrgDeletedHook();
   app.get('/host/openwop-app/byok/secrets', async (req, res, next) => {
     try {
       res.json({ credentialRefs: await listCallerSecretRefs(req) });

@@ -22,16 +22,21 @@ import { registerSubjectDependent } from '../../host/subjectDependents.js';
 import { deleteCanvasForTenant, listCanvasIdsOwnedBy } from '../../host/canvasSurface.js';
 import { registerProjectsAgentTools } from './agentTools.js';
 import { registerProjectsRoutes } from './routes.js';
-import { ADDRESSABLE_PROJECT_ROLES, getProject, listProjects, projectRoleOf, resolveProjectAccess, registerProjectsErasure } from './projectsService.js';
+import { ADDRESSABLE_PROJECT_ROLES, getProject, listProjects, projectRoleOf, resolveProjectAccess, registerProjectsErasure, exportProjectRows } from './projectsService.js';
 import { registerPrivateProjectProbe } from '../../host/runProjectAccess.js';
 import { PROJECTS_CLIENT_PORTAL_TOGGLE, registerProjectClientPortal } from './clientPortal.js';
 import { registerProjectClientThread } from './clientThread.js';
 import { registerProjectClientThreadRoutes } from './clientThreadRoutes.js';
 import { registerContentProjectLookup } from '../../host/contentKernel/namespace.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportClientThreadEntries } from './clientThread.js';
+import { exportMemoryProposals } from './memoryProposals.js';
 
 export const projectsFeature: BackendFeature = {
   id: 'projects',
   registerRoutes: (deps) => {
+    // ADR 1227 P5 — read-only workspace export.
+    registerFeatureDataExporter('projects', async (tenantId) => ({ ...await exportProjectRows(tenantId), ...await exportClientThreadEntries(tenantId), ...await exportMemoryProposals(tenantId) }));
     registerProjectsRoutes(deps);
     registerProjectsAgentTools(); // XCH-HOLE-2 (Wave 4) — openwop:projects.list (ADR 0308 seam)
     registerMemoryProposalLifecycle(); // ADR 1092 D2 — proposals' eraser and project-delete cascade

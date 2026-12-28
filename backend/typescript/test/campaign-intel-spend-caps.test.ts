@@ -532,8 +532,8 @@ describe('ADR 0952 D4 — alerts carry staged actions; the page confirms them', 
   it('alertActions: at most three deep links, each staging one action, never applying it', () => {
     const over = alertActions('pacing-over', { orgId: 'o 1', campaignId: 'c1' });
     expect(over.map((a) => a.action)).toEqual(['pause', 'reallocate']);
-    expect(over[0]?.url).toBe('/campaigns?tab=campaign-intelligence&org=o+1&campaign=c1&stage=pause');
-    expect(alertActions('cap-breached', { orgId: 'o', capId: 'k' })[0]?.url).toBe('/campaigns?tab=campaign-intelligence&org=o&cap=k&stage=raise-cap');
+    expect(over[0]?.url).toBe('/campaign-intelligence?org=o+1&campaign=c1&stage=pause');
+    expect(alertActions('cap-breached', { orgId: 'o', capId: 'k' })[0]?.url).toBe('/campaign-intelligence?org=o&cap=k&stage=raise-cap');
     expect(alertActions('pacing-warning', { orgId: 'o' }).map((a) => a.action)).toEqual(['reallocate']);
   });
 

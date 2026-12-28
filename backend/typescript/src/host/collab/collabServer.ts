@@ -38,6 +38,7 @@ import { requireFeatureEnabled, toggleSubjectOf } from '../../features/featureRo
 import { tenantOf, isPersonalTenantId } from '../requestSubject.js';
 import { assertTenantScope } from '../accessControlService.js';
 import { requireWorkflowWrite } from '../workflowWriteAuthority.js';
+import { isDelegatedSubject } from '../delegatedSubject.js';
 import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
 import { joinCollabRoom, initCollabFanout, pruneCollabSnapshot, startCollabUpdateSweep, startCollabLeaseHeartbeat, hasLiveRoomGlobal, hasCollabSnapshot, applyExternalState, notifyExternalCanvasWrite, listLiveRooms, setSeedClaimRestorer } from './collabRoom.js';
@@ -445,7 +446,7 @@ async function authorizeAndUpgrade(
     if (kind === 'workflow-collab') {
       // ADR 0481 — the workflow lane: its own toggle + ownership eligibility
       // (uniform 404 like the canvas chain; reserved/chain-backed refused).
-      const { WORKFLOW_COLLAB_TOGGLE_ID, workflowCollabEligible } = await import('./workflowCollabResource.js');
+      const { WORKFLOW_COLLAB_TOGGLE_ID, workflowCollabEligible, recordRoomKey } = await import('./workflowCollabResource.js');
       const wfAssignment = await resolveOne(WORKFLOW_COLLAB_TOGGLE_ID, { tenantId: session.tenantId });
       if (!wfAssignment?.enabled) return deny(socket, 404, 'not found');
       if (!(await workflowCollabEligible(session.tenantId, resourceId))) return deny(socket, 404, 'not found');
@@ -463,6 +464,8 @@ async function authorizeAndUpgrade(
           return deny(socket, 403, 'forbidden');
         }
       }
+      const roomKey = isDelegatedSubject(ticketTenant?.principalId) ? ticketTenant.principalId : undefined;
+      if (roomKey) await recordRoomKey(session.tenantId, resourceId, roomKey);
       const claimedW = (connsByTenant.get(session.tenantId) ?? 0) + 1;
       connsByTenant.set(session.tenantId, claimedW);
       if (claimedW > MAX_CONNS_PER_TENANT) {
@@ -472,7 +475,13 @@ async function authorizeAndUpgrade(
       try {
         wss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
           log.info('collab socket opened', { tenantId: session.tenantId, roomId, resource: 'workflow', auth: ticketTenant ? 'ticket' : 'cookie' });
-          void joinCollabRoom(ws, roomId, { tenantId: session.tenantId, resource: 'workflow' });
+          const joined = joinCollabRoom(ws, roomId, { tenantId: session.tenantId, resource: 'workflow' });
+          // A save that landed before the room was live may have cleared the key. From here on
+          // the room refuses saves, so a second look settles it.
+          if (roomKey) void joined.then(() => recordRoomKey(session.tenantId, resourceId, roomKey)).catch((err: unknown) => {
+            log.warn('collab room key not recorded', { roomId, error: err instanceof Error ? err.message : String(err) });
+            ws.close(1011, 'try again');
+          });
           ws.on('close', () => releaseConn(session.tenantId));
         });
       } catch (err) {

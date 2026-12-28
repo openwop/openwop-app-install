@@ -25,6 +25,9 @@
  * carried here by the fixture case after it). Both bite in an adopter checkout.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { once } from 'node:events';
+import type { AddressInfo } from 'node:net';
+import express from 'express';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -36,7 +39,7 @@ import {
 import { adopterClosureViolations } from '../../../scripts/gen-distribution.mjs';
 import { DRAFT_REL, renderDraft, writeDraft } from '../scripts/draft-collection-declarations.mjs';
 import { composeBackendFeatures } from '../src/features/composeFeatures.js';
-import { BACKEND_FEATURES } from '../src/features/index.js';
+import { BACKEND_FEATURES, mountFeatureMiddleware } from '../src/features/index.js';
 import { ADOPTER_BACKEND_FEATURES } from '../src/features/adopterFeatures.generated.js';
 import { adopterPackPinConflicts } from '../src/features/packPins.js';
 import type { BackendFeature } from '../src/features/types.js';
@@ -231,6 +234,38 @@ describe('gen-distribution: adopter features join the dependsOn closure', () => 
       "adopter feature 'kick' (always included) hard-depends on 'crm' (excluded)",
     ]);
     expect(adopterClosureViolations(new Set(['territories']), edges)).toEqual([]);
+  });
+});
+
+describe('BackendFeature.preRouteMiddleware (issue 5893)', () => {
+  const feature = (id: string, preRouteMiddleware?: BackendFeature['preRouteMiddleware']): BackendFeature => ({ id, registerRoutes: () => {}, ...(preRouteMiddleware ? { preRouteMiddleware } : {}) });
+
+  it('runs before a route registered later, in registry order, and may answer the request itself', async () => {
+    const app = express();
+    const seen: string[] = [];
+    mountFeatureMiddleware({ app }, [
+      feature('a', (req, _res, next) => { seen.push(`a ${req.path}`); next(); }),
+      feature('none'),
+      feature('b', (req, res, next) => { seen.push('b'); if (req.path === '/refused') res.status(429).end(); else next(); }),
+    ]);
+    app.get('/core', (_req, res) => { seen.push('core'); res.status(204).end(); });
+    app.get('/refused', (_req, res) => { seen.push('must not run'); res.status(204).end(); });
+    const server = app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      expect((await fetch(`${base}/core`)).status).toBe(204);
+      expect((await fetch(`${base}/refused`)).status).toBe(429);
+      expect(seen).toEqual(['a /core', 'b', 'core', 'a /refused', 'b']);
+    } finally { server.close(); }
+  });
+
+  it('the host mounts it before the core route modules', () => {
+    const src = readFileSync(new URL('../src/routes/registerAllRoutes.ts', import.meta.url), 'utf8');
+    const body = src.slice(src.indexOf('export function registerAllRoutes('));
+    const at = body.indexOf('mountFeatureMiddleware(deps)');
+    expect(at).toBeGreaterThan(0);
+    expect(at).toBeLessThan(body.indexOf('of ROUTE_MODULES'));
   });
 });
 

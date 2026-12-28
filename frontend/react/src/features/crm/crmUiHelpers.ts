@@ -93,3 +93,42 @@ export function focusFirst(...targets: ReadonlyArray<HTMLElement | null | undefi
 export function looksLikeEmail(value: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 }
+
+/** A stored id, not something a person typed: lower case, joined by - _ or . */
+const ID_LIKE = /^[a-z0-9]+(?:[-_.][a-z0-9]+)+$/;
+const KEY_SAFE = /^[A-Za-z0-9_-]+$/;
+const humanizeId = (id: string): string => {
+  const words = id.replace(/[-_.]+/g, ' ').trim();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+};
+const sourceName = (id: string): string =>
+  (KEY_SAFE.test(id) ? i18n.t(`crm:contactSource_${id}`, { defaultValue: '' }) : '');
+
+/**
+ * #7812 — what the Contacts list shows for a contact's `leadSource`.
+ *
+ * The field holds three kinds of value: text a person typed ("Trade show"),
+ * an id the host writes (`booking`, `webinar`, `anon-widget`) and an id a
+ * feature or adopter writes (`form:social`, `casavoga-party`). The list used
+ * to print all three verbatim, so people read ids.
+ *
+ *  1. a `contactSource_<id>` string in the `crm` catalog wins — the host's own
+ *     ids have one, and a distribution can add one for an id it writes;
+ *  2. `<kind>:<detail>` with a named kind reads "Form: Social";
+ *  3. any other id-shaped value is put into words ("Casavoga party") — never
+ *     hidden, because the same shape can be something a person typed;
+ *  4. everything else is the person's own text, shown as typed.
+ */
+export function contactSourceLabel(source: string | null | undefined): string {
+  const raw = (source ?? '').trim();
+  if (!raw) return '';
+  const named = sourceName(raw);
+  if (named) return named;
+  const colon = raw.indexOf(':');
+  if (colon > 0) {
+    const kind = sourceName(raw.slice(0, colon));
+    const detail = raw.slice(colon + 1).trim();
+    if (kind) return detail ? i18n.t('crm:contactSourceWithDetail', { kind, detail: ID_LIKE.test(detail) || KEY_SAFE.test(detail) ? humanizeId(detail) : detail }) : kind;
+  }
+  return ID_LIKE.test(raw) ? humanizeId(raw) : raw;
+}

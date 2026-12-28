@@ -20,6 +20,9 @@ import http from 'node:http';
 
 interface Seen { type: string; scope: ReturnType<typeof import('../src/storage/eventEraAdapter.js').currentSeatDbScope>; contract: number }
 const seen: Seen[] = [];
+/** The scope each resume's execution claim ran under, by run id. */
+const claims: Array<{ runId: string; scope: Seen['scope']; contract: number }> = [];
+let holdClaimMs = 0;
 
 vi.mock('../src/storage/index.js', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../src/storage/index.js')>();
@@ -33,6 +36,15 @@ vi.mock('../src/storage/index.js', async (importOriginal) => {
         seen.push({ type: input.type, scope: seat.currentSeatDbScope(), contract: seat.currentContract() });
         return appendEvent(input, opts);
       };
+      const claim = storage.claimRunExecution?.bind(storage);
+      if (claim) {
+        storage.claimRunExecution = async (...claimArgs) => {
+          // Held until the response has ended, as a wait for a pooled connection does.
+          if (holdClaimMs > 0) await new Promise((res) => { setTimeout(res, holdClaimMs); });
+          claims.push({ runId: claimArgs[0], scope: seat.currentSeatDbScope(), contract: seat.currentContract() });
+          return claim(...claimArgs);
+        };
+      }
       return storage;
     },
   };
@@ -124,6 +136,33 @@ describe('ADR 1238 — the background chat turn keeps its tenant after the respo
     } finally {
       delete process.env.OPENWOP_CONVERSATION_EXCHANGE_ASYNC;
       resetMockPrograms();
+    }
+  });
+});
+
+describe('ADR 1189 — an answered gate resumes under its run tenant after the response (prod 2026-12-27)', () => {
+  it('the resume claims and finishes the run although the request that decided it has ended', async () => {
+    const workflowId = 'openwop-app.resume.scope-ok';
+    await api('/host/openwop-app/workflows', { method: 'POST', body: JSON.stringify({
+      workflowId, nodes: [{ nodeId: 'gate', typeId: 'core.approvalGate', config: { prompt: 'Approve?' } }], edges: [],
+    }) });
+    const runId = (await api<{ runId: string }>('/runs', { method: 'POST', body: JSON.stringify({ workflowId, inputs: {}, tenantId: TENANT }) })).body.runId;
+    await vi.waitFor(async () => {
+      expect((await api<{ status: string }>(`/runs/${runId}`)).body.status.startsWith('waiting')).toBe(true);
+    }, { timeout: 4000, interval: 25 });
+    claims.length = 0;
+    holdClaimMs = 200;
+    try {
+      const decided = await api(`/runs/${runId}/interrupts/gate`, { method: 'POST', body: JSON.stringify({ resumeValue: { action: 'approve' } }) });
+      expect(decided.status).toBe(200);
+      await vi.waitFor(() => { expect(claims.length).toBeGreaterThan(0); }, { timeout: 4000, interval: 25 });
+      expect(claims[0]).toMatchObject({ scope: { tenantId: TENANT }, contract: 2 });
+      expect(claims[0]!.scope).not.toHaveProperty('afterResponse');
+      await vi.waitFor(async () => {
+        expect((await api<{ status: string }>(`/runs/${runId}`)).body.status).toBe('completed');
+      }, { timeout: 4000, interval: 25 });
+    } finally {
+      holdClaimMs = 0;
     }
   });
 });

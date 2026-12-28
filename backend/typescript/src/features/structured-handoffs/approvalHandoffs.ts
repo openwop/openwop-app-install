@@ -34,6 +34,7 @@ import { normalizeHandoffRecord, type HandoffRecordV1 } from '../../host/handoff
 import { callerHoldsTenantScope, requireFeatureEnabled } from '../featureRoute.js';
 import { reviewerOf } from '../../routes/interrupts.js';
 import { createLogger } from '../../observability/logger.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 
 const log = createLogger('feature.structured-handoffs.approvals');
 
@@ -184,4 +185,9 @@ export async function exportApprovalHandoffSubject(tenantId: string, subjectKey:
 export function registerApprovalHandoffErasure(): void {
   registerSubjectEraser(eraseApprovalHandoffSubject);
   registerSubjectExporter(exportApprovalHandoffSubject, { mirrors: ['eraseApprovalHandoffSubject'] }); // ADR 1170 P2
+}
+
+/** ADR 1227 P5 (ADR 0820 §7) — the workspace's approval handoffs, read only. */
+export async function exportApprovalHandoffsData(tenantId: string): Promise<FeatureDataSections> {
+  return { approvalHandoffs: (await rows.listForTenantIndexed(tenantId)).filter((h) => h.tenantId === tenantId) };
 }

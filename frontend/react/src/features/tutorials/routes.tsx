@@ -1,7 +1,9 @@
 /**
  * Tutorials frontend feature (ADR 0490) — route + nav fragment. Lives on the
- * ADMIN tier (Platform group) per product ruling 2026-07-06 — walkthroughs sit
- * with the console/documentation surfaces, not the day-to-day workspace rail.
+ * WORKSPACE tier, in the main menu's Workspace group just above Settings (user
+ * direction 2026-12-26, with the per-page Campaign Studio tutorials): learners
+ * are everyone, and the admin menu is shown only to admins. It was on the admin
+ * tier ("Learning & support") from the 2026-07-06 ruling until then.
  *
  * Core-shrink Wave 1 (ADR 1241 P5, W1d): tutorials left core as a standalone
  * feature with a `tutorials` toggle, default ON (it was always-on, the
@@ -22,13 +24,14 @@ const routes: FeatureRoute[] = [
   {
     path: '/tutorials',
     element: <TutorialsPage />,
-    tier: 'admin', archetype: 'admin',
-    nav: { group: 'Learning & support', labelKey: 'tutorialsLabel', icon: BookOpenIcon, hintKey: 'tutorialsHint', order: 88, featureId: 'tutorials' },
+    tier: 'workspace', archetype: 'standard-index',
+    nav: { group: 'Workspace', labelKey: 'tutorialsLabel', icon: BookOpenIcon, hintKey: 'tutorialsHint', order: 90, featureId: 'tutorials' },
   },
   {
     path: '/tutorials/:tutorialId',
     element: <TutorialsPage />,
-    tier: 'admin', archetype: 'admin',
+    parentPath: '/tutorials',
+    tier: 'workspace', archetype: 'detail',
   },
 ];
 

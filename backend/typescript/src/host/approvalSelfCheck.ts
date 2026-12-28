@@ -12,7 +12,7 @@
  * kind, its status, whether its gate is in force) and WHO else could approve. This
  * module owns only the identity comparison, so two kinds cannot drift on it.
  */
-import { canonicalDecider } from './delegatedSubject.js';
+import { canonicalDecider, issuerOfStoredKey } from './delegatedSubject.js';
 import { isAnyOfThem, type DeciderIdentity } from './approvalIdentity.js';
 import { OpenwopError } from '../types.js';
 import { createLogger } from '../observability/logger.js';
@@ -47,8 +47,10 @@ export async function selfApprovalVerdict(q: SelfApprovalQuestion): Promise<Self
   // submitter (code grade CMSA2CD-3): two approvers who both submitted must not each be
   // refused for the other. Unresolvable submitters are excluded in their raw form.
   // Leaving someone out here EXEMPTS the decider, so it is a grant: only the ids on
-  // their own request (ADR 1355 D2), never the wide set.
-  const submitters = await Promise.all(q.submitters.map(async (s) => (await canonicalDecider(q.tenantId, s)) ?? s));
+  // their own request (ADR 1355 D2), never the wide set. A stored key is read as the
+  // refusal above reads it, dead or alive: its issuer is refused either way, so they are
+  // nobody else's "someone else".
+  const submitters = await Promise.all(q.submitters.map(async (s) => (await issuerOfStoredKey(q.tenantId, s)) ?? s));
   const self = (await canonicalDecider(q.tenantId, q.decider.ref)) ?? q.decider.ref;
   const exclude = [...new Set([...submitters, ...q.decider.grantIds])];
   if (!(await q.otherApproverExists(self, exclude))) return 'allowed';

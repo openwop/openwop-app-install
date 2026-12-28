@@ -68,3 +68,35 @@ The platform becomes safely programmable by third parties (scoped keys) and its 
 gains a trust gate (certification) — both as extensions of the existing auth + marketplace owners, no
 parallel systems. Deliberately last in the program (Phase 4): lowest coupling, depends on nothing
 earlier, and least CDP-specific.
+
+## Amendment (2026-12-26, issue 7227, asked for by CasaVoga) — a key limited to organizations
+
+A key was limited by workspace and by scope, not by organization. In a workspace with several
+organizations, a key handed to an outside service for one of them worked in all of them.
+
+- **The limit.** `orgIds?: string[]` on the key, set when it is created. The issuer must hold
+  `host:members:manage` in each. Absent means no limit; an empty list is refused. It is never
+  edited: rotation keeps it, and a different limit is a new key.
+- **Where it works.** Only on app routes that name one of its organizations in the path
+  (`/host/openwop-app/…/orgs/<orgId>…`). Everything else answers 403 `key_org_bound`: other
+  organizations, routes that name none, the run protocol and MCP.
+- **Why the path.** MEASURED on `d3d2974f15`: 86 of 2,074 route literals (a text scan) name their
+  organization in the path. Many of the rest read it from a stored row, a query or a body, and some never
+  ask. A gate that trusted each of them to check would fail open wherever one forgot. The path
+  is the one form a gate can judge by itself. An adopter that wants a door for such a key gives
+  it an `/orgs/:orgId/` path.
+- **The second check.** The authority resolvers give such a key nothing in another organization
+  and nothing workspace-wide. That covers an organization named in a request body. It is never
+  a host superadmin either, whatever scopes it declares.
+- **What that reaches today.** Fewer routes than the count above. Many organization routes ask
+  for a signed-in person and answer 401 to EVERY API key (media, CMS, the knowledge base,
+  prompts and documents, among others). That is older than this limit and unchanged by it. A
+  route meant for such a key needs a guard that accepts keys as well as the path.
+- **Scopes.** It needs `workspace:read` or `workspace:write`; one that declares only run scopes
+  could do nothing and is refused at creation.
+- **Deleting an organization** leaves its id on the key. Ids are never reused, so the key simply
+  stops working there.
+- **Wire:** none. Not done: a limit on keys the CLI sign-in or device pairing creates.
+
+Witness: `adr0795-key-authority.test.ts` ("a key limited to organizations") and
+`adr0815-orgs-residual.test.ts` ("creating an API key limited to organizations").

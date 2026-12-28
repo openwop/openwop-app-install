@@ -403,7 +403,9 @@ function HeroRunLedger({ loop = false }: { loop?: boolean }): JSX.Element {
   );
   return loop ? <div className={`fp-run-loop${paused ? ' is-paused' : ''}`}>
     {ledger}
-    <Button variant="quiet" size="sm" className="fp-run-loop__toggle" aria-pressed={paused} onClick={() => setPaused((p) => !p)}>{paused ? cmsT('runLogPlay') : cmsT('runLogPause')}</Button>
+    {/* The label says what pressing does (Pause / Play), as the film buttons do; an aria-pressed on top made a
+        screen reader speak the state twice ("Play, toggle button, pressed"). */}
+    <Button variant="quiet" size="sm" className="fp-run-loop__toggle" onClick={() => setPaused((p) => !p)}>{paused ? cmsT('runLogPlay') : cmsT('runLogPause')}</Button>
   </div> : ledger;
 }
 

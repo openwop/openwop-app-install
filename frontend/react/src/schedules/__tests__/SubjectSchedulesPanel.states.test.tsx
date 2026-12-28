@@ -3,6 +3,14 @@ import { render, screen, cleanup, waitFor, fireEvent } from '@testing-library/re
 import { MemoryRouter } from 'react-router-dom';
 import * as confirmModule from '../../ui/confirm.js';
 
+// #7812 — the panel reads the caller's workflow names. A plain function over a
+// hoisted record (not a vi.fn), so `vi.restoreAllMocks()` below cannot blank it.
+const wfNames = vi.hoisted(() => ({ rows: [] as { workflowId: string; name: string }[], fail: false }));
+vi.mock('../../workflows/workflowsClient.js', async (orig) => ({
+  ...(await orig<typeof import('../../workflows/workflowsClient.js')>()),
+  listWorkflowSummaries: async () => { if (wfNames.fail) throw new Error('names read failed'); return wfNames.rows; },
+}));
+
 import { SubjectSchedulesPanel, type SubjectSchedulesClient, type SubjectScheduleRow } from '../SubjectSchedulesPanel.js';
 
 /**
@@ -44,7 +52,38 @@ function renderPanel(client: SubjectSchedulesClient): void {
   );
 }
 
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); wfNames.rows = []; wfNames.fail = false; });
+
+// #7812 — a schedule on a tenant's copy of a chain workflow was listed as
+// "wf.copy.cv-friday-check-in.62386ed3d67a4131 / Runs 0 9 * * 5".
+describe('SubjectSchedulesPanel — a row reads in words, not ids (#7812)', () => {
+  const COPY_ID = 'wf.copy.cv-friday-check-in.62386ed3d67a4131';
+  const fridayRow: SubjectScheduleRow = { jobId: 'j1', cronExpr: '0 9 * * 5', enabled: false, workflowId: COPY_ID };
+  const renderFriday = (): void => {
+    render(
+      <MemoryRouter>
+        <SubjectSchedulesPanel client={mkClient(async () => [fridayRow])} workflows={[COPY_ID]} copy={{ emptyBody: EMPTY_SENTINEL, helper: 'helper', noWorkflowsHint: 'no-workflows' }} />
+      </MemoryRouter>,
+    );
+  };
+
+  it("shows the tenant workflow's name and the cron in words", async () => {
+    wfNames.rows = [{ workflowId: COPY_ID, name: 'Friday check-in' }];
+    renderFriday();
+    expect((await screen.findAllByText('Friday check-in')).length).toBeGreaterThan(0);
+    await waitFor(() => expect(document.body.textContent).toMatch(/Runs every Friday at 9:00/));
+    // Neither the id nor the cron line is on the page (the selects' options included).
+    expect(document.body.textContent).not.toContain('wf.copy.');
+    expect(document.body.textContent).not.toContain('0 9 * * 5');
+  });
+
+  it('a failed name read keeps the schedule listed (the id is the last resort)', async () => {
+    wfNames.fail = true;
+    renderFriday();
+    await waitFor(() => expect(document.body.textContent).toMatch(/Runs every Friday at 9:00/));
+    expect(document.body.textContent).toContain(COPY_ID);
+  });
+});
 
 describe('SubjectSchedulesPanel — read states are distinguishable', () => {
   it('does NOT claim "nothing scheduled" while the read is still in flight', () => {

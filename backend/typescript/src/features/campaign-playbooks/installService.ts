@@ -230,7 +230,7 @@ export async function upgradeInstallation(input: {
     version: version.version, contentHash: version.contentHash, layersHash, expectHead: input.expectHead, rolloutId: input.rolloutId ?? null });
   const changed = (): OpenwopError => new OpenwopError('conflict', 'This installation changed while it was being upgraded. Retry the same operation after reloading.', 409, { reason: 'playbook_install_changed' });
   const made = await instantiateOwnedChain({
-    tenantId: install.tenantId, chain: prepared.entry, params: prepared.params, createdBy: install.pendingUpgrade?.by ?? by, resolve: prepared.resolve,
+    tenantId: install.tenantId, chain: prepared.entry, params: prepared.params, createdBy: install.pendingUpgrade?.by ?? by, writer: { by }, resolve: prepared.resolve,
     into: { workflowId: install.workflowId, expectHead: input.expectHead, resumeIdentical: true,
       beforeCommit: async (revision) => {
         for (let attempt = 0; attempt < 6; attempt++) {
@@ -286,6 +286,7 @@ export async function installPlaybook(input: {
       chain: entry,
       params,
       createdBy: by,
+      writer: { by },
       reservedCopyId: claimed.workflowId,
       resolve,
       ...(WORKFLOW_SUBJECT_PATTERN.test(subject) ? { subject } : {}),

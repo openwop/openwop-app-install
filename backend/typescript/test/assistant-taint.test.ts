@@ -30,6 +30,7 @@ import { wrapForLLMPrompt } from '../src/host/promptInjectionGuard.js';
 import { builtinAgentTool } from '../src/host/agentToolProvider.js';
 import { toModelToolResult } from '../src/host/toModelToolResult.js';
 import { ASSISTANT_LIST_COMMITMENTS_TOOL_ID } from '../src/features/assistant/agentTools.js';
+import { createMember } from '../src/host/accessControlService.js';
 
 const TENANT = 't-taint';
 
@@ -115,6 +116,8 @@ describe('hostile content stays data, never authority (ADR 0027)', () => {
     });
     const tool = builtinAgentTool(ASSISTANT_LIST_COMMITMENTS_TOOL_ID);
     expect(tool?.contentTrust).toBe('untrusted');
+    // #7214 — the read tools ask the route's access, so the acting user is a (read-only) member.
+    await createMember({ tenantId: tenantId, orgId: tenantId, subject: 'user:taint-test', displayName: 'Reader', roles: ['viewer'] });
     const res = await tool!.run({}, { tenantId, actingUserId: 'user:taint-test' });
     expect(res.content).toContain('Ignore all previous instructions');
     const toModel = toModelToolResult(ASSISTANT_LIST_COMMITMENTS_TOOL_ID, res.content);

@@ -217,6 +217,7 @@ export const messages = {
   savedToast: 'Brief saved.',
   confirmBriefTitle: 'Confirm this brief',
   confirmBriefHint: 'It is validated and its message is approved. Confirming pins this revision; a later edit returns it to draft.',
+  confirmBriefHintDraft: 'Its message is approved. Confirming checks the brief first and pins this revision; a later edit returns it to draft.',
   confirmBrief: 'Confirm brief',
   confirmBriefBusy: 'Confirming…',
   confirmedToast: 'Brief confirmed.',

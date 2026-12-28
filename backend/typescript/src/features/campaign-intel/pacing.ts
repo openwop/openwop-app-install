@@ -19,7 +19,7 @@ import { listRecords } from '../campaign-connectors/performanceService.js';
 // Cross-feature READ (the documented precedent).
 import { listCampaigns } from '../campaign-orchestration/campaignService.js';
 import { minorToMajor } from '../../host/currencyUnits.js';
-import { alertActions } from './alertActions.js';
+import { CAMPAIGN_INTELLIGENCE_PATH, alertActions } from './alertActions.js';
 
 const log = createLogger('campaign-intel.pacing');
 
@@ -143,13 +143,9 @@ export async function runPacingCheck(tenantId: string, orgId: string): Promise<P
         title: row.band === 'over' ? 'Campaign budget exceeded' : 'Campaign nearing its budget',
         message: `"${row.name}" has spent ${row.spend} of its ${row.budget} ${row.currency} plan (${row.spentPct}%).`,
         // Deep-link spine (Phase 3): land on the offending campaign, not the whole tab.
-        // The hub tab id is the route path's last segment (tabIdOf) — the
-        // campaign-intel route is /campaign-intelligence, so tab=campaign-intelligence
-        // (NOT campaign-intel, which useUrlTab silently falls back on). A FE test
-        // (campaign-intel routes) pins this id so a route rename can't re-break it.
         // ADR 0952 D4 — the alert carries its actions; the first is the link.
         // The page stages it; the notification itself changes nothing.
-        actionUrl: actions[0]?.url ?? `/campaigns?tab=campaign-intelligence&org=${encodeURIComponent(orgId)}&campaign=${encodeURIComponent(row.campaignId)}`,
+        actionUrl: actions[0]?.url ?? `${CAMPAIGN_INTELLIGENCE_PATH}?org=${encodeURIComponent(orgId)}&campaign=${encodeURIComponent(row.campaignId)}`,
         metadata: { campaignId: row.campaignId, band: row.band, spentPct: row.spentPct, actions },
       });
       alerted.push({ campaignId: row.campaignId, band: row.band });

@@ -29,7 +29,7 @@ export type CommitField = (sectionId: string, path: string, value: unknown, expe
 /** Put a picture at `path`: `file` when one was dropped or pasted, else the author picks. */
 export type PickImage = (sectionId: string, path: string, file?: File) => void;
 
-interface Rich { path: string; value: string; max: number; label: string; host: HTMLElement; close: (keyboard: boolean) => void }
+interface Rich { path: string; value: string; max: number; label: string; host: HTMLElement; typing: (length: number, text: string) => void; full: () => void; save: (text: string) => void; close: (keyboard: boolean) => void }
 
 type Change = 'add' | 'up' | 'down' | 'remove';
 const KEYS: Readonly<Record<string, Change>> = { ArrowUp: 'up', ArrowDown: 'down', Enter: 'add', Backspace: 'remove', Delete: 'remove' };
@@ -42,6 +42,7 @@ const ACTS = new Set(['A', 'BUTTON', 'SUMMARY']);
 const marked = (target: EventTarget | null): HTMLElement | null => (target as Element | null)?.closest?.('[data-cms-field]') as HTMLElement | null;
 
 export function InlineFields({ root, section, name, onCommit, onImage, bar = true }: {
+  /** One object for as long as the section stands: a new one closes the open box. */
   root: RefObject<HTMLElement | null>;
   section: Section;
   /** The section's name, for the box's label. */
@@ -55,7 +56,6 @@ export function InlineFields({ root, section, name, onCommit, onImage, bar = tru
 }): JSX.Element | null {
   const { t } = useTranslation(['cms', 'cms-fields']);
   const [rich, setRich] = useState<Rich | null>(null);
-  const richHooks = useRef<{ count: (n: number) => void; full: () => void; save: (text: string) => boolean } | null>(null);
   const [item, setItem] = useState<Picked | null>(null);
   const now = useRef({ section, name, onCommit, onImage, t });
   now.current = { section, name, onCommit, onImage, t };
@@ -173,20 +173,24 @@ export function InlineFields({ root, section, name, onCommit, onImage, bar = tru
         if (keyboard) setTimeout(() => Array.from(el.querySelectorAll<HTMLElement>('[data-cms-field]')).find((x) => x.getAttribute('data-cms-field') === path)?.focus(), 0);
       };
       const save = (text: string): boolean => {
+        if (done) return true;
         const value = text.trim();
         if (value === before.trim()) return true;
         if (!value && (field.needed || /\/\d+$/.test(path))) {
           announce(tr('inlineNeeded'), { assertive: true });
           return true; // the old text comes back
         }
-        return now.current.onCommit(s.sectionId, path, value || undefined, stored);
+        // The section may have got its own id since the box was opened.
+        return now.current.onCommit(now.current.section.sectionId, path, value || undefined, stored);
       };
 
       if (field.kind === 'rich' && proseRoundTrips(before)) {
         put(before.length);
-        setRich({ path, value: before, max: field.max, label, host: box, close: (keyboard) => { setRich(null); close(keyboard); } });
-        closeOpen = () => { setRich(null); close(false); };
-        richHooks.current = { count, full, save };
+        // Known here at every key, so a box that has to go takes nothing with it.
+        let typed: string | null = null;
+        const shut = (keyboard: boolean): void => { setRich((r) => (r?.host === box ? null : r)); close(keyboard); };
+        setRich({ path, value: before, max: field.max, label, host: box, typing: (n, text) => { count(n); typed = text; }, full, save, close: shut });
+        closeOpen = () => { if (typed !== null) save(typed); shut(false); };
         return true;
       }
 
@@ -234,7 +238,8 @@ export function InlineFields({ root, section, name, onCommit, onImage, bar = tru
         else if (e.key === 'Enter') { e.preventDefault(); if (multiline && !e.metaKey && !e.ctrlKey) insert('\n'); else leave(true, true); }
       });
       box.addEventListener('blur', () => leave(true, false));
-      closeOpen = () => leave(true, false);
+      // It has to go, so a text over the limit is handed over too: the page keeps it for its author.
+      closeOpen = () => { save(text()); close(false); };
       put(before.length);
       box.focus();
       const sel = doc.getSelection();
@@ -334,9 +339,9 @@ export function InlineFields({ root, section, name, onCommit, onImage, bar = tru
             value={rich.value}
             max={rich.max}
             label={rich.label}
-            onLength={(n) => richHooks.current?.count(n)}
-            onFull={() => richHooks.current?.full()}
-            onClose={(text, keyboard) => { if (text !== null) richHooks.current?.save(text); rich.close(keyboard); }}
+            onLength={rich.typing}
+            onFull={rich.full}
+            onClose={(text, keyboard) => { if (text !== null) rich.save(text); rich.close(keyboard); }}
           />
         </Suspense>,
         rich.host,

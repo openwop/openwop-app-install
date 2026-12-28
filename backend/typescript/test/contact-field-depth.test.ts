@@ -19,7 +19,7 @@ import { resolveContactIdByIdentifier } from '../src/features/crm/contactIdentit
 const T = 'tA';
 const mk = (over: Record<string, unknown> = {}) => createContact({ tenantId: T, name: 'Jane', ...over });
 // Raw stored row (bypasses the read projection) — to assert phone is NEVER persisted.
-const rawStore = () => new DurableCollection<{ contactId: string; phone?: unknown; identifiers?: Array<{ type: string; value: string }> }>('crm:contact', (c) => c.contactId);
+const rawStore = () => new DurableCollection<{ contactId: string; tenantId: string; phone?: unknown; identifiers?: Array<{ type: string; value: string }> }>('crm:contact', (c) => c.contactId, undefined, (c) => c.tenantId);
 
 beforeEach(async () => {
   const storage = await openStorage('memory://');

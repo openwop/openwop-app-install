@@ -13,6 +13,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from '@testing-library/react';
 import { TableScroll } from '../DataTable.js';
+import { Markdown } from '../Markdown.js';
 
 beforeEach(() => {
   vi.stubGlobal('ResizeObserver', class {
@@ -75,5 +76,28 @@ describe('<TableScroll>', () => {
       expect(el.getAttribute('tabindex')).toBe('0');
       expect(el.getAttribute('role')).toBe('region');
     });
+  });
+});
+
+// A markdown table (a review card's budget, a chat answer) scrolls inside its own region instead of widening its
+// card: an inbox card was 591 px wide on a 390 px phone. Named by its column headings while it scrolls.
+describe('<Markdown> tables', () => {
+  const md = '| Room | Builder allowances | Contingency |\n| --- | --- | --- |\n| Kitchen | 12000 | 800 |';
+  it('wraps a table in a TableScroll named by its headings when it overflows', () => {
+    widths(900, 300);
+    const { container } = render(<Markdown>{md}</Markdown>);
+    const table = container.querySelector('table')!;
+    const wrap = table.parentElement!;
+    expect(wrap.className).toBe('table-scroll');
+    expect(wrap.getAttribute('role')).toBe('region');
+    expect(wrap.getAttribute('tabindex')).toBe('0');
+    expect(wrap.getAttribute('aria-label')).toBe('Room, Builder allowances, Contingency');
+  });
+  it('adds no tab stop while the table fits', () => {
+    widths(300, 300);
+    const { container } = render(<Markdown>{md}</Markdown>);
+    const wrap = container.querySelector('table')!.parentElement!;
+    expect(wrap.className).toBe('table-scroll');
+    expect(wrap.getAttribute('tabindex')).toBeNull();
   });
 });

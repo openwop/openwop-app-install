@@ -1458,11 +1458,45 @@ export const MIGRATIONS: Record<number, (client: Queryable) => Promise<void>> = 
       console.warn('[storage] mig 66: NOT VALID is unparseable here (pg-mem); the messaging_routing_rules_target check was NOT created');
     }
   },
+  67: async (client) => {
+    // migration-kind: expand after=pg:61,pg:66
+    // MSG-2 VALIDATE — mig 66 added the routing-rule CHECK as NOT VALID, so rows
+    // written before it were never scanned. This step validates it, but ONLY when no
+    // row breaks it: VALIDATE fails the whole step (and the boot) on one bad row,
+    // and one install's PROBE-28 cannot vouch for every install. With a bad row the
+    // check stays NOT VALID (new and updated rows are still refused) and the boot
+    // warns; Data Health / PROBE-28 is how an operator finds the row.
+    // Expand, not contract: an old binary's writes are refused by mig 66 already,
+    // and VALIDATE adds no refusal. It takes SHARE UPDATE EXCLUSIVE, so reads and
+    // writes go on while it scans. It still sits after contract 66, so it runs only
+    // once 66 is granted (the steps are strictly ordered).
+    await client.query(`SET LOCAL lock_timeout = '5s'`);
+    let pending: boolean;
+    try {
+      const r = await client.query(`SELECT 1 FROM pg_constraint WHERE conname = 'messaging_routing_rules_target' AND NOT convalidated`);
+      pending = r.rows.length > 0;
+    } catch (err) {
+      // pg-mem (the hermetic vitest harness) has no pg_constraint and never created
+      // the check (mig 66). Real Postgres always has the catalog; anything else throws.
+      if (!(err instanceof Error) || !/pg_constraint|convalidated/i.test(err.message)) throw err;
+      console.warn('[storage] mig 67: pg_constraint is unavailable here (pg-mem); nothing to validate');
+      return;
+    }
+    if (!pending) return; // validated already, or mig 66 left no check (a re-run is a no-op)
+    const bad = await client.query(`SELECT count(*)::int AS n FROM messaging_routing_rules WHERE workflow_id IS NULL AND agent_id IS NULL`);
+    const n = Number((bad.rows[0] as { n?: unknown } | undefined)?.n ?? 0);
+    if (n > 0) {
+      console.warn(`[storage] mig 67: ${n} routing rule(s) name neither a workflow nor an agent; messaging_routing_rules_target stays NOT VALID (MSG-2, PROBE-28)`);
+      return;
+    }
+    await client.query(`ALTER TABLE messaging_routing_rules VALIDATE CONSTRAINT messaging_routing_rules_target;`);
+  },
 };
 
-/** The step that adds `webhooks.created_by`. The writer names the column only once the
- *  database is at this version: a boot that was not granted the contract at 61 stops at
- *  60 and must still register webhooks. Renumber it WITH the step above. */
+/** The step that adds `webhooks.created_by`. The writer names the column only once this
+ *  step has RUN (`stepApplied`): a boot that stopped below it (a pre-ADR-1374 runner not
+ *  granted the contract at 61 stopped at 60) must still register webhooks. Renumber it
+ *  WITH the step above. */
 export const WEBHOOK_CREATOR_VERSION = 63;
 
 /** Highest defined migration — DERIVED from MIGRATIONS, never a hand-bumped cap.
@@ -1479,16 +1513,102 @@ export const LATEST_SCHEMA_VERSION = Math.max(...Object.keys(MIGRATIONS).map(Num
  * comments, this runner reads the map.
  *
  * Decision 2026-12-20 (ADR 1169 F6, "expand now, contract later"): the boot runner
- * stops BEFORE the first contract the revision was not granted and boots at the
- * version below it. A contract's CODE half therefore ships with (or before) its
- * expand: a binary at the contract's version must run correctly on the schema one
- * step below it. Code that needs the contract's effect (an `ON CONFLICT` on a new
- * unique index, a dropped name reused) belongs in a release after the contract.
+ * does not run a contract the revision was not granted. A contract's CODE half
+ * therefore ships with (or before) its expand: a binary at or past the contract's
+ * version must run correctly on a schema where the contract has not run. Code that
+ * needs the contract's effect (an `ON CONFLICT` on a new unique index, a dropped name
+ * reused) belongs in a release after the contract.
+ *
+ * > CORRECTED 2026-12-25 (ADR 1374): the runner used to STOP before the first
+ * > ungranted contract, so every later step waited with it. It now SKIPS the
+ * > contract (and the steps that declare they depend on it, `PG_AFTER`), applies
+ * > every other step in order, and records the skipped versions in
+ * > `__schema_version.deferred_versions`; a later boot with the grant runs each one
+ * > exactly once.
  */
 export const PG_CONTRACTS: Readonly<Record<number, { readonly expands: number }>> = {
   61: { expands: 60 },
   66: { expands: 59 },
 };
+
+/**
+ * Declared ORDER dependencies (ADR 1374): version → the earlier versions it must
+ * run after. A step whose dependency has not run (a deferred contract, or a step
+ * itself waiting) is deferred with it and runs on the boot after its dependency
+ * does. A contract implicitly depends on the expand it completes (`PG_CONTRACTS`).
+ *
+ * Every entry here carries `after=pg:N[,pg:M]` on its `// migration-kind:` line and
+ * vice versa (`adr1163-migration-lock.test.ts`, ADR 1374 block). A step that is NOT
+ * declared runs past a deferred contract; the migration guard and the same test
+ * refuse an undeclared step that names any SQL object a deferred (or any) earlier
+ * contract names, and one whose objects cannot be read (fail closed).
+ */
+export const PG_AFTER: Readonly<Record<number, readonly number[]>> = {
+  // MSG-2 VALIDATE checks the constraint contract 66 adds, so it waits for 66 (and
+  // for 61, which 66 itself waits behind: the grant is a ceiling).
+  67: [61, 66],
+};
+
+/** The steps `version` must run after: its declared `after` list plus, for a
+ *  contract, the expand it completes. Mirrors `stepDeps` in scripts/lib/pg-contract-grant.mjs. */
+export function stepDeps(
+  version: number,
+  contracts: Readonly<Record<number, { readonly expands: number }>>,
+  after: Readonly<Record<number, readonly number[]>>,
+): number[] {
+  const deps = new Set<number>(after[version] ?? []);
+  const c = contracts[version];
+  if (c) deps.add(c.expands);
+  return [...deps];
+}
+
+/** A step that did not run on this boot, and why (ADR 1374). */
+export interface PendingMigration {
+  readonly version: number;
+  /** `contract-not-granted`: a declared contract above the grant. `after-pending`:
+   *  a step whose dependency (`stepDeps`) has not run. `unknown-step`: recorded as
+   *  not run by an earlier boot, above this binary's newest migration (a rollback),
+   *  so this binary cannot run it and leaves it recorded. */
+  readonly reason: 'contract-not-granted' | 'after-pending' | 'unknown-step';
+  /** The contract's expand, for a contract; else null. */
+  readonly expands: number | null;
+  /** For `after-pending`: the dependencies that have not run. */
+  readonly waitsFor: readonly number[];
+}
+
+/** What one `applyMigrations` call did. `to` is the version recorded afterwards: the
+ *  highest step that has run. Every step at or below it ran EXCEPT those in
+ *  `pending` (ADR 1374). `deferred` is the first contract not granted, kept for
+ *  callers written before ADR 1374. */
+export interface MigrationResult {
+  from: number;
+  to: number;
+  applied: number[];
+  pending: PendingMigration[];
+  deferred: { version: number; expands: number } | null;
+}
+
+/** Has step `version` run? True when it is at or below the recorded version and
+ *  not pending (ADR 1374): `result.to >= v` alone is wrong once steps can be
+ *  skipped past. */
+export function stepApplied(result: Pick<MigrationResult, 'to' | 'pending'>, version: number): boolean {
+  return result.to >= version && !result.pending.some((p) => p.version === version);
+}
+
+/** `"61,66"` → [61, 66]; '' / null → []. A part that is not an integer is a
+ *  corrupt record and refuses the boot rather than being dropped. */
+export function parseDeferredVersions(raw: string | null | undefined): number[] {
+  const s = (raw ?? '').trim();
+  if (s === '') return [];
+  return s.split(',').map((part) => {
+    const t = part.trim();
+    if (!/^\d+$/.test(t)) throw new Error(`__schema_version.deferred_versions is corrupt: "${s.slice(0, 80)}"`);
+    return Number(t);
+  });
+}
+
+const formatDeferredVersions = (versions: Iterable<number>): string =>
+  [...new Set(versions)].sort((a, b) => a - b).join(',');
 
 /**
  * Which contracts this boot may run: `'all'` (the behaviour before the decision)
@@ -1526,25 +1646,49 @@ export function contractGranted(grant: ContractGrant, version: number): boolean 
  * CONCURRENTLY`, `VACUUM`, `ALTER TYPE … ADD VALUE` on old servers). None does
  * today. If one ever must, give it its own runner path; do not weaken this one.
  *
- * A declared CONTRACT (`PG_CONTRACTS`) runs only when `opts.contractGrant`
- * allows it. The first one it does not allow STOPS the loop before it: that
- * step and every later one stay pending, the database stays at the version
- * below, and the result names it in `deferred`. Steps are strictly ordered, so a
- * later step cannot run past a deferred one (the migration guard refuses such a
- * release). The default grant is `'all'`, the behaviour before ADR 1169 F6's
- * 2026-12-20 decision.
+ * SKIPPED STEPS (ADR 1374, correcting ADR 1169 F6's "stop"). A declared CONTRACT
+ * (`PG_CONTRACTS`) runs only when `opts.contractGrant` allows it. One it does not
+ * allow is SKIPPED, and so is every step whose dependency (`stepDeps`: its
+ * declared `PG_AFTER` list, or a contract's own expand) is skipped. Every other
+ * step runs, in version order. The state is one row:
+ *
+ *   __schema_version.version            the highest step that has run
+ *   __schema_version.deferred_versions  the steps at or below it (or trailing it)
+ *                                       that have NOT run, as "61,66" ('' = none)
+ *
+ * So a database that never skipped anything reads exactly as before (the column
+ * defaults to ''), and a binary from before ADR 1374, which reads only `version`,
+ * sees the highest step run: it applies nothing below it and never runs a skipped
+ * contract (that waits for a binary with this runner). Each skipped step is
+ * written into the list in the transaction of the next step that runs past it,
+ * and removed in the transaction that runs it, so a later boot with the grant runs
+ * it exactly once. The order on such a database differs from a fresh install's
+ * (61 after 62–64); the guard and `adr1163-migration-lock.test.ts` refuse a step
+ * that runs past a skipped one while naming an object the skipped one names, so
+ * the two orders end at the same schema (witnessed on a real server by the
+ * ADR 1374 block of `adr1163-migration-lock-postgres-live.test.ts`).
+ *
+ * A recorded skipped step above this binary's newest migration (a rollback to an
+ * older binary) is kept in the list untouched: this binary cannot run it.
+ *
+ * The default grant is `'all'`, the behaviour before ADR 1169 F6's decision.
  *
  * This function takes NO lock. Production boots go through
- * {@link applyMigrationsLocked}, which serialises instances. `migrations` and
- * `opts.contracts` are injectable for tests only.
+ * {@link applyMigrationsLocked}, which serialises instances. `migrations`,
+ * `opts.contracts` and `opts.after` are injectable for tests only.
  */
 export async function applyMigrations(
   client: Queryable,
   migrations: Record<number, (client: Queryable) => Promise<void>> = MIGRATIONS,
-  opts: { contractGrant?: ContractGrant; contracts?: Readonly<Record<number, { readonly expands: number }>> } = {},
-): Promise<{ from: number; to: number; applied: number[]; deferred: { version: number; expands: number } | null }> {
+  opts: {
+    contractGrant?: ContractGrant;
+    contracts?: Readonly<Record<number, { readonly expands: number }>>;
+    after?: Readonly<Record<number, readonly number[]>>;
+  } = {},
+): Promise<MigrationResult> {
   const grant = opts.contractGrant ?? 'all';
   const contracts = opts.contracts ?? PG_CONTRACTS;
+  const after = opts.after ?? PG_AFTER;
   await client.query(`
     CREATE TABLE IF NOT EXISTS __schema_version (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1552,50 +1696,92 @@ export async function applyMigrations(
       applied_at TIMESTAMPTZ NOT NULL
     );
   `);
-  const cur = await client.query<{ version: number }>(
-    `SELECT version FROM __schema_version WHERE id = 1`,
+  // ADR 1374: the skipped steps. A DEFAULT, so an older binary's INSERT (which
+  // names three columns) and UPDATE (which sets two) leave a valid row.
+  await client.query(`ALTER TABLE __schema_version ADD COLUMN IF NOT EXISTS deferred_versions TEXT NOT NULL DEFAULT ''`);
+  const cur = await client.query<{ version: number; deferred_versions: string | null }>(
+    `SELECT version, deferred_versions FROM __schema_version WHERE id = 1`,
   );
-  const current = cur.rows[0]?.version ?? 0;
+  const current = cur.rows[0] ? Number(cur.rows[0].version) : 0;
+  const recorded = parseDeferredVersions(cur.rows[0]?.deferred_versions);
   const latest = Math.max(...Object.keys(migrations).map(Number));
   let stamped = cur.rows.length > 0;
+  let version = current;
   const applied: number[] = [];
-  let deferred: { version: number; expands: number } | null = null;
+  const pending = new Set<number>(recorded);
+  const pendingOut: PendingMigration[] = [];
+  const todo = [...new Set([...recorded.filter((v) => v <= latest), ...Array.from({ length: Math.max(0, latest - current) }, (_, i) => current + 1 + i)])]
+    .sort((a, b) => a - b);
 
-  for (let v = current + 1; v <= latest; v++) {
+  for (const v of todo) {
     const migration = migrations[v];
     if (!migration) throw new Error(`Missing Postgres migration for schema version ${v}`);
     const contract = contracts[v];
+    const waitsFor = stepDeps(v, contracts, after).filter((d) => pending.has(d)).sort((a, b) => a - b);
     if (contract && !contractGranted(grant, v)) {
-      deferred = { version: v, expands: contract.expands };
-      break;
+      pending.add(v);
+      pendingOut.push({ version: v, reason: 'contract-not-granted', expands: contract.expands, waitsFor });
+      continue;
     }
+    if (waitsFor.length > 0) {
+      pending.add(v);
+      pendingOut.push({ version: v, reason: 'after-pending', expands: contract?.expands ?? null, waitsFor });
+      continue;
+    }
+    const nextVersion = Math.max(version, v);
+    const rest = [...pending].filter((p) => p !== v);
     await client.query('BEGIN');
     try {
       await migration(client);
       if (stamped) {
         await client.query(
-          `UPDATE __schema_version SET version = $1, applied_at = NOW() WHERE id = 1`,
-          [v],
+          `UPDATE __schema_version SET version = $1, deferred_versions = $2, applied_at = NOW() WHERE id = 1`,
+          [nextVersion, formatDeferredVersions(rest)],
         );
       } else {
         await client.query(
-          `INSERT INTO __schema_version (id, version, applied_at) VALUES (1, $1, NOW())`,
-          [v],
+          `INSERT INTO __schema_version (id, version, deferred_versions, applied_at) VALUES (1, $1, $2, NOW())`,
+          [nextVersion, formatDeferredVersions(rest)],
         );
       }
       await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK').catch(() => { /* connection already broken */ });
       throw new Error(
-        `Postgres schema migration v${v} failed and was rolled back; the database is at v${v - 1}: ` +
+        `Postgres schema migration v${v} failed and was rolled back; the database is at v${version}` +
+          (rest.length ? ` with ${formatDeferredVersions(rest)} not run` : '') + ': ' +
           (err instanceof Error ? err.message : String(err)),
         { cause: err },
       );
     }
     stamped = true;
+    pending.delete(v);
+    version = nextVersion;
     applied.push(v);
   }
-  return { from: current, to: applied.length > 0 ? applied[applied.length - 1]! : current, applied, deferred };
+  // Steps skipped AFTER the last step that ran (a trailing contract) are recorded
+  // too, so the row always names every step that has not run. One write, only when
+  // the list changed; a fresh database whose first step is skipped gets its row.
+  const finalList = formatDeferredVersions(pending);
+  if (finalList !== formatDeferredVersions(recorded) || (!stamped && pending.size > 0)) {
+    if (stamped) {
+      await client.query(`UPDATE __schema_version SET deferred_versions = $1 WHERE id = 1`, [finalList]);
+    } else {
+      await client.query(
+        `INSERT INTO __schema_version (id, version, deferred_versions, applied_at) VALUES (1, $1, $2, NOW())`,
+        [version, finalList],
+      );
+    }
+  }
+  const firstContract = pendingOut.find((p) => p.reason === 'contract-not-granted');
+  return {
+    from: current,
+    to: version,
+    applied,
+    pending: [...pending].sort((a, b) => a - b).map((v): PendingMigration =>
+      pendingOut.find((p) => p.version === v) ?? { version: v, reason: 'unknown-step', expands: null, waitsFor: [] }),
+    deferred: firstContract ? { version: firstContract.version, expands: firstContract.expands! } : null,
+  };
 }
 
 /** Advisory-lock key for schema + app migrations. Two int4 keys: the class is
@@ -1688,6 +1874,6 @@ export async function applyMigrationsLocked(
   client: Queryable,
   opts: { timeoutMs?: number; pollMs?: number; onWait?: (waitedMs: number) => void; onUnavailable?: (reason: string) => void; contractGrant?: ContractGrant } = {},
   migrations: Record<number, (client: Queryable) => Promise<void>> = MIGRATIONS,
-): Promise<{ from: number; to: number; applied: number[]; deferred: { version: number; expands: number } | null }> {
+): Promise<MigrationResult> {
   return withAdvisoryLock(client, SCHEMA_MIGRATION_LOCK_ID, () => applyMigrations(client, migrations, { contractGrant: opts.contractGrant ?? 'all' }), opts);
 }

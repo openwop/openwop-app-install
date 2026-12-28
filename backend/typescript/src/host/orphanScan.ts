@@ -289,24 +289,44 @@ export interface OrphanScanReport {
   };
 }
 
-/** DEL-1 — the values that carry `prefix`, with it removed (`conn:c1` → `c1`). */
+/** Issue 7217 — `related.id` when `related.kind`: the two fields sit on one object, which
+ *  may be an item of a list. Each item is then judged by its OWN discriminator: the items
+ *  that match, with the id's field name. Null when the fields have no shared parent. */
+function matchingItems(ref: Pick<ReferenceDeclaration, 'field' | 'when'>, row: unknown): { items: unknown[]; leaf: string } | null {
+  if (!ref.when) return null;
+  const cut = ref.field.lastIndexOf('.');
+  const parent = ref.field.slice(0, Math.max(cut, 0));
+  if (!parent || parent !== ref.when.field.slice(0, Math.max(ref.when.field.lastIndexOf('.'), 0))) return null;
+  let nodes: unknown[] = [row];
+  for (const part of parent.split('.')) {
+    nodes = nodes.map((n) => (n !== null && typeof n === 'object' ? (n as Record<string, unknown>)[part] : undefined)).flat(Infinity);
+  }
+  const kind = ref.when.field.slice(parent.length + 1);
+  const allowed = ref.when.in;
+  return { leaf: ref.field.slice(cut + 1), items: nodes.filter((n) => valuesAt(n, kind).values.some((v) => allowed.includes(v))) };
+}
+
 /** ADR 1222 D7 — whether `ref` applies to `row` (no `when`: every row). */
-export function referenceApplies(ref: Pick<ReferenceDeclaration, 'when'>, row: unknown): boolean {
+export function referenceApplies(ref: Pick<ReferenceDeclaration, 'field' | 'when'>, row: unknown): boolean {
   if (!ref.when) return true;
+  const matched = matchingItems(ref, row);
+  if (matched) return matched.items.length > 0;
   const { values } = valuesAt(row, ref.when.field);
   return values.length === 1 && ref.when.in.includes(values[0]!);
 }
 
 /** ADR 1222 D7 — the referenced ids `ref` reads from `row`: the field's strings,
  *  the `valuePrefix` stripped, then cut before `idBefore`. */
-export function referenceIdsOf(ref: Pick<ReferenceDeclaration, 'field' | 'valuePrefix' | 'idBefore'>, row: unknown): { values: string[]; skipped: number } {
-  const { values: raw, skipped } = valuesAt(row, ref.field);
+export function referenceIdsOf(ref: Pick<ReferenceDeclaration, 'field' | 'when' | 'valuePrefix' | 'idBefore'>, row: unknown): { values: string[]; skipped: number } {
+  const matched = matchingItems(ref, row);
+  const { values: raw, skipped } = matched ? valuesAt(matched.items, matched.leaf) : valuesAt(row, ref.field);
   const stripped = ref.valuePrefix === undefined ? raw : stripValuePrefix(raw, ref.valuePrefix);
   const sep = ref.idBefore;
   const values = sep === undefined ? stripped : stripped.map((v) => v.split(sep)[0] ?? '').filter((v) => v.length > 0);
   return { values, skipped };
 }
 
+/** DEL-1 — the values that carry `prefix`, with it removed (`conn:c1` → `c1`). */
 export function stripValuePrefix(values: readonly string[], prefix: string): string[] {
   return values.filter((v) => v.startsWith(prefix) && v.length > prefix.length).map((v) => v.slice(prefix.length));
 }

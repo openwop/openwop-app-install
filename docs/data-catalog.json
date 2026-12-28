@@ -1,10 +1,10 @@
 {
   "version": 1,
   "summary": {
-    "namespaces": 644,
-    "declared": 644,
+    "namespaces": 646,
+    "declared": 646,
     "undeclared": 0,
-    "withPii": 377
+    "withPii": 379
   },
   "entries": [
     {
@@ -83,6 +83,97 @@
       }
     },
     {
+      "namespace": "access-deactivated-members",
+      "declared": true,
+      "owner": "host",
+      "indexed": true,
+      "declaration": {
+        "owner": "host",
+        "description": "One deactivated org membership: the person, their display name and email, and the roles, teams and groups that reactivating restores. Grants nothing",
+        "tenantKey": "indexed",
+        "pii": [
+          "subject",
+          "displayName",
+          "email"
+        ],
+        "erasure": "eraser",
+        "eraser": "eraseSubjectAccessControl",
+        "retention": {
+          "kind": "permanent",
+          "reason": "the org keeps a former member on its list until it reactivates or removes them; erasure redacts the name and email"
+        },
+        "references": [
+          {
+            "field": "orgId",
+            "target": "access-orgs",
+            "onDelete": "cascade"
+          }
+        ],
+        "schema": {
+          "type": "object",
+          "required": [
+            "key",
+            "memberId",
+            "orgId",
+            "tenantId",
+            "displayName",
+            "roles",
+            "teamIds",
+            "groupIds",
+            "createdAt",
+            "deactivatedAt"
+          ],
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "memberId": {
+              "type": "string"
+            },
+            "orgId": {
+              "type": "string"
+            },
+            "tenantId": {
+              "type": "string"
+            },
+            "subject": {
+              "type": "string"
+            },
+            "displayName": {
+              "type": "string"
+            },
+            "email": {
+              "type": "string"
+            },
+            "roles": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "teamIds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "groupIds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "createdAt": {
+              "type": "string"
+            },
+            "deactivatedAt": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
       "namespace": "access-groups",
       "declared": true,
       "owner": "host",
@@ -157,6 +248,7 @@
           "email"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectAccessControl",
         "retention": {
           "kind": "permanent",
           "reason": "membership, kept until the member or its org is deleted; erasure redacts the name and email and keeps the subject and roles as ACL structure"
@@ -217,6 +309,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectAccessControl",
         "retention": {
           "kind": "permanent",
           "reason": "org structure, kept until the org is deleted"
@@ -572,6 +665,7 @@
           "twin"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectAgentTwinLinks",
         "retention": {
           "kind": "permanent",
           "reason": "agent configuration, kept until the agent is removed from the roster"
@@ -626,6 +720,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectToolBoundary",
         "retention": {
           "kind": "permanent",
           "reason": "one switch per agent, kept until changed"
@@ -646,6 +741,7 @@
           "suite"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectEvalSuites",
         "retention": {
           "kind": "permanent",
           "reason": "a suite version referenced by eval runs is kept as their definition"
@@ -668,6 +764,7 @@
           "entries"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectToolBoundary",
         "retention": {
           "kind": "operational",
           "days": 30
@@ -694,6 +791,7 @@
           "inputPreview"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectToolBoundary",
         "retention": {
           "kind": "operational",
           "days": 30
@@ -1407,6 +1505,7 @@
           "attestedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseReplayMemberSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until an admin withdraws the attestation"
@@ -1635,6 +1734,7 @@
           "claudeCodePermission"
         ],
         "erasure": "eraser",
+        "eraser": "eraseApprovals",
         "retention": {
           "kind": "permanent",
           "reason": "pending rows are kept until decided; the newest 100 resolved rows per tenant, plus the newest review of up to 500 pages, are kept and older resolved rows deleted; pending anonymous-visitor holds are purged by the confidential-pii retention window"
@@ -1682,6 +1782,7 @@
           "revokedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseApprovalDelegations",
         "retention": {
           "kind": "permanent",
           "reason": "kept after expiry or revocation as a record; an erasure of either party deletes the row"
@@ -1769,6 +1870,7 @@
           "chatId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseTeamsDelivery",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the user clears it"
@@ -2100,6 +2202,7 @@
           "externalId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectLinkDeny",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the subject is reactivated or erased"
@@ -2247,6 +2350,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseAutonomyPolicySubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until its campaign or client is deleted"
@@ -2297,6 +2401,7 @@
           "recipientUserId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseAutonomyPolicySubject",
         "retention": {
           "kind": "permanent",
           "reason": "deleted when the daily digest delivers it, the day after it was queued; no age limit if the digest does not run"
@@ -2333,6 +2438,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseAutonomyPolicySubject",
         "retention": {
           "kind": "permanent",
           "reason": "versions are append-only history; only tenant teardown removes them"
@@ -2354,6 +2460,7 @@
           "notify"
         ],
         "erasure": "eraser",
+        "eraser": "eraseAutonomyPolicySubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept as the record of the gate while its campaign exists; deleted with the campaign (ADR 1169 RI-9), and a campaign-less window only by tenant teardown"
@@ -4172,6 +4279,7 @@
         "tenantKey": "indexed",
         "pii": [
           "createdBy",
+          "createdFor",
           "answers",
           "duplicateOverride",
           "text",
@@ -4273,6 +4381,7 @@
           "ownerUserId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignVariantSetSubject",
         "retention": {
           "kind": "permanent",
           "reason": "a delete replaces the row with a retired marker naming a successor id and fires the campaign delete hooks"
@@ -4297,6 +4406,7 @@
           "actor"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCampaignVariantSetSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the newest 50 revisions per campaign are kept; a campaign delete deletes them all"
@@ -4595,6 +4705,7 @@
           "metadata"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectCanvas",
         "retention": {
           "kind": "permanent",
           "reason": "kept until deleted; app-builder canvases have their own retention purger"
@@ -4665,6 +4776,7 @@
           "capturedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectCanvas",
         "retention": {
           "kind": "permanent",
           "reason": "the newest 50 per canvas are kept; deleted with the canvas"
@@ -5297,6 +5409,7 @@
           "ownerSubject"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectConversations",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the conversation is deleted; an erasure scrubs the person from it"
@@ -5345,6 +5458,7 @@
           "reason"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectFeedback",
         "retention": {
           "kind": "permanent",
           "reason": "kept with the conversation; removed when it is deleted or the rater is erased"
@@ -5371,6 +5485,7 @@
           "subjectRef"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectReactions",
         "retention": {
           "kind": "permanent",
           "reason": "kept with the conversation; removed when the reactor is erased"
@@ -5397,6 +5512,7 @@
           "subjectRef"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectReadState",
         "retention": {
           "kind": "permanent",
           "reason": "kept with the conversation; removed when it is deleted or the reader is erased"
@@ -5424,6 +5540,7 @@
           "summary"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectToolSummaries",
         "retention": {
           "kind": "operational",
           "days": 90
@@ -6724,6 +6841,7 @@
           "name"
         ],
         "erasure": "eraser",
+        "eraser": "eraseExternalCollaboratorSubject",
         "retention": {
           "kind": "operational",
           "days": 30
@@ -6820,6 +6938,7 @@
           "contentBase64"
         ],
         "erasure": "eraser",
+        "eraser": "eraseExternalCollaboratorSubject",
         "retention": {
           "kind": "operational",
           "days": 30
@@ -6873,6 +6992,7 @@
           "text"
         ],
         "erasure": "eraser",
+        "eraser": "eraseExternalCollaboratorSubject",
         "retention": {
           "kind": "operational",
           "days": 30
@@ -7013,6 +7133,7 @@
           "messages"
         ],
         "erasure": "eraser",
+        "eraser": "eraseExternalCollaboratorSubject",
         "retention": {
           "kind": "operational",
           "days": 30
@@ -7504,6 +7625,11 @@
             "field": "contactId",
             "target": "crm:contact",
             "onDelete": "keep"
+          },
+          {
+            "field": "projectId",
+            "target": "projects:project",
+            "onDelete": "keep"
           }
         ]
       }
@@ -7637,7 +7763,14 @@
         "retention": {
           "kind": "permanent",
           "reason": "no delete path in code"
-        }
+        },
+        "references": [
+          {
+            "field": "projectId",
+            "target": "projects:project",
+            "onDelete": "keep"
+          }
+        ]
       }
     },
     {
@@ -7986,6 +8119,7 @@
           "compensationInput"
         ],
         "erasure": "eraser",
+        "eraser": "eraseCompensation",
         "retention": {
           "kind": "permanent",
           "reason": "the RFC 0151 audit of an owed inverse; the eraser redacts the reason, re-attributes startedBy and scrubs a settled obligation's inverse input, and keeps the row"
@@ -11372,6 +11506,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseExperimentCreatorSubject",
         "retention": {
           "kind": "permanent",
           "reason": "the pre-registered experiment and its outcome are kept as the record of what was tested"
@@ -11814,6 +11949,15 @@
             "target": "access-orgs",
             "onDelete": "refuse"
           }
+        ],
+        "indexes": [
+          {
+            "name": "by_form",
+            "fields": [
+              "orgId",
+              "formId"
+            ]
+          }
         ]
       }
     },
@@ -12061,6 +12205,7 @@
           "objective"
         ],
         "erasure": "eraser",
+        "eraser": "eraseGoalsForSubject",
         "retention": {
           "kind": "permanent",
           "reason": "no delete path in code; deleted by subject erasure or tenant teardown"
@@ -12139,6 +12284,95 @@
         "retention": {
           "kind": "operational",
           "days": 2
+        }
+      }
+    },
+    {
+      "namespace": "host:actor-trail",
+      "declared": true,
+      "owner": "host",
+      "indexed": true,
+      "declaration": {
+        "owner": "host",
+        "description": "Where one workflow copy, run start or approval answer came from: person, sign-in hash, client address and browser",
+        "tenantKey": "indexed",
+        "pii": [
+          "subject",
+          "person",
+          "session",
+          "ip",
+          "userAgent"
+        ],
+        "erasure": "eraser",
+        "eraser": "eraseSubjectActorTrail",
+        "retention": {
+          "kind": "event",
+          "days": 30
+        },
+        "schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "tenantId",
+            "target",
+            "rowId",
+            "kind",
+            "signIn",
+            "ip",
+            "userAgent",
+            "orgIds",
+            "at"
+          ],
+          "properties": {
+            "tenantId": {
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            },
+            "rowId": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "workflow.copy",
+                "run.start",
+                "interrupt.answer"
+              ]
+            },
+            "nodeId": {
+              "type": "string"
+            },
+            "subject": {
+              "type": "string"
+            },
+            "person": {
+              "type": "string"
+            },
+            "signIn": {
+              "type": "string"
+            },
+            "session": {
+              "type": "string"
+            },
+            "ip": {
+              "type": "string"
+            },
+            "userAgent": {
+              "type": "string",
+              "maxLength": 300
+            },
+            "orgIds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "at": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
         }
       }
     },
@@ -12614,6 +12848,7 @@
           "ownerSubject"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectKanban",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the board or the tenant is deleted"
@@ -12627,7 +12862,7 @@
       "indexed": true,
       "declaration": {
         "owner": "host",
-        "description": "A kanban card: title, description, column, bound workflow and last run, source, priority, due date, assignee, creator, assignment reason, handoff note, blocker note, labels, facets and dependencies",
+        "description": "A kanban card: title, description, column, bound workflow and last run, source, priority, due date, assignee, creator, assignment reason, handoff note, blocker note, labels, facets, linked CRM record and dependencies",
         "tenantKey": "indexed",
         "pii": [
           "title",
@@ -12641,6 +12876,7 @@
           "facets"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectKanban",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the card or its board"
@@ -12650,6 +12886,39 @@
             "field": "boardId",
             "target": "kanban:board",
             "onDelete": "cascade"
+          },
+          {
+            "field": "crmRef.id",
+            "target": "crm:contact",
+            "onDelete": "unlink",
+            "when": {
+              "field": "crmRef.kind",
+              "in": [
+                "contact"
+              ]
+            }
+          },
+          {
+            "field": "crmRef.id",
+            "target": "crm:company",
+            "onDelete": "unlink",
+            "when": {
+              "field": "crmRef.kind",
+              "in": [
+                "company"
+              ]
+            }
+          },
+          {
+            "field": "crmRef.id",
+            "target": "crm:deal",
+            "onDelete": "unlink",
+            "when": {
+              "field": "crmRef.kind",
+              "in": [
+                "deal"
+              ]
+            }
           }
         ]
       }
@@ -12684,9 +12953,11 @@
         "tenantKey": "indexed",
         "pii": [
           "requestedBy",
+          "runLimits",
           "input"
         ],
-        "erasure": "tenant-only",
+        "erasure": "eraser",
+        "eraser": "eraseSubjectKanban",
         "retention": {
           "kind": "permanent",
           "reason": "kept until its card or board is deleted"
@@ -12926,6 +13197,7 @@
           "prefix"
         ],
         "erasure": "eraser",
+        "eraser": "eraseKbSubject",
         "retention": {
           "kind": "permanent",
           "reason": "legacy rows only; deleted with the document or collection, and an orphan sweep under a confidential-pii retention policy removes the rest"
@@ -13149,6 +13421,7 @@
           "results"
         ],
         "erasure": "eraser",
+        "eraser": "eraseManualTestRunsSubject",
         "retention": {
           "kind": "permanent",
           "reason": "no delete path in code; deleted by subject erasure or tenant teardown"
@@ -13230,6 +13503,7 @@
           "body"
         ],
         "erasure": "eraser",
+        "eraser": "eraseMarketplaceSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until its author deletes it; subject erasure keeps the rating and removes the author and body"
@@ -13667,6 +13941,7 @@
           "summary"
         ],
         "erasure": "eraser",
+        "eraser": "eraseNotebookSourceStateSubject",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the source is deleted or revised, or its notebook is deleted"
@@ -13692,7 +13967,7 @@
       "indexed": false,
       "declaration": {
         "owner": "notifications",
-        "description": "The notification preferences of one user: global mute, per-type settings, quiet hours with time zone and muted conversations",
+        "description": "The notification preferences of one user: global mute, per-type settings, quiet hours with time zone, muted conversations and snoozed requests",
         "tenantKey": "id-prefix",
         "pii": [
           "userId",
@@ -13721,6 +13996,7 @@
           "email"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectEmailPrefs",
         "retention": {
           "kind": "permanent",
           "reason": "a setting; kept until changed or the person is erased"
@@ -13801,6 +14077,7 @@
           "createdByName"
         ],
         "erasure": "eraser",
+        "eraser": "eraseOrgInvitationsSubject",
         "retention": {
           "kind": "operational",
           "days": 30
@@ -14609,6 +14886,39 @@
             "field": "members.ref",
             "target": "roster",
             "onDelete": "keep"
+          },
+          {
+            "field": "related.id",
+            "target": "crm:contact",
+            "onDelete": "unlink",
+            "when": {
+              "field": "related.kind",
+              "in": [
+                "contact"
+              ]
+            }
+          },
+          {
+            "field": "related.id",
+            "target": "crm:company",
+            "onDelete": "unlink",
+            "when": {
+              "field": "related.kind",
+              "in": [
+                "company"
+              ]
+            }
+          },
+          {
+            "field": "related.id",
+            "target": "crm:deal",
+            "onDelete": "unlink",
+            "when": {
+              "field": "related.kind",
+              "in": [
+                "deal"
+              ]
+            }
           }
         ]
       }
@@ -14941,6 +15251,7 @@
           "keyRef"
         ],
         "erasure": "eraser",
+        "eraser": "eraseReviewDecisions",
         "retention": {
           "kind": "permanent",
           "reason": "approval audit trail; cleared when its gate is reset"
@@ -15042,6 +15353,7 @@
           "output"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectRunnerDispatches",
         "retention": {
           "kind": "permanent",
           "reason": "at-most-once dedup record, never swept; the runner capability is advertised off, so only conformance-seam rows exist"
@@ -15159,9 +15471,11 @@
           "ownerUserId",
           "ownerSubject",
           "metadata",
+          "runLimits",
           "inputs"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectSchedules",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the job, its roster member or its owning project is deleted"
@@ -15840,6 +16154,7 @@
           "key"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectKnowledge",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the binding is cleared or its subject is deleted"
@@ -15871,6 +16186,7 @@
           "scope"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectMemory",
         "retention": {
           "kind": "permanent",
           "reason": "kept so the fact stays forgotten; removed when the person is erased"
@@ -15892,6 +16208,7 @@
           "authoredBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectMemory",
         "retention": {
           "kind": "permanent",
           "reason": "kept until the person removes it or is erased"
@@ -16344,6 +16661,7 @@
           "grantedByUserId"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectTwinGrants",
         "retention": {
           "kind": "permanent",
           "reason": "kept while the grant exists; a revoked grant stays as the consent record; erased with the user"
@@ -16486,6 +16804,7 @@
           "groups"
         ],
         "erasure": "eraser",
+        "eraser": "userEraser",
         "retention": {
           "kind": "permanent",
           "reason": "the auth join record; an erasure scrubs email and name and keeps the opaque skeleton for replay"
@@ -16899,6 +17218,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectProposalPolicies",
         "retention": {
           "kind": "permanent",
           "reason": "tenant policy, kept until cleared"
@@ -16925,6 +17245,7 @@
           "updatedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectWorkflowBudgets",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user changes it or the workflow is deleted"
@@ -16952,6 +17273,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectDebugPins",
         "retention": {
           "kind": "permanent",
           "reason": "at most 200 pins per workflow, kept until unpinned; deleted with the workflow"
@@ -17025,6 +17347,7 @@
           "startedBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectEvalRows",
         "retention": {
           "kind": "permanent",
           "reason": "the newest 20 results per eval set are kept; deleted with the eval set or the workflow"
@@ -17057,6 +17380,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectEvalRows",
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes it or the workflow is deleted"
@@ -17184,6 +17508,7 @@
           "createdBy"
         ],
         "erasure": "eraser",
+        "eraser": "eraseSubjectWorkflowRevisions",
         "retention": {
           "kind": "permanent",
           "reason": "the newest 50 revisions per workflow are kept, plus every revision ever published, the head and the newest of each day; deleted with the workflow"

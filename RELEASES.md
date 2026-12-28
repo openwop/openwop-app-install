@@ -67,6 +67,15 @@ upgrade is neither: list it in `breakingConfig`.
 
 ## Version log
 
+### v0.28.0 — 2026-12-27
+
+- **Required stop:** no. **Rolling-safe:** yes, from 0.27.0. A Postgres contract that is not granted no longer stops the migrations after it (ADR 1374).
+- **Schema:** sqlite 69 / postgres 67 · **App migrations:** none (28). pg 67 validates the messaging routing-rule check of pg 66 where no row breaks it, and waits for contracts 61 and 66; SQLite 69 is empty.
+- **Background conversions:** `kv-json-verify` (Postgres only; clears JSON copies that differ from their value, never changes a value).
+- **Added:** writes kept while offline, comments, share links and PDF export for any canvas type, room concepts, links between projects and customer records, inbox snooze, a record of who started a run, removal of a whole tenant, and API keys limited to some organizations. **Security:** organization reads follow the caller's own list (#7849).
+- **Breaking:** a workflow last saved by an API key runs with that key's limits; three assistant tools need the access their pages need, and a person's commitments are private; no computed project health without a person.
+- **Operator action:** optional, `OPENWOP_ACTOR_TRAIL`. See [CHANGELOG](./CHANGELOG.md#0280--2026-12-27).
+
 ### v0.27.0 — 2026-12-24
 
 - **Required stop:** no. **Rolling-safe:** yes, from 0.26.1. On Postgres, finish 0.26.1's second deploy (migration 61) first: the migration guard refuses 0.27.0 while 61 is deferred. From 0.24.x or 0.25.x, do 0.26.1's two deploys, then this. pg 66 is a contract the guard grants once pg 59 has aged; until then 0.27.0 runs at 65.

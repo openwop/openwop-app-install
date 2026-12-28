@@ -40,8 +40,11 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { AddressInfo } from 'node:net';
 import http from 'node:http';
+import express from 'express';
 import { randomUUID } from 'node:crypto';
 import { createApp } from '../src/index.js';
+import { queuedWriteOwner, replaySafe } from '../src/host/replaySafe.js';
+import { errorEnvelopeMiddleware } from '../src/middleware/errorEnvelope.js';
 import { openStorage } from '../src/storage/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import {
@@ -701,5 +704,74 @@ describe('ADR 0549 P1 — the route releases a claim it never committed', () => 
     expect(second.status).toBe(201);
     expect(second.headers.get('openwop-Idempotent-Replay')).toBe('true');
     expect(second.body.runId).toBe(first.body.runId);
+  });
+});
+
+/** ADR 0873 D14. Red when: a repeated key runs the work again; a failed write keeps its key;
+ *  the answer's body is stored; a write saved by another person or in another workspace is
+ *  accepted; a key is reused for another path, person or body; the marker names another route. */
+describe('replaySafe — writes a device sends again after being offline', () => {
+  const ROUTE = 'POST /host/openwop-app/dock/:id/counts';
+  let dock: http.Server; let url: string; let storage: Storage;
+  let runs = 0; let fail = false;
+  beforeAll(async () => {
+    storage = await openStorage('memory://');
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      const [principalId, tenantId] = String(req.header('x-who') ?? 'u1/t1').split('/');
+      Object.assign(req, { tenantId, principal: { principalId } }); next();
+    });
+    const count: express.RequestHandler = async (req, res, next) => {
+      try {
+        await replaySafe(ROUTE, storage, req, res, async () => {
+          if (fail) throw new Error('disk');
+          runs += 1; return { status: 201, body: { person: 'Ada', runs } };
+        });
+      } catch (err) { next(err); }
+    };
+    app.post('/host/openwop-app/dock/:id/counts', count);
+    app.post('/host/openwop-app/dock/:id/mislabelled', count);
+    app.use(errorEnvelopeMiddleware());
+    dock = http.createServer(app);
+    await new Promise<void>((r) => dock.listen(0, '127.0.0.1', r));
+    url = `http://127.0.0.1:${(dock.address() as AddressInfo).port}/host/openwop-app/dock`;
+  });
+  afterAll(async () => { dock.close(); await storage.close(); });
+  const post = async (key: string | undefined, o: { who?: string; path?: string; n?: number } = {}) => {
+    const r = await fetch(`${url}/${o.path ?? 'a/counts'}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-who': o.who ?? 'u1/t1', ...(key ? { 'idempotency-key': key } : {}) }, body: JSON.stringify({ n: o.n ?? 1 }) });
+    return { status: r.status, replay: r.headers.get('openwop-idempotent-replay'), body: await r.json() as Record<string, unknown> };
+  };
+  const mine = (who = 'u1', tenant = 't1') => `q.${queuedWriteOwner(who, tenant)}.${randomUUID()}`;
+
+  it('runs a key once, and stores no answer body', async () => {
+    const key = mine(); runs = 0;
+    expect(await post(key)).toMatchObject({ status: 201, replay: null, body: { person: 'Ada' } });
+    expect(await post(key)).toEqual({ status: 201, replay: 'true', body: { replayed: true } });
+    expect(runs).toBe(1);
+    await post(undefined); await post(undefined);
+    expect(runs, 'without a key it is an ordinary write').toBe(3);
+  });
+
+  it('a failed write can be sent again under its key', async () => {
+    const key = mine(); runs = 0;
+    fail = true; expect((await post(key)).status).toBe(500);
+    fail = false; expect((await post(key)).status).toBe(201);
+    expect(runs).toBe(1);
+  });
+
+  it('refuses a write saved by someone else or elsewhere, a reused key, and a wrong marker', async () => {
+    runs = 0;
+    for (const who of ['u2/t1', 'u1/t2']) {
+      const r = await post(mine(), { who });
+      expect(r).toMatchObject({ status: 409, body: { details: { reason: 'queued_write_owner' } } });
+    }
+    expect(runs).toBe(0);
+    const key = randomUUID();
+    expect((await post(key)).status).toBe(201);
+    for (const o of [{ path: 'b/counts' }, { n: 2 }, { who: 'u2/t1' }]) expect((await post(key, o)).status, JSON.stringify(o)).toBe(409);
+    expect((await post(key, { who: 'u1/t2' })).status, 'another tenant has its own keys').toBe(201);
+    expect((await post(undefined, { path: 'a/mislabelled' })).status).toBe(500);
+    expect(runs).toBe(2);
   });
 });

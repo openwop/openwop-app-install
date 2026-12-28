@@ -5,6 +5,7 @@
  */
 import { authedHeaders, config, fetchOpts } from '../../client/config.js';
 import { resolveSharedPublic } from '../sharing/sharingClient.js';
+import type { PortalActionResult } from '../registry.js';
 
 export interface SharedItem { grantId: string; resourceKind: string; title: string; clientName?: string; actions: string[]; expiresAt: string }
 export interface GrantView {
@@ -160,10 +161,22 @@ export async function clearPortalTurns(grantId: string): Promise<void> {
 }
 
 /** ADR 1099 D10 — the sections the server offers on this grant, in display order. */
-export async function listPortalSections(grantId: string): Promise<Array<{ id: string; order: number }>> {
-  return (await asJson<{ sections: Array<{ id: string; order: number }> }>(await fetch(`${base}/grants/${encodeURIComponent(grantId)}/sections`, fetchOpts({ headers: authedHeaders() })))).sections;
+export interface ListedPortalSection { id: string; order: number; actions?: string[] }
+export async function listPortalSections(grantId: string): Promise<ListedPortalSection[]> {
+  return (await asJson<{ sections: ListedPortalSection[] }>(await fetch(`${base}/grants/${encodeURIComponent(grantId)}/sections`, fetchOpts({ headers: authedHeaders() })))).sections;
 }
 /** One section's data, as its server reader returned it (closed by the host). */
 export async function readPortalSection(grantId: string, sectionId: string): Promise<Record<string, unknown>> {
   return (await asJson<{ data: Record<string, unknown> }>(await fetch(`${base}/grants/${encodeURIComponent(grantId)}/sections/${encodeURIComponent(sectionId)}`, fetchOpts({ headers: authedHeaders() })))).data;
+}
+/** ADR 1099 D11 — where the browser reads a file the section names (the grant is checked on every read). */
+export function portalSectionAssetUrl(grantId: string, sectionId: string, assetId: string): string {
+  return `${base}/grants/${encodeURIComponent(grantId)}/sections/${encodeURIComponent(sectionId)}/assets/${encodeURIComponent(assetId)}`;
+}
+/** ADR 1099 D12 — press a section's button. Nothing is recorded until the firm approves it. */
+export async function sendPortalAction(grantId: string, sectionId: string, actionId: string, input: Record<string, unknown>): Promise<PortalActionResult> {
+  const { held, alreadySent } = await asJson<PortalActionResult>(await fetch(`${base}/grants/${encodeURIComponent(grantId)}/sections/${encodeURIComponent(sectionId)}/actions/${encodeURIComponent(actionId)}`, fetchOpts({
+    method: 'POST', headers: authedHeaders({ 'content-type': 'application/json' }), body: JSON.stringify({ input }),
+  })));
+  return { held, alreadySent };
 }

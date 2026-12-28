@@ -551,6 +551,7 @@ export const messages = {
   dhTenantContextAborted_other: "{{count}} ran for requests whose client disconnected before the response finished (aborted requests, tenant kept).",
   dhTenantContextNotEnforced: "Nothing enforces the tenant yet; these counts are the gap the next step of the rollout closes.",
   dhTenantContextForeignLatched: "A surface backend's own database refused the tenant setting, so these sites open transactions without it on this instance: {{sites}}. Read the pg_tenant_context_foreign_latched_off log line.",
+  dhTenantContextForeignCounts: "On a surface backend's own database, counted apart from the totals above. With a tenant: {{tenant}}; run as a host job: {{bypass}}; with neither: {{none}}; after the response finished: {{afterResponse}}; with a tenant id holding a NUL byte: {{unbindable}}; for a disconnected client: {{aborted}}.",
   dhTenantContextRevision: "Counted on revision {{revision}}, on this instance only.",
   dhCollectionSchemas: "Collection schemas",
   dhCollectionSchemasOff: "Collection schemas are not checked (OPENWOP_HOSTEXT_SCHEMA_MODE=off).",

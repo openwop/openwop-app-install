@@ -25,6 +25,11 @@ export const messages = {
   cadenceDaily: 'Diariamente (9:00)',
   cadenceWeekdays: 'Dias úteis (9:00)',
   cadenceWeekly: 'Semanalmente (seg 9:00)',
+  // A stored cron that is not a preset, in words (#7812). Lower case: it follows
+  // "Runs …" and sits inside "Keep current (…)".
+  cadenceDailyAt: 'todos os dias às {{time}}',
+  cadenceWeekdaysAt: 'nos dias úteis às {{time}}',
+  cadenceWeeklyAt: 'toda semana ({{day}}) às {{time}}',
 
   // Row actions
   pause: 'Pausar',

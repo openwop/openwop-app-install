@@ -56,6 +56,9 @@ export interface QuoteLine {
 export interface Quote {
   quoteId: string; tenantId: string; orgId: string;
   contactId?: string; companyId?: string; dealId?: string;
+  /** Issue 7217 — the project this quote is for; its order carries it on. Kept when the
+   *  project is deleted, as the order's record of what it was for. */
+  projectId?: string;
   lines: QuoteLine[];
   subtotal: number; total: number; currency: string;
   note?: string;
@@ -73,6 +76,7 @@ export interface QuoteRevision {
 const quotes = new DurableCollection<Quote>('commerce:quote', (q) => q.quoteId, undefined, (q) => q.tenantId);
 declareCollection('commerce:quote', { // ADR 1169 P2
   owner: 'commerce', description: 'A sales quote: CRM contact, company and deal, priced lines, note, status, version, expiry and the creating user', tenantKey: 'indexed', pii: ['contactId', 'note', 'createdBy'], erasure: 'tenant-only', retention: { kind: 'permanent', reason: 'no delete path in code' },
+  references: [{ field: 'projectId', target: 'projects:project', onDelete: 'keep' }],
 });
 const revisions = new DurableCollection<QuoteRevision>('commerce:quote-revision', (r) => r.revisionId, undefined, (r) => r.tenantId);
 declareCollection('commerce:quote-revision', { // ADR 1169 P2
@@ -155,6 +159,8 @@ export async function createQuote(input: {
   viewer: () => Promise<ContactViewer>;
   lines: QuoteLineInput[];
   contactId?: string; companyId?: string; dealId?: string;
+  /** Checked by the route (`assertProjectLink`). */
+  projectId?: string;
   note?: unknown; expiresInDays?: number;
 }): Promise<Quote> {
   const existing = await listQuotes(input.tenantId, input.orgId);
@@ -172,6 +178,7 @@ export async function createQuote(input: {
     ...(input.contactId ? { contactId: input.contactId } : {}),
     ...(input.companyId ? { companyId: input.companyId } : {}),
     ...(input.dealId ? { dealId: input.dealId } : {}),
+    ...(input.projectId ? { projectId: input.projectId } : {}),
     lines, subtotal, total, currency,
     ...(optionalCleanString(input.note, MAX.note) ? { note: cleanString(input.note, MAX.note) } : {}),
     status: 'draft', version: 1,
@@ -188,7 +195,7 @@ export async function createQuote(input: {
  *  protected-field re-approval discipline (a revised negotiation re-sends). */
 export async function reviseQuote(
   tenantId: string, orgId: string, quoteId: string,
-  patch: { lines?: QuoteLineInput[]; note?: unknown; expiresInDays?: number },
+  patch: { lines?: QuoteLineInput[]; note?: unknown; expiresInDays?: number; /** Checked by the route; null clears it. */ projectId?: string | null },
   opts: { actor?: string } = {},
 ): Promise<Quote | null> {
   const q = await getQuote(tenantId, orgId, quoteId);
@@ -196,10 +203,14 @@ export async function reviseQuote(
   if (q.status !== 'draft' && q.status !== 'sent') {
     throw new OpenwopError('validation_error', `Only a draft or sent quote can be revised (is '${q.status}').`, 409, { status: q.status });
   }
-  if (q.status === 'sent') {
+  // Filing a quote under a project does not change the offer the customer was sent.
+  const offerChanged = patch.lines !== undefined || patch.note !== undefined || patch.expiresInDays !== undefined || patch.projectId === undefined;
+  let revisionId: string | undefined;
+  if (q.status === 'sent' && offerChanged) {
     const revs = await listQuoteRevisions(tenantId, orgId, quoteId);
     if (revs.length >= MAX.revisions) throw new OpenwopError('validation_error', `This quote has the maximum ${MAX.revisions} revisions.`, 409, {});
-    await revisions.put({ revisionId: `qrev:${randomUUID()}`, quoteId, tenantId, orgId, version: q.version, snapshot: q, actor: opts.actor ?? 'system', at: nowIso() });
+    revisionId = `qrev:${randomUUID()}`;
+    await revisions.put({ revisionId, quoteId, tenantId, orgId, version: q.version, snapshot: q, actor: opts.actor ?? 'system', at: nowIso() });
   }
   const buyer = { ...(q.contactId ? { contactId: q.contactId } : {}), ...(q.companyId ? { companyId: q.companyId } : {}) };
   const next: Quote = { ...q, updatedAt: nowIso() };
@@ -212,8 +223,16 @@ export async function reviseQuote(
   if (typeof patch.expiresInDays === 'number' && Number.isFinite(patch.expiresInDays) && patch.expiresInDays > 0) {
     next.expiresAt = new Date(Date.now() + Math.min(365, Math.trunc(patch.expiresInDays)) * DAY_MS).toISOString();
   }
-  if (q.status === 'sent') { next.status = 'draft'; next.version = q.version + 1; }
-  await quotes.put(next);
+  if (patch.projectId === null) delete next.projectId;
+  else if (patch.projectId !== undefined) next.projectId = patch.projectId;
+  if (q.status === 'sent' && offerChanged) { next.status = 'draft'; next.version = q.version + 1; }
+  // Swap against the row that was read: a customer's accept or decline, or a colleague's
+  // revision, that landed meanwhile must win. Filing keeps `sent`, so a plain write here
+  // would put an accepted offer back on the table.
+  if (!(await quotes.compareAndSwap(q, next))) {
+    if (revisionId) await revisions.delete(revisionId); // the edit it was the "before" of never happened
+    throw new OpenwopError('conflict', 'This quote changed while you were editing it. Refresh to see its state.', 409, { quoteId });
+  }
   recordCommerceAction('quote.revised', next, opts.actor ?? 'system', { quoteId, version: next.version, total: next.total });
   return next;
 }
@@ -270,6 +289,7 @@ export async function acceptQuote(tenantId: string, orgId: string, quoteId: stri
     order = await createOrder({
       tenantId, orgId, createdBy: opts.actor ?? `quote:${quoteId}`,
       ...(q.contactId ? { contactId: q.contactId } : {}),
+      ...(raw.projectId ? { projectId: raw.projectId } : {}),
       ...(opts.settlement ? { settlement: opts.settlement } : {}),
       lines: q.lines.map((l) => ({ productId: l.productId, quantity: l.quantity, unitPriceOverride: l.unitPrice })),
     });

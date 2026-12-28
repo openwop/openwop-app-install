@@ -18,7 +18,7 @@ import { checkEntitlement } from '../../host/entitlementSeam.js';
 import { clientIp } from '../../host/clientIp.js';
 import { resolveToggle } from '../../host/featureToggles/service.js';
 import {
-  requestSignature, getSignatureStatus, listSignatureRequests, voidSignRequest,
+  requestSignature, getSignatureStatus, listSignatureRequests, voidSignRequest, resendSignerInvite,
   resolveSigner, signPublicView, signRequest, declineSign, esignEnabled,
 } from './signService.js';
 import { renderTarget } from './signTargets.js';
@@ -98,6 +98,18 @@ export function registerCrmSignRoutes(deps: RouteDeps): void {
       const voided = await voidSignRequest(tenantId, orgId, req.params.signRequestId, user.userId);
       if (!voided) throw new OpenwopError('not_found', 'Sign request not found.', 404, {});
       res.json({ status: voided.status });
+    } catch (err) { next(err); }
+  });
+
+  // Issue 7219 — email the waiting signer a fresh link; the signatures already given stay.
+  app.post(`${ORG}/sign-requests/:signRequestId/resend`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await authz(req, 'workspace:write');
+      const out = await resendSignerInvite({
+        tenantId, orgId, signRequestId: req.params.signRequestId, actor: user.userId, baseUrl: publicBaseUrl(req), nowMs: Date.now(),
+      });
+      if (!out) throw new OpenwopError('not_found', 'Sign request not found.', 404, {});
+      res.json(out);
     } catch (err) { next(err); }
   });
 

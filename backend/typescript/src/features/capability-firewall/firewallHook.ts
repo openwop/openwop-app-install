@@ -17,8 +17,8 @@
  * @see docs/adr/0135-capability-firewall.md
  * @see docs/adr/0834-capability-firewall-exit-decision.md
  */
-import { evaluateComposition, classesOf } from './compositionEvaluator.js';
-import { resolveToolCapability } from './toolCapabilityResolver.js';
+import { evaluateComposition, classesOf, namesEffect } from './compositionEvaluator.js';
+import { resolveMessageEffect, resolveToolCapability } from './toolCapabilityResolver.js';
 import type { ApprovalOrigin, CapabilityRule, CapabilityVerdict, FirewallMode, ToolCapabilityDescriptor } from './types.js';
 
 const CAPABILITY_FIREWALL_KEY = 'capabilityFirewall';
@@ -173,14 +173,19 @@ export function buildFirewallHook(opts: {
     if (!forceRisky) opts.onUnclassified?.(name);
     return forceRisky ? RISKY_FALLBACK : fallback; // null under 'skip'; the risky class otherwise
   };
+  // The classes a call belongs to: its descriptor's, plus the message effect it declares.
+  // An unclassified tool under `skip` has the effect alone.
+  const keysOf = (d: ToolCapabilityDescriptor | null, name: string): string[] => {
+    const effect = resolveMessageEffect(name);
+    return [...(d ? classesOf(d) : []), ...(effect ? [`effect:${effect}`] : [])];
+  };
   const buildSeen = (seenToolNames: readonly string[], forceRisky: boolean): { seenKeys: Set<string>; seenCounts: Map<string, number> } => {
     const seenKeys = new Set<string>();
     // Per-class-key counts of PRIOR calls this turn — feeds the `countAtLeast` / `count.*`
     // expression predicates (ADR 0135 Phases 5/6).
     const seenCounts = new Map<string, number>();
     for (const name of seenToolNames) {
-      const d = resolve(name, forceRisky);
-      if (d) for (const k of classesOf(d)) {
+      for (const k of keysOf(resolve(name, forceRisky), name)) {
         seenKeys.add(k);
         seenCounts.set(k, (seenCounts.get(k) ?? 0) + 1);
       }
@@ -237,7 +242,7 @@ export function buildFirewallHook(opts: {
         try {
           const { seenKeys, seenCounts } = buildSeen(seenToolNames, true);
           const nextDescP = resolve(nextToolName, true) ?? RISKY_FALLBACK; // always classified for the floor
-          platformFloor = asPolicy(evaluateComposition(seenKeys, classesOf(nextDescP), opts.platformRules, seenCounts));
+          platformFloor = asPolicy(evaluateComposition(seenKeys, keysOf(nextDescP, nextToolName), opts.platformRules, seenCounts));
         } catch {
           platformFloor = { decision: 'deny', reason: 'firewall evaluation error (platform baseline)' };
         }
@@ -246,10 +251,13 @@ export function buildFirewallHook(opts: {
       try {
         const nextDesc = resolve(nextToolName);
         const { seenKeys, seenCounts } = buildSeen(seenToolNames, false);
-        const nextKeys = nextDesc ? classesOf(nextDesc) : null;
+        const nextKeys = keysOf(nextDesc, nextToolName);
+        // Unclassified + `skip`: only a rule that names an effect may judge the tool, so a
+        // wildcard rule still skips it, as before effects existed.
+        const rules = nextDesc ? opts.rules : opts.rules.filter(namesEffect);
         // Tenant composition verdict + the deny-mode default posture — both `policy` origin.
-        let verdict: CapabilityVerdict = nextKeys
-          ? asPolicy(evaluateComposition(seenKeys, nextKeys, opts.rules, seenCounts))
+        let verdict: CapabilityVerdict = nextKeys.length > 0
+          ? asPolicy(evaluateComposition(seenKeys, nextKeys, rules, seenCounts))
           : { decision: 'allow' }; // unclassified + policy 'skip' (rules skipped; mode still applies)
         // ADR 0397 — deny-mode default posture. A composition that fell through (allow with
         // NO matched rule — nothing allow-listed this action) resolves to the mode's default.

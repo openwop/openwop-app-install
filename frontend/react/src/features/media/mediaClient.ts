@@ -86,7 +86,7 @@ export interface MediaAsset {
 /** A document referencing an asset (ADR 0206 B4 — the "used by" graph). */
 export interface MediaUsageRef {
   assetId: string;
-  refKind: 'cms-page' | 'campaign' | 'creative-brief' | 'creative-render';
+  refKind: 'cms-page' | 'campaign' | 'creative-brief' | 'creative-render' | 'project';
   refId: string;
   refLabel: string;
   lastSeenAt: string;

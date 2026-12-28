@@ -20,7 +20,10 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { createCanvasForTenant } from '../src/host/canvasSurface.js';
+import { createCanvasForTenant, deleteCanvasForTenant } from '../src/host/canvasSurface.js';
+import { registerCanvasShare } from '../src/features/sharing/shareResolverRegistry.js';
+import { hashToken } from '../src/host/capabilityToken.js';
+import { publicAssetTokensForLink } from '../src/features/sharing/sharingService.js';
 
 let BASE: string;
 let server: http.Server;
@@ -129,5 +132,60 @@ describe('sharing an app-builder canvas (ADR 0305 Phase D)', () => {
       expect(list.status).toBe(200);
       expect(list.body.links).toEqual([]);
     }
+  });
+});
+
+describe('issue 5924 (ADR 1380) — a canvas type shares under its own id', () => {
+  const links = (orgId: string): string => `/host/openwop-app/sharing/orgs/${encodeURIComponent(orgId)}/links`;
+  const publicUrl = (token: string): string => `/host/openwop-app/shared/${encodeURIComponent(token)}`;
+  const board = { title: 'Living room', price: 1200, items: [{ name: 'Sofa', cost: 900 }] };
+
+  it('serves only what the type lets an outsider see, on the page, the card and the files; deleting the canvas ends the link', async () => {
+    const { c, orgId, tenantId } = await orgOwner();
+    const made = await createCanvasForTenant(tenantId, { canvasTypeId: 'canvas.test-board', name: 'Internal name', orgId, initialState: board });
+    const mint = (): Promise<Res<{ token: string; error: string }>> => c.post(links(orgId), { resourceType: 'canvas.test-board', resourceId: made.canvasId });
+    expect((await mint()).status, 'nobody registered the type yet').toBe(400);
+
+    registerCanvasShare({
+      canvasTypeId: 'canvas.test-board', featureId: 'app-builder',
+      audience: ({ state }) => (state.hidden ? null : { title: String(state.title), state: { items: (state.items as { name: string }[]).map((i) => ({ name: i.name })) } }),
+    });
+    const minted = await mint();
+    expect(minted.status, JSON.stringify(minted.body)).toBe(201);
+    const token = minted.body.token;
+    const anon = client();
+    const shared = await anon.get(publicUrl(token));
+    expect(shared.status).toBe(200);
+    expect(shared.body).toMatchObject({ resourceType: 'canvas.test-board', resource: { kind: 'canvas', title: 'Living room', state: { items: [{ name: 'Sofa' }] } } });
+    const card = await anon.get(`${publicUrl(token)}/card`);
+    for (const body of [shared.body, card.body]) expect(JSON.stringify(body)).not.toMatch(/1200|900|price|cost|Internal name/);
+    expect(await publicAssetTokensForLink(tenantId, hashToken(token))).toEqual([]);
+
+    // The owning feature off: the link goes dark, and comes back with it.
+    const toggle = getToggleDefault('app-builder')!;
+    await saveConfig({ ...toggle, status: 'off' }, 'test');
+    expect((await anon.get(publicUrl(token))).status).toBe(404);
+    await saveConfig({ ...toggle, status: 'on' }, 'test');
+    expect((await anon.get(publicUrl(token))).status).toBe(200);
+
+    await deleteCanvasForTenant(tenantId, made.canvasId);
+    expect((await anon.get(publicUrl(token))).status).toBe(404);
+    expect((await c.get<{ links: LinkRow[] }>(links(orgId))).body.links).toEqual([]);
+  });
+
+  it('a link is minted only from the canvas\'s own org and only for its own type', async () => {
+    const { c, orgId, tenantId } = await orgOwner();
+    const other = (await c.post<{ orgId: string }>('/host/openwop-app/orgs', { name: 'Second' })).body.orgId;
+    const made = await createCanvasForTenant(tenantId, { canvasTypeId: 'canvas.test-board', orgId, initialState: board });
+    const slides = await createCanvasForTenant(tenantId, { canvasTypeId: 'canvas.slides', orgId, initialState: { title: 'Deck' } });
+    expect((await c.post(links(other), { resourceType: 'canvas.test-board', resourceId: made.canvasId })).status).toBe(404);
+    expect((await c.post(links(orgId), { resourceType: 'canvas.test-board', resourceId: slides.canvasId })).status).toBe(404);
+  });
+
+  it('a registration that could not work, or would replace a built-in share type, is refused at boot', () => {
+    const audience = (): null => null;
+    expect(() => registerCanvasShare({ canvasTypeId: 'canvas.slides', featureId: 'slides', audience })).toThrow(/share type of its own/);
+    expect(() => registerCanvasShare({ canvasTypeId: 'canvas.Bad Name', featureId: 'slides', audience })).toThrow(/not a canvas type id/);
+    expect(() => registerCanvasShare({ canvasTypeId: 'canvas.board', featureId: 'no-such-feature', audience })).toThrow(/not a registered feature toggle/);
   });
 });

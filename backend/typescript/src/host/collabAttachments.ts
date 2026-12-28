@@ -101,7 +101,7 @@ const keyOf = (grantId: string, attachmentId: string): string => `${grantId}::${
 const attachments = new DurableCollection<CollabAttachment>('collab:attachment', (a) => a.key, undefined, (a) => a.tenantId);
 declareCollection('collab:attachment', {
   owner: 'host', description: "A file an outside collaborator attached to a project chat turn: its name, type, size and scan result, held under the grant",
-  tenantKey: 'indexed', pii: ['name'], erasure: 'eraser', retention: { kind: 'operational', days: ATTACHMENT_TTL_DAYS },
+  tenantKey: 'indexed', pii: ['name'], erasure: 'eraser', eraser: 'eraseExternalCollaboratorSubject', retention: { kind: 'operational', days: ATTACHMENT_TTL_DAYS },
   // ADR 1237 P5 — erasure reaches it through its collaborator: the collaborator's
   // eraser runs this file's `CollaboratorEraseHook`, which deletes the row with its
   // bytes and text. Declared so the catalog (and the Proofline probe) can see the path.
@@ -122,7 +122,7 @@ declareCollection('collab:attachment', {
 const attachmentBytes = new DurableCollection<AttachmentBytes>('collab:attachment-bytes', (b) => b.key, undefined, (b) => b.tenantId);
 declareCollection('collab:attachment-bytes', {
   owner: 'host', description: "The bytes of a collaborator's attachment, kept apart from its metadata row",
-  tenantKey: 'indexed', pii: ['contentBase64'], erasure: 'eraser', retention: { kind: 'operational', days: ATTACHMENT_TTL_DAYS },
+  tenantKey: 'indexed', pii: ['contentBase64'], erasure: 'eraser', eraser: 'eraseExternalCollaboratorSubject', retention: { kind: 'operational', days: ATTACHMENT_TTL_DAYS },
   references: [{ field: 'key', target: 'collab:attachment', onDelete: 'cascade' }], // ADR 1237 P5 — deleted with its metadata row
   // ADR 1182 P5 — mirrors `AttachmentBytes`.
   schema: {
@@ -145,7 +145,7 @@ declarePiiFields('collab:attachment-text', ['text'], { maskGloballyByFieldName: 
 const attachmentTexts = new DurableCollection<AttachmentTextRow>('collab:attachment-text', (t) => t.key, undefined, (t) => t.tenantId);
 declareCollection('collab:attachment-text', {
   owner: 'host', description: "The text read from a collaborator's attachment, cached so a second read neither re-parses nor re-pays OCR",
-  tenantKey: 'indexed', pii: ['text'], erasure: 'eraser', retention: { kind: 'operational', days: ATTACHMENT_TTL_DAYS },
+  tenantKey: 'indexed', pii: ['text'], erasure: 'eraser', eraser: 'eraseExternalCollaboratorSubject', retention: { kind: 'operational', days: ATTACHMENT_TTL_DAYS },
   references: [{ field: 'key', target: 'collab:attachment', onDelete: 'cascade' }], // ADR 1237 P5 — deleted with its file
   // ADR 1182 P5 — mirrors `AttachmentTextRow`.
   schema: {

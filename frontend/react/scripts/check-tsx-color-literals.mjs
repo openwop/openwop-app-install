@@ -43,6 +43,8 @@ const ALLOWLIST = [
   // WIRE ENCODING (white = repaint, black = keep — the provider contract),
   // not theme colors; they must never follow tokens/dark mode.
   'features/media/EditImageDialog.tsx',
+  // The exported PDF's paper and ink (issue 5924): pixels of a file, white paper in every theme.
+  'canvas/exportUtils.ts',
 ];
 // ADR 1208 D3a: an adopter's film scene modules (`adopter/features/<id>/film-scenes/`) paint a canvas
 // with the film's own palette. Those colours are pinned film pixel data (sourceSha256), and a theme

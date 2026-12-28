@@ -11,6 +11,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { addSubjectNote } from '../../host/subjectMemory.js';
@@ -151,4 +152,9 @@ export function registerMemoryProposalLifecycle(): void {
       return n;
     },
   });
+}
+
+/** ADR 1227 P5 (PRV-7) — the workspace's project memory proposals, for the business export. */
+export async function exportMemoryProposals(tenantId: string): Promise<FeatureDataSections> {
+  return { memoryProposals: (await store.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId) };
 }

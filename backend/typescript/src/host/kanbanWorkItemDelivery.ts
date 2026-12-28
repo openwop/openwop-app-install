@@ -28,6 +28,8 @@ export async function deliverReservedWorkItem(
   const orgScopeSubject = causedBy ?? reservation.item.requestedBy;
   const runId = await startWorkflowRun(deps, {
     ...(orgScopeSubject ? { orgScopeSubject } : {}),
+    // Somebody pressing Run is the cause; the daemon acts on the run that asked for the item.
+    ...(!causedBy && reservation.item.runLimits ? { limits: reservation.item.runLimits } : {}),
     ...(causedBy ? { orgScopeSubjectStartedRun: true as const } : {}), // the clicker, never the item's requester (ADR 1211 D5.1)
     tenantId: reservation.item.tenantId,
     workflowId: reservation.item.workflowId!,

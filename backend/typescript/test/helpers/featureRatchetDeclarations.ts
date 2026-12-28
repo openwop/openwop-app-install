@@ -6,7 +6,7 @@
  * with its own host table, so a feature package (first-party or adopter) carries
  * its own reviewed exceptions and an upstream table never has to name it.
  */
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import type { FeatureRatchetDeclarations } from '../../src/features/types.js';
 import { ADOPTER_FEATURES_ROOT, featureSourceRoots } from './featureSourceRoots.js';
@@ -23,6 +23,14 @@ export interface CollectedRatchetDeclarations {
    *  upstream's committed artifacts (e.g. `docs/data-catalog.json`). */
   origin: 'first-party' | 'adopter';
   declarations: FeatureRatchetDeclarations;
+}
+
+/** Every product source file of a package, except the declarations themselves (issue 6760). */
+export function featurePackageSources(srcRel: string): string[] {
+  const root = join(SRC_ROOT, srcRel);
+  return readdirSync(root, { recursive: true, encoding: 'utf8' })
+    .filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts') && f !== 'ratchetDeclarations.ts')
+    .map((f) => readFileSync(join(root, f), 'utf8'));
 }
 
 export async function collectFeatureRatchetDeclarations(): Promise<CollectedRatchetDeclarations[]> {

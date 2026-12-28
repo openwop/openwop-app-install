@@ -24,6 +24,7 @@ import { OpenwopError } from '../../types.js';
 import { getProject, updateProject, type Project } from '../projects/projectsService.js';
 import { getDocument } from '../documents/documentsService.js';
 import type { LedgerPatch, LedgerState, TeamLedger, TeamLedgerDelta } from './types.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 
 declarePiiFields('teamLedger.delta', ['why']);
 // Census wave F — the store namespaces, so the census sees both as subject data;
@@ -472,5 +473,13 @@ export async function exportTeamLedgerSubject(tenantId: string, subjectKey: stri
     ...(seenRows.length ? { teamLedgerSeen: seenRows } : {}),
     ...(owned.length ? { teamLedgersOwned: owned } : {}),
     ...(deltaRows.length ? { teamLedgerDeltas: deltaRows } : {}),
+  };
+}
+
+/** ADR 1227 P5 (ADR 0820 §7) — the workspace's project ledgers and their deltas, read only. */
+export async function exportLedgerRows(tenantId: string): Promise<FeatureDataSections> {
+  return {
+    ledgers: (await ledgers.listForTenantIndexed(tenantId)).filter((l) => l.tenantId === tenantId),
+    deltas: (await deltas.listForTenantIndexed(tenantId)).filter((d) => d.tenantId === tenantId),
   };
 }

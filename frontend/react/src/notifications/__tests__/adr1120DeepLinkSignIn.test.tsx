@@ -10,7 +10,7 @@ import type { useNotificationStore as RealStore } from '../notificationStore.js'
 
 type StoreState = ReturnType<typeof RealStore.getState>;
 const storeState: Partial<StoreState> = {
-  notifications: [], unreadCount: 0, loading: false, error: null,
+  notifications: [], unreadCount: 0, preferences: { globalMute: false, types: [], quietHours: { enabled: false, start: '22:00', end: '08:00', days: [], allowUrgent: true }, version: 1 }, snooze: vi.fn(), loading: false, error: null,
   refresh: vi.fn(), markAllRead: vi.fn(), markAsRead: vi.fn(), markAsUnread: vi.fn(), archive: vi.fn(), delete: vi.fn(),
 } as Partial<StoreState>;
 vi.mock('../notificationStore.js', () => ({

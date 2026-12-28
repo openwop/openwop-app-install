@@ -19,6 +19,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import { canonicalHost, isPlatformHost, resolveCustomHost } from '../host/customDomains.js';
 import { ownerPublicRuntimeLapsed } from '../host/publicLapse.js';
+import { sendBusyPage } from './busyPage.js';
 import { sendError } from './errorEnvelope.js';
 import { markBoundSite, type BoundSite } from '../host/boundSite.js';
 import { sendSiteRedirect, siteRedirectRule } from '../host/siteRedirects.js';
@@ -184,6 +185,10 @@ function orgFromPath(rawPath: string): string | null {
 //   - a served request is charged to a per-(host, client IP) share first, and
 //     only then to the host-wide ceiling, so one IP cannot spend the host's
 //     budget and a distributed flood is still capped.
+// CORRECTED 2026-12-27: the runtime's own files (`/_rt/`: styles, fonts, scripts) had
+// been charged to the page budget. A first visit asks for about ten of them, so some 50
+// new visitors in a minute spent the host's 600 and the rest got a JSON 429. They are
+// fixed, cached files and have a budget of their own now.
 // The client IP is `host/clientIp.ts` (the trusted-proxy walk), never a raw
 // X-Forwarded-For.
 const WINDOW_MS = 60_000;
@@ -198,7 +203,7 @@ const envLimit = (name: string, fallback: number): number => {
   const raw = Number(process.env[name]);
   return Number.isFinite(raw) && raw > 0 ? raw : fallback;
 };
-/** Host-wide ceiling for page/asset/store requests (unchanged default). */
+/** Host-wide ceiling for page and store requests (unchanged default). */
 const domainLimit = (): number => envLimit('OPENWOP_CUSTOM_DOMAIN_REQS_PER_MIN', 600);
 /** One client IP's share of a host's page budget. */
 const domainIpLimit = (): number => envLimit('OPENWOP_CUSTOM_DOMAIN_IP_REQS_PER_MIN', 120);
@@ -206,6 +211,10 @@ const domainIpLimit = (): number => envLimit('OPENWOP_CUSTOM_DOMAIN_IP_REQS_PER_
 const beaconLimit = (): number => envLimit('OPENWOP_CUSTOM_DOMAIN_BEACON_REQS_PER_MIN', 1200);
 /** One client IP's share of a host's beacon budget. */
 const beaconIpLimit = (): number => envLimit('OPENWOP_CUSTOM_DOMAIN_BEACON_IP_REQS_PER_MIN', 240);
+/** Host-wide ceiling for the runtime's own files (`/_rt/`). */
+const fileLimit = (): number => envLimit('OPENWOP_CUSTOM_DOMAIN_FILE_REQS_PER_MIN', 6000);
+/** One client IP's share of a host's file budget (an office of new visitors is one IP). */
+const fileIpLimit = (): number => envLimit('OPENWOP_CUSTOM_DOMAIN_FILE_IP_REQS_PER_MIN', 600);
 /** Paths no bound host serves, per client IP across all hosts. */
 const missIpLimit = (): number => envLimit('OPENWOP_CUSTOM_DOMAIN_MISS_IP_REQS_PER_MIN', 60);
 
@@ -222,10 +231,27 @@ function over(windows: Windows, key: string, now: number, limit: number, bound: 
 
 /** Charge a served request: the IP's share first (a spent share is refused
  *  WITHOUT touching the host budget), then the host ceiling. */
-function overServed(host: string, ip: string, beacon: boolean, now: number): boolean {
-  const cls = beacon ? 'beacon' : 'page';
-  if (over(ipWindows, `${cls}|${host}|${ip}`, now, beacon ? beaconIpLimit() : domainIpLimit(), 50_000)) return true;
-  return over(hostWindows, `${cls}|${host}`, now, beacon ? beaconLimit() : domainLimit(), 10_000);
+function overServed(host: string, ip: string, cls: ServedClass, now: number): boolean {
+  const [perIp, perHost] = cls === 'beacon' ? [beaconIpLimit(), beaconLimit()] : cls === 'file' ? [fileIpLimit(), fileLimit()] : [domainIpLimit(), domainLimit()];
+  if (over(ipWindows, `${cls}|${host}|${ip}`, now, perIp, 50_000)) return true;
+  return over(hostWindows, `${cls}|${host}`, now, perHost, 10_000);
+}
+
+type ServedClass = 'page' | 'file' | 'beacon';
+/** Which budget a served path that is no document spends. */
+const servedClass = (path: string, orgId: string): ServedClass => (isBeaconPath(path) ? 'beacon' : isRuntimeFile(path, orgId) ? 'file' : 'page');
+
+/** `…/public/<org>/_rt/<file>`: one of the visitor runtime's own files. */
+function isRuntimeFile(path: string, orgId: string): boolean {
+  const rt = `${vendorPath('/public')}/${encodeURIComponent(orgId)}/_rt/`;
+  return path.startsWith(rt) && !path.slice(rt.length).includes('/');
+}
+
+/** The refusal. Someone reading a page gets a page; a script or a file request gets the envelope. */
+function sendBusy(req: Request, res: Response, page: boolean, language?: string): void {
+  if (page && sendBusyPage(req, res, language)) return;
+  res.setHeader('Retry-After', '60');
+  sendError(res, 429, 'rate_limited', 'This site is receiving too many requests. Try again shortly.');
 }
 
 /** Test-only: forget every window. */
@@ -285,9 +311,7 @@ function pagesHostDocument(method: string, rest: string, orgId: string): ReturnT
 function pagesHostRuntimeOrg(path: string): string | null {
   const orgId = orgFromPath(path);
   if (orgId === null) return null;
-  if (isBeaconPath(path)) return orgId;
-  const rt = `${vendorPath('/public')}/${encodeURIComponent(orgId)}/_rt/`;
-  return path.startsWith(rt) && !path.slice(rt.length).includes('/') ? orgId : null;
+  return isBeaconPath(path) || isRuntimeFile(path, orgId) ? orgId : null;
 }
 
 /**
@@ -333,8 +357,9 @@ async function servePagesHost(req: Request, res: Response, next: NextFunction, h
   if (!orgId || !tenantId) { miss(); return; }
 
   // One workspace's busy page must not spend the others' budget on a shared host.
-  if (overServed(`${host}/${orgId}`, ip, target === null && isBeaconPath(req.path), now)) {
-    sendError(res, 429, 'rate_limited', 'This site is receiving too many requests. Try again shortly.');
+  const cls = target === null ? servedClass(req.path, orgId) : 'page';
+  if (overServed(`${host}/${orgId}`, ip, cls, now)) {
+    sendBusy(req, res, target !== null, language);
     return;
   }
   if (target !== null && (req.method === 'GET' || req.method === 'HEAD')) {
@@ -346,7 +371,7 @@ async function servePagesHost(req: Request, res: Response, next: NextFunction, h
       return;
     }
   }
-  markBoundSite(res, { tenantId, orgId, hostname: host, pathPrefix: `/${orgPathSegment(orgId)}`, ...(language ? { language } : {}) });
+  markBoundSite(res, { tenantId, orgId, hostname: host, pathPrefix: `/${orgPathSegment(orgId)}`, ...(language ? { language } : {}), document: target !== null, ...(cls !== 'page' ? { siteCall: cls } : {}) });
   if (target !== null) req.url = target;
   next();
 }
@@ -379,7 +404,7 @@ export function customDomainMiddleware() {
       whiteLabel(res);
       // ADR 1015 — record the bound site for the prerender (runtime injection).
       const { target, language } = documentFor(req.method, req.path, bound.orgId);
-      const site: BoundSite = { tenantId: bound.tenantId, orgId: bound.orgId, hostname: host, ...(language ? { language } : {}) };
+      const site: BoundSite = { tenantId: bound.tenantId, orgId: bound.orgId, hostname: host, ...(language ? { language } : {}), document: target !== null };
       markBoundSite(res, site);
       // Classify BEFORE charging: a path this host does not serve is the guard's
       // own 404 and is charged only to the client's miss bucket.
@@ -399,12 +424,12 @@ export function customDomainMiddleware() {
         sendError(res, 404, 'not_found', 'Not found.');
         return;
       }
-      if (overServed(host, ip, !isDocument && isBeaconPath(req.path), now)) {
-        // H27-b — `detail` was a NEW TOP-LEVEL key (`additionalProperties: false`
-        // forbids it) carrying what is simply the envelope's `message`.
-        sendError(res, 429, 'rate_limited', 'This site is receiving too many requests. Try again shortly.');
+      const cls = isDocument ? 'page' : servedClass(req.path, bound.orgId);
+      if (overServed(host, ip, cls, now)) {
+        sendBusy(req, res, isDocument || saved !== null, language);
         return;
       }
+      if (cls !== 'page') markBoundSite(res, { ...site, siteCall: cls });
       // ADR 0820 §7 (G9) — hosting a customer domain IS the custom-domains product, so the
       // OWNER's lapse past the public grace window stops serving on the bound host with the
       // same uniform 404 a wrong-org path gets. Off unless OPENWOP_BILLING_PUBLIC_LAPSE_GRACE_DAYS

@@ -47,6 +47,7 @@ import { registerSubjectExporter, type SubjectExportSections } from '../../host/
 import { subjectKeyForms, mentionsSubject, ERASED, freeTextMentionForms } from '../../host/subjectErasureRedaction.js';
 import { rewriteRowsWithCas } from '../../host/subjectActorReattribution.js';
 import { isAssetServePath } from '../../host/assetServePath.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 
 /** One cast member — an opaque host-resolved `voiceId` (RFC 0105 does NOT enumerate
  *  voices) + persona text injected into the transcript prompt. */
@@ -1277,3 +1278,16 @@ export async function exportPodcastsSubject(tenantId: string, subjectKey: string
   };
 }
 registerSubjectExporter(exportPodcastsSubject, { mirrors: ['erasePodcastsSubject'] });
+
+/** ADR 1227 P5 (ADR 0820 §7) — the workspace's podcast shows, episodes and profiles, read
+ *  only. Rows are keyed `<tenant>:<id>`; the tenant is re-checked on each row. */
+export async function exportPodcastsData(tenantId: string): Promise<FeatureDataSections> {
+  const mine = async <T extends { tenantId: string }>(c: DurableCollection<T>): Promise<T[]> =>
+    (await c.listByPrefix(`${tenantId}:`)).filter((r) => r.tenantId === tenantId);
+  return {
+    shows: await mine(shows),
+    episodes: await mine(episodes),
+    episodeProfiles: await mine(episodeProfiles),
+    speakerProfiles: await mine(speakerProfiles),
+  };
+}

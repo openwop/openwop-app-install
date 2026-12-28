@@ -20,6 +20,9 @@
 export const RLS_ROUTE_REPLAYED: readonly string[] = [
   'appendChatMessage', 'appendEvent', 'claimRunExecution', 'createChatSession', 'deleteOrphanAgentRunActivity', 'getChatSession', 'getRun',
   'insertInterrupt', 'insertRun', 'listChatSessions', 'listRuns', 'listRunsByParent', 'mergeRunMetadata', 'updateRun',
+  // ADR 1185 ISO-10 batch 9 — the roster activity read (`GET /roster/:rosterId/activity`,
+  // `routes/agentOps.ts`), reached by its owner control.
+  'listAgentRunActivity',
   // ADR 1235 B1 — the run-lifecycle scenario (`rlsRunLifecycleScenario.ts`).
   // Its eleven targets, each through its real caller:
   'appendEffectEscape', 'claimInvocation', 'putInvocation', // step 1: the notification emitter, in a run
@@ -42,7 +45,7 @@ export const RLS_DIRECT_VERIFIED: readonly string[] = [
   'appendChatMessage', 'appendEffectEscape', 'appendEvent', 'appendEventsBatch', 'backfillParentTenant', 'backfillRunChildrenTenant',
   'casChatSessionTitle', 'claimChatSessionTitleSource', 'claimDispatchOutbox', 'claimIdempotentResponse', 'claimInvocation', 'claimOrphanedRuns',
   'claimRunExecution', 'clearRunRemoval', 'completeDispatchOutbox', 'completeIdempotentResponse', 'countAdmissionHolding', 'countPrunableEngineRows',
-  'countRowsMissingTenant', 'createChatSession', 'deleteAllTenantData', 'deleteChatSession', 'deleteOrphanAgentRunActivity', 'deleteRun',
+  'countRowsMissingTenant', 'countTenantData', 'createChatSession', 'deleteAllTenantData', 'deleteChatSession', 'deleteOrphanAgentRunActivity', 'deleteRun',
   'deleteWorkspaceFile', 'dispatchOutboxStats', 'getChatSession', 'getDispatchOutbox', 'getRun', 'getRunsByIds', 'getWorkspaceFile',
   'hasRunForWorkflow', 'insertInterrupt', 'insertRun', 'listAgentRunActivity', 'listChatMessagesByAuthor', 'listChatSessions', 'listDispatchOutbox',
   'listHostExtTenantActivity', 'listOpenInterruptsForTenant', 'listRunIdsWithLiveDependents', 'listRunSummaries', 'listRuns', 'listRunsByParent',

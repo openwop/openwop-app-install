@@ -302,9 +302,9 @@ async function emailSignerCompletion(req: SignRequest, signerId: string, to: str
   }
 }
 
-async function emailSigner(req: SignRequest, signerId: string, to: string, url: string): Promise<boolean> {
+async function emailSigner(req: SignRequest, signerId: string, to: string, url: string, key = `invite:${signerId}`): Promise<boolean> {
   try {
-    const out = await sendTransactional<SignEmailData>(SIGN_REQUEST_KIND, { to, data: { title: req.title, url }, context: signMailContext(req, `invite:${signerId}`) });
+    const out = await sendTransactional<SignEmailData>(SIGN_REQUEST_KIND, { to, data: { title: req.title, url }, context: signMailContext(req, key) });
     return out.sent;
   } catch (err) {
     log.warn('signer invite email failed', { error: err instanceof Error ? err.message : String(err) });
@@ -491,6 +491,96 @@ export async function declineSign(resourceId: string, nowMs: number): Promise<{ 
     crmMutated({ entity: 'sign-request', verb: 'declined', tenantId: after.tenantId, orgId: after.orgId, actor: `signer:${signer.signerId}`, entityId: after.signRequestId });
   }
   return { status: after.status };
+}
+
+// ── resend an invite (authed requester) ─────────────────────────────────────
+
+/** One resend a day per signer: the firm's reminder, not a way to mail someone at will. */
+export const INVITE_RESEND_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Issue 7219 — email a fresh link to each signer whose turn it is, keeping the
+ * signatures already given and the content hash. Before this, a lost email meant
+ * voiding the request and collecting every signature again.
+ *
+ * The day's slot is claimed under CAS BEFORE the send, so two clicks send one email.
+ * The old link stops working only once the new one is accepted for delivery: a failed
+ * send gives the slot back and leaves the signer's present link working.
+ */
+export async function resendSignerInvite(input: {
+  tenantId: string; orgId: string; signRequestId: string; actor: string; baseUrl: string; nowMs: number;
+}): Promise<{ status: SignRequest['status']; resentTo: string[] } | null> {
+  const { tenantId, orgId, signRequestId, nowMs } = input;
+  const guard = await getSignRequest(tenantId, orgId, signRequestId); // org guard (IDOR), as void
+  if (!guard) return null;
+
+  const at = new Date(nowMs).toISOString();
+  let due: Signer[] = [];
+  const claim = (cur: SignRequest): SignRequest => {
+    if (cur.status === 'voided' || cur.status === 'declined' || cur.status === 'completed') {
+      throw new OpenwopError('conflict', 'This request is closed, so there is no invite to send again.', 409, { reason: 'terminal', status: cur.status });
+    }
+    // An erased signer's address is a marker, not an address.
+    const waiting = cur.signers.filter((s) => s.status === 'pending' && isSignersTurn(cur, s) && s.email.includes('@'));
+    if (waiting.length === 0) throw new OpenwopError('conflict', 'No signer is waiting for an invite.', 409, { reason: 'no_signer_waiting' });
+    const nextAt = (s: Signer): number => (s.inviteResentAt ? Date.parse(s.inviteResentAt) + INVITE_RESEND_INTERVAL_MS : 0);
+    due = waiting.filter((s) => nextAt(s) <= nowMs);
+    if (due.length === 0) {
+      const retryAfterSeconds = Math.ceil((Math.min(...waiting.map(nextAt)) - nowMs) / 1000);
+      throw new OpenwopError('rate_limited', 'This invite was already sent again in the last 24 hours.', 429, { reason: 'invite_resend_daily', retryAfterSeconds });
+    }
+    const ids = new Set(due.map((s) => s.signerId));
+    return { ...cur, signers: cur.signers.map((s) => (ids.has(s.signerId) ? { ...s, inviteResentAt: at } : s)) };
+  };
+  claim(guard); // the request's own refusals first, so they are not hidden behind the email one
+
+  const origin = input.baseUrl.trim();
+  if (!origin || !(await transactionalEmailReady({ tenantId, orgId, actingUserId: guard.createdBy }))) {
+    throw new OpenwopError('conflict', 'This workspace cannot send email yet, so the invite was not sent. The signer’s present link still works.', 409, { reason: 'email_not_ready' });
+  }
+
+  const { req } = await transitionSignRequest(signRequestId, claim);
+  if (!req) return null;
+
+  const { purgeLinksForResource } = await import('../sharing/sharingService.js');
+  const resentTo: string[] = [];
+  const failed = new Map<string, string | undefined>(); // signerId → the slot to restore
+  for (const s of due) {
+    const resourceId = `${signRequestId}:${s.signerId}`;
+    const token = await mintSignerToken(tenantId, orgId, signRequestId, s.signerId);
+    // A key of its own: under the first invite's key the send ledger would skip it.
+    if (token && await emailSigner(req, s.signerId, s.email, `${origin}/sign/${token}`, `invite:${s.signerId}:${at}`)) {
+      rememberMintedTokenForTest(resourceId, token);
+      await purgeLinksForResource(tenantId, 'sign_request', resourceId, token);
+      resentTo.push(s.signerId);
+      continue;
+    }
+    if (token) {
+      const { revokeLink } = await import('../sharing/sharingService.js');
+      await revokeLink(tenantId, orgId, token);
+    }
+    failed.set(s.signerId, s.inviteResentAt);
+  }
+
+  if (failed.size > 0) {
+    await transitionSignRequest(signRequestId, (cur) => ({
+      ...cur,
+      signers: cur.signers.map((s) => {
+        if (!failed.has(s.signerId) || s.inviteResentAt !== at) return s;
+        const { inviteResentAt: _claimed, ...rest } = s;
+        const before = failed.get(s.signerId);
+        return before !== undefined ? { ...rest, inviteResentAt: before } : rest;
+      }),
+    }));
+  }
+  // Signed, declined or voided while we were sending: that revoked the links before ours existed.
+  const now = await getSignRequestById(signRequestId);
+  if (now && (now.status === 'voided' || now.status === 'declined' || now.status === 'completed')) await revokeAllSignerTokens(tenantId, now);
+  if (resentTo.length === 0) {
+    throw new OpenwopError('upstream_unavailable', 'The invite email was not accepted for delivery. The signer’s present link still works.', 502, { reason: 'invite_not_sent' });
+  }
+  crmMutated({ entity: 'sign-request', verb: 'invite-resent', tenantId, orgId, actor: input.actor, entityId: signRequestId });
+  return { status: now?.status ?? req.status, resentTo };
 }
 
 // ── void (authed requester) ────────────────────────────────────────────────

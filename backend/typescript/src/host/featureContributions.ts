@@ -83,6 +83,33 @@ export interface FeatureHostContributions {
    *  slot whose owner is not composed is a logged no-op. Same contract as the slot:
    *  idempotent and tolerant of a concurrent second run. */
   appMigrations?: Readonly<Record<string, AppMigrationRun>>;
+  /** Issue 7823 — an adopter's own tutorials, which REPLACE the stock ones in the
+   *  tutorials catalog route, the Tutor's tools and the workflow surface. The text a
+   *  reader sees lives in the adopter's frontend library; this is what the server needs
+   *  to list, describe and link it. One feature per build may declare it. */
+  tutorialLibrary?: TutorialLibraryDeclaration;
+}
+
+/** Issue 7823 — one adopter tutorial, as the server knows it. */
+export interface TutorialSeedDeclaration {
+  /** The same id as in the frontend library. */
+  id: string;
+  title: string;
+  description: string;
+  /** In order. Name the steps to have a learner's progress counted against them. */
+  phases: ReadonlyArray<{ title: string; goal?: string; steps?: ReadonlyArray<{ id: string; title: string }> }>;
+  /** The routes it teaches. */
+  surfaces?: readonly string[];
+  category?: 'getting-started' | 'build' | 'marketing' | 'commerce';
+  goal?: string;
+  estimatedMinutes?: number;
+  difficulty?: 'beginner' | 'intermediate' | 'advanced';
+}
+export interface TutorialLibraryDeclaration {
+  tutorials: readonly TutorialSeedDeclaration[];
+  /** Where the adopter mounts the reader; a tutorial opens at `<readerPath>/<id>`.
+   *  Default `/tutorials`. */
+  readerPath?: string;
 }
 
 /** ADR 1241 S4 — one feature's half of an app migration (see `appMigrations`). */
@@ -99,6 +126,7 @@ const projected = new Map<string, string>();
 const projectedSchemaCarrying = new Set<string>();
 const replayAdmissionOwners = new Map<string, string>();
 const replayAdmissionFns = new Map<string, ReplayAdmission>();
+let tutorialLibrary: { featureId: string; library: TutorialLibraryDeclaration } | undefined;
 /** migration name → (feature id → body). Several owners may share one slot. */
 let appMigrationBodies = new Map<string, Map<string, AppMigrationRun>>();
 /** ADR 1241 S4 review — which features are COMPOSED, and whether the composed list had an
@@ -113,6 +141,8 @@ const KB_NAMESPACE = /^_[a-z][a-z0-9-]{1,62}$/;
 const KB_MANAGED_SOURCE = /^[a-z][a-z0-9-]{1,62}$/;
 const TOGGLE_ID = /^[a-z][a-z0-9-]{1,62}$/;
 const NODE_TYPE_ID = /^[a-z][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$/;
+const TUTORIAL_ID = /^[a-z0-9][a-z0-9-]{0,95}$/;
+const APP_PATH = /^(\/[a-z0-9][a-z0-9-]*)+$/;
 const APP_MIGRATION_NAME = /^[a-z][a-z0-9-]{1,80}$/;
 
 function collectAppMigrations(features: ReadonlyArray<Pick<BackendFeature, 'id' | 'hostContributions'> | undefined>): Map<string, Map<string, AppMigrationRun>> {
@@ -127,6 +157,22 @@ function collectAppMigrations(features: ReadonlyArray<Pick<BackendFeature, 'id' 
     }
   }
   return out;
+}
+
+/** Issue 7823 — refused at boot, where the adopter can fix it, never dropped at read time. */
+function recordTutorialLibrary(featureId: string, library: TutorialLibraryDeclaration): void {
+  const bad = (why: string): never => { throw new Error(`tutorial library declared by '${featureId}': ${why} (issue 7823)`); };
+  if (tutorialLibrary) bad(`'${tutorialLibrary.featureId}' already declares one; a build has one library`);
+  if (library.readerPath !== undefined && !APP_PATH.test(library.readerPath)) bad(`readerPath '${library.readerPath}' does not match ${APP_PATH}`);
+  if (library.tutorials.length === 0) bad('it is empty; leave it out to keep the stock tutorials');
+  const seen = new Set<string>();
+  for (const t of library.tutorials) {
+    if (!TUTORIAL_ID.test(t.id)) bad(`tutorial id '${t.id}' does not match ${TUTORIAL_ID}`);
+    if (seen.has(t.id)) bad(`tutorial id '${t.id}' is listed twice`);
+    if (!t.title.trim() || !t.description.trim()) bad(`tutorial '${t.id}' needs a title and a description`);
+    seen.add(t.id);
+  }
+  tutorialLibrary = { featureId, library };
 }
 
 /** what → the host's own values, handed over by the host module at load. */
@@ -181,6 +227,7 @@ export function recordFeatureHostContributions(features: ReadonlyArray<Pick<Back
       if (owner !== null && !TOGGLE_ID.test(owner)) throw new Error(`kb managed source '${source}' declared by '${f.id}' names owner '${String(owner)}', which is neither a toggle id nor null (ADR 1031 round 3)`);
       kbManagedOwner.set(source, owner);
     }
+    if (f.hostContributions.tutorialLibrary) recordTutorialLibrary(f.id, f.hostContributions.tutorialLibrary);
     const nodes = f.hostContributions.projectableComputeNodes ?? [];
     add(projected, 'projected compute node', f.id, nodes.map((n) => n.typeId), NODE_TYPE_ID);
     for (const n of nodes) if (n.schemaCarrying) projectedSchemaCarrying.add(n.typeId);
@@ -227,6 +274,8 @@ export const featureComposed = (featureId: string): boolean => composedIds.has(f
 /** ADR 1241 S4 review — import-cycle holes in the composed list (an undefined entry has no id,
  *  so "absent" cannot be told from "broken" while there is one). */
 export const featureCompositionHoles = (): number => composedHoles;
+/** Issue 7823 — the adopter's tutorial library, or undefined for the stock one. */
+export const featureTutorialLibrary = (): TutorialLibraryDeclaration | undefined => tutorialLibrary?.library;
 /** typeId → declaring feature, for tests and the census. */
 export const featureReplayAdmissionOwners = (): Array<{ typeId: string; featureId: string }> =>
   [...replayAdmissionOwners].map(([typeId, featureId]) => ({ typeId, featureId }));

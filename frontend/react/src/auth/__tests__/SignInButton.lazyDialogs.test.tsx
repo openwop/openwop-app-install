@@ -111,6 +111,21 @@ describe('SignInButton — lazy dialogs, eager side effects (CLNP-8)', () => {
     }
   });
 
+  it('signing out with unsent offline writes asks first, and No keeps them (ADR 0873 D14)', async () => {
+    h.user = { displayName: 'Ada Lovelace', email: 'ada@example.test', uid: 'u1', photoURL: null, providerIds: ['google.com'] };
+    localStorage.setItem('openwop-app.queued-write:1', '{}');
+    const ask = vi.spyOn(window, 'confirm').mockReturnValue(false); // the fallback when no ConfirmRoot is mounted
+    mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Ada Lovelace' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: /sign out/i }));
+    await waitFor(() => expect(ask).toHaveBeenCalledWith(expect.stringContaining('1 unsent change?')));
+    expect(localStorage.getItem('openwop-app.queued-write:1')).toBe('{}');
+    ask.mockReturnValue(true);
+    fireEvent.click(await screen.findByRole('menuitem', { name: /sign out/i }));
+    await waitFor(() => expect(localStorage.getItem('openwop-app.queued-write:1')).toBeNull());
+    ask.mockRestore();
+  });
+
   it('Download My Data says "Preparing" through the polite region and stays focusable (DMD-2)', async () => {
     h.user = { displayName: 'Ada Lovelace', email: 'ada@example.test', uid: 'u1', photoURL: null, providerIds: ['google.com'] };
     mount();

@@ -21,6 +21,7 @@ import { RunProvenancePanel } from './RunProvenancePanel.js';
 import { RunAnalyticsPanel } from './RunAnalyticsPanel.js';
 import { RunFeedback } from './RunFeedback.js';
 import { RunOpsPanel } from './RunOpsPanel.js';
+import { RunActorTrailPanel } from './RunActorTrailPanel.js';
 import { RunCompensationPanel } from './RunCompensationPanel.js';
 import { RunMemoryPanel } from './RunMemoryPanel.js';
 import { RunConversationPanel } from './RunConversationPanel.js';
@@ -706,6 +707,7 @@ function RunDetailView() {
           table. It owns its own read and its own permission gate, so it fails
           independently of the rest of this page. */}
       <RunCompensationPanel runId={runId} />
+      <RunActorTrailPanel runId={runId} status={snapshot?.status} />
       <RunMemoryPanel runId={runId} events={events} status={snapshot?.status} />
 
       <div className="card">

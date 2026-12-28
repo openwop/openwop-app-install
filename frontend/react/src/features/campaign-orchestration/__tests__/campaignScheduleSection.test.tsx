@@ -22,6 +22,7 @@ const h = vi.hoisted(() => ({ updateCampaign: vi.fn() }));
 vi.mock('../campaignStudioClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), updateCampaign: h.updateCampaign }));
 
 import { CampaignScheduleSection, scheduleDays } from '../CampaignScheduleSection.js';
+import { CampaignAdTargetSection } from '../CampaignAdTargetSection.js';
 
 const BASE: MarketingCampaign = {
   id: 'cmp_a', tenantId: 't1', orgId: 'org-a', briefId: 'b1', name: 'Spring push', status: 'draft',
@@ -116,5 +117,35 @@ describe('CMP-01 — campaign dates', () => {
     expect(scheduleDays({ startDate: '2027-03-01' })).toBeNull();
     expect(scheduleDays({ startDate: '2027-03-02', endDate: '2027-03-01' })).toBeNull();
     expect(scheduleDays(undefined)).toBeNull();
+  });
+});
+
+describe('ADR 0167 (addition 2026-12-26) — where approved ads go, on the same Plan step', () => {
+  const type = (label: RegExp, value: string): void => { fireEvent.change(screen.getByLabelText(label), { target: { value } }); };
+  const save = (): HTMLButtonElement => screen.getByRole('button', { name: 'Save ad account' }) as HTMLButtonElement;
+
+  it('says approved ads become a document until an account is chosen; never answers Google\'s declaration', async () => {
+    const onSaved = vi.fn();
+    h.updateCampaign.mockImplementation(async (_id: string, patch: Partial<MarketingCampaign>) => ({ ...BASE, ...patch }));
+    render(<CampaignAdTargetSection campaign={BASE} onSaved={onSaved} />);
+    expect(screen.getByText('No ad account chosen. Approved ads become a draft document.')).toBeTruthy();
+    type(/^Ad platform/, 'google');
+    type(/^Ad account ID/, '123-456-7890');
+    type(/^Landing page/, 'https://acme.test/x');
+    type(/^Starting daily budget/, '25.50');
+    type(/^Currency/, 'usd');
+    expect(save().disabled).toBe(true); // the declaration is still unanswered
+    type(/^EU political advertising/, 'does_not_contain');
+    fireEvent.click(save());
+    await waitFor(() => expect(h.updateCampaign).toHaveBeenCalledWith('cmp_a', { adTarget: { platform: 'google', adAccountId: '123-456-7890', landingUrl: 'https://acme.test/x', dailyBudgetMinor: 2550, currency: 'USD', euPoliticalAdvertising: 'does_not_contain' } }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalled());
+  });
+
+  it('shows the saved account and Clear sends null', async () => {
+    render(<CampaignAdTargetSection campaign={{ ...BASE, adTarget: { platform: 'meta', adAccountId: 'act_1', landingUrl: 'https://acme.test/', dailyBudgetMinor: 2500, currency: 'USD', pageId: '9' } }} onSaved={vi.fn()} />);
+    expect(screen.getByTestId('campaign-ad-target-current').textContent).toBe('Meta account act_1, $25.00 a day, created paused.');
+    h.updateCampaign.mockResolvedValueOnce(BASE);
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    await waitFor(() => expect(h.updateCampaign).toHaveBeenCalledWith('cmp_a', { adTarget: null }));
   });
 });

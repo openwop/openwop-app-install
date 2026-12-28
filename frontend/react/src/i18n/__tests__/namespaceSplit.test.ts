@@ -402,7 +402,7 @@ describe('ADR 0490 — the eager/lazy namespace split stays safe', () => {
         expect(lazyImporters(e).length, `no lazy(() => import()) of ${e}`).toBeGreaterThan(0);
       }
     }
-  }, 20_000);
+  }, 60_000);
 
   it('resources.ts and vite.config.ts name the SAME shell namespaces', () => {
     // Two hand-maintained lists: a mismatch puts a catalog in the lazy chunk

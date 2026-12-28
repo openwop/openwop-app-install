@@ -134,6 +134,37 @@ run like any other, so a replay or fork reads the recorded result instead of
 extracting again. `readAttachmentText` exists only on a tool's scope, never on
 a node's.
 
+### D6 — `keepAttachment`: a turn's file into the Media library (2026-12-26, issue 7221)
+
+`userTurn.keepAttachment(id, { name?, folderId?, orgId? })` copies one of the turn's
+attachments into an org's Media library and returns `{ assetId }`.
+
+- It is present only for a tool whose declared `effect` is `write`, on top of D2's
+  `contentTrust: 'untrusted'`. It exists wherever `userTurn` does, so never on a
+  channel, fork, scheduled or system turn.
+- The bytes come from the turn's own parts (D1's rule). A file a project owns, or one
+  stamped for a different org, is refused: a copy must not widen who reads it.
+- Media registers the keeper at boot (`registerAttachmentKeeper`). It runs the upload
+  route's own path (`features/media/uploadIntake.ts` `storeUpload`): write access to the
+  org, type, size, quota and dedup. The asset is the person's upload. `folderId` is a
+  Media collection. `orgId` was not in the request; it may be left out only when the
+  workspace has one org, because guessing among several would file it in the wrong place.
+- Idempotent by content: the same bytes in the same place give the same asset, so a
+  retried call makes no second one.
+
+**An approved call gets the message it was asked on.** ADR 1156 P2 runs an approved
+call on the person's NEXT message, and that message's `userTurn` was handed to it. So
+`att-1` named a different file, or none. The call now gets the turn its `askId` names,
+read back from the stored conversation, and only when that message was the owner's own.
+The approval row keeps a keyed digest of it (`askedTurnDigest`) and the stored turn must
+match: a turn that times out after asking is never stored, and the next message, perhaps
+a participant's, takes its index (found in review). Otherwise the call gets no
+`userTurn`. This applies to `readAttachmentText` too. An approval recorded before this
+change has no digest, so its call gets none.
+
+One approval answers for one call. A second identical call in the same turn, and any call
+of a tool approved for the whole conversation, reads the current message's files.
+
 ## The wire
 
 None. `BundleScope` is the host's in-process tool context. The tool loop, its

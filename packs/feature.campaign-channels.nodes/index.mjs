@@ -1322,8 +1322,41 @@ function firstAdCopy(draft, platform) {
   return { headline: str(v.headline).trim(), ...(str(v.description).trim() ? { description: str(v.description).trim() } : {}), ...(str(v.cta).trim() ? { ctaText: str(v.cta).trim() } : {}) };
 }
 
+/**
+ * ADR 0167 (addition 2026-12-26) — the ad account chosen on the run's own campaign.
+ * Asked only when the step was given no account. The host answers from the run's tag.
+ * No campaign, none chosen, or orchestration off: `target` is null and the draft
+ * becomes a document, as before. Any other refusal fails typed: a campaign that
+ * chose an account must not quietly get a document instead.
+ */
+async function campaignAdTarget(ctx) {
+  const orch = ctx.features && ctx.features['campaign-orchestration'];
+  if (!orch || typeof orch.adTarget !== 'function') return { target: null };
+  let read;
+  try {
+    read = await orch.adTarget({});
+  } catch (e) {
+    if (e && e.code === 'host_capability_disabled') return { target: null };
+    return { error: { code: 'ad_target_unreadable', message: `The campaign's ad account could not be read, so nothing was published. ${e instanceof Error ? e.message : ''}`.trim() } };
+  }
+  if (read && read.found === true) return { target: read.target ?? null };
+  const err = (read && read.error) || {};
+  if (str(err.code) === 'not_a_campaign_run') return { target: null };
+  return { error: { code: str(err.code) || 'ad_target_unreadable', message: str(err.message) || "The campaign's ad account could not be read, so nothing was published." } };
+}
+
 export async function publishAdVariants(ctx) {
-  const i = ctx.inputs ?? {};
+  let i = ctx.inputs ?? {};
+  if (!str(i.adAccountId)) {
+    const chosen = await campaignAdTarget(ctx);
+    if (chosen.error) return { status: 'failed', error: chosen.error };
+    // The whole choice or none of it: an account never pairs with a stray input
+    // meant for another platform.
+    if (chosen.target) {
+      const { platform, adAccountId, landingUrl, dailyBudgetMinor, pageId, identityId, euPoliticalAdvertising } = chosen.target;
+      i = { ...i, platform, adAccountId, landingUrl, dailyBudgetMinor, pageId, identityId, euPoliticalAdvertising };
+    }
+  }
   // Real outbound dispatch (ADR 0167) is requested ONLY when the caller targets a
   // real ad account (adAccountId). The human approves the draft upstream; the
   // adapter creates a PAUSED campaign (no auto-spend). No account, no connection,

@@ -18,18 +18,22 @@ import { tenantOf } from '../features/featureRoute.js';
 import { createLink, purgeLinksForResource, resolveActiveResource } from '../features/sharing/sharingService.js';
 import { getOrg, type Scope } from '../host/accessControlService.js';
 import {
-  anySurfaceAdmits, assertGrantAuthority, auditCollaboratorSectionRead, bindCollaborator, checkGrantUse, createCollaborator, extendGrant, getCollaborator, grantAccess, grantResourceKind,
+  anySurfaceAdmits, assertGrantAuthority, auditCollaboratorAssetRead, auditCollaboratorSectionAction, auditCollaboratorSectionRead, bindCollaborator, checkGrantUse, createCollaborator, extendGrant, getCollaborator, grantAccess, grantResourceKind,
   grantScopeOf, kindAdmits, projectForGrant, kindCollaborationOn, listCollaborationAudit, listCollaborators, listGrantableResources, listGrants, revokeGrant,
   usableGrantsForUser, type ExternalCollaborator, type GrantUse,
 } from '../host/externalCollaborators.js';
 import { startCollaboratorExpiryNotices } from '../host/externalCollaboratorExpiry.js';
-import { runCollaboratorTurn } from '../host/collaboratorTurn.js';
+import { holdWithinDailyAllowance, runCollaboratorTurn } from '../host/collaboratorTurn.js';
 import { clearTurnMemory, readTurnMemory, registerCollaboratorTurnMemory } from '../host/collaboratorTurnMemory.js';
 import { clearGrantAttachments, deleteAttachment, registerCollabAttachments, storeAttachment, viewOf } from '../host/collabAttachments.js';
 import { scannerRequiredButMissing } from '../host/uploadScan.js';
 import { registerCollabProposalGate } from '../host/collabProposals.js';
 import { clientScopeOf } from '../host/grantScope.js';
-import { grantViewSection, grantViewSectionsFor, readGrantViewSection } from '../host/grantViewSections.js';
+import { featureRefusal, grantSectionAsset, grantViewSection, grantViewSectionAction, grantViewSectionsFor, readGrantViewSection } from '../host/grantViewSections.js';
+import { assetServeHeaders } from '../host/assetServeHeaders.js';
+import { mediaCopyOf } from '../host/inMemorySurfaces.js';
+import { validateToolInput } from '../host/toolSchemaValidation.js';
+import { createLogger } from '../observability/logger.js';
 import { takeShared } from '../host/sharedRateLimit.js';
 import type { Storage } from '../storage/storage.js';
 
@@ -73,8 +77,13 @@ async function requireAnySurface(tenantId: string, orgId: string): Promise<void>
   if (!(await anySurfaceAdmits(tenantId, orgId))) throw new OpenwopError('not_found', 'Not found.', 404, {});
 }
 
+const log = createLogger('routes.externalCollaborators');
+
 /** ADR 1099 D10 — section reads (and lists) per grant per minute. */
 const SECTION_READS_PER_GRANT_MIN = 120;
+/** ADR 1099 D11 — file reads per grant per minute, apart from the section budget: a
+ *  section of pictures must not use up the page's own reads. */
+const SECTION_FILES_PER_GRANT_MIN = 300;
 
 export function registerExternalCollaboratorRoutes(app: Express, storage: Storage): void {
   startCollaboratorExpiryNotices();
@@ -143,11 +152,11 @@ export function registerExternalCollaboratorRoutes(app: Express, storage: Storag
 
   /** ADR 1099 P3d — the collaborator's conversation with the agent, read back (the
    *  portal shows it) or cleared to start over. Their own grant only; uniform 404. */
-  const conversationUse = async (req: Request): Promise<GrantUse> => {
+  const conversationUse = async (req: Request, action: GrantUse['grant']['actions'][number] = 'view'): Promise<GrantUse> => {
     const user = await resolveCallerUser(req);
     let use: GrantUse;
     try {
-      use = await checkGrantUse({ grantId: req.params.grantId, via: { userId: user.userId }, action: 'view' });
+      use = await checkGrantUse({ grantId: req.params.grantId, via: { userId: user.userId }, action });
     } catch {
       throw new OpenwopError('not_found', 'Not found.', 404, {});
     }
@@ -211,7 +220,7 @@ export function registerExternalCollaboratorRoutes(app: Express, storage: Storag
       res.set('Cache-Control', 'no-store'); // ADR 0887 S4
       const use = await conversationUse(req);
       await sectionBudget(use);
-      res.json({ sections: await grantViewSectionsFor(use.grant.resource.kind, use.tenantId) });
+      res.json({ sections: await grantViewSectionsFor(use.grant.resource.kind, use.tenantId, use.grant.actions) });
     } catch (err) { next(err); }
   });
   app.get('/host/openwop-app/collab/grants/:grantId/sections/:sectionId', async (req, res, next) => {
@@ -234,6 +243,69 @@ export function registerExternalCollaboratorRoutes(app: Express, storage: Storag
       }
       await audit(data.available === false ? 'least-view' : 'read');
       res.json({ data });
+    } catch (err) { next(err); }
+  });
+
+  /** ADR 1099 D11 — a file the section names, by library id. Every refusal is the
+   *  uniform 404. The bytes leave with the media door's own headers, and are never
+   *  cached: ending the grant must stop the next view. `?w=` as at the media door. */
+  app.get('/host/openwop-app/collab/grants/:grantId/sections/:sectionId/assets/:assetId', async (req, res, next) => {
+    try {
+      res.set('Cache-Control', 'no-store');
+      const use = await conversationUse(req);
+      const section = await grantViewSection(use.grant.resource.kind, req.params.sectionId, use.tenantId);
+      if (!section) throw new OpenwopError('not_found', 'Not found.', 404, {});
+      const limit = await takeShared({ scope: 'collab.section.asset', key: use.grant.grantId, limit: SECTION_FILES_PER_GRANT_MIN, windowS: 60, failure: 'open' });
+      if (!limit.allowed) throw new OpenwopError('rate_limited', 'Too many requests. Try again in a minute.', 429, { retryAfterS: limit.retryAfterS });
+      const entry = await grantSectionAsset(section, clientScopeOf(use), req.params.assetId);
+      if (!entry) throw new OpenwopError('not_found', 'Not found.', 404, {});
+      await auditCollaboratorAssetRead(use.tenantId, {
+        grantId: use.grant.grantId, collaboratorId: use.collaborator.collaboratorId, orgId: use.orgId, section: section.id, asset: req.params.assetId,
+      });
+      const width = typeof req.query.w === 'string' && /^\d{1,5}$/.test(req.query.w) ? Number(req.query.w) : 0;
+      const served = (width > 0 ? await mediaCopyOf(entry, width) : null) ?? entry;
+      for (const [k, v] of Object.entries(assetServeHeaders(served.contentType))) res.setHeader(k, v);
+      res.status(200).send(Buffer.from(served.contentBase64, 'base64'));
+    } catch (err) { next(err); }
+  });
+
+  /** ADR 1099 D12 — a section's button: one propose tool on typed input, no model.
+   *  The same grant check, daily allowance and hold as the agent's own call, so the
+   *  firm still approves each item and nothing is written here. */
+  app.post('/host/openwop-app/collab/grants/:grantId/sections/:sectionId/actions/:actionId', async (req, res, next) => {
+    try {
+      res.set('Cache-Control', 'no-store');
+      const seen = await conversationUse(req);
+      const section = await grantViewSection(seen.grant.resource.kind, req.params.sectionId, seen.tenantId);
+      const found = section && grantViewSectionAction(section.kind, section.id, req.params.actionId);
+      if (!section || !found) throw new OpenwopError('not_found', 'Not found.', 404, {});
+      const { action, tool } = found;
+      const use = await conversationUse(req, tool.action);
+      await sectionBudget(use);
+      const audit = (outcome: string): Promise<void> => auditCollaboratorSectionAction(use.tenantId, {
+        grantId: use.grant.grantId, collaboratorId: use.collaborator.collaboratorId, orgId: use.orgId, section: section.id, button: action.actionId, tool: tool.id, outcome,
+      });
+      const input: unknown = (req.body as { input?: unknown } | undefined)?.input ?? {};
+      if (typeof input !== 'object' || input === null || Array.isArray(input) || !validateToolInput(action.inputSchema, input as Record<string, unknown>).ok) {
+        await audit('invalid-input');
+        throw new OpenwopError('validation_error', 'This answer is not in the expected form.', 400, { field: 'input' });
+      }
+      let held;
+      try {
+        held = await holdWithinDailyAllowance(use, tool, clientScopeOf(use), input as Record<string, unknown>);
+      } catch (err) {
+        const refusal = featureRefusal(err);
+        await audit(refusal ? 'refused' : 'failed');
+        if (refusal) throw refusal;
+        log.warn('collab_section_action_failed', { section: section.id, button: action.actionId, error: err instanceof Error ? err.message : String(err) });
+        throw new OpenwopError('internal_error', 'This could not be sent right now.', 502, { reason: 'section_unavailable' });
+      }
+      if (held === 'capped') {
+        await audit('capped');
+        throw new OpenwopError('rate_limited', 'You have sent as much as you can today. You can send more tomorrow.', 429, { reason: 'collab_proposals_per_day' });
+      }
+      await audit('held');
+      res.json({ status: 'pending_review', held: held.held, alreadySent: held.duplicates });
     } catch (err) { next(err); }
   });
 

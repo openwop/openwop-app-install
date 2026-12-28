@@ -108,6 +108,7 @@ recommended answers are built and can be switched back.
 |---|---|---|---|---|
 | 0 | 2026-12-25 | C+ | 0, and one A− | Start |
 | 1 (part) | 2026-12-25 | C+ | 0 | Independent reader, first builds, not merged. Item 3: B+. Item 27: B. Item 4: B−. All three went back to their builders. The other items had no independent grade yet |
+| 2–4 (part) | 2026-12-27 | C+ | In code, not merged: 6, 7, 18, 19, 21 | Latest independent grade of each item. A−: 3, 14, 15, 16, 17, 20, 23, 28, 30, 31. B+: 2, 8, 11, 12, 22, 25, 27. B: 5, 10, 24, 26, 29. B−: 4, 9, 13. C+: 1. An A in code still owes its live evidence |
 
 This record was numbered 1375 until 2026-12-26, when ADR 1375 (organization-owned provider keys)
 reached `main` first. Commits before that date that cite "ADR 1375" for CMS work mean this one.

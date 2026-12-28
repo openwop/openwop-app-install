@@ -35,15 +35,20 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { getSetCookies } from './headerCookies.js';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { getBoard, createCard, listCardsAssignedToUser } from '../src/host/kanbanService.js';
+import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import { createMember } from '../src/host/accessControlService.js';
 import { listJobsForSubject, scheduleSubject } from '../src/host/schedulingService.js';
 import { getConversationMeta, ensureConversationMeta, subjectConversationId } from '../src/host/conversationStore.js';
 import { projectSubject } from '../src/features/projects/projectsService.js';
+import { createContact, deleteContact } from '../src/features/crm/contactsService.js';
+import { createCompany, createDeal, deleteDeal, makeLinkValidators } from '../src/features/crm/crmEntitiesService.js';
+import { mergeContacts, unmergeContacts, mergeCompanies } from '../src/features/crm/crmMergeService.js';
+import { listMergeEvents } from '../src/features/crm/crmMergeEventsService.js';
 import { listChain } from '../src/host/auditChainService.js';
 import { MAX_MULTI_PARTY_PARTICIPANTS } from '../src/host/multiPartyConversation.js';
 
@@ -58,7 +63,7 @@ beforeAll(async () => {
   delete process.env.OPENWOP_AUTH_DISABLE_COOKIES;
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
-  for (const id of ['users', 'kb']) {
+  for (const id of ['users', 'kb', 'crm', 'commerce']) {
     const d = getToggleDefault(id);
     if (d) await saveConfig({ ...d, status: 'on' }, 'test');
   }
@@ -96,6 +101,7 @@ interface Client {
   get: <T = unknown>(p: string) => Promise<Res<T>>;
   post: <T = unknown>(p: string, b?: unknown) => Promise<Res<T>>;
   patch: <T = unknown>(p: string, b?: unknown) => Promise<Res<T>>;
+  put: <T = unknown>(p: string, b?: unknown) => Promise<Res<T>>;
   del: <T = unknown>(p: string) => Promise<Res<T>>;
 }
 function client(): Client {
@@ -110,6 +116,7 @@ function client(): Client {
     get: <T = unknown>(p: string) => call<T>('GET', p),
     post: <T = unknown>(p: string, b?: unknown) => call<T>('POST', p, b),
     patch: <T = unknown>(p: string, b?: unknown) => call<T>('PATCH', p, b),
+    put: <T = unknown>(p: string, b?: unknown) => call<T>('PUT', p, b),
     del: <T = unknown>(p: string) => call<T>('DELETE', p),
   };
 }
@@ -241,6 +248,156 @@ describe('projects — RBAC + isolation', () => {
 
     // The owner still sees it.
     expect((await owner.get<ProjectList>(P)).body.projects.length).toBe(1);
+  });
+});
+
+describe('issue 7217 — what a project, a card, a quote and an order are for', () => {
+  interface Link { kind: string; id: string; mergedFrom?: string }
+  interface Linked { id: string; related?: Link[] }
+  interface CardOut { id: string; crmRef?: Link; title: string }
+
+  async function workspace() {
+    const tenantId = `org:lnk-${Date.now()}-${n++}`;
+    const owner = client();
+    await owner.post<LoginBody>('/host/openwop-app/test/login', { email: uniqEmail('lnk'), tenantId });
+    const org = async (name: string) => (await owner.post<OrgBody>('/host/openwop-app/orgs', { name })).body.orgId;
+    const [orgId, otherOrg] = [await org('Client A'), await org('Client B')];
+    const contact = async (name: string, of?: string) => (await createContact({ tenantId, name, stage: 'lead', ...(of ? { orgId: of } : {}) })).contactId;
+    const company = async (of: string, name: string) => (await createCompany({ tenantId, orgId: of, name, createdBy: 'test' })).companyId;
+    const project = (await owner.post<ProjectBody>(P, { orgId, name: 'Kitchen' })).body;
+    return { tenantId, owner, orgId, otherOrg, contact, company, project };
+  }
+  const editorIn = async (tenantId: string, orgId: string) => {
+    const c = client();
+    const who = (await c.post<LoginBody>('/host/openwop-app/test/login', { email: uniqEmail('lnk-ed'), tenantId })).body.user.userId;
+    await createMember({ tenantId, orgId, subject: who, displayName: 'E', roles: ['editor'] });
+    return c;
+  };
+
+  it('a project links only records of its own org that the caller can see, and keeps what it had', async () => {
+    const w = await workspace();
+    const [mine, theirs, unassigned] = [await w.contact('Ana', w.orgId), await w.contact('Bo', w.otherOrg), await w.contact('Root only')];
+    const [co, otherCo] = [await w.company(w.orgId, 'Acme'), await w.company(w.otherOrg, 'Rival')];
+    const at = `${P}/${w.project.id}`;
+    const link = (kind: string, id: string): Link => ({ kind, id });
+    const set = (c: Client, related: unknown) => c.patch<Linked>(at, { related });
+
+    const ok = await set(w.owner, [link('contact', mine), link('company', co), link('contact', mine), { ...link('contact', unassigned), mergedFrom: 'forged' }]);
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+    expect(ok.body.related).toEqual([link('contact', mine), link('company', co), link('contact', unassigned)]);
+
+    // Another client's record, a missing one and a malformed one get the same status, and change nothing.
+    for (const bad of [link('contact', theirs), link('company', otherCo), link('deal', 'nope'), link('user', mine), { kind: 'contact' }, 'x']) {
+      expect((await set(w.owner, [bad])).status, JSON.stringify(bad)).toBe(400);
+    }
+    // A member of this client only cannot see the workspace's own contact: they cannot add
+    // it, but a list that already has it still saves.
+    const editor = await editorIn(w.tenantId, w.orgId);
+    expect((await set(editor, [link('contact', unassigned)])).status).toBe(200);
+    expect((await set(editor, [])).body.related).toBeUndefined();
+    expect((await set(editor, [link('contact', unassigned)])).status).toBe(400);
+    expect((await set(editor, [link('contact', mine)])).body.related).toEqual([link('contact', mine)]);
+    expect((await set(editor, null)).body.related).toBeUndefined();
+  });
+
+  it('a card links like its project, and a deleted or merged record is followed on both', async () => {
+    const w = await workspace();
+    const at = `${P}/${w.project.id}`;
+    const cards = `/host/openwop-app/kanban/boards/${w.project.boardId}/cards`;
+    const [ana, ana2, theirs] = [await w.contact('Ana', w.orgId), await w.contact('Ana again', w.orgId), await w.contact('Bo', w.otherOrg)];
+    const deal = (await createDeal({ tenantId: w.tenantId, orgId: w.orgId, name: 'Refit', createdBy: 'test', validators: makeLinkValidators(w.tenantId, w.orgId) } as never)).dealId;
+    expect((await w.owner.post(cards, { title: 'No', crmRef: { kind: 'contact', id: theirs } })).status).toBe(400);
+    const made = await w.owner.post<CardOut>(cards, { title: 'Call', crmRef: { kind: 'contact', id: ana } });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    const dealCard = (await w.owner.post<CardOut>(cards, { title: 'Price it' })).body;
+    expect((await w.owner.patch<{ card: CardOut }>(`/host/openwop-app/kanban/cards/${dealCard.id}`, { crmRef: { kind: 'deal', id: theirs } })).status).toBe(400);
+    expect((await w.owner.patch<{ card: CardOut }>(`/host/openwop-app/kanban/cards/${dealCard.id}`, { crmRef: { kind: 'deal', id: deal } })).body.card.crmRef).toEqual({ kind: 'deal', id: deal });
+    await w.owner.patch<Linked>(at, { related: [{ kind: 'contact', id: ana }, { kind: 'deal', id: deal }] });
+
+    const refs = async () => {
+      const board = await w.owner.get<{ cards: CardOut[] }>(`/host/openwop-app/kanban/boards/${w.project.boardId}`);
+      return {
+        project: (await w.owner.get<Linked>(at)).body.related,
+        call: board.body.cards.find((c) => c.id === made.body.id)?.crmRef,
+        price: board.body.cards.find((c) => c.id === dealCard.id)?.crmRef,
+      };
+    };
+    // A merge moves both links to the survivor; undoing it moves them back.
+    await mergeContacts(w.tenantId, ana2, ana, 'test');
+    const moved = { kind: 'contact', id: ana2, mergedFrom: ana };
+    expect(await refs()).toEqual({ project: [moved, { kind: 'deal', id: deal }], call: moved, price: { kind: 'deal', id: deal } });
+    await unmergeContacts(w.tenantId, (await listMergeEvents(w.tenantId))[0]!.mergeEventId);
+    expect((await refs()).call).toEqual({ kind: 'contact', id: ana });
+    expect((await refs()).project).toEqual([{ kind: 'contact', id: ana }, { kind: 'deal', id: deal }]);
+
+    // A deleted record is dropped; the project and the card stay.
+    await deleteDeal(w.tenantId, w.orgId, deal);
+    expect(await refs()).toEqual({ project: [{ kind: 'contact', id: ana }], call: { kind: 'contact', id: ana }, price: undefined });
+    await deleteContact(ana);
+    expect(await refs()).toEqual({ project: undefined, call: undefined, price: undefined });
+    // One project that cannot be saved never stops the cleanup of the next.
+    const lost = await w.contact('Lost', w.orgId);
+    const next = `${P}/${(await w.owner.post<ProjectBody>(P, { orgId: w.orgId, name: 'Next' })).body.id}`;
+    for (const url of [at, next]) await w.owner.patch<Linked>(url, { related: [{ kind: 'contact', id: lost }] });
+    const realSwap = DurableCollection.prototype.compareAndSwap;
+    const swap = vi.spyOn(DurableCollection.prototype, 'compareAndSwap').mockImplementation(async function (this: DurableCollection<unknown>, was, row) {
+      return (row as { id?: string }).id === w.project.id ? false : realSwap.call(this, was, row);
+    });
+    await deleteContact(lost);
+    swap.mockRestore();
+    expect((await w.owner.get<Linked>(at)).body.related, 'the busy one kept its link').toHaveLength(1);
+    expect((await w.owner.get<Linked>(next)).body.related).toBeUndefined();
+    // A company merged away is no longer one to link.
+    const [keep, gone] = [await w.company(w.orgId, 'Keep'), await w.company(w.orgId, 'Gone')];
+    await mergeCompanies(w.tenantId, w.orgId, keep, gone, 'test');
+    expect((await w.owner.patch(at, { related: [{ kind: 'company', id: gone }] })).status).toBe(400);
+  });
+
+  it('a quote and its order carry the project; one the caller cannot open is refused', async () => {
+    interface Q { quoteId: string; status: string; version: number; projectId?: string }
+    interface O { orderId: string; projectId?: string }
+    const w = await workspace();
+    const shop = `/host/openwop-app/commerce/orgs/${w.orgId}`;
+    const productId = (await w.owner.post<{ productId: string }>(`${shop}/products`, { name: 'Tile', price: 10, currency: 'USD', inventory: 50 })).body.productId;
+    const lines = [{ productId, quantity: 1 }];
+    const foreign = (await w.owner.post<ProjectBody>(P, { orgId: w.otherOrg, name: 'Other client' })).body.id;
+    const hidden = (await w.owner.post<ProjectBody>(P, { orgId: w.orgId, name: 'Hidden' })).body.id;
+    expect((await w.owner.patch(`${P}/${hidden}/visibility`, { visibility: 'private' })).status).toBe(200);
+    const editor = await editorIn(w.tenantId, w.orgId);
+    for (const [who, projectId] of [[w.owner, foreign], [w.owner, 'nope'], [w.owner, 7], [editor, hidden]] as const) {
+      expect((await who.post(`${shop}/quotes`, { lines, projectId })).status, String(projectId)).toBe(400);
+      expect((await who.post(`${shop}/orders`, { lines, projectId })).status, String(projectId)).toBe(400);
+    }
+
+    const q = (await editor.post<Q>(`${shop}/quotes`, { lines })).body;
+    expect((await w.owner.post<Q>(`${shop}/quotes/${q.quoteId}/send`)).status).toBeLessThan(300);
+    // Filing a sent quote under a project does not take the offer back to draft; a new note does.
+    const filed = await w.owner.patch<Q>(`${shop}/quotes/${q.quoteId}`, { projectId: w.project.id });
+    expect(filed.body).toMatchObject({ status: 'sent', version: q.version, projectId: w.project.id });
+    // The customer declines between the filing's read and its write: the decline stays.
+    const late = (await w.owner.post<Q>(`${shop}/quotes`, { lines })).body.quoteId;
+    expect((await w.owner.post(`${shop}/quotes/${late}/send`)).status).toBeLessThan(300);
+    const realSwap = DurableCollection.prototype.compareAndSwap;
+    const swap = vi.spyOn(DurableCollection.prototype, 'compareAndSwap').mockImplementationOnce(async function (this: DurableCollection<unknown>, was, next) {
+      expect((await w.owner.post(`${shop}/quotes/${late}/decline`)).status).toBeLessThan(300);
+      return realSwap.call(this, was, next);
+    });
+    expect((await w.owner.patch(`${shop}/quotes/${late}`, { projectId: w.project.id })).status).toBe(409);
+    swap.mockRestore();
+    expect((await w.owner.get<Q>(`${shop}/quotes/${late}`)).body).toMatchObject({ status: 'declined' });
+    const accepted = await w.owner.post<{ order: O }>(`${shop}/quotes/${q.quoteId}/accept`);
+    expect(accepted.body.order.projectId, JSON.stringify(accepted.body)).toBe(w.project.id);
+
+    const order = (await w.owner.post<O>(`${shop}/orders`, { lines, projectId: w.project.id })).body;
+    expect(order.projectId).toBe(w.project.id);
+    const file = (c: Client, projectId?: unknown) => c.put<O>(`${shop}/orders/${order.orderId}/project`, { projectId });
+    expect((await file(editor, hidden)).status).toBe(400);
+    expect((await file(w.owner)).status).toBe(400);
+    expect((await file(w.owner, null)).body.projectId).toBeUndefined();
+    expect((await file(w.owner, hidden)).body.projectId).toBe(hidden);
+    // A financial record keeps what it was for after the project is gone.
+    expect((await w.owner.del(`${P}/${hidden}`)).status).toBe(200);
+    expect((await w.owner.get<O>(`${shop}/orders/${order.orderId}`)).body.projectId).toBe(hidden);
   });
 });
 

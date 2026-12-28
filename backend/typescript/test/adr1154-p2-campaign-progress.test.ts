@@ -37,11 +37,12 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { signSession, COOKIE_TTL_SECONDS } from '../src/middleware/cookieSession.js';
 import { createMember, createOrg, createWorkspace } from '../src/host/accessControlService.js';
 import { upsertFromPrincipal } from '../src/features/users/usersService.js';
-import { createBrief, getBrief } from '../src/features/campaign-brief/briefService.js';
+import { createBrief, getBrief, markKernelReview } from '../src/features/campaign-brief/briefService.js';
 import type { CampaignBrief } from '../src/features/campaign-brief/types.js';
 import { claimChannelRetry, claimChannelStart, ensureDraftCampaign, getCampaign, mutateCampaign, recordChannelOutcome, updateCampaignStatus } from '../src/features/campaign-orchestration/campaignService.js';
 import { stampCampaignRun } from '../src/features/campaign-orchestration/campaignRunTag.js';
 import { CAMPAIGN_STEPS, CHANNEL_OUTCOMES_RECORDED_SINCE, REASON_CODES, foldProgress, type CampaignProgress } from '../src/features/campaign-orchestration/progress.js';
+import { onChannelRunTerminal } from '../src/features/campaign-orchestration/channelRejection.js';
 import { runStatusTool } from '../src/features/campaign-orchestration/agentTools.js';
 import type { MarketingCampaign } from '../src/features/campaign-orchestration/types.js';
 import { insertRunWithStartContext } from '../src/host/runInsert.js';
@@ -479,6 +480,78 @@ describe('ADR 1154 D1 — GET …/campaigns/:id/progress', () => {
     // A note whose run no longer exists reads as stopped, never as waiting.
     await recordChannelOutcome(TENANT, campaign.id, 'email_sequence', { runId: 'r-gone', state: 'awaiting-review' });
     expect(await ended()).toEqual({ status: 'ok', value: { ended: [{ channel: 'email_sequence', how: 'stopped' }] } });
+  });
+
+  // ADR 1154 D4 (correction 2026-12-26). Sabotage: `onChannelRunTerminal` returning before
+  // its write reds the recorded state; `withRejectedChannels` returning its input reds the
+  // first progress read; dropping its `waiting` guard changes nothing here (it saves reads).
+  it('a rejected draft is recorded on its channel, and reads as rejected on the page, the home and in chat even before that', async () => {
+    const { campaign, brief } = await campaignIn(orgA);
+    await mutateCampaign(TENANT, campaign.id, (c) => ({ ...c, goal: GOAL, productionPlanId: 'plan-1' }));
+    const runId = await channelRunOf(campaign);
+    await recordChannelOutcome(TENANT, campaign.id, 'email_sequence', { runId, state: 'awaiting-review', kernelAt: 'core-1' });
+    await storage.updateRun(runId, { status: 'failed', error: { code: 'approval_rejected', message: 'Rejected.' } });
+    const reads = async (): Promise<Array<string | undefined>> => {
+      const page = (await get<Body>(`${ORCH}/campaigns/${campaign.id}/progress`)).body.progress;
+      const home = (await get<{ home: { campaigns: Array<{ id: string; steps: Array<{ step: string; reason?: string }> }> } }>(`${ORCH}/home`)).body.home;
+      const chat = JSON.parse((await runStatusTool({ campaignId: campaign.id }, { tenantId: TENANT, actingUserId: adminUser } as never)).content) as { progress: CampaignProgress };
+      return [page.steps[2]!.reason, home.campaigns.find((c) => c.id === campaign.id)?.steps[2]?.reason, chat.progress.steps[2]!.reason];
+    };
+    // The run-end notice never arrived (or the draft was rejected before it existed).
+    expect(await reads()).toEqual(['create_rejected', 'create_rejected', 'create_rejected']);
+    expect((await getCampaign(TENANT, campaign.id))!.channelState!.email_sequence!.state).toBe('awaiting-review');
+    // Only a failure by rejection is one.
+    await onChannelRunTerminal(runId, 'cancelled');
+    expect((await getCampaign(TENANT, campaign.id))!.channelState!.email_sequence!.state).toBe('awaiting-review');
+    await onChannelRunTerminal(runId, 'failed');
+    const after = (await getCampaign(TENANT, campaign.id))!;
+    expect(after.channelState!.email_sequence).toMatchObject({ runId, state: 'rejected', kernelAt: 'core-1' });
+    expect(foldProgress({ campaign: after, brief: finished(brief), waiting: 0 }).next).toBe('redo-rejected');
+    expect(await reads()).toEqual(['create_rejected', 'create_rejected', 'create_rejected']);
+    // The page still offers the retry, and a retried channel is not marked by the old run.
+    expect((await get<Body>(`${ORCH}/campaigns/${campaign.id}/progress`)).body.progress.detail.channelRuns).toEqual({ status: 'ok', value: { ended: [{ channel: 'email_sequence', how: 'rejected' }] } });
+    expect(await claimChannelRetry(TENANT, campaign.id, 'email_sequence', { endedRunId: runId, newRunId: 'r-again' })).toBe(true);
+    await onChannelRunTerminal(runId, 'failed');
+    expect((await getCampaign(TENANT, campaign.id))!.channelState!.email_sequence).toMatchObject({ runId: 'r-again', state: 'drafting' });
+  });
+
+  // Prod acceptance walk, 2026-12-27: the Brief step stayed "Needs you" after the
+  // generated message was rejected, because progress trusted the brief's
+  // `kernelReview` marker, which nothing clears on a reject. Sabotage: folding the
+  // stored brief (no `withLiveKernelReview`) in any one reader reds its entry in
+  // the rejected expectation; a predicate that ignores the run's tenant reds the
+  // last one.
+  it('a generated message is waiting only while its run is at the gate: page, home and chat agree, and nothing is written', async () => {
+    const { campaign, brief } = await campaignIn(orgA);
+    const now = new Date().toISOString();
+    const runId = `r-kernel-${n++}`;
+    await insertRunWithStartContext(storage, { runId, workflowId: 'campaign-studio.messaging-kernel', tenantId: TENANT, status: 'waiting-approval', inputs: { briefId: brief.id }, metadata: { actingUserId: adminUser }, configurable: {}, createdAt: now, updatedAt: now } as RunRecord, { admission: { plan: 'exempt:test-fixture' } });
+    expect(await markKernelReview(TENANT, brief.id, runId)).toBe(true);
+    const reads = async (): Promise<Array<[string | undefined, string | undefined]>> => {
+      const page = (await get<Body>(`${ORCH}/campaigns/${campaign.id}/progress`)).body.progress;
+      const home = (await get<{ home: { campaigns: Array<{ id: string; steps: Array<{ step: string; state: string; reason?: string }> }> } }>(`${ORCH}/home`)).body.home;
+      const chat = JSON.parse((await runStatusTool({ campaignId: campaign.id }, { tenantId: TENANT, actingUserId: adminUser } as never)).content) as { progress: CampaignProgress };
+      const homeBrief = home.campaigns.find((c) => c.id === campaign.id)?.steps[0];
+      return [[page.steps[0]!.state, page.steps[0]!.reason], [homeBrief?.state, homeBrief?.reason], [chat.progress.steps[0]!.state, chat.progress.steps[0]!.reason]];
+    };
+    const waiting: [string, string] = ['needs-you', 'brief_message_waiting'];
+    expect(await reads()).toEqual([waiting, waiting, waiting]);
+    expect((await get<Body>(`${ORCH}/campaigns/${campaign.id}/progress`)).body.progress.next).toBe('approve-message');
+
+    // Rejected: the run fails at its gate. The brief still holds the marker.
+    await storage.updateRun(runId, { status: 'failed', error: { code: 'approval_rejected', message: 'Rejected.' } });
+    const open: [string, string] = ['in-progress', 'brief_message_missing'];
+    expect(await reads()).toEqual([open, open, open]);
+    expect((await get<Body>(`${ORCH}/campaigns/${campaign.id}/progress`)).body.progress.next).toBe('complete-brief');
+    expect((await getBrief(TENANT, brief.id))?.kernelReview?.runId).toBe(runId);
+
+    // A run of the same id in another tenant is not this brief's gate.
+    await storage.updateRun(runId, { status: 'waiting-approval' });
+    expect(await reads()).toEqual([waiting, waiting, waiting]);
+    const other = `r-kernel-${n++}`;
+    await insertRunWithStartContext(storage, { runId: other, workflowId: 'campaign-studio.messaging-kernel', tenantId: `${TENANT}-other`, status: 'waiting-approval', inputs: {}, metadata: {}, configurable: {}, createdAt: now, updatedAt: now } as RunRecord, { admission: { plan: 'exempt:test-fixture' } });
+    expect(await markKernelReview(TENANT, brief.id, other)).toBe(true);
+    expect(await reads()).toEqual([open, open, open]);
   });
 
   it('counts an open gate on the campaign\'s own run, and not another campaign\'s', async () => {

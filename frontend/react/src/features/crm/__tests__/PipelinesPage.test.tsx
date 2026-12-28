@@ -21,6 +21,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, cleanup, waitFor, fireEvent, within } from '@testing-library/react';
+import { createSubmit, openCreate } from '../__testing__/createDialog.js';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 // Type-only (erased at runtime, so it does not race `vi.mock`).
 import type * as OrgClient from '../crmOrgClient.js';
@@ -164,9 +165,9 @@ describe('CRM-UX-2 — pipelines editor: writes', () => {
   it('creates a pipeline with an empty stage list (the server seeds its defaults)', async () => {
     view();
     await screen.findByDisplayValue('Sales');
-    const nameInputs = screen.getAllByLabelText('Pipeline name');
-    fireEvent.change(nameInputs[0]!, { target: { value: 'Renewals' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Add pipeline' }));
+    const dialog = await openCreate('Add pipeline');
+    fireEvent.change(within(dialog).getByLabelText('Pipeline name'), { target: { value: 'Renewals' } });
+    fireEvent.click(createSubmit('Add pipeline'));
     await waitFor(() => expect(api.createPipeline).toHaveBeenCalledWith('o1', { name: 'Renewals', stages: [] }));
   });
 

@@ -15,9 +15,9 @@
  *
  * @see docs/adr/0397-capability-firewall-default-deny-simulator.md
  */
-import { classesOf, explainComposition, type FirewallExplanation, type FirewallMode, type RuleTrace } from './compositionEvaluator.js';
+import { classesOf, namesEffect, explainComposition, type FirewallExplanation, type FirewallMode, type RuleTrace } from './compositionEvaluator.js';
 import { RISKY_FALLBACK } from './firewallHook.js';
-import { resolveToolCapability } from './toolCapabilityResolver.js';
+import { resolveMessageEffect, resolveToolCapability } from './toolCapabilityResolver.js';
 import { getCapabilityRules, getUnknownToolPolicy, getFirewallMode, getDefaultDenyVerdict, getPlatformRules, type UnknownToolPolicy } from './ruleStore.js';
 import type { CapabilityClass } from './types.js';
 
@@ -55,11 +55,14 @@ function actionKeys(a: SimAction, unknownToolPolicy: UnknownToolPolicy, forceRis
     if ('safetyTier' in a) return [`safetyTier:${a.safetyTier}`];
     if ('egress' in a) return [`egress:${a.egress}`];
     if ('kind' in a) return [`kind:${a.kind}`];
+    if ('effect' in a) return [`effect:${a.effect}`];
     return [`scope:${a.scope}`];
   }
   const d = resolveToolCapability(a.toolName);
-  if (d) return classesOf(d);
-  return forceRisky || unknownToolPolicy === 'treat-as-risky' ? classesOf(RISKY_FALLBACK) : []; // 'skip' ⇒ no classes
+  const effect = resolveMessageEffect(a.toolName);
+  const own = effect ? [`effect:${effect}`] : [];
+  if (d) return [...classesOf(d), ...own];
+  return forceRisky || unknownToolPolicy === 'treat-as-risky' ? [...classesOf(RISKY_FALLBACK), ...own] : own; // 'skip' ⇒ the declared effect only
 }
 
 function seenFrom(actions: SimAction[] | undefined, unknownToolPolicy: UnknownToolPolicy, forceRisky: boolean): { seenKeys: Set<string>; seenCounts: Map<string, number> } {
@@ -91,6 +94,9 @@ export async function simulateFirewall(tenantId: string, input: SimulateInput): 
 
   const { seenKeys, seenCounts } = seenFrom(input.seen, unknownToolPolicy, false);
   const nextKeys = actionKeys(input.next, unknownToolPolicy);
+  // As live: an unclassified tool under `skip` is judged only by rules that name an effect.
+  const skipped = isToolRef(input.next) && unknownToolPolicy === 'skip' && !resolveToolCapability(input.next.toolName);
+  const judged = skipped ? rules.filter(namesEffect) : rules;
 
   // Tenant verdict — mirror the live short-circuit: an unclassified next under `skip`
   // (nextKeys empty) skips ALL rule evaluation; only the mode fall-through applies.
@@ -104,7 +110,7 @@ export async function simulateFirewall(tenantId: string, input: SimulateInput): 
       ...(mode === 'default-allow' ? {} : { reason: `Unclassified tool under 'skip' — ${mode === 'shadow' ? 'shadow (log-only)' : 'default-deny'} ⇒ ${decision}.` }),
     };
   } else {
-    explanation = explainComposition(seenKeys, nextKeys, rules, { seenCounts, mode, defaultDenyVerdict });
+    explanation = explainComposition(seenKeys, nextKeys, judged, { seenCounts, mode, defaultDenyVerdict });
   }
 
   // ADR 0397 P5 — the platform floor ANDs under the tenant verdict (most-restrictive wins).
@@ -112,7 +118,7 @@ export async function simulateFirewall(tenantId: string, input: SimulateInput): 
   // can't drop it), matching the live hook. Surfaced read-only.
   const platformRules = await getPlatformRules();
   if (platformRules.length === 0) return { ...explanation, mode };
-  const platformNextKeys = nextKeys.length > 0 ? nextKeys : classesOf(RISKY_FALLBACK);
+  const platformNextKeys = actionKeys(input.next, unknownToolPolicy, true);
   const platformSeen = seenFrom(input.seen, unknownToolPolicy, true);
   const platform = explainComposition(platformSeen.seenKeys, platformNextKeys, platformRules, { seenCounts: platformSeen.seenCounts, mode: 'default-allow' });
   const effective: FirewallExplanation = rankDecision(platform.decision) > rankDecision(explanation.decision)

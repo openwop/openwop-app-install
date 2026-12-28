@@ -30,6 +30,7 @@
  * exact button list is the failable form of the same claim.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { ComponentProps } from 'react';
 import { t } from 'i18next';
 // ADR 1031 P2 — a fixture typed renderer (it was a product's outline type).
 import { TEST_OUTLINE_TYPE } from '../../chat/reviews/__tests__/testOutlineRenderer.js';
@@ -52,7 +53,15 @@ vi.mock('../../client/interruptsClient.js', async (importOriginal) => {
   return { ...orig, resolveByRun: api.resolveByRun };
 });
 
+// Issue 7222 — the editors a feature registers for a gate's draft (none by default).
+const ext = vi.hoisted(() => ({ editors: vi.fn() }));
+vi.mock('../../features/featureExtensions.js', async (importOriginal) => {
+  const orig = await importOriginal<Record<string, unknown>>();
+  return { ...orig, featureApprovalArtifactEditors: ext.editors };
+});
+
 const { ApprovalCard } = await import('../ApprovalCard.js');
+const { RenderInterrupt } = await import('../RenderInterrupt.js');
 
 const GATE_PROMPT = 'Confirm the variance figures before surfacing.';
 
@@ -88,6 +97,16 @@ function view(data: unknown): void {
   );
 }
 
+/** The chat's approval card, from the registry it is rendered through. */
+async function chatApprovalCard(): Promise<CardRegistration['Component']> {
+  const { registerDefaultCards } = await import('../../chat/registry/defaultCards.js');
+  const { getCard } = await import('../../chat/registry/CardRegistry.js');
+  registerDefaultCards();
+  const reg = getCard('interrupt.approval');
+  expect(reg).toBeTruthy();
+  return reg!.Component;
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   // The announcer is module-global; an empty message resets both channels.
@@ -97,6 +116,7 @@ beforeEach(() => {
   art.getArtifactRevision.mockResolvedValue({ content: 'labor variance -18.4% vs plan' });
   api.resolveByRun.mockResolvedValue({});
   api.confirm.mockResolvedValue(true);
+  ext.editors.mockReturnValue([]);
 });
 afterEach(cleanup);
 
@@ -259,15 +279,6 @@ describe('ApprovalCard — a saved untyped plan envelope is readable (P9)', () =
  * move, through the registry the app actually resolves the card from.
  */
 describe('chat ApprovalCard — the send envelope survives the unification', () => {
-  async function chatApprovalCard(): Promise<CardRegistration['Component']> {
-    const { registerDefaultCards } = await import('../../chat/registry/defaultCards.js');
-    const { getCard } = await import('../../chat/registry/CardRegistry.js');
-    registerDefaultCards();
-    const reg = getCard('interrupt.approval');
-    expect(reg).toBeTruthy();
-    return reg!.Component;
-  }
-
   it('still renders the exact bytes about to be sent, from the shared component', async () => {
     const Card = await chatApprovalCard();
     render(
@@ -382,5 +393,96 @@ describe('inbox / runs ApprovalCard — reject confirms, approve does not', () =
     fireEvent.click(await screen.findByRole('button', { name: /^approve$/i }));
     await waitFor(() => expect(api.resolveByRun).toHaveBeenCalled());
     expect(api.confirm).not.toHaveBeenCalled();
+  });
+});
+
+describe('issue 7222 — edit the held draft, then approve (RFC 0183 edit-accept)', () => {
+  interface Facts { facts: string[] }
+  const FactsEditor = ({ value, onChange, disabled }: { value: unknown; onChange: (v: unknown) => void; disabled: boolean }): JSX.Element => (
+    <input
+      aria-label="Fact" disabled={disabled} value={(value as Facts).facts[0]}
+      onChange={(e) => onChange({ facts: [e.target.value] })}
+    />
+  );
+  const gate = { prompt: GATE_PROMPT, artifactId: 'a-1', revisionId: 'rev-1', actions: ['accept', 'edit-accept', 'reject'] };
+  const onAction = vi.fn();
+
+  async function show(card: 'inbox' | 'chat', data: unknown): Promise<void> {
+    if (card === 'inbox') { view(data); return; }
+    const Card = await chatApprovalCard();
+    render(<Card cardType="interrupt.approval" payload={{ data }} onAction={onAction} isLoading={false} autoFocus={false} context={{ runId: 'r-1', nodeId: 'redteam' } as never} />);
+  }
+  const editButton = (): HTMLElement | null => screen.queryByRole('button', { name: 'Edit and approve' });
+
+  beforeEach(() => {
+    ext.editors.mockReturnValue([{ artifactTypeId: 'test.facts', component: FactsEditor }]);
+    art.getArtifact.mockResolvedValue({ artifactId: 'a-1', source: 'run-event', artifactTypeId: 'test.facts' });
+    art.getArtifactRevision.mockResolvedValue({ content: '{"facts":["Budget 40k"]}' });
+  });
+
+  it.each(['inbox', 'chat'] as const)('%s: sends the edited draft and the comment as edit-accept', async (card) => {
+    await show(card, gate);
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit and approve' }));
+    const field = await screen.findByLabelText('Fact');
+    expect((field as HTMLInputElement).value).toBe('Budget 40k');
+    const send = screen.getByRole('button', { name: 'Approve with changes' }) as HTMLButtonElement;
+    expect(send.disabled, 'an unchanged draft is a plain approval').toBe(true);
+    fireEvent.change(field, { target: { value: 'Budget 45k' } });
+    fireEvent.change(screen.getByLabelText('Comment (optional)'), { target: { value: 'Client confirmed' } });
+    fireEvent.click(send);
+    const resume = { action: 'edit-accept', comment: 'Client confirmed', editedArtifactData: { facts: ['Budget 45k'] } };
+    if (card === 'inbox') await waitFor(() => expect(api.resolveByRun).toHaveBeenCalledWith('r-1', 'redteam', resume));
+    else await waitFor(() => expect(onAction).toHaveBeenCalledWith('resolve', resume));
+  });
+
+  it.each([
+    ['no editor is registered for the type', gate, []],
+    ['the gate does not take edit-accept', { ...gate, actions: ['accept', 'reject'] }, null],
+    ['the gate needs several approvers', { ...gate, requiredApprovals: 2 }, null],
+  ])('offers no edit when %s, and never a bare "edit-accept" button', async (_why, data, editors) => {
+    if (editors) ext.editors.mockReturnValue(editors);
+    await show('inbox', data);
+    await settledEvidence();
+    await act(async () => { await new Promise((r) => { setTimeout(r, 50); }); });
+    expect(editButton()).toBeNull();
+    expect(screen.queryByRole('button', { name: /edit.accept/i })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Accept' })).toBeTruthy();
+  });
+
+  it('a second gate opening in the same place never inherits the first one\'s edited draft or comment', async () => {
+    const open = (interruptId: string, revisionId: string): ComponentProps<typeof RenderInterrupt>['active'] =>
+      ({ interruptId, nodeId: `node-${interruptId}`, kind: 'approval', token: 'tok', createdAt: '2026-12-26T00:00:00.000Z', data: { ...gate, revisionId } });
+    const at = (active: ReturnType<typeof open>): JSX.Element => <RenderInterrupt runId="r-1" active={active} onResolved={() => {}} />;
+    const { rerender } = render(at(open('a', 'rev-1')));
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit and approve' }));
+    fireEvent.change(await screen.findByLabelText('Fact'), { target: { value: 'Budget 45k' } });
+    fireEvent.change(screen.getByLabelText('Comment (optional)'), { target: { value: 'For gate A' } });
+    rerender(at(open('b', 'rev-1')));
+    expect(await screen.findByRole('button', { name: 'Edit and approve' })).toBeTruthy();
+    expect(screen.queryByLabelText('Fact')).toBeNull();
+    expect((screen.getByLabelText('Comment (optional)') as HTMLInputElement).value).toBe('');
+    fireEvent.click(screen.getByRole('button', { name: 'Edit and approve' }));
+    expect((await screen.findByLabelText('Fact') as HTMLInputElement).value, 'the draft as gate B holds it').toBe('Budget 40k');
+  });
+
+  it('the chat card drops an edit when its gate moves to a new revision', async () => {
+    const Card = await chatApprovalCard();
+    const at = (revisionId: string): JSX.Element => <Card cardType="interrupt.approval" payload={{ data: { ...gate, revisionId } }} onAction={onAction} isLoading={false} autoFocus={false} context={{ runId: 'r-1', nodeId: 'redteam' } as never} />;
+    const { rerender } = render(at('rev-1'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit and approve' }));
+    fireEvent.change(await screen.findByLabelText('Fact'), { target: { value: 'Budget 45k' } });
+    rerender(at('rev-2'));
+    expect(await screen.findByRole('button', { name: 'Edit and approve' })).toBeTruthy();
+    expect(screen.queryByLabelText('Fact')).toBeNull();
+  });
+
+  it('a draft that cannot be read is said, and nothing is sent', async () => {
+    await show('inbox', gate);
+    const open = await screen.findByRole('button', { name: 'Edit and approve' });
+    art.getArtifactRevision.mockRejectedValue(new Error('gone'));
+    fireEvent.click(open);
+    expect(await screen.findByText(/load the draft to edit/)).toBeTruthy();
+    expect(screen.queryByLabelText('Fact')).toBeNull();
+    expect(api.resolveByRun).not.toHaveBeenCalled();
   });
 });

@@ -299,6 +299,50 @@ es, fr, pt-BR.
 P8 on Postgres is **blocked on** `kv-json-copy` and the verification sweep
 finishing on the install. The fallback runs meanwhile.
 
+> **CORRECTION 2026-12-27 (P8 split into P8a and P8b).** The P8 row assumed both
+> backends could ship together. Postgres cannot: its indexed read reads `v_json`,
+> which `test/adr1180-kv-json-copy-read-guard.test.ts` refuses anywhere in `src`
+> until ADR 1180's verification sweep exists, and that sweep is not built. So:
+> - **P8a** builds `DurableCollection.listByIndex` with the fallback, the SQLite
+>   indexed read, and the first consumer. Postgres has no `kvListByIndex` and
+>   always takes the fallback, which returns the same rows.
+> - **P8b** builds the verification sweep, opens the read guard for the indexed
+>   read only, adds the Postgres SQL and the shared `v_json IS NULL` second-leg
+>   index, and runs the live plan check. It also brings `kvListByIndex` into the
+>   ADR 1185 scope map, which lists Postgres adapter methods only.
+
+### P8a record (2026-12-27): `listByIndex`, the SQLite read, the first consumer
+
+- **API.** `DurableCollection.listByIndex(name, {tenantId, equals, range?, after?,
+  limit})` returns `{items, next?}` in key order. `limit` is 1 to 500; `after` is
+  an opaque cursor that must come from the same collection. The query is checked
+  against the declaration (`checkHostExtIndexQuery`): one string per field, a
+  range only on the declared `order` field, a tenant unless the collection is
+  host-global.
+- **Gate.** The indexed read runs only when the backend has `kvListByIndex`, the
+  reconciler recorded the index `ready`, and `kv-namespace-stamp` is done. The
+  reading is cached for 60 s. Otherwise the collection reads the tenant slice
+  (`listForTenantIndexed`) and filters in Node with the same predicate: string
+  equality and a string range; a non-string value never matches.
+- **Both paths re-check** each row's tenant and fields in Node, and record each
+  row's version for compare-and-swap. On the indexed path a page ends at the
+  `limit`-th row the SQL returned, so a row dropped by the re-check never hides
+  the rows after it.
+- **SQLite.** `kvListByIndex` names the index (`INDEXED BY`, see the P7a finding)
+  and uses the index's own expressions, character for character
+  (`sqliteHostExtIndexRead`).
+- **First consumer.** `forms:submission` declares `by_form` (`orgId`, `formId`);
+  `listSubmissions` pages through it.
+- **Registries.** `ports.ts` (kv port); the kv-columns plan pin `FROM_SITES`
+  34 → 35; a shared contract case (SQLite runs it; Postgres and pg-mem assert the
+  method is absent, as documented on `Storage`). Not in the ADR 1185 scope map:
+  that map lists Postgres adapter methods, and Postgres has none until P8b.
+- **Tests.** In `test/adr1180-kv-columns.test.ts`: the SQLite read pages through
+  the declared index and returns exactly the rows a brute-force query finds, and
+  refuses a query that does not fit; `listByIndex` returns the same pages before
+  the index is ready (the fallback) and after (the indexed read), and refuses an
+  undeclared index and a cursor from another collection.
+
 ### P1 record (2026-12-25): the D2 counters and the `value-cap` check
 
 - **Counters.** `hostExtPersistence.ts` keeps one per-process count per

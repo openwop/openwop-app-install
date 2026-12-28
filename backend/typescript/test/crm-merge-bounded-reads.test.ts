@@ -107,6 +107,9 @@ async function warmTenantIndexes(): Promise<void> {
     new DurableCollection<{ taskId: string; tenantId: string }>('crm:task', (t) => t.taskId, undefined, (t) => t.tenantId),
     new DurableCollection<{ activityId: string; tenantId: string }>('crm:activity', (a) => a.activityId, undefined, (a) => a.tenantId),
     new DurableCollection<{ sendId: string; tenantId: string }>('email:sendlog', (s) => s.sendId, undefined, (s) => s.tenantId),
+    // Issue 7217 — links to the merged record on projects and board cards move with it.
+    new DurableCollection<{ id: string; tenantId: string }>('projects:project', (p) => p.id, undefined, (p) => p.tenantId),
+    new DurableCollection<{ id: string; tenantId: string }>('kanban:card', (c) => c.id, undefined, (c) => c.tenantId),
   ]) await c.ensureTenantIndex();
   // ADR 0905 D7 — the topic opt-out merge union reads its tenant slice (indexed).
   await new DurableCollection<{ tenantId: string; orgId: string; subjectKey: string; topicId: string }>(

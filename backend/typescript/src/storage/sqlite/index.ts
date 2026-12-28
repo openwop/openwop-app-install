@@ -8,7 +8,7 @@
  */
 
 import Database from 'better-sqlite3';
-import { HOSTEXT_INDEX_NAME_RE, hostExtIndexDropDdl, sqliteHostExtIndexDdl } from '../hostExtIndexDdl.js';
+import { HOSTEXT_INDEX_NAME_RE, hostExtIndexDropDdl, sqliteHostExtIndexDdl, sqliteHostExtIndexRead } from '../hostExtIndexDdl.js';
 import { aggregateHostExtTenantActivity, HOSTEXT_ACTIVITY_ROW_CAP } from '../hostExtActivity.js';
 import { kvGroupOf, kvNamespaceOf, kvPrefixRegistry, sortKvPrefixStats } from '../kvNamespaceStats.js';
 import { withRemovalStamp } from '../runRetentionStamp.js';
@@ -59,7 +59,7 @@ import { installSqliteRowShadow } from '../tenantRowShadow.js';
 import { auditTenantOf, RUN_CHILD_TENANT_TABLES, PARENT_TENANT_TABLES, PARENT_TENANT_SOURCE, isTenantBulkTable } from '../auditTenant.js';
 import { isForwardExecutionEvent, RunLogClosedError, TERMINAL_RUN_EVENT_TYPES } from '../runLogClosure.js';
 import { nextChatMessageCreatedAt } from '../chatMessageOrder.js';
-import { RUN_CHILD_TABLES, RunChildRunMissingError, isRunChildTable, readRunChildFkMode, runChildKeyedTables, runChildKvKeys, runChildKvPatterns, runChildTenantKvPatterns, tenantRunKvPatterns, type RunChildTable, RUN_CHILD_CLEAN_MAX_IDS } from '../runChildren.js';
+import { TENANT_COUNT_CHILDREN, RUN_CHILD_TABLES, RunChildRunMissingError, isRunChildTable, readRunChildFkMode, runChildKeyedTables, runChildKvKeys, runChildKvPatterns, runChildTenantKvPatterns, tenantRunKvPatterns, type RunChildTable, RUN_CHILD_CLEAN_MAX_IDS } from '../runChildren.js';
 import { analyticsOutboxEnabled, noteAnalyticsOutboxInsertFailed, runAnalyticsOutboxFault, runEventOutboxRow, runOutboxSubjectRef, admitRunEventOutboxRow, validateAnalyticsOutboxRow, AnalyticsOutboxBudget, ANALYTICS_OUTBOX_LIMITS, ANALYTICS_DEAD_LETTER_FLOOR, type AnalyticsOutboxRow, type StoredAnalyticsOutboxRow, type AppendEventOptions } from '../analyticsOutbox.js';
 
 /** Every table with a `tenant_id` column, read from the live schema (memoized
@@ -2890,6 +2890,18 @@ export function openSqliteStorage(dbPath: string): Storage {
       return { terminalRuns: Number(runs.n), webhookDeliveries: Number(deliveries.n) };
     },
 
+    async countTenantData(tenantId) {
+      const out: Record<string, number> = {};
+      const count = (table: string, sql: string): void => {
+        const { n } = db.prepare(sql).get(tenantId) as { n: number };
+        if (Number(n) > 0) out[table] = Number(n);
+      };
+      // Table names come from the sqlite catalog or a constant (trusted), quoted defensively.
+      for (const t of tenantScopedTables(db)) count(t, `SELECT COUNT(*) AS n FROM "${t.replace(/"/g, '""')}" WHERE tenant_id = ?`);
+      for (const [t, key, parent] of TENANT_COUNT_CHILDREN) count(t, `SELECT COUNT(*) AS n FROM ${t} WHERE ${key} IN (SELECT ${key} FROM ${parent} WHERE tenant_id = ?)`);
+      return { rows: out, unread: [] };
+    },
+
     async deleteAllTenantData(tenantId) {
       // ADR 0284 — introspection-complete teardown, the delete twin of
       // `reassignTenant` (the previous hand-kept 7-table list silently orphaned
@@ -4435,6 +4447,15 @@ export function openSqliteStorage(dbPath: string): Storage {
     },
     async dropHostExtIndex(name) {
       db.exec(hostExtIndexDropDdl('sqlite', name));
+    },
+    async kvListByIndex(spec, q, onVersion) {
+      // ADR 1220 D3 / P8a — see `sqliteHostExtIndexRead`: a literal namespace and
+      // a named index, so SQLite either uses the declared index or refuses.
+      const r = sqliteHostExtIndexRead(spec, q);
+      const rows = db.prepare(`SELECT k, v, version FROM host_ext_kv INDEXED BY ${r.indexName} WHERE ${r.where} ORDER BY k LIMIT ?`)
+        .all(...r.params) as Array<{ k: string; v: string; version: number }>;
+      if (onVersion) for (const row of rows) onVersion(row.k, Number(row.version));
+      return rows.map((row) => ({ key: row.k, value: row.v }));
     },
     async kvCountExpired(q) {
       const row = db.prepare(`SELECT count(*) AS n FROM host_ext_kv WHERE ${sqliteKvExpiredWhere(q.untenanted)}`)

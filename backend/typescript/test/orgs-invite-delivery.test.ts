@@ -116,6 +116,21 @@ describe('invite email delivery (Phase A)', () => {
     expect(requests).toHaveLength(0);
   });
 
+  it('issue 7228 — the deployment layout goes out as the HTML part beside the text', async () => {
+    const { registerTransactionalLayout, __resetTransactionalLayout } = await import('../src/host/transactionalEmail.js');
+    registerTransactionalLayout((_brand, body) => ({ html: `<main data-kind="${body.kind}">${body.html}</main>` }));
+    try {
+      const org = await createOrg({ tenantId: 'tinv', createdBy: 'owner', name: 'Brandco' });
+      await setSenderAddress('tinv', org.orgId, 'invites@brandco.test', 'owner');
+      const { invite, token } = await createInvitation({ tenantId: 'tinv', orgId: org.orgId, email: 'new@brandco.test', role: 'editor' });
+      requests = [];
+      expect(await deliverInviteEmail({ storage, tenantId: 'tinv', actingUserId: 'inviter-1', invite, token, baseUrl: 'https://app.brandco.test' })).toEqual({ outcome: 'sent' });
+      const { content } = JSON.parse(requests[0]!.body) as { content: Array<{ type: string; value: string }> };
+      expect(content.map((c) => c.type)).toEqual(['text/plain', 'text/html']);
+      expect(content[1]!.value).toMatch(/^<main data-kind="org\.invitation">.*\/invitations\/accept\?token=/s);
+    } finally { __resetTransactionalLayout(); }
+  });
+
   it('DEF-3: two CONCURRENT deliveries of the same invite send exactly once (CAS reservation)', async () => {
     const org = await createOrg({ tenantId: 'tinv', createdBy: 'owner', name: 'Raceco' });
     await setSenderAddress('tinv', org.orgId, 'invites@raceco.test', 'owner');

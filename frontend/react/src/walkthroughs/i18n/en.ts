@@ -70,7 +70,7 @@ export const messages = {
   csWalkthroughNameBrief: 'Your turn: name the brief. Tip: start it with “[Walkthrough]” so it’s easy to find and clean up.',
   csWalkthroughCreate: 'Create the brief.',
   csWalkthroughCheckpoint: 'Checking the brief was created…',
-  csWalkthroughCampaignsTab: 'Finally, Campaigns is where a confirmed brief becomes a running campaign.',
+  csWalkthroughCampaignsTab: 'Finally, this is the Campaign Studio home. It lists every campaign and brief, the step each one is on, and what it needs next.',
   recording: 'Recording',
   stepsCaptured: '{{n}} steps',
   recordNamePlaceholder: 'Name this walkthrough…',

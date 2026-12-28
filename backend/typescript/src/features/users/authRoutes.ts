@@ -109,6 +109,9 @@ export function registerUsersAuthRoutes(deps: RouteDeps): void {
       if (user.status !== 'active') {
         throw new OpenwopError('forbidden', 'This account is disabled.', 403, { userId: user.userId });
       }
+      // Before the auto-join (ADR 0815 D7): a workspace that deactivated this person knows them
+      // by `principalId` until now, and the join below asks by `user.userId`.
+      const rekeyed = await rekeyMemberSubject(principalId, user.userId);
       // ADR 0684 §7 phase 2 — auto-join every feature-declared default workspace.
       // Placed AFTER the disabled-account refusal above, deliberately: a disabled
       // account must not be joined into anything on its way to its 403.
@@ -126,7 +129,6 @@ export function registerUsersAuthRoutes(deps: RouteDeps): void {
       await autoJoinDefaultWorkspaces(
         user.userId, user.displayName ?? user.email ?? user.userId, personalTenant,
       );
-      const rekeyed = await rekeyMemberSubject(principalId, user.userId);
       // ADR 0434 Phase 4 — restore the subject's last active workspace instead
       // of always hard-coding the personal tenant, so a user who lives in a
       // shared workspace lands there on a NEW device rather than staring at an

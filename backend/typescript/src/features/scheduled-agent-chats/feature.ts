@@ -22,6 +22,8 @@ import { registerAgentTurnFallback } from '../../host/heartbeatService.js';
 import { SCHEDULED_CHAT_TURN_WORKFLOW_ID, SCHEDULED_CHAT_CREDENTIAL_REF } from './scheduledChatTurnWorkflow.js';
 import { SCHEDULED_AGENT_CHATS_TOGGLE } from './scheduledChatService.js';
 import { createLogger } from '../../observability/logger.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportScheduledChatsData } from './scheduledChatService.js';
 
 const log = createLogger('features.scheduled-agent-chats');
 
@@ -30,6 +32,7 @@ export const scheduledAgentChatsFeature: BackendFeature = {
   // ADR 0125 Phase 2b — register the built-in turn-workflow at boot (idempotent) so a
   // scheduled chat fires out-of-the-box; `createScheduledChat` defaults to it.
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('scheduled-agent-chats', exportScheduledChatsData); // ADR 1227 P5 — read-only workspace export
     registerScheduledChatRoutes(deps);
     seedScheduledChatTurnWorkflow();
     // ADR 0879 D7 (CH2CD-2) — give pre-0879 schedules their creator as the run's

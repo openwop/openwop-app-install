@@ -16,7 +16,7 @@
  * it for the two handlers that skipped it.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, cleanup, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, cleanup, screen, fireEvent, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
 const api = vi.hoisted(() => ({
@@ -68,11 +68,11 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-const view = (): void => {
+const view = (at = '/boards/b1'): void => {
   // A real <Routes> wrapper — the page reads :boardId via useParams, which
   // `initialEntries` alone does NOT populate.
   render(
-    <MemoryRouter initialEntries={['/boards/b1']}>
+    <MemoryRouter initialEntries={[at]}>
       <Routes><Route path="/boards/:boardId" element={<KanbanPage />} /></Routes>
     </MemoryRouter>,
   );
@@ -112,5 +112,57 @@ describe('mutations refresh the RENDERED board', () => {
     await waitFor(() => expect(api.getBoard.mock.calls.length).toBeGreaterThan(before));
     // …and the deleted card has LEFT THE SCREEN.
     await waitFor(() => expect(screen.queryByLabelText('Drag Alpha to another lane')).toBeNull());
+  });
+});
+
+describe('#7224 — the due-date range', () => {
+  const LATER: KanbanCard = { ...CARDS[0]!, id: 'c2', title: 'Beta', dueAt: '2027-01-10T00:00:00.000Z' };
+  // The host's rule: a range filters a paged read; a read without one returns every card.
+  const host = (page?: { dueFrom?: string; dueTo?: string }) => {
+    const cards = page?.dueFrom || page?.dueTo ? [LATER] : [...CARDS, LATER];
+    return { board: BOARD, cards, workItems: [], total: cards.length };
+  };
+
+  it('choosing a date filters the board and says so; clearing brings every card back', async () => {
+    api.getBoard.mockImplementation(async (_id: string, page?: { dueFrom?: string }) => host(page));
+    view();
+    await screen.findByLabelText('Drag Alpha to another lane');
+    fireEvent.change(screen.getByLabelText('Due from'), { target: { value: '2027-01-01' } });
+    await waitFor(() => expect(screen.queryByLabelText('Drag Alpha to another lane')).toBeNull());
+    expect(screen.getByLabelText('Drag Beta to another lane')).toBeTruthy();
+    expect(screen.getByText(/Showing only cards due in these dates/)).toBeTruthy();
+    expect(api.getBoard).toHaveBeenCalledWith('b1', expect.objectContaining({ dueFrom: '2027-01-01', column: 'todo' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear dates' }));
+    expect(await screen.findByLabelText('Drag Alpha to another lane')).toBeTruthy();
+    expect(screen.queryByText(/Showing only cards due in these dates/)).toBeNull();
+  });
+
+  it('a late answer for an earlier range does not replace the current one', async () => {
+    let releaseOld: () => void = () => undefined;
+    const old = new Promise<void>((resolve) => { releaseOld = resolve; });
+    let oldAnswered = 0;
+    api.getBoard.mockImplementation(async (_id: string, page?: { dueFrom?: string; column?: string }) => {
+      if (page?.dueFrom !== '2026-01-01') return host(page);
+      await old; oldAnswered += 1;
+      return { board: BOARD, cards: [{ ...LATER, id: 'c3', title: 'Stale' }], workItems: [], total: 1 };
+    });
+    view();
+    await screen.findByLabelText('Drag Alpha to another lane');
+    fireEvent.change(screen.getByLabelText('Due from'), { target: { value: '2026-01-01' } });
+    await waitFor(() => expect(api.getBoard).toHaveBeenCalledWith('b1', expect.objectContaining({ dueFrom: '2026-01-01' })));
+    fireEvent.change(screen.getByLabelText('Due from'), { target: { value: '2027-01-01' } });
+    await waitFor(() => expect(screen.queryByLabelText('Drag Alpha to another lane')).toBeNull());
+    await act(async () => { releaseOld(); await new Promise((r) => setTimeout(r, 50)); });
+    expect(oldAnswered).toBeGreaterThan(0);
+    expect(screen.queryByLabelText('Drag Stale to another lane')).toBeNull();
+    expect(screen.getByLabelText('Drag Beta to another lane')).toBeTruthy();
+  });
+
+  it('a link value that is not a date is ignored', async () => {
+    api.getBoard.mockImplementation(async (_id: string, page?: { dueFrom?: string }) => host(page));
+    view('/boards/b1?dueFrom=soon');
+    expect(await screen.findByLabelText('Drag Alpha to another lane')).toBeTruthy();
+    expect(api.getBoard.mock.calls.some(([, page]) => page?.dueFrom)).toBe(false);
   });
 });

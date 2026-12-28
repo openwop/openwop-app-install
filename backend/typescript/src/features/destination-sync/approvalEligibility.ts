@@ -29,7 +29,7 @@ export const warehouseLoadEligibility: ApprovalEligibilityCheck = async (tenantI
   if (!opts?.isPersonalOwner) await assertTenantScope(tenantId, decider.ref, 'workspace:write');
   // An absent outcome is a caller that predates the field: treat it as the stricter approve.
   if (opts?.outcome === 'rejected' || opts?.isPersonalOwner) return;
-  if (await isAnyOfThem(tenantId, decider, approval.submitters ?? [])) {
+  if (await isAnyOfThem(tenantId, decider, [...(approval.submitters ?? []), ...(approval.submitterCauses ?? [])])) {
     throw new OpenwopError(
       'forbidden_scope',
       'Separation of duties: the person who asked for this warehouse load cannot approve it. Another member with write access must decide.',

@@ -20,6 +20,7 @@ import { createApp } from '../src/index.js';
 import { createAiProvidersAdapter, AiProviderError } from '../src/aiProviders/aiProvidersHost.js';
 import { classifyProviderRefusal, describeProviderRefusal, providerRetryBackoffMs, PROVIDER_ERROR_RETRY_REASON } from '../src/aiProviders/providerRefusalRetry.js';
 import type { ProviderPolicyResolver } from '../src/host/index.js';
+import { retryDelayFromErrorBody, retryDelayFromResponse } from '../src/providers/dispatch.js';
 
 const SCHEMA = { type: 'object', required: ['ok'], properties: { ok: { type: 'boolean' } } };
 
@@ -137,6 +138,48 @@ describe('ADR 0911 — end-to-end retry loop', () => {
     // fetchWith429Retry makes 3; a second retry layer would make 9.
     expect(f.calls()).toBe(3);
     expect(emitted.some((e) => e.type.startsWith('envelope.retry'))).toBe(false);
+  });
+
+  // #7729 — Google puts its wait in the 429 BODY (google.rpc.RetryInfo), not in a
+  // header. The retries ignored it and slept 1 s then 2 s, which a per-minute
+  // limit has not cleared.
+  it('#7729: a 429 with no Retry-After header takes its wait from the error body', { timeout: 15_000 }, async () => {
+    const google429 = (delay: string): string => JSON.stringify({ error: { code: 429, status: 'RESOURCE_EXHAUSTED',
+      message: `Quota exceeded for metric generate_content_requests. Please retry in ${delay}.`,
+      details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: delay }] } });
+    expect(retryDelayFromErrorBody(google429('37s'))).toBe(37_000);
+    expect(retryDelayFromErrorBody(google429('0.25s'))).toBe(250);
+    expect(retryDelayFromErrorBody('{"error":{"message":"Please retry in 12.4s."}}')).toBe(12_400); // message only
+    expect(retryDelayFromErrorBody('quota')).toBeNull();
+    expect(retryDelayFromErrorBody('{"retryDelay":"soon"}')).toBeNull();
+
+    // A zero wait in the body: three attempts with no sleep. On the old fallback
+    // these three took 1 s + 2 s.
+    const quick = stubFetch([() => status(429, google429('0s'))]);
+    const started = Date.now();
+    expect((await failure(call([]))).code).toBe('provider_rate_limited');
+    expect(quick.calls()).toBe(3);
+    expect(Date.now() - started).toBeLessThan(900);
+
+    // The body read is bounded: a body that sends the hint and never ends (or a
+    // huge one) answers within the refusal-body wait, and leaves the original readable.
+    const stalled = new Response(new ReadableStream<Uint8Array>({
+      start(c) { c.enqueue(new TextEncoder().encode(google429('5s'))); }, // never closes
+    }), { status: 429 });
+    const readAt = Date.now();
+    expect(await retryDelayFromResponse(stalled)).toBe(5_000);
+    expect(Date.now() - readAt).toBeLessThan(4_000);
+    expect(stalled.bodyUsed).toBe(false);
+    void stalled.body?.cancel().catch(() => undefined);
+
+    // A wait past the 60 s budget is not slept: ONE call, then the failure.
+    // The old fallback never read it and made three.
+    const long = stubFetch([() => status(429, google429('90s'))]);
+    const err = await failure(call([]));
+    expect(err.code).toBe('provider_rate_limited');
+    expect(long.calls()).toBe(1);
+    // The body is still there for the canonical error after being read for the wait.
+    expect(String(err.details.upstreamMessage)).toContain('RESOURCE_EXHAUSTED');
   });
 
   it('a run whose LAST attempt was a parse failure still ends envelope_invalid', async () => {

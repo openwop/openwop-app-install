@@ -154,6 +154,8 @@ function RenameBoardModal({ current, onClose, onSubmit }: {
 }
 
 /** ADR 1155 D1 — a facet key, as the server checks it. */
+/** A plain calendar day, as `<input type="date">` gives it. */
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const FACET_KEY = /^[a-z][a-z0-9_-]{0,31}$/;
 
 /** A card's facets after a regroup patch: a key set to `null` is removed. */
@@ -219,6 +221,23 @@ export function KanbanPage(): JSX.Element {
   // ADR 1155 D7 — the viewer's grouping rides the URL (`?groupBy=`, empty = none),
   // so a grouped view can be shared; absent, the board's default applies.
 
+  // issue 7224: the due-date range rides the URL too (`?dueFrom=&dueTo=`). Anything that is
+  // not a plain date is ignored, so a hand-edited link cannot break the board read.
+  const dueFrom = DAY.test(params.get('dueFrom') ?? '') ? params.get('dueFrom')! : '';
+  const dueTo = DAY.test(params.get('dueTo') ?? '') ? params.get('dueTo')! : '';
+  const due = useMemo(() => ({ ...(dueFrom ? { dueFrom } : {}), ...(dueTo ? { dueTo } : {}) }), [dueFrom, dueTo]);
+  const setDue = (patch: { dueFrom?: string; dueTo?: string }): void => {
+    setParams((p) => {
+      const next = new URLSearchParams(p);
+      for (const [key, value] of Object.entries(patch)) { if (value) next.set(key, value); else next.delete(key); }
+      return next;
+    }, { replace: true });
+  };
+  // What the page shows now. An answer for another board or range is dropped; the 5 s
+  // poll does not drop its own earlier read, or a slow board would never load.
+  const viewRef = useRef('');
+  viewRef.current = `${boardId ?? ''}|${dueFrom}|${dueTo}`;
+
   const refreshAssigned = useCallback(async () => {
     try {
       setAssigned(await listAssignedToMe());
@@ -247,20 +266,23 @@ export function KanbanPage(): JSX.Element {
   }, []);
 
   const openBoard = useCallback(async (boardId: string) => {
+    const view = `${boardId}|${due.dueFrom ?? ''}|${due.dueTo ?? ''}`;
     try {
       // `workItems` is an additive board-read field. Treat an older host or
       // embed that has not adopted it yet as an empty projection rather than
       // breaking the reusable board shell.
       const keep = shownRef.current?.boardId === boardId ? shownRef.current.perColumn : {};
-      const loaded = await loadBoardForView(boardId, keep);
+      const loaded = await loadBoardForView(boardId, keep, due);
+      if (view !== viewRef.current) return;
       setActiveBoard(loaded.board);
       setCards(loaded.cards);
       setWorkItems(loaded.workItems);
       setPaging(loaded.paging);
     } catch (err) {
+      if (view !== viewRef.current) return;
       setError((() => { const c = classifyHttpError(err); return `${c.title} — ${c.detail}`; })());
     }
-  }, []);
+  }, [due]);
 
   useEffect(() => {
     void refreshBoards();
@@ -301,8 +323,10 @@ export function KanbanPage(): JSX.Element {
     const cursor = paging?.[columnId]?.nextCursor;
     if (!activeBoard || !cursor) return;
     setLoadingMore((cur) => new Set([...cur, columnId]));
+    const view = viewRef.current;
     try {
-      const more = await loadMoreInColumn(activeBoard.id, columnId, cursor);
+      const more = await loadMoreInColumn(activeBoard.id, columnId, cursor, due);
+      if (view !== viewRef.current) return;
       setCards((cur) => mergeById(cur, more.cards, (c) => c.id));
       setWorkItems((cur) => mergeById(cur, more.workItems, (w) => w.workItemId));
       setPaging((p) => (p ? { ...p, [columnId]: { total: more.total, ...(more.nextCursor ? { nextCursor: more.nextCursor } : {}) } } : p));
@@ -311,7 +335,7 @@ export function KanbanPage(): JSX.Element {
     } finally {
       setLoadingMore((cur) => { const next = new Set(cur); next.delete(columnId); return next; });
     }
-  }, [activeBoard, paging]);
+  }, [activeBoard, paging, due]);
 
   // ADR 1155 D7 — the facet keys on this board's cards, and the grouping in force.
   const groupKeys = useMemo(() => {
@@ -732,8 +756,19 @@ export function KanbanPage(): JSX.Element {
                 {groupKeys.map((key) => <option key={key} value={key}>{key}</option>)}
               </SelectField>
             ) : null}
+            <div className="board-head-due" role="group" aria-label={t('dueRangeLabel')}>
+              <TextField type="date" label={t('dueFromLabel')} value={dueFrom} max={dueTo || undefined} onChange={(e) => setDue({ dueFrom: e.target.value })} />
+              <TextField type="date" label={t('dueToLabel')} value={dueTo} min={dueFrom || undefined} onChange={(e) => setDue({ dueTo: e.target.value })} />
+            </div>
             <BoardMenu onRename={() => void onRenameBoard()} onDuplicate={() => void onDuplicateBoard()} onDelete={() => void onDeleteBoard()} />
           </div>
+
+          {dueFrom || dueTo ? (
+            <p className="board-due-note" role="status">
+              {t('dueRangeNote')}{' '}
+              <Button variant="secondary" size="sm" onClick={() => setDue({ dueFrom: '', dueTo: '' })}>{t('dueRangeClear')}</Button>
+            </p>
+          ) : null}
 
           {/* ADR 0311 P3 — read-time "Needs review" lane over the ADR 0068
               projection (a view, never an owner; renders nothing when empty). */}

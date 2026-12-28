@@ -11,7 +11,7 @@
 import type { Request } from 'express';
 import { OpenwopError } from '../../types.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
-import { resolveEffectiveAccess } from '../../host/accessControlService.js';
+import { getOrg, resolveEffectiveAccess } from '../../host/accessControlService.js';
 import { requireString } from '../featureRoute.js';
 import { keyMintPolicy, requireMintableScopes, resolveMintExpiry } from './keyPolicy.js';
 import { getTenantKeyPolicy, inventoryApiKeys, reportLeakedApiKeys, rotateApiKey, setTenantKeyPolicy } from './apiKeyService.js';
@@ -109,7 +109,7 @@ export function registerDeveloperKeysRoutes({ app }: RouteDeps): void {
       refuseKeyPrincipal(req);
       refuseKeyFromWorkspaceSso(req); // ADR-1345: the key would outlive the connection
       assertMayIssueDurableKey(subject);
-      const b = (req.body ?? {}) as { name?: unknown; scopes?: unknown; expiresAt?: unknown };
+      const b = (req.body ?? {}) as { name?: unknown; scopes?: unknown; expiresAt?: unknown; orgIds?: unknown };
       const tenantId = tenantOf(req);
       const tenantPolicy = await getTenantKeyPolicy(tenantId);
       if (tenantPolicy.disabled) throw keysDisabled();
@@ -117,12 +117,14 @@ export function registerDeveloperKeysRoutes({ app }: RouteDeps): void {
       // (ADR 0798: bounded by the workspace's own cap where it set one).
       const scopes = requireMintableScopes(b.scopes);
       const expiresAt = resolveMintExpiry(b.expiresAt, Date.now(), keyMintPolicy(tenantPolicy.maxLifetimeDays));
+      const orgIds = await requireOrgLimit(tenantId, subject, b.orgIds, scopes);
       const issued = await issueApiKey({
         tenantId,
         name: requireString(b.name, 'name'),
         createdBy: subject, // self-service ownership handle (canonical subject)
         scopes,
         ...(expiresAt ? { expiresAt } : {}),
+        ...(orgIds ? { orgIds } : {}),
       });
       await recordKeyEvent(tenantId, 'apikey.created', issued.key, subject);
       void notifyKeyCreated(issued.key);
@@ -249,6 +251,28 @@ export function registerDeveloperKeysRoutes({ app }: RouteDeps): void {
   });
 }
 
+/**
+ * The orgs a new key is limited to (ADR 0270, issue 7227), or undefined for no limit. The
+ * issuer must manage members in each; one that is not theirs reads as absent. Such a key
+ * reaches only vendor routes, so without a workspace scope it could do nothing.
+ */
+async function requireOrgLimit(tenantId: string, subject: string, raw: unknown, scopes: readonly string[]): Promise<string[] | undefined> {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 50 || !raw.every((id): id is string => typeof id === 'string' && id !== '')) {
+    throw new OpenwopError('validation_error', 'orgIds must be a list of 1 to 50 organization ids.', 400, { field: 'orgIds' });
+  }
+  for (const orgId of raw) {
+    const org = await getOrg(orgId);
+    const manages = org?.tenantId === tenantId
+      && (await resolveEffectiveAccess(tenantId, { subject, orgId })).scopes.includes('host:members:manage');
+    if (!manages) throw new OpenwopError('not_found', 'Organization not found.', 404, { orgId });
+  }
+  if (!scopes.some((s) => s === '*' || s === 'workspace:read' || s === 'workspace:write')) {
+    throw new OpenwopError('validation_error', 'A key limited to organizations needs workspace:read or workspace:write.', 400, { field: 'scopes' });
+  }
+  return [...new Set(raw)];
+}
+
 function keysDisabled(): OpenwopError {
   return new OpenwopError('forbidden', 'API keys are turned off for this workspace. A workspace admin can turn them back on.', 403, { code: 'keys_disabled' });
 }
@@ -261,7 +285,7 @@ function keysDisabled(): OpenwopError {
 async function recordKeyEvent(
   tenantId: string,
   kind: 'apikey.created' | 'apikey.rotated' | 'apikey.revoked',
-  key: { keyId: string; scopes?: string[]; expiresAt?: string },
+  key: { keyId: string; scopes?: string[]; expiresAt?: string; orgIds?: string[] },
   actor: string,
   extra: Record<string, unknown> = {},
 ): Promise<void> {
@@ -270,6 +294,7 @@ async function recordKeyEvent(
       keyId: key.keyId,
       actor,
       ...(key.scopes ? { scopes: key.scopes } : {}),
+      ...(key.orgIds ? { orgIds: key.orgIds } : {}),
       ...(key.expiresAt ? { expiresAt: key.expiresAt } : {}),
       ...extra,
     });

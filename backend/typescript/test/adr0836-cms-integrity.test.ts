@@ -26,7 +26,7 @@ import {
   createPage, getPage, listVersions, transitionPage, updatePage, setScheduledPublish, restoreVersion,
 } from '../src/features/cms/cmsService.js';
 import { createAgentToolProvider } from '../src/host/agentToolProvider.js';
-import { dropExpiredProposals, proposals } from '../src/features/cms/proposalStore.js';
+import { dropExpiredProposals, openProposals, proposals } from '../src/features/cms/proposalStore.js';
 import { publishComponent, updateComponent } from '../src/features/cms/componentService.js';
 import { checkArmPromotable } from '../src/features/cms/pageExperimentsService.js';
 import { componentDesignOf, components, componentVersions, getComponentVersion, versionIdOf } from '../src/features/cms/componentStore.js';
@@ -625,6 +625,19 @@ describe('ADR 1368 — suggested changes to an open page', () => {
     expect((await o.stored()).sections[0]!.data.subheading).toBe('Typed by a person');
     expect((await o.decide(p!.proposalId, { reject: ['c2'] })).status).toBe(200);
     expect((await o.list()).proposals).toEqual([]);
+  });
+
+  // Sabotage: ask `resolveOrgScope` for `workspace:read` in the propose tool.
+  it('someone who may only read the page is suggested nothing', async () => {
+    const o = await open();
+    const viewer = client();
+    const { userId } = await signup(viewer, o.tenantId);
+    expect((await o.owner.post(`/host/openwop-app/test/orgs/${encodeURIComponent(o.orgId)}/members`, { displayName: 'V', subject: userId, roles: ['viewer'] })).status).toBe(201);
+    const sid = `v-${n++}`;
+    expect((await viewer.put(`/host/openwop-app/chat/sessions/${sid}/focus`, { kind: 'cms.page', id: o.pageId })).status, 'control: they can read it').toBe(200);
+    const r = await o.tool('propose-page-changes', { summary: 'S', changes: [{ sectionId: o.heroId, path: 'heading', expected: 'Old headline', value: 'X' }] }, { actingUserId: userId, conversationId: sid });
+    expect([r.failed, r.body.error]).toEqual([true, 'forbidden_scope']);
+    expect(await openProposals(o.tenantId, o.orgId, o.pageId, userId)).toEqual([]);
   });
 
   it('takes nothing when one change cannot be made, and says which', async () => {

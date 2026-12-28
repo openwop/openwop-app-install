@@ -130,6 +130,7 @@ export async function sendBrokeredTransactionalEmail(input: {
   to: string;
   subject: string;
   text: string;
+  html?: string;
   idempotencyKey?: string;
   /** #6135 — passed through to the adapter, which checks and formats them per provider. */
   fromName?: string;
@@ -156,6 +157,7 @@ export async function sendBrokeredTransactionalEmail(input: {
     });
     const out = await adapter.send({
       from, to: input.to, subject: input.subject, text: input.text, provider,
+      ...(input.html !== undefined ? { html: input.html } : {}),
       purpose: 'transactional', // ADR 0655 D1 — receipts/invoices reach a bounced address's owner; never an erased one
       ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
       ...(input.fromName !== undefined ? { fromName: input.fromName } : {}),

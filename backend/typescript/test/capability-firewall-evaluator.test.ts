@@ -42,6 +42,8 @@ describe('classKey / classesOf', () => {
     expect(classKey({ scope: 'workspace:write' })).toBe('scope:workspace:write');
     expect(classesOf({ safetyTier: 'write', egress: 'host-mediated', scopes: ['workspace:write'] }))
       .toEqual(['safetyTier:write', 'egress:host-mediated', 'scope:workspace:write']);
+    expect(classKey({ effect: 'send' })).toBe('effect:send');
+    expect(classesOf({ safetyTier: 'write', effect: 'draft' })).toEqual(['safetyTier:write', 'effect:draft']);
   });
 });
 

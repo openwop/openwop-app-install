@@ -57,6 +57,8 @@ const WRITERS = new Set([
   'storage/storage.ts',
   'storage/kvJsonCopy.ts',
   'host/backfill/kvJsonCopyBackfill.ts',
+  // ADR 1180 D5: the verification sweep. It compares the copy in SQL and never reads it.
+  'host/backfill/kvJsonVerifyBackfill.ts',
 ]);
 
 /** Read phases that route their namespace through `kvJsonCopyReadable` (see the header). */

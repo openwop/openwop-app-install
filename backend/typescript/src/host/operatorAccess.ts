@@ -99,8 +99,9 @@ export async function activateOperatorAccess(input: ActivateInput, now = new Dat
     ...(input.authTime !== undefined ? { authTime: input.authTime } : {}),
   });
   // The participant floor, so the operator can switch in. An existing root row is
-  // NOT touched (`createMember` returns it unchanged for a root relationship).
-  await createMember({ tenantId: input.workspaceId, orgId: input.workspaceId, displayName: 'Operator', subject: input.subject, roles: ['viewer'] });
+  // NOT touched (`createMember` returns it unchanged for a root relationship). A workspace
+  // that deactivated this person cannot block emergency access (ADR 0815 D7).
+  await createMember({ tenantId: input.workspaceId, orgId: input.workspaceId, displayName: 'Operator', subject: input.subject, roles: ['viewer'], evenIfDeactivated: true });
   // Replaces an expired/revoked prior row; a racing live activation is refused.
   if (!(await operatorActivations.compareAndSwap(prior ?? null, activation))) {
     throw new OpenwopError('conflict', 'An operator activation is already live.', 409, { code: 'already_active' });

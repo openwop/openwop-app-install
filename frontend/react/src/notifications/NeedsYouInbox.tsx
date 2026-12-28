@@ -126,7 +126,25 @@ export function NeedsYouInbox({ onResolved, focusApprovalId, onApprovalFocused, 
     onApprovalFocused?.();
   }, [focusApprovalId, approvals, onApprovalFocused]);
 
-  const after = useCallback(async () => { await refresh(); onResolved?.(); }, [refresh, onResolved]);
+  // WCAG 2.4.3 — the decided card leaves the list and its focused button unmounts, which dropped focus to <body>
+  // (CasaVoga INB-10). Focus goes to the card that takes its place, as the notification list's Approve and Archive
+  // do; with no card left, to this queue's title, or to the page heading when the queue is gone.
+  const focusAfterDecide = useCallback((decidedId: string) => {
+    const list = approvals ?? [];
+    const i = list.findIndex((x) => x.approvalId === decidedId);
+    const next = i < 0 ? undefined : (list[i + 1] ?? list[i - 1]);
+    requestAnimationFrame(() => {
+      const target = (next && document.getElementById(`approval-card-${next.approvalId}`))
+        ?? document.getElementById('needs-you-title')
+        ?? document.querySelector<HTMLElement>('main h1, h1');
+      if (!target) return;
+      if (target.tabIndex < 0 && !target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
+      target.focus({ preventScroll: true });
+    });
+  }, [approvals]);
+  const after = useCallback(async (decidedId: string) => {
+    await refresh(); onResolved?.(); focusAfterDecide(decidedId);
+  }, [refresh, onResolved, focusAfterDecide]);
 
   // ADR 0593 D3 (CMSAU-2) — the shared decide-failure mapper (see ApprovalsInbox).
   const decideError = useCallback((err: unknown, fallbackKey: string): string => {
@@ -154,7 +172,7 @@ export function NeedsYouInbox({ onResolved, focusApprovalId, onApprovalFocused, 
           : isRunProposal(a) ? t('toastApprovedRunning', { persona: a.persona })
           : t('toastApprovedGeneric'),
       );
-      await after();
+      await after(a.approvalId);
       if (runId) nav(`/runs/${encodeURIComponent(runId)}`);
     } catch (err) {
       toast.error(decideError(err, 'toastCouldNotApprove'));
@@ -180,7 +198,7 @@ export function NeedsYouInbox({ onResolved, focusApprovalId, onApprovalFocused, 
           : isStrategyActivation(a) ? t('toastStrategyRejectedToDraft')
             : t('toastDismissed'),
       );
-      await after();
+      await after(a.approvalId);
       return true;
     }
     // F7(5) — a failed reject must not unmount the reason step.
@@ -372,7 +390,7 @@ export function NeedsYouInbox({ onResolved, focusApprovalId, onApprovalFocused, 
     <div className="surface-card">
       <div className="u-flex u-items-center u-gap-2 u-mb-2">
         <ScaleIcon size={16} />
-        <h2 className="u-flex-1 u-m-0">{t('needsYouTitle')}</h2>
+        <h2 id="needs-you-title" tabIndex={-1} className="u-flex-1 u-m-0">{t('needsYouTitle')}</h2>
         {total > 0 && <span className="chip chip--warning">{total}</span>}
         <div className="action-bar" role="group" aria-label={t('viewModeLabel')}>
           <Button variant={mode === 'list' ? 'primary' : 'secondary'} size="sm" aria-pressed={mode === 'list'} title={t('viewModeList')} onClick={() => setMode('list')}><ListIcon size={14} aria-hidden /> {t('viewModeList')}</Button>

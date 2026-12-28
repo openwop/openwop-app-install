@@ -36,7 +36,10 @@
  * it here (tracked follow-up).
  */
 
-import { buildCurrentUserTurn } from './currentUserTurn.js';
+import { buildCurrentUserTurn, type CurrentUserTurn } from './currentUserTurn.js';
+import { loadTurns } from './exchange/loadTurns.js';
+import { isContentParts } from './exchange/contentParts.js';
+import { turnMessageId } from './conversation.js';
 import { maybeCaptureExecuteTool } from './evals/toolBoundary.js';
 import { createHostToolRoundSession, type HostToolRoundSession, createAiProvidersAdapter, providerSupportsToolCalling, toolRoundResult, AiProviderError, CREDENTIAL_PROVIDERS } from '../aiProviders/aiProvidersHost.js';
 import { explicitRefNamesOtherProvider } from '../aiProviders/credentialRefLadder.js';
@@ -55,16 +58,17 @@ import { isManagedCredentialRef, managedProviderIdFromRef, dispatchManagedToolsR
 import { featureForToolName } from './managedCredits.js';
 import { dietToolSurface } from '../providers/toolSchemaCompaction.js';
 import { resolveConversationModelTarget, unchosenModelTarget, type ConversationModelTierInput, type ConversationModelTargetInput, type RoutingTarget } from './conversationModelTarget.js';
+import { stripSecretsFromPersisted } from '../byok/ephemeralRunSecrets.js';
 import { resolveUserNamedSecret } from '../byok/userNamedSecret.js';
 import { createLogger } from '../observability/logger.js';
 import { scrubSecretShaped } from './redactSecrets.js';
-import { listToolApprovals, dropApprovalsWithoutAuthority, recordToolApprovalRequested, claimApprovedToolApprovals, claimApprovedCallsToRun, dropLapsedSealedInputs, returnUnspentToolApprovals, makeApprovalGrant, deleteSpentCallApprovals, scopeFoldRows, type ApprovalGrant, type ApprovalLine, type ToolApprovalRecord } from './conversationTools/approvalLedger.js';
+import { listToolApprovals, dropApprovalsWithoutAuthority, recordToolApprovalRequested, claimApprovedToolApprovals, claimApprovedCallsToRun, dropLapsedSealedInputs, returnUnspentToolApprovals, makeApprovalGrant, deleteSpentCallApprovals, scopeFoldRows, toolInputDigest, askedTurnDigest, type ApprovalGrant, type ApprovalLine, type ToolApprovalRecord } from './conversationTools/approvalLedger.js';
 import { holdModeFor } from './untrustedWriteHold.js';
 import { runHasUntrustedContext } from './approvalTrust.js';
 import { computeFirewallStamp } from '../features/capability-firewall/firewallHook.js';
 import { buildLaneFirewall, safeModeBaseline } from './laneFirewall.js';
 import { resolveConversationToolGate } from './conversationToolScope.js';
-import { toolAuthorityHolds } from './conversationVisibility.js';
+import { isPrivateTurn, toolAuthorityHolds } from './conversationVisibility.js';
 import type { ResolvedAgentManifest } from '../executor/agentRegistry.js';
 import { readCompactionDecision } from '../executor/compaction.js';
 import type { AiCallMessage, AiToolCallRequest, AiToolCallResult } from '../executor/types.js';
@@ -539,6 +543,22 @@ export function approvedCallId(row: Pick<ToolApprovalRecord, 'askId' | 'toolName
   return `approved:${row.askId ?? ''}:${row.toolName}`;
 }
 
+/** Issue 7221 — the message that raised an approved ask, as a tool may read it (ADR 1195
+ *  D1). Only when the ask was recorded on the owner's own message, and only the stored
+ *  turn that IS that message: the one before the agent turn `askId` names, with the
+ *  digest the row took of it. A timed-out turn is never stored, and the next message
+ *  takes its index. */
+async function turnThatAsked(
+  storage: Storage | undefined, run: RunRecord, conversationId: string, row: ToolApprovalRecord, userId: string | undefined,
+): Promise<CurrentUserTurn | undefined> {
+  if (!storage || !userId || !row.askedTurnDigest || !row.askId) return undefined;
+  const turns = await loadTurns(storage, run.runId, conversationId);
+  const asked = turns.find((t) => t.role === 'user' && turnMessageId(conversationId, t.turnIndex + 1, 'agent') === row.askId);
+  if (!asked || askedTurnDigest(asked.content) !== row.askedTurnDigest) return undefined;
+  const content = typeof asked.content === 'string' || isContentParts(asked.content) ? asked.content : undefined;
+  return content === undefined ? undefined : buildCurrentUserTurn(run.tenantId, content, userId);
+}
+
 /** ADR 1156 P2 — the outcome of an approved call whose approval was not spent: a gate
  *  before the approval check refused it (no longer in scope, invalid arguments, ...). */
 export function settledUnspent(row: ToolApprovalRecord, events: readonly AgentEvent[]): SettledApproval {
@@ -662,20 +682,27 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
     && typeof actingUserId === 'string' && actingUserId
     && toolAuthorityHolds(params.callerPrincipal, actingUserId)
     && !isChannelTurn && run.forkMode === undefined
-    ? buildCurrentUserTurn(run.tenantId, params.userTurnContent)
+    ? buildCurrentUserTurn(run.tenantId, params.userTurnContent, actingUserId)
     : undefined;
-  const toolProvider = createScopedAgentToolProvider({
+  // Issue 7364 — a person's private records are read and written only when they ask alone.
+  const privateTurn = !isChannelTurn && await isPrivateTurn({
+    tenantId: run.tenantId, conversationId: typeof chatSessionId === 'string' ? chatSessionId : undefined,
+    callerPrincipal: params.callerPrincipal, actingUserId: typeof actingUserId === 'string' ? actingUserId : undefined,
+  });
+  const toolScope: Parameters<typeof createScopedAgentToolProvider>[0] = {
     tenantId: run.tenantId, runId, agentProfileId: identity.profileId,
     ...(typeof actingUserId === 'string' && actingUserId ? { actingUserId } : {}),
     ...(typeof personalTenant === 'string' && personalTenant ? { personalTenant } : {}),
     ...(typeof orgScopeSubject === 'string' && orgScopeSubject ? { orgScopeSubject } : {}),
     ...(planExempt ? { planExempt } : {}),
     ...(typeof chatSessionId === 'string' && chatSessionId ? { conversationId: chatSessionId } : {}),
+    ...(privateTurn ? { privateTurn } : {}),
     onRunDispatched: runDispatchCollector.sink,
     ...(clarificationCollector ? { onClarificationAsk: clarificationCollector.sink } : {}),
     ...(params.turnMessageId ? { turnMessageId: params.turnMessageId } : {}),
     ...(userTurn ? { userTurn } : {}),
-  });
+  };
+  const toolProvider = createScopedAgentToolProvider(toolScope);
   // ADR 0104 — apply a super-admin tool-allowlist override (per tenant+agent) to what
   // the chat agent is offered, exactly as runAgentDispatchLive does. Absent ⇒ the
   // manifest allowlist.
@@ -914,7 +941,20 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
   // ADR 1040 D7 F3 — a tool's display summary goes to its own host channel and
   // is STRIPPED innermost (before eval capture, before the loop): never model
   // text, never compacted, never in a replay digest or an eval case.
-  const summaryStrippedExecuteTool = withToolSummaryChannel(toolProvider.executeTool, {
+  // Issue 7221 — a call approved on a card was asked about on an EARLIER message, and its
+  // `att-<n>` ids name that message's files. It gets that message's turn, or none; never
+  // this one's, whose `att-1` is another file.
+  // Each approval answers for one call, so a second identical call is this message's.
+  const askedAbout = userTurn ? approvals.filter((r) => r.status === 'approved' && r.grain === 'call') : [];
+  const executeWithAskedTurn: typeof toolProvider.executeTool = async (call) => {
+    const at = askedAbout.findIndex((r) => r.toolName === call.name && r.inputDigest === toolInputDigest(call.input));
+    const [row] = at < 0 ? [] : askedAbout.splice(at, 1);
+    if (!row) return toolProvider.executeTool(call);
+    const { userTurn: _thisTurn, ...rest } = toolScope;
+    const asked = await turnThatAsked(params.storage, run, params.conversationId, row, actingPrincipal);
+    return createScopedAgentToolProvider({ ...rest, ...(asked ? { userTurn: asked } : {}) }).executeTool(call);
+  };
+  const summaryStrippedExecuteTool = withToolSummaryChannel(executeWithAskedTurn, {
     tenantId: run.tenantId, conversationRunId: runId,
     ...(params.turnMessageId ? { turnMessageId: params.turnMessageId } : {}),
     ...(typeof chatSessionId === 'string' && chatSessionId ? { conversationId: chatSessionId } : {}),
@@ -990,6 +1030,7 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
       const rec = await recordToolApprovalRequested(run.tenantId, conversationStateKey, p.toolName, {
         ...(p.origin ? { origin: p.origin } : {}), input: p.input, lane: channelTurn ? 'channel' : 'app',
         ...(params.turnMessageId ? { askId: params.turnMessageId } : {}), ...(lines ? { lines } : {}),
+        ...(userTurn ? { askedTurnDigest: askedTurnDigest(stripSecretsFromPersisted(params.userTurnContent)) } : {}), // issue 7221: as it will be stored
       });
       if (rec.status === 'pending') {
         heldCalls.push({ toolName: p.toolName, requestedAt: rec.requestedAt });

@@ -240,6 +240,8 @@ export async function credentialScopesIn(
   tenantId: string,
   fallbackSubject: string | undefined,
 ): Promise<readonly Scope[]> {
+  // ADR 0270 — this answers for the whole workspace, where a key limited to organizations holds nothing.
+  if (principal.auth?.kind === 'api-key' && principal.auth.orgIds !== undefined) return [];
   const authority = credentialAuthority(principal, fallbackSubject);
   if (authority.source === 'tenant-owner') return tenantOwnerScopes(tenantId);
   const subject = authority.subject ?? fallbackSubject;

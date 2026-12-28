@@ -83,6 +83,17 @@ describe('FirewallRulesPage (ADR 0135 clarity redesign)', () => {
     expect(saved[0]!.when.anyOf).toBeUndefined();
   });
 
+  it('builds a rule on sending a message, apart from drafting one (issue 7459)', async () => {
+    render(<FirewallRulesPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Volume' }));
+    const builder = screen.getByRole('region', { name: 'Build a rule' });
+    expect(within(builder).getByRole('button', { name: 'draft a message' })).toBeTruthy();
+    fireEvent.click(within(builder).getByRole('button', { name: 'send a message' }));
+    fireEvent.click(within(builder).getByRole('button', { name: 'Add rule' }));
+    await waitFor(() => expect(mockSet).toHaveBeenCalledTimes(1));
+    expect(mockSet.mock.calls[0]![1][0]!.when.countAtLeast?.class).toEqual({ effect: 'send' });
+  });
+
   // ADR 0135 Phase 6 — the bounded-expression builder.
   it('builds and persists an expression rule', async () => {
     render(<FirewallRulesPage />);

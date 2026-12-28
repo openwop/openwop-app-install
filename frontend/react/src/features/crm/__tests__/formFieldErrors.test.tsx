@@ -17,6 +17,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, cleanup, waitFor, fireEvent } from '@testing-library/react';
+import { createSubmit, openCreate } from '../__testing__/createDialog.js';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import type { ContactFieldDef, Contact } from '../crmClient.js';
 import type { Deal, Pipeline } from '../crmOrgClient.js';
@@ -115,7 +116,8 @@ describe('DealsTab create form (CRM-UX-15)', () => {
   it('amount "abc": the AMOUNT field is aria-invalid, described by the message, focused; no createDeal', async () => {
     render(<MemoryRouter><DealsTab orgId="org:1" /></MemoryRouter>);
     await waitFor(() => expect(org.listPipelines).toHaveBeenCalled());
-    fireEvent.change(await screen.findByLabelText('Title'), { target: { value: 'Big one' } });
+    await openCreate('New deal');
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Big one' } });
     const amount = screen.getByLabelText('Amount');
     fireEvent.change(amount, { target: { value: 'abc' } });
     fireEvent.submit(amount.closest('form')!);
@@ -130,7 +132,8 @@ describe('DealsTab create form (CRM-UX-15)', () => {
   it('currency with no amount attaches "needs an amount" to the AMOUNT field (where the fix goes)', async () => {
     render(<MemoryRouter><DealsTab orgId="org:1" /></MemoryRouter>);
     await waitFor(() => expect(org.listPipelines).toHaveBeenCalled());
-    fireEvent.change(await screen.findByLabelText('Title'), { target: { value: 'Big one' } });
+    await openCreate('New deal');
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Big one' } });
     fireEvent.change(screen.getByLabelText('Currency'), { target: { value: 'EUR' } });
     fireEvent.submit(screen.getByLabelText('Amount').closest('form')!);
     await waitFor(() => expect(toastError).toHaveBeenCalled());
@@ -170,10 +173,11 @@ describe('ContactsTab email (CRM-UX-15)', () => {
   it('email "not-an-address": the EMAIL field is aria-invalid, described by the message, focused; no createContact', async () => {
     render(<MemoryRouter><ContactsTab /></MemoryRouter>);
     await waitFor(() => expect(crm.listContactFields).toHaveBeenCalled());
+    await openCreate(/add contact/i);
     fireEvent.change(screen.getByLabelText(/^name$/i), { target: { value: 'Ada' } });
     const email = screen.getByLabelText('Email');
     fireEvent.change(email, { target: { value: 'not-an-address' } });
-    fireEvent.click(screen.getByRole('button', { name: /add contact/i }));
+    fireEvent.click(createSubmit(/add contact/i));
     await waitFor(() => expect(toastError).toHaveBeenCalled());
     expectAttached(email, /valid email/i);
     expect(crm.createContact).not.toHaveBeenCalled();
@@ -192,9 +196,10 @@ describe('ContactsTab required custom fields (CRM-UX-15)', () => {
   it('Add contact with a required field empty: THAT input is aria-invalid + focused; no createContact', async () => {
     crm.listContactFields.mockResolvedValue(DEFS);
     render(<MemoryRouter><ContactsTab /></MemoryRouter>);
+    await openCreate(/add contact/i);
     const seats = await screen.findByLabelText(/Seats/);
     fireEvent.change(screen.getByLabelText(/^name$/i), { target: { value: 'Ada' } });
-    fireEvent.click(screen.getByRole('button', { name: /add contact/i }));
+    fireEvent.click(createSubmit(/add contact/i));
     await waitFor(() => expect(toastError).toHaveBeenCalled());
     expectAttached(seats, /required/i);
     expect(crm.createContact).not.toHaveBeenCalled();

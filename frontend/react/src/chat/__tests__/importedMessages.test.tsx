@@ -67,3 +67,26 @@ describe('ADR 0992 D9 — imported messages', () => {
     expect(html.indexOf('importedNotice')).toBeLessThan(html.indexOf('a new question'));
   });
 });
+
+// #7814 — `encodeMessageForStore` saves a reply's whole `meta` in the ROW meta,
+// and this parser restores only named fields. `heldCalls` was not one of them, so
+// a reload lost the approval card of a request that was still pending.
+describe('#7814 — held calls survive a reload', () => {
+  const row = (meta: unknown): ChatMessagePersisted => ({
+    messageId: 'a1', sessionId: 's', role: 'assistant', meta: JSON.stringify(meta), authorSubject: null, createdAt: '2026-12-26T10:00:00.000Z',
+    content: JSON.stringify({ role: 'assistant', content: 'I need your approval.', createdAt: '2026-12-26T10:00:00.000Z' }),
+  });
+  const CALL = { askId: 'turn-1', toolName: 'openwop:boards.edit', requestedAt: '2026-12-26T10:00:00.000Z' };
+
+  it('restores the saved held calls, with a settled outcome', () => {
+    const [m] = parsePersistedMessages([row({ heldCalls: [CALL, { ...CALL, toolName: 'openwop:mail.send', outcome: 'refused', reason: 'not allowed' }] })]);
+    expect(m!.meta?.heldCalls).toEqual([CALL, { ...CALL, toolName: 'openwop:mail.send', outcome: 'refused', reason: 'not allowed' }]);
+  });
+
+  it('drops malformed entries and an outcome it does not know; a row with none adds nothing', () => {
+    const [m] = parsePersistedMessages([row({ heldCalls: [CALL, { askId: 1, toolName: 'x', requestedAt: 'y' }, 'nope', null, { ...CALL, toolName: 't2', outcome: 'exploded' }] })]);
+    expect(m!.meta?.heldCalls).toEqual([CALL, { ...CALL, toolName: 't2' }]);
+    expect(parsePersistedMessages([row({ heldCalls: 'no' })])[0]!.meta?.heldCalls).toBeUndefined();
+    expect(parsePersistedMessages([row({ heldCalls: [{}] })])[0]!.meta?.heldCalls).toBeUndefined();
+  });
+});

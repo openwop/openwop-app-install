@@ -136,6 +136,7 @@ const LEDGER_ROUTES = new Set<string>([
   'routes/userAgents.ts',
   'routes/hostEventTestTrigger.ts',
   'features/crm/leadIntel/routes.ts',
+  'host/replaySafe.ts',
 ]);
 
 function walk(dir: string): string[] {
@@ -252,7 +253,7 @@ describe('ADR 0549 — idempotency lane separation', () => {
     const readers = FILES.filter((f) => READS_HEADER.test(f.text) && !REVIEWED_EXEMPT.has(f.rel));
     // A reader that never imports the one owner is hand-rolling the contract.
     const notUsingLedger = readers
-      .filter((f) => !f.text.includes('host/idempotentResponse.js'))
+      .filter((f) => !f.text.includes('host/idempotentResponse.js') && !(f.rel.startsWith('host/') && f.text.includes("from './idempotentResponse.js'")))
       .map((f) => f.rel);
     expect(notUsingLedger).toEqual([]);
 

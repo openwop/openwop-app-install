@@ -120,6 +120,8 @@ describe('slash picker Templates group (the picker-templates ADR)', () => {
     expect(screen.getByText('Q4 push')).toBeTruthy();
     expect(screen.getByText('workflowFromTemplateChip')).toBeTruthy();
     expect(screen.queryByText('Campaign launch')).toBeNull();
+    // The copy reads its template's description, not the ownership index's step count ('d' here).
+    expect(screen.getByText('Campaign launch description')).toBeTruthy();
     fireEvent.click(screen.getByText('Q4 push'));
     expect(onPick).toHaveBeenCalledWith('/q4-push ');
   });
@@ -129,5 +131,18 @@ describe('slash picker Templates group (the picker-templates ADR)', () => {
       render(<SlashAutocomplete text="/campaign" onPick={vi.fn()} onDismiss={vi.fn()} />);
     });
     expect(screen.queryByText('templatesSection')).toBeNull();
+  });
+});
+
+describe('a workflow made from a template, in the unfiltered list', () => {
+  it('shows the template description, and the step count when the catalog lacks the template', async () => {
+    owned = [
+      { displayName: 'Q4 push', slug: 'q4-push', description: '2 nodes', toolName: 't2', workflowId: 'wf.copy.cs-launch.1', fromChainId: 'cs.launch' },
+      { displayName: 'Old copy', slug: 'old-copy', description: '3 nodes', toolName: 't3', workflowId: 'wf.copy.gone.1', fromChainId: 'cs.gone' },
+    ];
+    await renderPicker('/');
+    expect(screen.getByText('Campaign launch description')).toBeTruthy();
+    expect(screen.queryByText('2 nodes')).toBeNull();
+    expect(screen.getByText('3 nodes')).toBeTruthy();
   });
 });

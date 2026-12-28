@@ -13,6 +13,7 @@
  *
  * @see docs/adr/0135-capability-firewall.md
  */
+import { builtinAgentTool } from '../../host/agentToolProvider.js';
 import type { ToolCapabilityDescriptor } from './types.js';
 
 /** Ordered namespace → descriptor classification. First prefix match wins. */
@@ -60,4 +61,11 @@ export function resolveToolCapability(toolName: string): ToolCapabilityDescripto
     if (toolName === prefix || toolName.startsWith(`${prefix}.`)) return d;
   }
   return null; // un-classed → firewall skips it (logged by the caller)
+}
+
+/** Issue 7459 — the message effect a tool declares on its registration. Apart from the
+ *  table above on purpose: a row there also decides egress, so adding one to give a tool
+ *  its effect would change which existing rules match it. */
+export function resolveMessageEffect(toolName: string): 'draft' | 'send' | undefined {
+  return builtinAgentTool(toolName)?.outboundMessage;
 }

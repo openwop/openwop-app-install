@@ -159,7 +159,7 @@ convention (`host/entityVersion.ts`): the read returns an `etag`, a save may sen
 `409 conflict` with `details.reason: 'stale_write'`. Both editors (Publishing and
 the CMS page editor) send it. The generated draft description is
 create-only. After a refusal the CMS editor merges field by field
-(`publishing/mergeEdits.ts`): only the fields this person changed go on top of the
+(`frontend/react/src/lib/mergeEdits.ts`): only the fields this person changed go on top of the
 newer record. A caller that sends neither, and the boot seeds, save
 unconditionally as before. Host extension only; no wire change.
 

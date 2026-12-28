@@ -42,6 +42,10 @@ export async function listDefinitions(orgId: string): Promise<ReportDefinition[]
 export async function createDefinition(orgId: string, body: { title: string; sections: Array<{ kind: ReportSectionKind }>; period: { kind: ReportPeriodKind; timezone: string } }): Promise<ReportDefinition> {
   return (await post<{ definition: ReportDefinition }>(`${base(orgId)}/report-definitions`, body)).definition;
 }
+/** Delete a definition with its schedule and unissued drafts. Issued reports and their links stay. */
+export async function deleteDefinition(orgId: string, definitionId: string): Promise<{ draftsDeleted: number }> {
+  return asJson(await fetch(`${base(orgId)}/report-definitions/${encodeURIComponent(definitionId)}`, fetchOpts({ method: 'DELETE', headers: authedHeaders() })));
+}
 export async function computeReport(orgId: string, definitionId: string): Promise<ClientReport> {
   return (await post<{ report: ClientReport }>(`${base(orgId)}/report-definitions/${encodeURIComponent(definitionId)}/reports`, {})).report;
 }

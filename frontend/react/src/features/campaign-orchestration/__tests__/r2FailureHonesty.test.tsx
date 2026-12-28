@@ -45,7 +45,7 @@ vi.mock('../autonomy/VetoWindowsSection.js', () => ({ default: () => null })); /
 vi.mock('../CommandSection.js', () => ({ CommandSection: () => null })); // own tests: commandSection.test.tsx
 vi.mock('../CampaignVariantsSection.js', () => ({ CampaignVariantsSection: () => null })); // own tests: campaignVariantsSection.test.tsx
 import { render, screen, cleanup, fireEvent, act, within, waitFor } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import type * as CS from '../campaignStudioClient.js';
 import type { AdDispatch, BriefRef, CampaignLinks, MarketingCampaign, MessagingKernel, OrgRef } from '../campaignStudioClient.js';
 import { i18n } from '../../../i18n/index.js';
@@ -169,6 +169,22 @@ beforeEach(() => {
   finalizeBrief.mockReset().mockResolvedValue({ ...CAMPAIGN, id: 'camp-9', name: 'New' });
 });
 afterEach(cleanup);
+
+describe('a budget or spend-cap alert sent before 2026-12-26 (ADR 0952 D4)', () => {
+  function Where(): JSX.Element { const l = useLocation(); return <div data-testid="where">{l.pathname + l.search}</div>; }
+  it('opens Campaign Intelligence with its staged action, not the campaign list', async () => {
+    render(
+      <MemoryRouter initialEntries={['/campaigns?tab=campaign-intelligence&org=org-a&campaign=camp-1&stage=pause']}>
+        <Routes>
+          <Route path="/campaigns" element={<CampaignStudioPage />} />
+          <Route path="*" element={<Where />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+    expect((await screen.findByTestId('where')).textContent).toBe('/campaign-intelligence?org=org-a&campaign=camp-1&stage=pause');
+    expect(listCampaigns).not.toHaveBeenCalled();
+  });
+});
 
 describe('CO-SP-1 — a failed ledger read is a failure, not an empty ledger', () => {
   it('renders the failure copy and never the empty copy', async () => {

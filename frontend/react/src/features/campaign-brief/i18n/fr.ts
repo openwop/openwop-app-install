@@ -212,6 +212,7 @@ export const messages = {
   savedToast: 'Brief enregistré.',
   confirmBriefTitle: 'Confirmer ce brief',
   confirmBriefHint: 'Il est validé et son message est approuvé. Le confirmer fige cette révision ; une modification ultérieure le repasse en brouillon.',
+  confirmBriefHintDraft: 'Son message est approuvé. Le confirmer vérifie d’abord le brief et fige cette révision ; une modification ultérieure le repasse en brouillon.',
   confirmBrief: 'Confirmer le brief',
   confirmBriefBusy: 'Confirmation…',
   confirmedToast: 'Brief confirmé.',

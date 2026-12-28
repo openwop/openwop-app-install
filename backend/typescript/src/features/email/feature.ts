@@ -72,6 +72,7 @@ export const emailFeature: BackendFeature = {
         orgId: email.context.orgId,
         actingUserId: email.context.actingUserId,
         to: email.to, subject: email.subject, text: email.text,
+        ...(email.html !== undefined ? { html: email.html } : {}),
         ...(email.context.idempotencyKey ? { idempotencyKey: email.context.idempotencyKey } : {}),
         ...(email.fromName !== undefined ? { fromName: email.fromName } : {}),
         ...(email.replyTo !== undefined ? { replyTo: email.replyTo } : {}),

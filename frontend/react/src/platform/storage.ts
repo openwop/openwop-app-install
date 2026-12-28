@@ -411,8 +411,9 @@ export const AD_CLICK_PREFIX = 'owp:adclick:';
 export const STORAGE_PREFIXES = {
   chatDraft: { prefix: 'openwop-app.chat.draft:', area: 'local', cls: 'content', owner: 'chat/ChatSidebar.tsx', note: 'unsent composer text per tenant and conversation', keepOnSignOut: 'browser-only draft; scoped by tenant and conversation' },
   chatTabDeck: { prefix: 'openwop-app.chat.tabdeck:', area: 'local', cls: 'content', owner: 'chat/tabDeck', note: 'open chat tabs per subject (ADR 0140 P6)', keepOnSignOut: 'browser-only working set; subject-stamped (ADR 0140 P6)' },
-  agentDrafts: { prefix: 'owp.draft.', area: 'local', cls: 'content', owner: 'agents/AgentInstructionsPanel.tsx', note: 'unsaved agent description and prompt text', keepOnSignOut: 'browser-only draft; scoped by agent' },
+  agentDrafts: { prefix: 'owp.draft.', area: 'local', cls: 'content', owner: 'agents/AgentInstructionsPanel.tsx', note: 'unsaved agent description and prompt text', keepOnSignOut: 'browser-only draft; scoped by person and agent' },
   formDrafts: { prefix: 'owp-form-draft:', area: 'local', cls: 'content', owner: 'features/forms/render/PublicFormRenderer.tsx', note: 'unsubmitted public form answers', keepOnSignOut: 'browser-only draft of an anonymous visitor, scoped by form and visit' },
+  cmsUnsaved: { prefix: 'cms-unsaved:', area: 'local', cls: 'content', owner: 'features/cms/unsavedCopy.ts', note: 'unsaved changes to a page, per person, organization and page; seven days', keepOnSignOut: 'browser-only: no server copy; keyed by and stamped with the person, offered to nobody else' },
   terminalTabs: { prefix: 'claude-code:tab:', area: 'local', cls: 'ref', owner: 'features/claude-code/terminalTabStore.ts', note: 'terminal tab → session id' },
   pendingReel: { prefix: 'openwop:creative-briefs:pending-reel:', area: 'session', cls: 'ref', owner: 'features/creative-briefs/pendingReel.ts', note: 'brief → in-flight reel run id' },
   builderMigrationFlags: { prefix: 'openwop-app.builder.workflows.migration.', area: 'local', cls: 'pref', owner: 'builder/persistence/localStore.ts', note: 'one-time migration markers' },
@@ -421,6 +422,7 @@ export const STORAGE_PREFIXES = {
   teamLedgerSeen: { prefix: 'team-ledger:seen:', area: 'local', cls: 'pref', owner: 'features/team-intent-ledger/teamLedgerClient.ts', note: 'last-seen marker per project' },
   mediaSavedFilters: { prefix: 'openwop.media.savedFilters.v1:', area: 'local', cls: 'pref', owner: 'features/media/mediaFilters.ts', note: 'named media-library filters per organization (a view setting of this browser; no server copy)' },
   adClick: { prefix: AD_CLICK_PREFIX, area: 'local', cls: 'ref', owner: 'features/site/adClick.ts', note: 'the ad click id a site visitor arrived with, per org (ADR 1289 D9)', keepOnSignOut: 'a site visitor\'s click, not the signed-in person\'s: kept only under that site\'s advertising consent, deleted on its refusal or withdrawal, and dropped after 90 days' },
+  queuedWrites: { prefix: 'openwop-app.queued-write:', area: 'local', cls: 'content', owner: 'sw/writeQueue.ts', note: 'writes made offline, waiting to be sent (ADR 0873 D14); stamped with whose they are. No server copy, yet a sign-out removes them (issue 7229): the account menu asks first' },
   shellOrg: { prefix: 'openwop-app.shell.org:', area: 'local', cls: 'ref', owner: 'ui/shellOrg.ts', note: 'the shell\'s selected organization id per `${tenantId}:${userId}` (ADR 1107 D1); a convenience, every route still checks the org' },
 } as const satisfies Record<string, StoragePrefixSpec>;
 
@@ -429,6 +431,28 @@ export const STORAGE_PREFIXES = {
  *  storage itself, so the ratchet's count of direct modules stays down. */
 export function prefixedSpec(p: StoragePrefixSpec, suffix: string): StorageKeySpec {
   return { key: `${p.prefix}${suffix}`, area: p.area, cls: p.cls, note: p.note };
+}
+
+/** Remove every key under a declared prefix that goes on with `start`. For retiring an
+ *  old key form; never throws. */
+export function removeUnderPrefix(p: StoragePrefixSpec, start: string): void {
+  const store = area(p.area);
+  if (!store) return;
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < store.length; i += 1) { const k = store.key(i); if (k?.startsWith(`${p.prefix}${start}`)) keys.push(k); }
+    for (const k of keys) store.removeItem(k);
+  } catch { /* storage disabled */ }
+}
+
+/** Every stored suffix under a declared prefix, sorted. Empty when storage is blocked. */
+export function listPrefixed(p: StoragePrefixSpec): string[] {
+  const store = area(p.area);
+  const out: string[] = [];
+  try {
+    for (let i = 0; store && i < store.length; i += 1) { const k = store.key(i); if (k?.startsWith(p.prefix)) out.push(k.slice(p.prefix.length)); }
+  } catch { /* blocked mid-read: what was read stands */ }
+  return out.sort();
 }
 
 const SWEPT: ReadonlySet<DataClass> = new Set<DataClass>(['content', 'ref']);

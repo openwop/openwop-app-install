@@ -11,6 +11,11 @@
  * At most three actions per alert, most useful first.
  */
 
+/** The page every pacing and cap alert opens. Its own route: the six-tab hub these
+ *  links used to name (`/campaigns?tab=campaign-intelligence`) was retired by ADR 1154
+ *  P6, and `/campaigns` is the campaign list, which read none of the query. */
+export const CAMPAIGN_INTELLIGENCE_PATH = '/campaign-intelligence';
+
 export type AlertAction = 'pause' | 'reallocate' | 'raise-cap';
 export type AlertKind = 'pacing-over' | 'pacing-warning' | 'cap-breached' | 'cap-stale';
 export interface AlertActionLink { action: AlertAction; url: string }
@@ -25,10 +30,10 @@ const ACTIONS: Record<AlertKind, AlertAction[]> = {
 
 export function alertActions(kind: AlertKind, ids: { orgId: string; campaignId?: string; capId?: string }): AlertActionLink[] {
   return ACTIONS[kind].slice(0, 3).map((action) => {
-    const q = new URLSearchParams({ tab: 'campaign-intelligence', org: ids.orgId });
+    const q = new URLSearchParams({ org: ids.orgId });
     if (ids.campaignId) q.set('campaign', ids.campaignId);
     if (ids.capId && action === 'raise-cap') q.set('cap', ids.capId);
     q.set('stage', action);
-    return { action, url: `/campaigns?${q.toString()}` };
+    return { action, url: `${CAMPAIGN_INTELLIGENCE_PATH}?${q.toString()}` };
   });
 }

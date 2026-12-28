@@ -35,4 +35,10 @@ export interface FeatureOffline {
    *  that does not exist, is not in the output, or is still reached by a static
    *  import. Offline, that `import()` fails, so render it only while online. */
   onlineOnly?: string[];
+  /** D14. Writes this feature may keep on the device while offline and send later, in
+   *  order, through `sendOrQueue` (`sw/writeQueue.ts`). `route` is the server's own route
+   *  text, `:params` included. The build refuses a route the server does not serve through
+   *  `replaySafe`. Needs `entitlement: 'last-known'`: a queued write belongs to the person
+   *  and workspace of the last online answer. */
+  queue?: { method: 'POST' | 'PUT' | 'PATCH'; route: string }[];
 }

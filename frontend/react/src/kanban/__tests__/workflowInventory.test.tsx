@@ -74,23 +74,29 @@ describe('Kanban workflow inventory', () => {
       createdAt: '', updatedAt: '',
     };
     const onRunWorkItem = vi.fn();
-    render(
+    const view = (item: KanbanWorkItem) => (
       <MemoryRouter>
         <KanbanBoardView
           board={board}
           cards={[card]}
           workflowOptions={[{ workflowId: 'wf.customer-launch', name: 'Customer launch handoff' }]}
-          workItemsByCardId={new Map([[card.id, workItem]])}
+          workItemsByCardId={new Map([[card.id, item]])}
           onRunWorkItem={onRunWorkItem}
           onMoveCard={vi.fn()}
         />
-      </MemoryRouter>,
+      </MemoryRouter>
     );
+    const { rerender } = render(view(workItem));
     expect(screen.getByText('Ready')).toBeTruthy();
     expect(screen.getByText('Manual')).toBeTruthy();
     expect(screen.getByText('Scope: canvas.any')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Run work' }));
     expect(onRunWorkItem).toHaveBeenCalledWith('work-1');
+    // Failed and ready (it no longer retries by itself): a person can start it. Blocked: nobody can.
+    rerender(view({ ...workItem, execution: { ...workItem.execution, status: 'failed' } }));
+    expect(screen.getByRole('button', { name: 'Run work' })).toBeTruthy();
+    rerender(view({ ...workItem, state: 'blocked', execution: { ...workItem.execution, status: 'failed' } }));
+    expect(screen.queryByRole('button', { name: 'Run work' })).toBeNull();
   });
 
   it('discloses a failed workflow read without blocking a manual board', () => {

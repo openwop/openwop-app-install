@@ -262,3 +262,15 @@ Unregistered, the seam is total and fails safe:
 Witness: `core-shrink-s5-document-artifact-source.test.ts` (output parity with and
 without the source, the raw-store fallback equal to today's missing-document path,
 fail-closed reads, boot wiring, document link/resolve/list/diff parity, an import guard).
+
+## Addition: a gate declares its artifact's type (2026-12-26, issue 5844)
+
+A typed review card needed every upstream node to wrap its output in
+`{ artifact: { artifactTypeId, payload } }`. A gate that sets `config.artifactType` now gets
+that type on its preview, so the card a feature registered for the type applies.
+
+- The type must be registered on the host and the payload must match its schema. Otherwise
+  the preview stays untyped, as before; a mismatch is logged (`run_artifact_typed_invalid`).
+- It applies only when `artifact` is the gate's only input. A typed card shows one payload,
+  and an approver must not lose sight of the others.
+- An upstream node's own envelope still wins. The gate's outputs do not change.

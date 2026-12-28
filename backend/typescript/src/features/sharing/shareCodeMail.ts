@@ -25,7 +25,7 @@ import { makeEmailAdapter, resolveEmailProvider } from '../../host/emailAdapter.
 import { emailHeaderFieldProblem, FROM_NAME_MAX } from '../../host/emailHeaderFields.js';
 import { getEmailSettings } from '../email/emailService.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
-import { registerTransactionalTemplate, renderTransactional, type TransactionalTemplate } from '../../host/transactionalEmail.js';
+import { registerTransactionalTemplate, renderTransactionalMail, type TransactionalTemplate } from '../../host/transactionalEmail.js';
 
 export const SHARE_CODE_KIND = 'sharing.verification-code';
 
@@ -127,7 +127,7 @@ export async function sendShareCode(input: { tenantId: string; orgId: string; to
   const from = await fromAddress(input.tenantId, input.orgId);
   if (!from) return { sent: false, reason: 'no_sender' };
   const fromName = fromNameOf(input.orgName);
-  const m = renderTransactional<ShareCodeData>(SHARE_CODE_KIND, { orgName: input.orgName || '—', code: input.code });
+  const m = await renderTransactionalMail<ShareCodeData>(SHARE_CODE_KIND, { orgName: input.orgName || '—', code: input.code });
   if (testMail) {
     if (!testMail.ready) return { sent: false, reason: 'email_not_connected' };
     if (testMail.refuse !== undefined) return { sent: false, reason: failureOf(testMail.refuse) };
@@ -137,6 +137,7 @@ export async function sendShareCode(input: { tenantId: string; orgId: string; to
   const provider = (await resolveEmailProvider({ tenantId: input.tenantId, purpose: 'transactional' })) ?? 'smtp';
   const result = await makeEmailAdapter({ storage: hostExtStorage(), tenantId: input.tenantId, runId: `share-verify:${input.idempotencyKey}` }).send({
     from, to: input.to, subject: m.subject, text: m.text,
+    ...(m.html !== undefined ? { html: m.html } : {}),
     ...(fromName ? { fromName } : {}),
     provider, purpose: 'transactional', idempotencyKey: input.idempotencyKey,
   });

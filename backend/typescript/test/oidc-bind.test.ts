@@ -35,7 +35,7 @@ import { createSign, generateKeyPairSync, createHash, type KeyObject } from 'nod
 import express from 'express';
 import { createApp } from '../src/index.js';
 import { _resetOidcVerifier } from '../src/middleware/auth.js';
-import { createMember, listMembers, isWorkspaceMember } from '../src/host/accessControlService.js';
+import { createMember, deactivateMember, listDeactivatedMembers, listMembers, isWorkspaceMember } from '../src/host/accessControlService.js';
 import { createCampaignSpendApproval, getApproval, listApprovals } from '../src/host/approvalService.js';
 import { appendDecision, eraseReviewDecisionsForSubject, listGateDecisions, tallyDecisions } from '../src/host/reviewDecisionLedger.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
@@ -399,6 +399,16 @@ describe('ADR 0684 — bind auto-joins the CANONICAL subject into a declared def
     expect(bind2.status).toBe(200);
     const me2 = await c2.get('/host/openwop-app/me/workspaces');
     expect(me2.body.active).toBe(DECL.tenantId);
+  });
+
+  it('does not bring back someone the workspace deactivated under their provider id (ADR 0815 D7)', async () => {
+    const sub = 'firebase-uid-bind-deactivated';
+    const m = await createMember({ tenantId: DECL.tenantId, orgId: DECL.orgId, subject: `oidc:${sub}`, displayName: 'Gone', roles: ['editor'] });
+    expect(await deactivateMember(m.memberId)).not.toBeNull();
+    const bind = await client(mint(sub)).post('/host/openwop-app/users/auth/oidc/bind');
+    expect(bind.status, JSON.stringify(bind.body)).toBe(200);
+    expect(await isWorkspaceMember(bind.body.user!.userId, DECL.tenantId)).toBe(false);
+    expect((await listDeactivatedMembers(DECL.tenantId, DECL.orgId)).map((d) => d.subject)).toEqual([bind.body.user!.userId]);
   });
 });
 

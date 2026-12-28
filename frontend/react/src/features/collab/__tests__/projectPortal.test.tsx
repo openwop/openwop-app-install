@@ -31,12 +31,19 @@ const h = vi.hoisted(() => ({
   clearPortalTurns: vi.fn<typeof C.clearPortalTurns>(),
   listPortalSections: vi.fn<typeof C.listPortalSections>(),
   readPortalSection: vi.fn<typeof C.readPortalSection>(),
+  sendPortalAction: vi.fn<typeof C.sendPortalAction>(),
 }));
 vi.mock('../collabClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), ...h }));
 
-function Due({ data }: PortalSectionProps): JSX.Element {
+function Due({ data, actions, onAction, assetUrl }: PortalSectionProps): JSX.Element {
   const rows = Array.isArray(data.due) ? (data.due as Array<{ decision: string }>) : [];
-  return <ul>{rows.map((r) => <li key={r.decision}>{r.decision}</li>)}</ul>;
+  return (
+    <>
+      <ul>{rows.map((r) => <li key={r.decision}>{r.decision}</li>)}</ul>
+      {data.photo === true ? <img alt="Tile sample" src={assetUrl?.('as/1')} /> : null}
+      {actions?.includes('approve') ? <button type="button" onClick={() => { void onAction?.('approve', { option: 'a' }); }}>Approve option A</button> : null}
+    </>
+  );
 }
 function Dates(): JSX.Element { return <p>Rough-in: Dec 4</p>; }
 const SECTIONS: FeaturePortalSection[] = [
@@ -126,6 +133,24 @@ describe('portal sections (D10)', () => {
     const order = [...document.querySelectorAll('[data-portal-section]')].map((e) => e.getAttribute('data-portal-section'));
     expect(order).toEqual(['acme.dates', 'acme.due']);
     expect(h.readPortalSection.mock.calls.map((c) => c[1]).sort()).toEqual(['acme.dates', 'acme.due']);
+  });
+
+  it('a section gets only the buttons the server lists, sends through its own, and is read again', async () => {
+    h.getGrant.mockResolvedValue(grant(false));
+    h.readPortalSection.mockResolvedValue({ available: true, photo: true });
+    h.sendPortalAction.mockResolvedValue({ held: 1, alreadySent: 0 });
+    at();
+    // A file's address goes through the grant, never the media door.
+    expect((await screen.findByAltText('Tile sample')).getAttribute('src')).toMatch(/\/collab\/grants\/cgr_p\/sections\/acme\.due\/assets\/as%2F1$/);
+    expect(screen.queryByRole('button', { name: 'Approve option A' })).toBeNull();
+    cleanup();
+    h.listPortalSections.mockResolvedValue([{ id: 'acme.due', order: 20, actions: ['approve'] }]);
+    at();
+    const button = await screen.findByRole('button', { name: 'Approve option A' });
+    const reads = h.readPortalSection.mock.calls.length;
+    fireEvent.click(button);
+    await waitFor(() => expect(h.readPortalSection.mock.calls.length).toBe(reads + 1));
+    expect(h.sendPortalAction.mock.calls).toEqual([['cgr_p', 'acme.due', 'approve', { option: 'a' }]]);
   });
 
   it('a least view is rendered by the host, without mounting the component', async () => {

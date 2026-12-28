@@ -1,6 +1,6 @@
 # ADR 0964 — Sub-chain replay and param forwarding
 
-Status: Accepted (P1 and partial P2 qualified; P2 completion/P3/P4 open)
+Status: Accepted (P1, partial P2 and P3 built; P2 completion and P4 open)
 
 **Date:** 2026-10-20
 **Program:** Campaign Studio, unblocks ADR 0948 P2 (funnel blueprints as nested chains).
@@ -111,6 +111,31 @@ As built:
 - **Resilience.** `onAnyRunTerminal` is process-local: a crash between the child's terminal and the parent's resolution strands the parent. This shares #5013's open reconciling-sweep item.
 - **Size.** `parentVariableWrites` duplicates the mapped child values into the parent's `node.completed`. There is no event-size cap today; recorded as a note.
 
+> **As built (2026-12-26, #7220), where it differs from the design above:**
+> - `joinFinishedChildren` in `host/dispatchWaitAll.ts` resolves the wait itself, with the
+>   store's own claim, and then resumes the step. It does not go through `resolveAndResume`,
+>   so no route gains a flag that could be passed by mistake. People still get the interim
+>   guard's `409 subworkflow_child_mirror`, not a 403.
+> - The wait is marked by its resume key (`subworkflow-child`), not a `hostResolved` field. A
+>   parent that was already waiting when this shipped is known by its shape and resumes too.
+> - The dispatch daemon's existing sweep covers both gaps: a child that finished unseen, and
+>   an answer stored but never run.
+> - The host's default approval timeout skips the parent's wait. The child's gate has its own.
+> - **Forks taken mid-wait.** A replay whose source was answered later serves the recorded
+>   outcome. A replay whose source still waits fails `replay_source_missing`. A branch starts
+>   its own child.
+> - **Two instances.** The parent reads the finished child's variables from the store, never
+>   from this process's copy, which is old when another instance finished the child. A child
+>   run waits for that write before it is marked completed. A run that continues here after a
+>   wait reloads its variables when another instance has saved newer ones. `core.dispatch`'s join does the
+>   same now. Nothing stored for a mapped result fails the step
+>   (`subworkflow_child_result_missing`).
+> - Only a `core.subWorkflow` step's wait is answered, so a gate whose author copied the
+>   marker into its data is left alone.
+> - **Divergence.** The comparison ignores a sub-workflow step's own wait and second start.
+>   Every other step's wait is still compared.
+> - `core.dispatch`'s serving (D1b) is still open.
+
 ### Not decided here
 
 - The org check on campaign-brief reads. It was fixed separately: branch `fix/campaign-brief-org-scoped-reads`.
@@ -149,6 +174,7 @@ either way.
 | Phase | PR | Commit | Tests |
 |---|---|---|---|
 | P1 D2 forwarded params (metadata, executor apply) | (this PR) | `214b1912b` | `test/adr0964-p1-param-forwarding.test.ts` (6, incl. a real run where the child receives the frozen param); sabotage-witnessed: no executor apply, no expansion metadata |
+| P3 D3 the parent resumes when its child finishes | #7220's PR | (filled at merge) | `adr0964-p2-subworkflow-replay.test.ts` (Witness B, failure and cancel, the sweep), `subworkflow-mirror-interrupt-guard.test.ts` |
 | Interim: the parent-mirror resolve guard (the live half of D3's defect) | #5127 | (filled at merge) | `test/subworkflow-mirror-interrupt-guard.test.ts` (5) |
 
 

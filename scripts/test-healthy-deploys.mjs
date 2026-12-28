@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -26,7 +26,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // for every spawned script (envFor). A test that passes only under the
 // operator's shell, or fails only under it, proves nothing about the code.
 const PINNED_POLICY_ENV = { OPENWOP_CONTRACT_MIN_DAYS: '7' };
-const UNSET_DEPLOY_ENV = ['OPENWOP_DEPLOY_PG_GRANT', 'OPENWOP_DEPLOY_PG_BASE', 'OPENWOP_PG_CONTRACT_GRANT', 'MIGRATION_CONTRACT_GRANT'];
+const UNSET_DEPLOY_ENV = ['OPENWOP_DEPLOY_PG_GRANT', 'OPENWOP_DEPLOY_PG_BASE', 'OPENWOP_DEPLOY_PG_BASE_PENDING', 'OPENWOP_PG_CONTRACT_GRANT', 'MIGRATION_CONTRACT_GRANT'];
 Object.assign(process.env, PINNED_POLICY_ENV);
 for (const k of UNSET_DEPLOY_ENV) delete process.env[k];
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'healthy-deploys-')));
@@ -378,8 +378,8 @@ test('a contract may run only with 7 days of live, healthy history for its expan
 });
 
 // ── F6, decision 2026-12-20: expand now, contract later ─────────────────────
-const expand60 = { family: 'postgres', version: 60, kind: 'expand', expands: null, reasons: [] };
-const c61 = { family: 'postgres', version: 61, kind: 'contract', expands: { family: 'postgres', version: 60 }, reasons: [] };
+const expand60 = { family: 'postgres', version: 60, kind: 'expand', expands: null, after: [], objects: ['a'], reasons: [] };
+const c61 = { family: 'postgres', version: 61, kind: 'contract', expands: { family: 'postgres', version: 60 }, after: [], objects: ['envelope_correlations'], reasons: [] };
 test('an ungranted postgres contract is DEFERRED, not refused: the grant stops below it and the expand still runs', () => {
   const p = guard.plan([expand60, c61], { ledger: null, headLatest: 61 });
   assert.deepEqual(p.refusals, []);
@@ -399,10 +399,236 @@ test('the contract is granted ONLY when its policy passes', () => {
   const never = guard.plan([c61], { ledger: [], headLatest: 61, minDays: 0 });
   assert.equal(never.grant, 60, 'but never on an expand that was never live, whatever the window');
 });
-test('a migration AFTER a deferred contract is refused (it would not run, and the code may need it)', () => {
-  const p = guard.plan([expand60, c61, { ...expand60, version: 62 }], { ledger: null, headLatest: 62 });
-  assert.equal(p.refusals.length, 1);
-  assert.match(p.refusals[0], /postgres:62 comes after postgres:61, which is deferred/);
+// ── ADR 1374: expands past a deferred contract still run ─────────────────────
+test('ADR 1374: a migration AFTER a deferred contract RUNS when it names other SQL objects (it used to be refused)', () => {
+  const p = guard.plan([expand60, c61, { ...expand60, version: 62, objects: ['host_ext_kv'] }], { ledger: null, headLatest: 62 });
+  assert.deepEqual(p.refusals, []);
+  assert.equal(p.deferred?.id, 'postgres:61');
+  assert.equal(p.grant, 60, 'the stamped grant is unchanged: a ceiling below the deferred contract');
+  assert.deepEqual(p.pending.map((x) => x.id), ['postgres:61']);
+  assert.deepEqual(p.willRun.map((e) => e.version), [60, 62], 'the later expand runs; only the contract waits');
+});
+test('ADR 1374: a later step that names an object the deferred contract names is REFUSED (fail closed), and so is one whose objects cannot be read', () => {
+  const shared = guard.plan([c61, { ...expand60, version: 62, objects: ['envelope_correlations', 'runs'] }], { ledger: null, headLatest: 62 });
+  assert.equal(shared.refusals.length, 1);
+  assert.match(shared.refusals[0], /postgres:62 would run past postgres:61, which will not run, and both touch envelope_correlations — declare `after=pg:61`/);
+  const unreadable = guard.plan([c61, { ...expand60, version: 62, objects: null }], { ledger: null, headLatest: 62 });
+  assert.match(unreadable.refusals[0] ?? '', /which SQL objects postgres:62 touches cannot be read/);
+  const unreadableContract = guard.plan([{ ...c61, objects: null }, { ...expand60, version: 62 }], { ledger: null, headLatest: 62 });
+  assert.match(unreadableContract.refusals[0] ?? '', /which SQL objects postgres:61 touches cannot be read/);
+});
+test('ADR 1374: a step that declares after=pg:61 WAITS with the deferred contract, and so does a step that waits for it (transitively)', () => {
+  const dep = { ...expand60, version: 62, after: [61], objects: ['envelope_correlations'] };
+  const chain = { ...expand60, version: 63, after: [62], objects: ['envelope_correlations'] };
+  const free = { ...expand60, version: 64, objects: ['runs'] };
+  const p = guard.plan([c61, dep, chain, free], { ledger: null, headLatest: 64 });
+  assert.deepEqual(p.refusals, []);
+  assert.deepEqual(p.pending.map((x) => [x.id, x.waitsFor]), [['postgres:61', []], ['postgres:62', [61]], ['postgres:63', [62]]]);
+  assert.deepEqual(p.willRun.map((e) => e.version), [64]);
+  // Once 61 is granted, everything runs.
+  const aged = guard.plan([c61, dep, chain, free], { ledger: [{ at: at(8), healthy: true, schema: { postgres: 60 } }], headLatest: 64 });
+  assert.deepEqual(aged.pending, []);
+  assert.equal(aged.grant, 64);
+  assert.deepEqual(aged.willRun.map((e) => e.version), [61, 62, 63, 64]);
+});
+test('ADR 1374: a later contract waits behind a deferred one (the grant is a ceiling), and an after= on a later or unreadable step is refused', () => {
+  // 70's expand (58) has 9 healthy days; 61's expand (60) only 1.
+  const c70 = { ...c61, version: 70, expands: { family: 'postgres', version: 58 }, objects: ['old_thing'] };
+  const ledger = [{ at: at(9), healthy: true, schema: { postgres: 58 } }, { at: at(1), healthy: true, schema: { postgres: 60 } }];
+  assert.equal(guard.contractWait(c70, { ledger }), null, '70 alone would be granted');
+  const p = guard.plan([c61, c70], { ledger, headLatest: 70 });
+  assert.deepEqual(p.pending.map((x) => x.id), ['postgres:61', 'postgres:70']);
+  assert.match(p.pending[1].reason, /above the grant 60/);
+  assert.match(guard.plan([{ ...expand60, after: [60] }], { ledger: null }).refusals[0] ?? '', /not an EARLIER step/);
+  assert.match(guard.plan([{ ...expand60, after: [Number.NaN] }], { ledger: null }).refusals[0] ?? '', /unreadable `after=`/);
+});
+test('ADR 1374: declaredKind reads after=, touchedObjects reads only SQL literals and fails closed on interpolation', () => {
+  const d = guard.declaredKind('    // migration-kind: expand after=pg:61,pg:58\n');
+  assert.deepEqual(d.after, [58, 61]);
+  assert.deepEqual(guard.declaredKind('// migration-kind: contract expands=pg:60\n').after, []);
+  const e = (body) => guard.classifyEntry({ family: 'postgres', version: 70, text: body, manifest: { releases: [] } }).objects;
+  assert.deepEqual(e(pg('CREATE INDEX IF NOT EXISTS idx_x ON "public"."Runs" (a);')), ['idx_x', 'runs']);
+  assert.deepEqual(e(pg('ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS created_by TEXT;')), ['webhooks']);
+  assert.equal(e(pg('ALTER TABLE ${table} ADD COLUMN x TEXT;')), null, 'a computed name is unreadable');
+  assert.equal(e('  70: async () => { const rows = Array.from(x); },\n'), null, 'no SQL literal: unreadable');
+});
+test('ADR 1374 (review of #7756): touchedObjects is an ALLOWLIST — dynamic SQL, concatenation, a variable statement or a helper given the client is unreadable (null)', async () => {
+  const { touchedObjects } = await import(path.join(root, 'scripts/lib/pg-contract-grant.mjs'));
+  const step = (body) => `  70: async (client) => {\n${body}\n  },\n`;
+  const t = (body) => { const o = touchedObjects(step(body)); return o ? [...o].sort() : null; };
+  assert.equal(t("    await client.query(`DO $$ DECLARE r record; BEGIN FOR r IN SELECT tablename FROM pg_tables WHERE tablename LIKE 'legacy_%' LOOP EXECUTE format('DROP TABLE %I', r.tablename); END LOOP; END $$;`);"), null, 'EXECUTE: dynamic SQL');
+  assert.equal(t("    await client.query(`CREATE INDEX IF NOT EXISTS i1 ON runs (a);`);\n    await client.query('DROP TABLE ' + name);"), null, 'a concatenated statement');
+  assert.equal(t("    await client.query(`CREATE INDEX IF NOT EXISTS i2 ON runs (b);`);\n    await dropLegacy(client, TABLES);"), null, 'the client handed to a helper');
+  assert.equal(t("    await client.query(`CREATE INDEX IF NOT EXISTS i3 ON runs (c);`);\n    await client.query(DROP_SQL);"), null, 'a statement held in a variable');
+  assert.equal(t("    const c = client;\n    await c.query(`DROP TABLE runs`);"), null, 'an aliased client');
+  assert.equal(t("    await client.query(`CREATE INDEX IF NOT EXISTS i5 ON runs (e);`);\n    await other.query(`DROP TABLE x`);"), null, 'a query on something else');
+  // A plain multi-literal step (the shape of every real migration since 55) keeps its full set.
+  assert.deepEqual(t("    await client.query(`SET LOCAL lock_timeout = '5s'`);\n    await client.query(`CREATE INDEX IF NOT EXISTS i4 ON runs (d);`);\n    await client.query('ALTER TABLE webhooks ADD COLUMN IF NOT EXISTS x TEXT', []);\n    console.warn('[storage] a note, not SQL');"), ['i4', 'runs', 'webhooks']);
+  // The same reader without a header assumes the parameter is named `client`.
+  assert.equal(touchedObjects("await client.query(`CREATE INDEX i ON runs (a);`); await dropLegacy(client);"), null);
+});
+test('ADR 1374 (second review of #7756): the SQL reader is an ALLOWLIST of verbs — a statement that names a relation it cannot see is unreadable (null)', async () => {
+  const { touchedObjects } = await import(path.join(root, 'scripts/lib/pg-contract-grant.mjs'));
+  const step = (body) => `  70: async (client) => {\n${body}\n  },\n`;
+  const t = (body) => { const o = touchedObjects(step(body)); return o ? [...o].sort() : null; };
+  const q = (...sql) => sql.map((x) => `    await client.query(\`${x}\`);`).join('\n');
+  // Each of these used to come back as an INCOMPLETE set (webhooks missing).
+  assert.equal(t(q('CREATE TABLE z (a INT)', 'TRUNCATE webhooks')), null, 'TRUNCATE');
+  assert.equal(t(q('UPDATE tenants t SET n = w.n FROM accounts a, webhooks w WHERE a.id = t.id')), null, 'UPDATE … FROM a, b');
+  assert.equal(t(q('DELETE FROM tenants USING webhooks w WHERE w.t = tenants.id')), null, 'DELETE … USING');
+  assert.equal(t(q('CREATE TABLE z (a INT)', 'COMMENT ON COLUMN webhooks.secret IS NULL')), null, 'COMMENT ON COLUMN');
+  assert.equal(t(q('CREATE TABLE z (a INT)', "SELECT setval('webhooks_id_seq', 1)")), null, 'SELECT setval(…)');
+  assert.equal(t(q('CREATE TABLE z (a INT)', "UPDATE z SET a = nextval('webhooks_id_seq')")), null, 'an object named in a string inside a call');
+  assert.equal(t(q("UPDATE z SET a = 1 WHERE 'webhooks'::regclass IS NOT NULL")), null, 'a ::regclass cast');
+  assert.equal(t(q('CREATE TABLE z PARTITION OF webhooks FOR VALUES IN (1)')), null, 'PARTITION OF');
+  assert.equal(t(q('CREATE TABLE z (LIKE webhooks INCLUDING ALL)')), null, 'LIKE');
+  assert.equal(t(q('CREATE TABLE z (a INT) INHERITS (webhooks)')), null, 'INHERITS');
+  assert.equal(t(q('INSERT INTO z SELECT * FROM tenants, webhooks')), null, 'INSERT … SELECT');
+  assert.equal(t(q('DROP TABLE z CASCADE')), null, 'DROP … CASCADE drops what it does not name');
+  assert.equal(t(q('ALTER TABLE tenants RENAME COLUMN a TO b')), null, 'RENAME');
+  assert.equal(t(q('ALTER TABLE tenants ADD CONSTRAINT fk FOREIGN KEY (w) REFERENCES webhooks (id)')), null, 'ADD CONSTRAINT');
+  assert.equal(t(q('CREATE VIEW v AS SELECT * FROM webhooks')), null, 'CREATE VIEW');
+  assert.equal(t(q('CALL fix_webhooks()')), null, 'CALL');
+  assert.equal(t(q('DO $$ BEGIN DROP TABLE webhooks; END $$')), null, 'a dollar-quoted body');
+  // Comments are stripped OUTSIDE literals only: a `/*` in one literal and `*/`
+  // in a later one no longer swallow the code between them.
+  assert.equal(t("    await client.query('CREATE TABLE z (a int) /*');\n    await other.run('ALTER TABLE webhooks ADD COLUMN c INT');\n    await client.query('*/ ');"), null, 'comment-swallow: the unterminated SQL comment and the unknown call are both seen');
+  assert.equal(t("    await client.query('CREATE TABLE z (a int) /*');\n    await client.query(sqlFor('webhooks'));\n    await client.query('*/ SELECT 1 FROM y');"), null, 'comment-swallow: the non-literal query is seen');
+  assert.equal(t(q('CREATE TABLE z (a INT)') + "\n    await backfill('webhooks');"), null, 'a call this reader does not know may run SQL');
+  assert.equal(touchedObjects("  70: async (client, db) => {\n    await client.query(`CREATE TABLE z (a INT)`);\n    await db.exec(`DROP TABLE webhooks`);\n  },\n"), null, 'a second connection parameter');
+  // A comment that merely MENTIONS a query is not code.
+  assert.deepEqual(t("    // client.query('DROP TABLE webhooks')\n" + q('CREATE TABLE z (a INT)')), ['z']);
+  // What the reader does understand, it reads in full.
+  assert.deepEqual(t(q('CREATE TABLE IF NOT EXISTS z (id TEXT PRIMARY KEY, w TEXT REFERENCES webhooks(id) ON DELETE CASCADE, s TEXT NOT NULL DEFAULT \'x\', j JSONB NOT NULL DEFAULT \'[]\'::jsonb, CHECK (s IN (\'x\', \'y\')))')), ['webhooks', 'z']);
+  assert.deepEqual(t(q("SET LOCAL lock_timeout = '5s'", 'CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS z_i ON ONLY public.z USING btree (a) INCLUDE (b) WHERE s = \'x\'')), ['z', 'z_i']);
+  assert.deepEqual(t(q('ALTER TABLE z ADD COLUMN IF NOT EXISTS a INT, ALTER COLUMN b DROP NOT NULL, DROP COLUMN IF EXISTS c', 'CREATE INDEX z_old ON y (a)', 'CREATE INDEX z_older ON z (b)', 'DROP INDEX IF EXISTS z_old, z_older')), ['y', 'z', 'z_old', 'z_older']);
+  assert.deepEqual(t(q("UPDATE z SET a = 'x' WHERE b IS NULL", "INSERT INTO y (a) VALUES ('x') ON CONFLICT (a) DO NOTHING", 'DELETE FROM w WHERE a < 3')), ['w', 'y', 'z']);
+  // The real step 65 shape: try/catch, a regex .test(, console.warn.
+  assert.deepEqual(t(q("SET LOCAL lock_timeout = '5s'", 'CREATE TABLE IF NOT EXISTS m (a TEXT, PRIMARY KEY (a));') + "\n    try {\n" + q('ALTER TABLE m ALTER COLUMN a SET STORAGE EXTERNAL;') + "\n    } catch (err) {\n      if (!(err instanceof Error) || !/failed to parse[\\s\\S]*SET STORAGE/i.test(err.message)) throw err;\n      console.warn('[storage] a note, not SQL');\n    }"), ['m']);
+});
+test('ADR 1374 (third review of #7756): a template ${…}, a tagged template, a U&"…" name, a user SQL function, a user cast or operator is unreadable (null)', async () => {
+  const { touchedObjects } = await import(path.join(root, 'scripts/lib/pg-contract-grant.mjs'));
+  const step = (body) => `  70: async (client) => {\n${body}\n  },\n`;
+  const t = (body) => { const o = touchedObjects(step(body)); return o ? [...o].sort() : null; };
+  const q = (...sql) => sql.map((x) => `    await client.query(\`${x}\`);`).join('\n');
+  const B = '`';
+  // 1. A query inside a template literal's ${…}, anywhere in the body.
+  assert.equal(t(q('CREATE TABLE z (a INT)') + `\n    console.log(${B}\${await client.query('DROP TABLE webhooks')}${B});`), null, 'a query in a ${…} beside a readable one');
+  assert.equal(t(q('CREATE TABLE z (a INT)') + `\n    const x = ${B}\${await client.query('DROP TABLE webhooks')}${B};`), null, 'a ${…} assigned, not logged');
+  // 4. A tagged template is a call the call check cannot see by name.
+  assert.equal(t(q('CREATE TABLE z (a INT)') + `\n    await dropAll${B}webhooks${B};`), null, 'a tagged-template helper');
+  // 2. U&"\0077ebhooks" is the table webhooks (it emptied it on PG 15), not `u`.
+  const U = String.raw`U&"\\0077ebhooks"`;
+  assert.equal(t(q(`DELETE FROM ${U}`)), null, 'U& in DELETE FROM');
+  assert.equal(t(q(`CREATE TABLE z (a INT REFERENCES ${U} (id))`)), null, 'U& in CREATE TABLE … REFERENCES');
+  assert.equal(t(q(`ALTER TABLE tenants ADD COLUMN w INT REFERENCES ${U} (id) ON DELETE SET DEFAULT`)), null, 'U& in ADD COLUMN … REFERENCES');
+  // 3. A user function may touch any table (DEFAULT purge_webhooks() deleted every row on PG 15).
+  assert.equal(t(q('ALTER TABLE tenants ADD COLUMN c INT DEFAULT purge_webhooks()')), null, 'DEFAULT f()');
+  assert.equal(t(q('UPDATE tenants SET n = purge_webhooks()')), null, 'SET f()');
+  assert.equal(t(q('INSERT INTO tenants (a) VALUES (purge_webhooks())')), null, 'VALUES (f())');
+  assert.equal(t(q('ALTER TABLE tenants ALTER COLUMN c TYPE INT USING purge_webhooks()')), null, 'ALTER COLUMN TYPE … USING f()');
+  assert.equal(t(q('ALTER TABLE tenants ADD COLUMN c INT GENERATED ALWAYS AS (f(id)) STORED')), null, 'GENERATED AS (f())');
+  assert.equal(t(q('CREATE INDEX i ON tenants (f(id))')), null, 'an index expression f()');
+  assert.equal(t(q('CREATE INDEX i ON tenants (id) WHERE g(id)')), null, 'a partial-index WHERE g()');
+  assert.equal(t(q('UPDATE tenants SET n = myschema.lower(n)')), null, 'a schema-qualified call, even to a built-in name');
+  assert.equal(t(q('UPDATE tenants SET n = n::my_type')), null, 'a cast to a user type runs its cast function');
+  assert.equal(t(q('UPDATE tenants SET n = n @@@ 1')), null, 'an operator outside the built-in set may be user-defined');
+  // What stays readable: listed built-ins, type modifiers, built-in operators.
+  assert.deepEqual(t(q('CREATE TABLE IF NOT EXISTS z (id UUID DEFAULT gen_random_uuid(), at TIMESTAMPTZ NOT NULL DEFAULT now(), amt NUMERIC(10, 2), CHECK (amt >= 0))', 'UPDATE z SET amt = -1 WHERE amt <> 2 AND lower(x) = upper(y)', 'CREATE INDEX IF NOT EXISTS z_i ON z USING btree (at)')), ['z', 'z_i']);
+});
+test('ADR 1374 (fourth review of #7756): nothing may name an object while hiding its table or schema — search_path, hidden calls, a bare DROP INDEX, user types, opclasses', async () => {
+  const { touchedObjects } = await import(path.join(root, 'scripts/lib/pg-contract-grant.mjs'));
+  const step = (body) => `  70: async (client) => {\n${body}\n  },\n`;
+  const t = (body) => { const o = touchedObjects(step(body)); return o ? [...o].sort() : null; };
+  const q = (...sql) => sql.map((x) => `    await client.query(\`${x}\`);`).join('\n');
+  // 1. SET LOCAL only for a timeout: search_path re-points every later unqualified name.
+  assert.equal(t(q('SET LOCAL search_path = other', 'ALTER TABLE tenants ADD COLUMN c INT')), null, 'SET LOCAL search_path');
+  assert.equal(t(q('SET LOCAL role = admin', 'ALTER TABLE tenants ADD COLUMN c INT')), null, 'SET LOCAL role');
+  assert.deepEqual(t(q("SET LOCAL statement_timeout = '30s'", "SET LOCAL lock_timeout TO '5s'", 'ALTER TABLE tenants ADD COLUMN c INT')), ['tenants']);
+  // 2. A call the name check cannot see: through ')(' or '](', an IIFE, an optional
+  // call, a module-scope name (a helper, a thenable), or a constructor.
+  assert.equal(t(q('CREATE TABLE z (a INT)') + '\n    await (helper)(client);'), null, '(helper)(client)');
+  assert.equal(t(q('CREATE TABLE z (a INT)') + '\n    fns[0](client);'), null, 'fns[0](client)');
+  assert.equal(t(q('CREATE TABLE z (a INT)') + "\n    (function () { return 1; })();"), null, 'an IIFE');
+  assert.equal(t(q('CREATE TABLE z (a INT)') + '\n    console.warn?.(1);'), null, 'an optional call');
+  assert.equal(t(q('CREATE TABLE z (a INT)') + '\n    await cleanup;'), null, 'await on a module-scope thenable');
+  assert.equal(t(q('CREATE TABLE z (a INT)') + '\n    if (flags.purge) throw new Error("x");'), null, 'a module-scope name (a getter can run code)');
+  assert.equal(t(q('CREATE TABLE z (a INT)') + '\n    new Purger();'), null, 'a constructor is a call');
+  // 3. DROP INDEX names no table: readable only for an index this step created ON t.
+  assert.equal(t(q('DROP INDEX IF EXISTS idx_webhooks_created')), null, 'a bare DROP INDEX');
+  assert.equal(t(q('CREATE INDEX IF NOT EXISTS i ON tenants (a)', 'DROP INDEX i')), null, 'IF NOT EXISTS may have kept an existing index of that name on another table');
+  assert.deepEqual(t(q('CREATE INDEX i ON tenants (a)', 'DROP INDEX i')), ['i', 'tenants']);
+  // The same class: a type names an object (a table's row type, a domain whose CHECK
+  // may call anything); a user index method or operator class runs its own functions.
+  assert.equal(t(q('ALTER TABLE tenants ADD COLUMN w webhooks')), null, "a column typed with a table's row type");
+  assert.equal(t(q('CREATE TABLE z (a my_domain)')), null, 'a domain or user type');
+  assert.equal(t(q('ALTER TABLE tenants ALTER COLUMN c TYPE my_type')), null, 'ALTER COLUMN TYPE to a user type');
+  assert.equal(t(q('ALTER TABLE tenants ALTER COLUMN c SET DATA TYPE public.my_type')), null, 'SET DATA TYPE, schema-qualified');
+  assert.equal(t(q('CREATE INDEX i ON tenants USING my_am (a)')), null, 'a user index access method');
+  assert.equal(t(q('CREATE INDEX i ON tenants (a my_ops)')), null, 'a user operator class');
+  assert.deepEqual(t(q('CREATE INDEX i ON tenants USING btree (a text_pattern_ops DESC NULLS LAST, (lower(b)))')), ['i', 'tenants']);
+  // A schema qualifier is dropped, not kept: search_path decides whether `app.t` is `t`.
+  assert.deepEqual(t(q('ALTER TABLE app.webhooks ADD COLUMN c INT')), ['webhooks']);
+  // Postgres truncates identifiers to 63 bytes: a longer spelling is the same table.
+  const n63 = `t_${'x'.repeat(61)}`;
+  assert.deepEqual(t(q(`ALTER TABLE ${n63}_suffix ADD COLUMN c INT`)), [n63]);
+  assert.equal(t(q('ALTER TABLE "wébhooks" ADD COLUMN c INT')), null, 'a non-ASCII name');
+  // The step is its arrow block only: the end of the MIGRATIONS table after the
+  // last step is not read as the step's code, and code after the block is null.
+  const last = `${step(q('CREATE TABLE b (id INT)'))}};\n\nexport const LATEST_SCHEMA_VERSION = Math.max(...Object.keys(MIGRATIONS).map(Number));\n`;
+  assert.deepEqual([...touchedObjects(last)], ['b']);
+  assert.equal(touchedObjects(`  70: async (client) => {\n${q('CREATE TABLE b (id INT)')}\n  } && purge(),\n`), null, 'code on the closing line');
+});
+test('ADR 1374 (fifth review of #7756): a typed literal of a user type, a "regex" that JS reads as division, and DROP INDEX across schemas are unreadable (null)', async () => {
+  const { touchedObjects } = await import(path.join(root, 'scripts/lib/pg-contract-grant.mjs'));
+  const step = (body) => `  70: async (client) => {\n${body}\n  },\n`;
+  const t = (body) => { const o = touchedObjects(step(body)); return o ? [...o].sort() : null; };
+  const q = (...sql) => sql.map((x) => `    await client.query(\`${x}\`);`).join('\n');
+  // 1. `mydom 'x'` runs the domain's CHECK, which may call any function (it emptied webhooks on PG 15).
+  assert.equal(t(q("UPDATE foo SET a = mydom 'x'")), null, 'UPDATE … = mydom literal');
+  assert.equal(t(q("ALTER TABLE foo ADD COLUMN y TEXT DEFAULT mydom 'x'")), null, 'DEFAULT mydom literal');
+  assert.equal(t(q(`UPDATE foo SET a = "mydom" 'x'`)), null, 'a quoted type name');
+  assert.equal(t(q("UPDATE foo SET a = app.mydom 'x'")), null, 'a schema-qualified type name');
+  // ... while a built-in typed literal and keyword-led strings stay readable.
+  assert.deepEqual(t(q("UPDATE foo SET a = interval '1 day' WHERE b IS NULL")), ['foo']);
+  assert.deepEqual(t(q("SET LOCAL lock_timeout = '5s'", "ALTER TABLE foo ADD COLUMN y TEXT DEFAULT 'x'")), ['foo']);
+  // 2. After `}` or `++`, JS reads `/` as division: the "regex" hid a real DROP TABLE.
+  assert.equal(t(q('ALTER TABLE foo ADD COLUMN x TEXT') + "\n    return {} / client.query('DROP TABLE webhooks') / 1;"), null, 'division after an object literal');
+  assert.equal(t(q('ALTER TABLE foo ADD COLUMN x TEXT') + "\n    let n = 0; n++ / client.query('DROP TABLE webhooks') / 1;"), null, 'division after ++');
+  // 3. An index made in another schema is not the one an unqualified DROP INDEX finds.
+  assert.equal(t(q('CREATE INDEX idx ON app.foo (a)', 'DROP INDEX idx')), null, 'CREATE ON s.t, bare DROP');
+  assert.equal(t(q('CREATE INDEX idx ON foo (a)', 'DROP INDEX app.idx')), null, 'bare CREATE, DROP s.i');
+  assert.deepEqual(t(q('CREATE INDEX idx ON foo (a)', 'DROP INDEX idx')), ['foo', 'idx']);
+  // Sixth review: a schema in front of a built-in name, and keywords that may name a type.
+  assert.equal(t(q("UPDATE foo SET a = evil.text 'x'")), null, 'a schema-qualified typed literal');
+  assert.equal(t(q("UPDATE foo SET a = 'x'::text.mydom")), null, 'a cast through a schema named like a type');
+  for (const kw of ['like', 'ilike', 'similar', 'is', 'escape']) assert.equal(t(q(`UPDATE foo SET a = ${kw} 'x'`)), null, `${kw} may name a domain`);
+  // A keyword after `.` is a property name: `console.in / …` is division, not a regex.
+  assert.equal(t(q('ALTER TABLE foo ADD COLUMN x TEXT') + "\n    console.in / client['query']('DROP TABLE webhooks') / 1;"), null, 'division after a keyword-named property');
+  // Seventh review: after an `if (…)` header `/` opens a regex; a quote in it hid a DROP TABLE.
+  assert.equal(t("    if (true) /'/.test(); await client.query(\"DROP TABLE webhooks\"); console.log(/'/); await client.query(\"CREATE TABLE foo (id int)\");"), null, 'a regex after an if header');
+  // Eighth review: `.../'/` spreads a regex; division is now an allowlist, so any other `/` is unreadable.
+  assert.equal(t("    if (false) console.log(.../'/); await client.query(\"DROP TABLE webhooks\"); console.log(/'/); await client.query(\"CREATE TABLE foo (id int)\");"), null, 'a regex after spread');
+  // Ninth review: in TypeScript `x! / y` is division; the reader took it for a regex that hid a bracket query.
+  assert.equal(t("    Number.NaN! / 1; await client['query']('DROP TABLE webhooks'); 1 / 1;\n    await client.query(\"CREATE TABLE foo (id int)\");"), null, 'division after a non-null assertion');
+  assert.equal(t("    Number.NaN!! / 1; await client['qu' + 'ery']('DROP TABLE webhooks'); 1 / 1;\n    await client.query(\"CREATE TABLE foo (id int)\");"), null, 'division after a double non-null assertion');
+  // Eleventh review: `of` is a legal name, so `catch (of) { of / 1, X, 1 / 1 }` is two divisions to JS.
+  assert.equal(t("    try { x(); } catch (of) { of / 1, client = EVIL, 1 / 1; }\n    await client.query(\"CREATE TABLE foo (id int)\");"), null, 'division after a catch binding named of');
+  assert.equal(t("    try { x(); } catch (of) { of / new Dropper / 1; }\n    await client.query(\"CREATE TABLE foo (id int)\");"), null, 'new hidden after a name of');
+  // Twelfth review: a TypeScript type argument list ends in `>`, and then `/` is division.
+  assert.equal(t("    try {} catch (as) {} try {} catch (NonNullable) {} try {} catch (number) {}\n    Number as NonNullable<number> / new Dropper / 1;\n    await client.query(\"CREATE TABLE foo (id int)\");"), null, 'division after a type argument list');
+  // Thirteenth review: a non-ASCII name (\u03c0) gets past every ASCII name check.
+  assert.equal(t('    await client.query("ALTER TABLE foo ADD COLUMN x int"); \u03c0();'), null, 'a call to a non-ASCII name');
+  assert.equal(t('    await client.query("ALTER TABLE foo ADD COLUMN x int"); \u03c0.go;'), null, 'a getter on a non-ASCII name');
+  // Fourteenth review: the SQL side too \u2014 Postgres takes \u00e9 in an unquoted name.
+  for (const sql of ['UPDATE foo SET x = \u00e9(1)', 'ALTER TABLE foo ADD COLUMN x int DEFAULT now\u00e9()', 'DELETE FROM w\u00e9bhooks']) {
+    assert.equal(t(`    await client.query("${sql}");`), null, `non-ASCII in SQL: ${sql}`);
+  }
+  // Fifteenth review: Postgres ends `--` at CR, and its whitespace is ASCII.
+  assert.deepEqual(t('    await client.query("CREATE TABLE foo (id int); -- note\\rDROP TABLE webhooks");'), ['foo', 'webhooks'], 'reads both tables: a SQL comment ended by a carriage return');
+  assert.equal(t('    await client.query("ALTER TABLE foo ADD COLUMN x timestamptz DEFAULT now\u00a0()");'), null, 'a raw no-break space in SQL');
+  assert.equal(t('    await client.query("DELETE FROM foo\u00a0");'), null, 'a raw no-break space after a table');
+  assert.deepEqual(t('    // note\r    await client.query("DROP TABLE webhooks");\n    await client.query("CREATE TABLE foo (id int)");'), ['foo', 'webhooks'], 'reads both tables: a JS line comment ended by a carriage return');
 });
 test('an APP contract cannot be deferred, so an unaged one is still refused', () => {
   const p = guard.plan([{ family: 'app', version: 30, kind: 'contract', expands: { family: 'app', version: 29 }, reasons: [] }], { ledger: null, headLatest: 61 });
@@ -419,7 +645,7 @@ test('no contract pending: the grant is the newest postgres version, so a normal
 function fixtureRepo() {
   const dir = path.join(tmp, `repo-${++n}`);
   const w = (rel, text) => { fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true }); fs.writeFileSync(path.join(dir, rel), text); };
-  for (const rel of ['scripts/migration-guard.mjs', 'scripts/deploy-canary.mjs', 'scripts/lib/entry-module.mjs', 'scripts/lib/pg-contract-grant.mjs', 'scripts/lib/deploy-ledger.mjs', 'scripts/lib/cloud-monitoring.mjs', 'scripts/lib/release-bus.mjs', 'scripts/lib/gcloud-storage.mjs']) {
+  for (const rel of ['scripts/migration-guard.mjs', 'scripts/deploy-canary.mjs', 'scripts/lib/entry-module.mjs', 'scripts/lib/pg-contract-grant.mjs', 'scripts/lib/deploy-ledger.mjs', 'scripts/lib/cloud-monitoring.mjs', 'scripts/lib/cert-side-readiness.mjs', 'scripts/lib/release-bus.mjs', 'scripts/lib/gcloud-storage.mjs']) {
     w(rel, fs.readFileSync(path.join(root, rel), 'utf8'));
   }
   const schema = (entries) => `export const MIGRATIONS: Record<number, (c: Q) => Promise<void>> = {\n${entries}};\n\nexport const LATEST_SCHEMA_VERSION = Math.max(...Object.keys(MIGRATIONS).map(Number));\n`;
@@ -523,6 +749,40 @@ test('two steps, concretely: the deferred contract is still NEW to the next depl
   assert.equal(r.state.contractGrant, 3);
 });
 
+test('ADR 1374 end to end: an expand AFTER a deferred contract runs (state names both), and a same-table one is refused', () => {
+  const repo = fixtureRepo(); const f = fake();
+  repo.addMany([['ALTER TABLE a ADD COLUMN note TEXT;'], ['ALTER TABLE a DROP COLUMN id;', '    // migration-kind: contract expands=pg:2\n'], ['CREATE TABLE b (id INT);']]);
+  let r = repo.preflight(f, { OPENWOP_MIGRATION_BACKUP_CMD: okBackup, OPENWOP_MIGRATION_REHEARSAL_CMD: `echo "$MIGRATION_CONTRACT_GRANT" > "${path.join(f.dir, 'rehearsal-grant')}"` });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /deferred +postgres:3/);
+  assert.match(r.out, /willRun +postgres:2, postgres:4/);
+  assert.equal(r.state.contractGrant, 2);
+  assert.deepEqual(r.state.pending, ['postgres:3']);
+  assert.deepEqual(r.state.migrations.map((m) => m.id), ['postgres:2', 'postgres:4'], 'the later expand runs, the contract does not');
+  const step1 = repo.commit();
+  // Next deploy: the serving revision (grant 2) ran 4 and skipped 3, so 3 is NEW again and only 3.
+  fs.writeFileSync(path.join(f.dir, 'ledger.jsonl'), `${JSON.stringify({ at: at(8), healthy: true, schema: { postgres: 4, pgPending: [3] } })}\n`);
+  r = repo.preflight(f, { OPENWOP_MIGRATION_BACKUP_CMD: okBackup, OPENWOP_MIGRATION_REHEARSAL_CMD: 'test "$MIGRATION_CONTRACT_GRANT" = 4' }, { baseCommit: step1, baseGrant: '2' });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.state.schemaBase, 4);
+  assert.deepEqual(r.state.schemaBasePending, [3]);
+  assert.equal(r.state.contractGrant, 4);
+  assert.deepEqual(r.state.migrations.map((m) => m.id), ['postgres:3'], 'the deferred contract runs once, nothing else re-runs');
+  // A later step on the contract's own table, undeclared: refused before any backup.
+  const repo2 = fixtureRepo(); const f2 = fake();
+  repo2.addMany([['ALTER TABLE a DROP COLUMN id;', '    // migration-kind: contract expands=pg:1\n'], ['ALTER TABLE a ADD COLUMN later TEXT;']]);
+  r = repo2.preflight(f2, { OPENWOP_MIGRATION_BACKUP_CMD: marker(f2, 'backup-ran'), OPENWOP_MIGRATION_REHEARSAL_CMD: 'true' });
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /postgres:3 would run past postgres:2, which will not run, and both touch a/);
+  assert.equal(fs.existsSync(path.join(f2.dir, 'backup-ran')), false);
+  // Declared after=pg:2, it waits instead, and nothing runs.
+  repo2.addMany([['ALTER TABLE a DROP COLUMN id;', '    // migration-kind: contract expands=pg:1\n'], ['ALTER TABLE a ADD COLUMN later TEXT;', '    // migration-kind: expand after=pg:2\n']]);
+  r = repo2.preflight(f2, { OPENWOP_MIGRATION_BACKUP_CMD: marker(f2, 'backup-ran'), OPENWOP_MIGRATION_REHEARSAL_CMD: 'true' });
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(r.state.pending, ['postgres:2', 'postgres:3']);
+  assert.match(r.out, /none will run/);
+});
+
 test('a normal deploy with no pending contract is unaffected: none new, no backup, and the grant is the newest version', () => {
   const repo = fixtureRepo(); const f = fake();
   const r = repo.preflight(f, { OPENWOP_MIGRATION_BACKUP_CMD: marker(f, 'backup-ran'), OPENWOP_MIGRATION_REHEARSAL_CMD: marker(f, 'rehearsal-ran') }, { baseGrant: '' });
@@ -539,11 +799,41 @@ test('the ledger records the version the boot REACHES under the grant, not the n
   assert.equal(canaryMod.schemaNow({}).postgres, latest, 'no grant from deploy.sh: the newest migration, as before');
   assert.equal(canaryMod.schemaNow({ OPENWOP_DEPLOY_PG_GRANT: 'all' }).postgres, latest);
   const deferred = canaryMod.schemaNow({ OPENWOP_DEPLOY_PG_GRANT: '60', OPENWOP_DEPLOY_PG_BASE: '59' });
-  assert.equal(deferred.postgres, 60, 'ADR 1008: grant 60 stops before contract 61');
+  // ADR 1374: grant 60 SKIPS every contract above it (61, and since MSG-2 pg 66)
+  // and runs the other steps, except a step that declares after= on a step that
+  // waits (pg 67, MSG-2's VALIDATE, waits for 66). Derived from the declared
+  // contracts and after= lists, not pinned, so a new step does not red this.
+  const lib = await import(path.join(root, 'scripts/lib/pg-contract-grant.mjs'));
+  assert.ok(lib.pgAfter(src).size > 0, 'pg 67 declares after=: the waiting set below follows the declarations');
+  const above = (g) => {
+    const contracts = lib.pgContracts(src); const after = lib.pgAfter(src); const waits = new Set();
+    for (const v of [...guard.pgEntries(src).keys()].sort((a, b) => a - b)) {
+      if ((contracts.has(v) && v > g) || lib.stepDeps(v, contracts, after).some((d) => waits.has(d))) waits.add(v);
+    }
+    return [...waits];
+  };
+  const topRun = (g) => Math.max(...[...guard.pgEntries(src).keys()].filter((v) => !above(g).includes(v)));
+  assert.deepEqual(above(60).slice(0, 2), [61, 66]);
+  assert.equal(deferred.postgres, topRun(60), 'the highest step that ran');
+  assert.deepEqual(deferred.pgPending, above(60), 'and the steps that did not');
   assert.equal(deferred.pgContractGrant, '60');
-  // At least 61, not exactly: migrations after 61 also run until the next ungranted contract (62 did, and reddened this).
-  const past = canaryMod.schemaNow({ OPENWOP_DEPLOY_PG_GRANT: '60', OPENWOP_DEPLOY_PG_BASE: '61' }).postgres;
-  assert.ok(past >= 61 && past <= latest, `a database already past the contract stays past it (got ${past}, newest ${latest})`);
+  const past = canaryMod.schemaNow({ OPENWOP_DEPLOY_PG_GRANT: '60', OPENWOP_DEPLOY_PG_BASE: '61' });
+  assert.equal(past.postgres, topRun(60), 'a database already past the contract stays past it');
+  assert.deepEqual(past.pgPending, above(61), 'only the contracts above 61 still wait');
+  // The serving revision skipped 61; this one is granted it: the skipped step runs now.
+  const granted = canaryMod.schemaNow({ OPENWOP_DEPLOY_PG_GRANT: String(latest), OPENWOP_DEPLOY_PG_BASE: String(latest), OPENWOP_DEPLOY_PG_BASE_PENDING: '61' });
+  assert.equal(granted.postgres, latest);
+  assert.equal(granted.pgPending, undefined);
+  const still = canaryMod.schemaNow({ OPENWOP_DEPLOY_PG_GRANT: '60', OPENWOP_DEPLOY_PG_BASE: String(latest), OPENWOP_DEPLOY_PG_BASE_PENDING: '61' });
+  assert.deepEqual(still.pgPending, [61], 'still not granted: still recorded as not run');
+});
+
+test('ADR 1374: the contract clock never counts a ledger record that says its expand did not run', async () => {
+  const ledgerMod = await import(path.join(root, 'scripts/lib/deploy-ledger.mjs'));
+  const ref = { family: 'postgres', version: 62 };
+  assert.equal(ledgerMod.liveSince([{ at: at(9), healthy: true, schema: { postgres: 64, pgPending: [62] } }], ref), null);
+  assert.notEqual(ledgerMod.liveSince([{ at: at(9), healthy: true, schema: { postgres: 64, pgPending: [61] } }], ref), null);
+  assert.notEqual(ledgerMod.liveSince([{ at: at(9), healthy: true, schema: { postgres: 64 } }], ref), null, 'a record without the field reads as before');
 });
 
 test('no backup means no migration: a failing hook, a FAILED Cloud SQL backup, and no backup configured all refuse', () => {
@@ -653,7 +943,7 @@ const req = (path, latency, { status = 200, endS = 1500, method = 'GET' } = {}) 
   timestamp: new Date((endS - latency) * 1000).toISOString(),
   httpRequest: { requestMethod: method, requestUrl: `https://app.example${path}`, latency: `${latency}s`, status },
 });
-async function statsFrom({ entries, requests = entries.length, pages }) {
+async function statsFrom({ entries, requests = entries.length, pages, r5xx = 0, errorLogs = 0, errorLog = 'run.googleapis.com/requests' }) {
   const { createMonitoringClient } = await import(path.join(root, 'scripts/lib/cloud-monitoring.mjs'));
   const bodies = [];
   const fetchImpl = async (url, init) => {
@@ -663,8 +953,10 @@ async function statsFrom({ entries, requests = entries.length, pages }) {
       body = pages ? pages(bodies.length) : { entries };
     } else {
       const f = new URL(url).searchParams.get('filter');
-      if (f.includes('request_count')) body = { timeSeries: [{ metric: { labels: { response_code_class: '2xx' } }, points: [{ value: { int64Value: String(requests) } }] }] };
+      if (f.includes('request_count')) body = { timeSeries: [{ metric: { labels: { response_code_class: '2xx' } }, points: [{ value: { int64Value: String(requests - r5xx) } }] },
+        ...(r5xx ? [{ metric: { labels: { response_code_class: '5xx' } }, points: [{ value: { int64Value: String(r5xx) } }] }] : [])] };
       else if (f.includes('request_latencies')) body = { timeSeries: [{ points: [{ value: { doubleValue: 9999 } }] }] };
+      else if (f.includes('log_entry_count') && errorLogs) body = { timeSeries: [{ metric: { labels: { log: errorLog } }, points: [{ value: { int64Value: String(errorLogs) } }] }] };
     }
     return { ok: true, json: async () => body, text: async () => '' };
   };
@@ -685,6 +977,77 @@ test('closing live streams do not breach the p95 (the shape that rolled back f53
   assert.equal(stats.p95Ms, 40);
   assert.match(bodies[0].filter, /resource\.labels\.revision_name="svc-00002-new".*run\.googleapis\.com%2Frequests/);
   assert.equal((await judge(stats)).healthy, true);
+});
+
+/** A `/api/readiness` 503 body: by default the accepted kind, a keyless managed provider. */
+const readinessBody = (over = {}) => ({ status: 'degraded', checks: { config: { ok: true }, storage: { ok: true },
+  managedProviders: [{ providerId: 'openwop-free', ready: false, detail: 'no server-held key for openwop-free' }], ...over } });
+// #6813 — a84fc6ef was rolled back at 2 of 33 requests: both were the deploy's own
+// GET /api/readiness probes answering 503 on a host that is degraded but serving.
+test('readiness 503 probes are left out only for a benign 503, and never in place of a real 5xx (#6813)', async () => {
+  const m = await import(path.join(root, 'scripts/lib/cloud-monitoring.mjs'));
+  const probes = [req('/api/readiness?cb=1', 0.02, { status: 503 }), req('/api/readiness', 0.02, { status: 503 })];
+  const shape = (s) => [s.requests, s.r5xx, s.errorLogs];
+  // The quiet host: counted raw, and left out only through withoutBenignReadiness.
+  const quiet = (await statsFrom({ entries: [...fast(31), ...probes], r5xx: 2, errorLogs: 2 })).stats;
+  assert.deepEqual([...shape(quiet), quiet.readinessProbes], [33, 2, 2, { r5xx: 2, errorLogs: 2 }]);
+  assert.equal((await judge(quiet)).healthy, false);
+  const left = m.withoutBenignReadiness(quiet);
+  assert.deepEqual([...shape(left), left.readiness503], [31, 0, 0, 2]);
+  assert.equal((await judge(left)).healthy, true);
+  // A 500 on readiness, a 503 on any other path, and a POST are still errors.
+  const real = m.withoutBenignReadiness((await statsFrom({ entries: [...fast(28), req('/api/readiness', 0.02, { status: 500 }), req('/api/runs', 0.02, { status: 503 }),
+    req('/api/readiness', 0.02, { status: 503, method: 'POST' }), ...probes], r5xx: 5, errorLogs: 5 })).stats);
+  assert.deepEqual(shape(real), [31, 3, 3]);
+  assert.equal((await judge(real)).healthy, false);
+  // The log AHEAD of the metric: the metric counted two 5xx, the log already shows two
+  // real 500s and two probes. The real ones are never the ones left out.
+  const ahead = m.withoutBenignReadiness((await statsFrom({ entries: [...fast(26), req('/api/runs', 0.02, { status: 500 }), req('/api/runs', 0.02, { status: 500 }), ...probes],
+    requests: 30, r5xx: 2, errorLogs: 2 })).stats);
+  assert.deepEqual([...shape(ahead), ahead.readinessProbes], [30, 2, 2, undefined]);
+  // ERROR entries from another log (the app's own) are never a probe's.
+  const appErrors = m.withoutBenignReadiness((await statsFrom({ entries: [...fast(31), ...probes], r5xx: 2, errorLogs: 2, errorLog: 'stderr' })).stats);
+  assert.deepEqual(shape(appErrors), [31, 0, 2]);
+  // No request log (ingestion behind): nothing is counted as a probe, the metric judges.
+  const lag = m.withoutBenignReadiness((await statsFrom({ entries: probes, requests: 33, r5xx: 2, errorLogs: 2 })).stats);
+  assert.deepEqual([...shape(lag), lag.readinessProbes], [33, 2, 2, undefined]);
+
+  // The cause is read from the host's own readiness body, for this commit only.
+  const at = (status, b, commit = sha) => m.readReadiness({ base: 'https://app.example/', sha, retryMs: 0,
+    fetchImpl: async (url) => { assert.match(url, /^https:\/\/app\.example\/api\/readiness\?cb=/); return { status, json: async () => ({ ...b, build: { commit } }) }; } });
+  assert.equal(await at(503, readinessBody()), 'keyless');
+  assert.equal(await at(503, readinessBody({ storage: { ok: false } })), 'bad');
+  assert.equal(await at(503, readinessBody({ config: { ok: false } })), 'bad');
+  assert.equal(await at(503, { status: 'degraded', error: 'readiness_check_failed' }), 'bad');
+  assert.equal(await at(503, readinessBody(), 'f'.repeat(40)), 'bad');
+  assert.equal(await at(200, readinessBody()), 'ready');
+  assert.equal(await m.readReadiness({ base: 'https://app.example', sha, retryMs: 0, fetchImpl: async () => { throw new Error('down'); } }), 'bad');
+  assert.equal(await m.readReadiness({ base: '', sha }), 'bad');
+});
+
+// The wiring: `watch` against a host whose readiness changes while it watches.
+test('watch re-reads readiness before every verdict: a storage failure later in the window counts the probes again (#6813)', async () => {
+  const metrics = (f) => f.metrics({ [PREV]: { requests: 0, r5xx: 0, p95Ms: null, errorLogs: 0 },
+    [NEW]: { requests: 44, r5xx: 14, p95Ms: 40, errorLogs: 0, readinessProbes: { r5xx: 14, errorLogs: 0 } } });
+  const watchWith = async (bodies, extra = {}) => {
+    const f = fake();
+    const file = path.join(f.dir, 'readiness.json');
+    fs.writeFileSync(file, JSON.stringify(bodies.map((b) => ({ ...b, build: { commit: sha } }))));
+    // A child process: `run` blocks this one, so an in-process server could not answer.
+    const srv = spawn(process.execPath, ['-e', `const b=JSON.parse(require('fs').readFileSync(${JSON.stringify(file)},'utf8'));let n=0;
+      const s=require('http').createServer((q,r)=>{r.writeHead(503);r.end(JSON.stringify(b[Math.min(n++,b.length-1)]))});s.listen(0,'127.0.0.1',()=>console.log(s.address().port))`]);
+    try {
+      const port = await new Promise((res) => srv.stdout.once('data', (d) => res(String(d).trim())));
+      return canary(watchArgs(f), envFor(f, { OPENWOP_CANARY_FAKE_METRICS: metrics(f), BASE: `http://127.0.0.1:${port}`, ...extra }));
+    } finally { srv.kill(); }
+  };
+  const quiet = await watchWith([readinessBody()]);
+  assert.equal(quiet.code, 0, quiet.out);
+  assert.match(quiet.out, /30 req, 0 5xx.*14 readiness 503 probe\(s\) left out/);
+  // A 30 s window, so a slow start still leaves two readings; the breach ends it early.
+  const fails = await watchWith([readinessBody(), readinessBody({ storage: { ok: false } })], { OPENWOP_CANARY_MIN: '0.5' });
+  assert.equal(fails.code, 5, fails.out);
+  assert.match(fails.out, /5xx rate 31\.82% \(14\/44\)/);
 });
 
 test('slow ordinary pages still breach, streams or not', async () => {

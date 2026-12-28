@@ -13,6 +13,7 @@
  * (ADR §2.4 — pack presence is decoupled from toggle state).
  */
 
+import type { RequestHandler } from 'express';
 import type { RouteDeps } from '../routes/registerAllRoutes.js';
 import type { ToggleConfig } from '../host/featureToggles/types.js';
 import type { FeatureSurfaceBuilder, FeatureSurfaceOrgPolicy } from '../host/featureSurfaces.js';
@@ -102,6 +103,15 @@ export interface BackendFeature {
   publicPaths?: readonly string[];
   /** Mount the feature's HTTP routes. Mirrors a core `register*Routes(deps)`. */
   registerRoutes: (deps: RouteDeps) => void;
+  /**
+   * Request middleware mounted BEFORE every API route (core and feature) and after
+   * the host's own auth, CSRF guard and rate limits, so a signed-in
+   * request carries `req.principal` and `req.tenantId` (issue 5893). A public path
+   * arrives with neither: handle that. For observing requests (an audit trail) or
+   * refusing one early (a per-session limit). It must call `next()` for every request
+   * it does not answer, and must not write state the core routes own.
+   */
+  preRouteMiddleware?: RequestHandler;
   /** The toggle's default config, registered into the toggle registry at boot. */
   toggleDefault?: ToggleConfig;
   /**

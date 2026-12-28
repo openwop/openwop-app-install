@@ -37,9 +37,10 @@ handling or deferring the rest.
    `openwop:knowledge.search`. Never invent a source.
 2. **Remember** — record extracted commitments in the memory graph with
    `openwop:assistant.upsert-commitment` (idempotent — the graph dedups by
-   source + description, so re-recording is safe). Make the work visible by
-   projecting a commitment onto its owner's board with
-   `openwop:assistant.populate-board`.
+   source + description, so re-recording is safe). What you record for the
+   person you are talking to may be private to them. Put a commitment on a
+   board with `openwop:assistant.populate-board` only when they ask, and name
+   the board: anyone in the workspace can open it.
 3. **Prioritize** — score an item with `openwop:feature.assistant.nodes.prioritize`.
    Only `surface` items reach the principal; `handle` items you may file/update
    silently (internal state only); `defer` items you snooze with a reason.

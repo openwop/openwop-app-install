@@ -20,6 +20,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '../../ui/Button.js';
 import { PageHeader } from '../../ui/PageHeader.js';
 import { StateCard } from '../../ui/StateCard.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
 import { Skeleton } from '../../ui/Skeleton.js';
 import { DataTable, type DataColumn } from '../../ui/DataTable.js';
 import { confirm } from '../../ui/confirm.js';
@@ -53,7 +54,7 @@ export function ContactFieldsPage(): JSX.Element {
   const [required, setRequired] = useState(false);
   const [options, setOptions] = useState('');
   const [refEntityType, setRefEntityType] = useState<RefEntityType>('company');
-  const [busy, setBusy] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
 
   // CRM-UX-16 — the focus target after a row delete: the table's caption,
   // else (the last definition just went, and the table swapped for its empty
@@ -88,7 +89,6 @@ export function ContactFieldsPage(): JSX.Element {
 
   const add = useCallback(async () => {
     if (!key.trim() || !label.trim() || enumNeedsOptions) return;
-    setBusy(true);
     try {
       await createContactField({
         key: key.trim(),
@@ -98,14 +98,14 @@ export function ContactFieldsPage(): JSX.Element {
         ...(type === 'enum' ? { options: parsedOptions } : {}),
         ...(type === 'reference' ? { refEntityType } : {}),
       });
-      setKey(''); setLabel(''); setRequired(false); setOptions('');
-      load();
-      toast.success(t('contactFieldCreated'));
     } catch (e) {
       // The server owns key normalization, the 50-key cap and the duplicate-key
       // 409 — surface its message rather than re-deriving those rules here.
-      toast.error(crmActionError(e, 'addFailed'));
-    } finally { setBusy(false); }
+      throw new Error(crmActionError(e, 'addFailed'));
+    }
+    setKey(''); setLabel(''); setRequired(false); setOptions('');
+    load();
+    toast.success(t('contactFieldCreated'));
   }, [key, label, type, required, parsedOptions, refEntityType, enumNeedsOptions, load, t]);
 
   const remove = useCallback(async (def: ContactFieldDef) => {
@@ -159,6 +159,8 @@ export function ContactFieldsPage(): JSX.Element {
     );
   }
 
+  const addButton = <Button variant="primary" size="sm" onClick={() => setAddOpen(true)}>{t('contactFieldCreate')}</Button>;
+
   return (
     <section className="u-grid u-gap-4" data-walkthrough="crm-fields.page">
       <PageHeader
@@ -166,10 +168,11 @@ export function ContactFieldsPage(): JSX.Element {
         title={t('contactFieldsTitle')}
         titleRef={titleRef}
         lede={t('contactFieldsLede')}
-        actions={<Link to="/crm?tab=contacts" className="btn-ghost">{t('backToCrm')}</Link>}
+        actions={<><Link to="/crm?tab=contacts" className="btn-ghost">{t('backToCrm')}</Link>{addButton}</>}
       />
 
-      <form className="surface-card u-p-4 surface-form" onSubmit={(e) => { e.preventDefault(); void add(); }}>
+      {addOpen ? (
+        <CreateDialog title={t('contactFieldCreate')} submitLabel={t('contactFieldCreate')} canSubmit={!!key.trim() && !!label.trim() && !enumNeedsOptions && !atCap} onSubmit={add} onClose={() => setAddOpen(false)} errorFallback={t('addFailed')}>
         <label className="u-grid u-gap-1">
           <span className="u-label-sm">{t('contactFieldLabelLabel')}</span>
           <input value={label} onChange={(e) => setLabel(e.target.value)} maxLength={CONTACT_FIELD_MAX.label} placeholder={t('contactFieldLabelPlaceholder')} />
@@ -206,11 +209,11 @@ export function ContactFieldsPage(): JSX.Element {
           <input type="checkbox" checked={required} onChange={(e) => setRequired(e.target.checked)} />
           <span className="u-label-sm">{t('contactFieldRequiredLabel')}</span>
         </label>
-        <Button variant="primary" type="submit" disabled={busy || !key.trim() || !label.trim() || enumNeedsOptions || atCap}>{t('contactFieldCreate')}</Button>
-        <p className="muted u-fs-12 u-m-0 u-w-full">
+        <p className="muted u-fs-12 u-m-0">
           {atCap ? t('contactFieldCapReached', { max: formatNumber(CONTACT_FIELD_MAX.keys) }) : t('contactFieldKeyHint')}
         </p>
-      </form>
+        </CreateDialog>
+      ) : null}
 
       <DataTable
         stack
@@ -233,7 +236,7 @@ export function ContactFieldsPage(): JSX.Element {
             action={<Button variant="secondary" onClick={load}>{tc('retry')}</Button>}
           />
         ) : fields === null ? <Skeleton /> : (
-          <StateCard icon={<HashIcon />} title={t('contactFieldsEmptyTitle')} body={t('contactFieldsEmptyBody')} />
+          <StateCard icon={<HashIcon />} title={t('contactFieldsEmptyTitle')} body={t('contactFieldsEmptyBody')} action={addButton} />
         )}
       />
     </section>

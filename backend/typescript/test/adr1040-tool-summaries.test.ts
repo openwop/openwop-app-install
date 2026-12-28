@@ -156,7 +156,13 @@ describe('a later turn never overwrites an earlier one', () => {
 describe('the transport wires the channel innermost', () => {
   it('conversationToolLoop strips before eval capture and the loop', () => {
     const src = readFileSync(join(process.cwd(), 'src', 'host', 'conversationToolLoop.ts'), 'utf8');
-    expect(src).toMatch(/const summaryStrippedExecuteTool = withToolSummaryChannel\(toolProvider\.executeTool,/);
+    // Both executors (the turn's own, and the one an approved call gets, issue 7221) sit
+    // inside the channel: the wrapper is the only place either is called.
+    expect(src).toMatch(/const summaryStrippedExecuteTool = withToolSummaryChannel\(executeWithAskedTurn,/);
+    const wrapper = /const executeWithAskedTurn[\s\S]*?\n  \};/.exec(src)![0];
+    expect(wrapper).toMatch(/toolProvider\.executeTool\(call\)/);
+    expect(src.replace(wrapper, '')).not.toMatch(/\.executeTool\(/);
+    expect(src.match(/\bexecuteWithAskedTurn\b/g)).toHaveLength(2);
     expect(src).toMatch(/maybeCaptureExecuteTool\(summaryStrippedExecuteTool,/);
     expect(src).toMatch(/executeTool: chatExecuteTool/);
   });

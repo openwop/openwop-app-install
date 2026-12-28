@@ -110,6 +110,25 @@ describe('ADR 1058 D7 — core.chat.approvalGate defers to the host count under 
   });
 });
 
+describe('RFC 0183 §A.2 — core.chat.approvalGate hands on the edited artifact', () => {
+  /** What the gate passes on, for an input artifact of `original`. */
+  const passedOn = async (resume: Record<string, unknown>): Promise<Record<string, unknown> | undefined> => {
+    const { ctx } = gateCtx(resume);
+    return (await (await loadGate())({ ...ctx, inputs: { artifact: 'original' } })).outputs;
+  };
+
+  it('reads `editedArtifactData`, the field the host requires on an edit-accept', async () => {
+    expect(await passedOn({ action: 'edit-accept', editedArtifactData: 'corrected' })).toMatchObject({ decision: 'edit-accept', approved: true, artifact: 'corrected', editedArtifact: 'corrected' });
+    // The older name still works, and an empty one is still no edit.
+    expect(await passedOn({ action: 'approve', editedArtifact: 'corrected' })).toMatchObject({ decision: 'edit-accept', artifact: 'corrected' });
+    expect(await passedOn({ action: 'approve', editedArtifact: '' })).toMatchObject({ decision: 'accept', artifact: 'original' });
+  });
+
+  it('a reject stays a reject whatever it carries', async () => {
+    expect(await passedOn({ action: 'reject', editedArtifactData: 'corrected' })).toMatchObject({ decision: 'reject', approved: false });
+  });
+});
+
 describe('RFC 0258 §F — the chain loader carries a fragment edge\'s loopback', () => {
   afterEach(() => { delete process.env.OPENWOP_BOUNDED_LOOPBACK; });
   const chain = (): WorkflowChain => ({

@@ -399,6 +399,21 @@ export function auditCollaboratorSectionRead(tenantId: string, d: {
   return audit(tenantId, { action: 'collab-section.read', ...d });
 }
 
+/** ADR 1099 D11 — a collaborator read a file a section names. Ids only. */
+export function auditCollaboratorAssetRead(tenantId: string, d: {
+  grantId: string; collaboratorId: string; orgId: string; section: string; asset: string;
+}): Promise<void> {
+  return audit(tenantId, { action: 'collab-asset.read', ...d });
+}
+
+/** ADR 1099 D12 — a collaborator pressed a section's button. Ids and the outcome;
+ *  never what they sent. */
+export function auditCollaboratorSectionAction(tenantId: string, d: {
+  grantId: string; collaboratorId: string; orgId: string; section: string; button: string; tool: string; outcome: string;
+}): Promise<void> {
+  return audit(tenantId, { action: 'collab-section.action', ...d });
+}
+
 // ── collaborators ──
 
 export function normalizeEmail(raw: unknown): string {

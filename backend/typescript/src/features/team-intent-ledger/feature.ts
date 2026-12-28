@@ -53,6 +53,9 @@ import { enqueueForSuggester, registerSuggesterQueueErasure, startDecisionSugges
 import { maybeResync } from './resync.js';
 import { registerConversationScopeContributor } from '../../host/conversationScopeContributors.js';
 import { teamLedgerMissionInheritance, teamLedgerScopeContributor } from './toolPolicy.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportLedgerRows } from './ledgerStore.js';
+import { exportSuggestionRows } from './suggestions.js';
 import { registerMissionInheritanceProvider } from '../../host/missionDraftInheritance.js';
 import { registerProjectDecisionLedgerReader } from '../../host/projectDecisionLedger.js';
 
@@ -66,6 +69,7 @@ export const teamIntentLedgerFeature: BackendFeature = {
   // declared it would lock `documents` on for every workspace.
   dependsOn: ['projects'],
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('team-intent-ledger', async (t) => ({ ...(await exportLedgerRows(t)), ...(await exportSuggestionRows(t)) })); // ADR 1227 P5 — read-only workspace export
     registerTeamLedgerRoutes(deps);
     registerLedgerEvidenceRoute(deps); // ADR 0831 P5 — the tripwire, measured
     registerTeamLedgerAgentTools(); // ADR 0831 P3 — the ADR 0308 seam

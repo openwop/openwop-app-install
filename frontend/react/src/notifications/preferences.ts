@@ -131,6 +131,25 @@ export function sanitizeTypePrefs(raw: unknown): NotificationTypePreference[] {
     && typeof (t as Record<string, unknown>).desktop === 'boolean');
 }
 
+/** Muted conversations from an untrusted blob: absent stays absent (the server merges on
+ *  absent), and a malformed entry is dropped. */
+export function sanitizeMutedConversations(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 128).slice(0, 500);
+}
+
+/** Snoozed requests from an untrusted blob, by the same rule. */
+export function sanitizeSnoozed(raw: unknown): Record<string, string> | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  return Object.fromEntries(Object.entries(raw).filter((e): e is [string, string] => typeof e[1] === 'string' && !Number.isNaN(Date.parse(e[1]))).slice(0, 500));
+}
+
+/** When a snoozed request comes back, or undefined when it is not snoozed (any more). */
+export function snoozedUntil(notificationId: string, prefs: Pick<NotificationPreferences, 'snoozed'>, now: number = Date.now()): string | undefined {
+  const until = prefs.snoozed?.[notificationId];
+  return until !== undefined && Date.parse(until) > now ? until : undefined;
+}
+
 /** Should this notification fire an OS-level desktop toast?
  *
  *  Returns true only if all four gates pass: not globalMuted, type-
@@ -164,6 +183,7 @@ export function shouldCountUnread(
   prefs: NotificationPreferences,
 ): boolean {
   if (prefs.globalMute) return false;
+  if (snoozedUntil(notification.notificationId, prefs)) return false;
   const typePref = prefs.types.find((t) => t.type === notification.type);
   if (typePref?.muted) return false;
   return true;
@@ -202,6 +222,7 @@ function isPreferences(v: unknown): v is NotificationPreferences {
     if (!Array.isArray(r.mutedConversations) || r.mutedConversations.length > 500
       || r.mutedConversations.some((id) => typeof id !== 'string' || id.length === 0 || id.length > 128)) return false;
   }
+  if (r.snoozed !== undefined && sanitizeSnoozed(r.snoozed) === undefined) return false;
   return r.types.every(isTypePref);
 }
 

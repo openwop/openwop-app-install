@@ -96,6 +96,11 @@ checks that every declared prefix's owner still exists.
 >
 > The test pins both changes.
 
+> **CORRECTED 2026-12-23.** `owp.draft.` keys were kept but named only the agent, not
+> their owner, so the next person on a shared browser could be offered the text. They now
+> name the person (`auth/useDraftOwner.ts`), a draft that names nobody is removed on
+> sight, and none is kept while no storage subject is known.
+
 ## Alternatives weighed
 
 - **A second registry** (the plan's proposal): rejected. One already exists and

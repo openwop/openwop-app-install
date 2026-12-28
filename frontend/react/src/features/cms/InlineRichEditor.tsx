@@ -54,7 +54,8 @@ export default function InlineRichEditor({ value, max, label, onLength, onFull, 
   value: string;
   max: number;
   label: string;
-  onLength?: (length: number) => void;
+  /** After each change: how long the text is, and the text. */
+  onLength?: (length: number, text: string) => void;
   /** Something would not fit. Nothing was typed. */
   onFull: () => void;
   /** The new text, or null to leave it as it was. `keyboard`: put focus back. */
@@ -99,7 +100,7 @@ export default function InlineRichEditor({ value, max, label, onLength, onFull, 
       onTransaction: () => redraw((n) => n + 1),
       onUpdate: ({ editor: e }) => {
         const text = docToProse(e.getJSON());
-        calls.current.onLength?.(text.length);
+        calls.current.onLength?.(text.length, text);
         calls.current.onText?.(text);
       },
     });

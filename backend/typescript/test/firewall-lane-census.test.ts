@@ -68,7 +68,7 @@ const HANDOFF: Record<string, RegExp[]> = {
 
 /** file → [executor constructors, buildLaneFirewall calls, what guards it]. */
 const CENSUS: Record<string, [number, number, string]> = {
-  'host/conversationToolLoop.ts': [1, 1, 'chat lane — bypass only for the acting principal (D3)'],
+  'host/conversationToolLoop.ts': [2, 1, 'chat lane — bypass only for the acting principal (D3); the second executor (issue 7221) is `executeWithAskedTurn`, reached only as the loop\'s `executeTool`, after this lane\'s firewall decided'],
   'host/agentRunnerNode.ts': [1, 1, 'run lane — always safe'],
   'host/liveDispatchLane.ts': [1, 1, 'ad-hoc live dispatch (route + eval runner, ADR 0889 D3) — always safe'],
   'features/voice/realtime/toolBridge.ts': [2, 1, 'voice — one executor is decls-only (`resolveTool`, never executes); the other is guarded'],

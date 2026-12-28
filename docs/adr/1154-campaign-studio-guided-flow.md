@@ -136,6 +136,17 @@ and Review steps read `unknown` until a channel is run again.
 >   The home list does not make that read, so it shows such a campaign as in
 >   progress, and the `redo-rejected` next action is not reached from a chain.
 
+> **CORRECTED 2026-12-26 — a rejected draft is now recorded (D4).** `rejected` was in the
+> closed set of channel states and nothing wrote it: a rejected gate fails its run, and a
+> chain has no step after a failure. So Create never said "Redo the rejected drafts", and
+> the launch plan reported the channel as waiting for review. The host now records it from
+> the run-end seam (`channelRejection.ts` `onChannelRunTerminal`), on the channel whose
+> newest run ended that way. The seam is best effort and older rejections predate it, so
+> the campaign page, the home list, the chat status tool and the launch plan read channel
+> state through one helper (`withRejectedChannels`) that asks the run itself. It writes
+> nothing, and while any review waits on the campaign it reads no run, so the home and the
+> page still agree.
+
 ### D5 — Approvals carry the campaign
 
 `ReviewRequest` gains an optional `campaignId`, and `listReviews` gains a
@@ -790,3 +801,22 @@ on the Email page.
 > Not built: several drafts per channel kept side by side. Tests:
 > `agt03-channel-retry.test.ts` cases 8 to 10.
 
+
+> **CORRECTED 2026-12-26 — two texts described a flow that no longer exists.** The Plan
+> step's goal panel said the step finishes once there is a goal; `planStep` also needs
+> `productionPlanId`, so a person who set the goal was told they were done and the step
+> stayed open. The Campaign Studio walkthrough's last step said a confirmed brief becomes
+> a running campaign on a Campaigns tab, which P6 retired; the step points at the home's
+> campaign list, and now says what that list shows. Both in four locales.
+
+> **CORRECTED 2026-12-27 — D3 made the campaign before its brief had any content, and
+> nothing brought it up to date.** The draft campaign copies the brief at creation, when
+> every channel is off. Confirming the brief changed only the brief, so in the guided flow
+> (New campaign, fill in, Confirm) Create said "No channels enabled.", the overview said
+> the campaign has no channels, and the ad account card never appeared. Only "Finalize a
+> brief" or an orchestration run copied the channels. Seen live on `app.openwop.dev`.
+> `updateBrief` now calls `onBriefConfirmed` handlers whenever it saves a confirmed brief,
+> and campaign-orchestration refreshes the draft (`refreshDraftFromBrief`): channels,
+> personas, brand, knowledge collection, budget, UTM, objective and a current core
+> message. The name is kept, `version` does not move, and a finalized campaign is left
+> alone. A campaign already in this state is fixed by confirming its brief again.

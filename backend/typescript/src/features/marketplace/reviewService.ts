@@ -48,7 +48,7 @@ const MAX = { body: 4000 } as const;
 // re-key the primary rows, so there is no migration.
 const store = new DurableCollection<Review>('marketplace:review', (r) => r.reviewId, undefined, (r) => r.tenantId);
 declareCollection('marketplace:review', { // ADR 1169 P2
-  owner: 'marketplace', description: 'One member review of a pack in an org: a 1 to 5 rating, optional free-text body and the authoring user', tenantKey: 'indexed', pii: ['authorId', 'body'], erasure: 'eraser', retention: { kind: 'permanent', reason: 'kept until its author deletes it; subject erasure keeps the rating and removes the author and body' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
+  owner: 'marketplace', description: 'One member review of a pack in an org: a 1 to 5 rating, optional free-text body and the authoring user', tenantKey: 'indexed', pii: ['authorId', 'body'], erasure: 'eraser', eraser: 'eraseMarketplaceSubject', retention: { kind: 'permanent', reason: 'kept until its author deletes it; subject erasure keeps the rating and removes the author and body' }, references: [{ field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
 });
 
 /** Coerce + validate a 1..5 integer rating; throws the canonical envelope. */

@@ -1237,3 +1237,20 @@ Overlap: `attribution.ts` with ADR-1296; report page with the reporting area.
 - The edit route reset a report's brand when none was sent. Both PRs keep the stored one.
 - A link whose sender lost access is listed as "not working", because opening it is already refused.
 - Not built: brand colours, the approval page and the client home. Existing reports keep "Your brand" (question 11).
+
+## Addition: delete a report definition (2026-12-26, issue 6235)
+
+`DELETE …/clients/:orgId/report-definitions/:definitionId`, under `workspace:write` like
+create and edit. Until now a definition could never be removed.
+
+- **Issued reports stay.** A report holds its own title, period and frozen figures and never
+  reads its definition again, so published and withdrawn reports keep their rows and
+  published ones keep their client links. The screen lists them under "Reports from deleted
+  definitions".
+- **A report in review stays too**, and can still be approved and published.
+- **Drafts go with it.** They were never issued, and without a definition they can be
+  neither recomputed nor sent for review.
+- **The schedule goes first**, so a failed delete can be retried and never leaves a job
+  behind. A run already started fails at its compute step with "Report definition not found".
+- **Nothing refuses a delete because reports exist.** An edit that lands in between is a
+  409. Audited as `campaign-ops.report.definition.deleted`.

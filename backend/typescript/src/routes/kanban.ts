@@ -27,6 +27,8 @@
  * @see RFCS/0086-standing-agent-roster-and-workflow-portfolio.md §C/§D/§E
  */
 
+import { resolveSubjectOrg } from '../host/subjectOrgScope.js';
+import { callerCanLinkCrm, parseCrmLink, sameCrmLink, type CrmLink } from '../host/crmLinks.js';
 import { normalizeHandoffRecord } from '../host/handoff/handoffRecord.js';
 import { notifyHandoffRecorded } from '../host/handoff/handoffObservers.js';
 import { randomUUID } from 'node:crypto';
@@ -264,6 +266,19 @@ async function authorizeBoard(req: Request, boardId: string, need: Scope = 'work
   const subject = callerSubject(req);
   if (board.ownerUserId && subject && board.ownerUserId === subject) return board;
   return null;
+}
+
+/** Issue 7217 — a card's CRM link, from someone who may link that record. A project board's
+ *  card belongs to the project's org; any other board's to the workspace itself. */
+async function linkableCrmRef(req: Request, board: KanbanBoard, raw: unknown, current?: CrmLink): Promise<CrmLink> {
+  const link = parseCrmLink(raw);
+  if (!link) throw new OpenwopError('validation_error', 'Field `crmRef` needs a `kind` (contact, company or deal) and an `id`.', 400, { field: 'crmRef' });
+  if (current && sameCrmLink(current, link)) return current;
+  const orgId = (board.ownerSubject ? await resolveSubjectOrg(board.tenantId, board.ownerSubject) : null) ?? board.tenantId;
+  if (!(await callerCanLinkCrm(req, board.tenantId, orgId, link))) {
+    throw new OpenwopError('validation_error', `Field \`crmRef\` does not name a ${link.kind} this card can link.`, 400, { field: 'crmRef' });
+  }
+  return link;
 }
 
 /** ADR 0774 D5 — the refusal `authorizeBoard` throws for a caller who can SEE a
@@ -762,6 +777,7 @@ export function registerKanbanRoutes(app: Express, deps: Deps): void {
         assignmentReason?: unknown;
         blockerNote?: unknown;
         facets?: unknown;
+        crmRef?: unknown;
       };
       if (typeof body.title !== 'string' || body.title.trim().length === 0) {
         throw new OpenwopError('validation_error', 'Field `title` is required and MUST be a non-empty string.', 400, {
@@ -776,6 +792,7 @@ export function registerKanbanRoutes(app: Express, deps: Deps): void {
       }
       // ADR 1132 D5 — a card that launches a client's workflow needs launch authority there.
       if (typeof body.workflowId === 'string') await assertWorkflowClientAccess(req, body.workflowId, 'runs:create');
+      const crmRef = body.crmRef === undefined || body.crmRef === null ? undefined : await linkableCrmRef(req, board, body.crmRef);
       let card;
       try {
         card = await createCard({
@@ -793,6 +810,7 @@ export function registerKanbanRoutes(app: Express, deps: Deps): void {
           blockerNote: typeof body.blockerNote === 'string' ? body.blockerNote : undefined,
           // ADR 1155 D1 — validated by the service (400 on a bad map).
           ...(body.facets !== undefined ? { facets: body.facets as Record<string, string> } : {}),
+          ...(crmRef ? { crmRef } : {}),
         });
       } catch (err) {
         rethrowCardCommandError(err);
@@ -834,6 +852,8 @@ export function registerKanbanRoutes(app: Express, deps: Deps): void {
         ifBlockerNote?: unknown;
         /** ADR 1155 D1 — `null` clears; a key set to `null` clears that key. */
         facets?: unknown;
+        /** Issue 7217 — `null` clears it. */
+        crmRef?: unknown;
       };
 
       // ADR 0049 D4 — a caller with only card-scoped (assignment) access may
@@ -863,6 +883,7 @@ export function registerKanbanRoutes(app: Express, deps: Deps): void {
       // One CAS-backed command validates the whole intent BEFORE persisting it:
       // a bad lane can no longer leave a valid title/metadata edit behind.
       if (typeof body.workflowId === 'string') await assertWorkflowClientAccess(req, body.workflowId, 'runs:create'); // ADR 1132 D5
+      const crmRef = body.crmRef === undefined || body.crmRef === null ? body.crmRef : await linkableCrmRef(req, board, body.crmRef, existing.crmRef);
       let mutation;
       try {
         mutation = await applyBoardCommand({
@@ -884,6 +905,7 @@ export function registerKanbanRoutes(app: Express, deps: Deps): void {
             blockerNote: typeof body.blockerNote === 'string' ? body.blockerNote : undefined,
             // ADR 1155 D1 — validated by the command (400 on a bad map).
             ...(body.facets !== undefined ? { facets: body.facets as Record<string, string | null> | null } : {}),
+            ...(crmRef !== undefined ? { crmRef } : {}),
           },
           // ADR 0963 (grade-code) — a release or note edit built from a stale copy
           // of the card must not clear a hold the loop wrote since (a retried

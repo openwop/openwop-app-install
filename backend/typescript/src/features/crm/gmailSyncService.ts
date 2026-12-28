@@ -273,7 +273,7 @@ async function ensureGmailSyncWorkflow(tenantId: string, syncId: string): Promis
   }
   const expanded = expandChain(found.chain, { params: { gmailSyncId: syncId } });
   const def = { ...expanded, workflowId };
-  await registerWorkflowDurable(def);
+  await registerWorkflowDurable(def, 'host');
   // ADR 0474 — instantiation is the first revision, so a run resolves as-run
   // rather than against whatever `head` happens to be at replay time.
   await recordRevision(tenantId, def);
@@ -582,7 +582,7 @@ export async function deleteGmailSync(tenantId: string, syncId: string): Promise
   if (def && !lifecycleOf(def).archivedAt && !(await isAuthoredByOtherTenant(tenantId, workflowId))) {
     const archivedAt = new Date().toISOString();
     const archived = withLifecycle(def, { archivedAt });
-    await registerWorkflowDurable(archived);
+    await registerWorkflowDurable(archived, 'unchanged');
     await recordOwnership(tenantId, workflowId, {
       nodeCount: archived.nodes.length,
       ...(typeof archived.metadata?.name === 'string' ? { name: archived.metadata.name } : {}),

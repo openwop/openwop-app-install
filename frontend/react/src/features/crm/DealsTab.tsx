@@ -15,6 +15,7 @@ import { announce } from '../../ui/announce.js';
 import { KanbanBoardView } from '../../kanban/KanbanBoardView.js';
 import type { KanbanBoard, KanbanCard } from '../../kanban/kanbanClient.js';
 import { StateCard } from '../../ui/StateCard.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
 import { SkeletonRows } from '../../ui/Skeleton.js';
 import { DataTable, type DataColumn } from '../../ui/DataTable.js';
 import { ViewToggle, useViewMode } from '../../ui/ViewToggle.js';
@@ -83,11 +84,10 @@ export function DealsTab({ orgId }: Props): JSX.Element {
   const [amount, setAmount] = useState('');
   const [currency, setCurrency] = useState('');
   const [companyId, setCompanyId] = useState('');
-  const [busy, setBusy] = useState(false);
   // The board leads with the deals; the add form opens from "New deal", and is
   // open from the start when there is nothing to list or a read failed (so the
   // reason it cannot file a deal stays beside it).
-  const [formOpen, setFormOpen] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
   // CRM-UX-15 — a validation failure ATTACHES to its field (`ui/Field` wires
   // aria-invalid + aria-describedby to the message) and moves focus there, so
   // the user learns WHICH field, not just that "something" failed. The toast
@@ -219,24 +219,23 @@ export function DealsTab({ orgId }: Props): JSX.Element {
     return <div className="muted u-fs-12">{t('boardColumnMeta', { count: cards.length, sum: formatGroupedSums(colDeals) })}</div>;
   }, [rows, t]);
 
-  const add = useCallback(async () => {
-    if (!title.trim()) return;
-    setBusy(true);
+  const add = useCallback(async (): Promise<void | false> => {
+    if (!title.trim()) return false;
+    const amt = amount.trim() ? Number(amount) : undefined;
+    if (amt !== undefined && !Number.isFinite(amt)) {
+      setAmountError(t('amountMustBeNumber')); amountRef.current?.focus();
+      toast.error(t('amountMustBeNumber')); return false;
+    }
+    const cur = currency.trim().toUpperCase();
+    if (cur && amt === undefined) {
+      // Review F10 — a typed currency with no amount was silently dropped.
+      setAmountError(t('currencyNeedsAmount')); amountRef.current?.focus();
+      toast.error(t('currencyNeedsAmount')); return false;
+    }
     try {
-      const amt = amount.trim() ? Number(amount) : undefined;
-      if (amt !== undefined && !Number.isFinite(amt)) {
-        setAmountError(t('amountMustBeNumber')); amountRef.current?.focus();
-        toast.error(t('amountMustBeNumber')); setBusy(false); return;
-      }
-      const cur = currency.trim().toUpperCase();
-      if (cur && amt === undefined) {
-        // Review F10 — a typed currency with no amount was silently dropped.
-        setAmountError(t('currencyNeedsAmount')); amountRef.current?.focus();
-        toast.error(t('currencyNeedsAmount')); setBusy(false); return;
-      }
       await createDeal(orgId, { title: title.trim(), ...(amt !== undefined ? { amount: amt } : {}), ...(amt !== undefined && cur ? { currency: cur } : {}), ...(companyId ? { companyId } : {}), ...(pipelineId ? { pipelineId } : {}) });
-      setTitle(''); setAmount(''); setCurrency(''); setCompanyId(''); setFormOpen(false); load(); toast.success(t('dealAdded'));
-    } catch (e) { toast.error(crmActionError(e, 'addFailed')); } finally { setBusy(false); }
+    } catch (e) { throw new Error(crmActionError(e, 'addFailed')); }
+    setTitle(''); setAmount(''); setCurrency(''); setCompanyId(''); load(); toast.success(t('dealAdded'));
   }, [orgId, title, amount, currency, companyId, pipelineId, load, t]);
 
   const columns = useMemo<DataColumn<Deal>[]>(() => [
@@ -251,17 +250,16 @@ export function DealsTab({ orgId }: Props): JSX.Element {
     // Rule 12 — delete moved OFF the collection cell to the deal's detail page.
   ], [orgId, pipeline, load, t]);
 
-  const showForm = formOpen || (rows !== null ? rows.length === 0 : error !== null || pipelinesFailed);
+  const addButton = <Button variant="primary" size="sm" onClick={() => setAddOpen(true)}>{t('newDeal')}</Button>;
 
   return (
     <div className="u-grid u-gap-4">
-      {!showForm ? (
-        <div className="action-bar">
-          <Button variant="primary" onClick={() => setFormOpen(true)} aria-expanded={false}>{t('newDeal')}</Button>
-          <CrmExportButton entity="deals" orgId={orgId} />
-        </div>
-      ) : null}
-      {showForm ? <form className="surface-card u-p-4 surface-form" onSubmit={(e) => { e.preventDefault(); void add(); }}>
+      <div className="action-bar">
+        {addButton}
+        <CrmExportButton entity="deals" orgId={orgId} />
+      </div>
+      {addOpen ? (
+        <CreateDialog title={t('newDeal')} submitLabel={t('addDeal')} canSubmit={!!title.trim() && !pipelinesFailed} onSubmit={add} onClose={() => setAddOpen(false)} errorFallback={t('addFailed')}>
         <label className="u-grid u-gap-1"><span className="u-label-sm">{t('fieldTitle')}</span><input value={title} onChange={(e) => setTitle(e.target.value)} placeholder={t('dealTitlePlaceholder')} /></label>
         <TextField ref={amountRef} label={t('fieldAmount')} error={amountError} value={amount} onChange={(e: React.ChangeEvent<HTMLInputElement>) => { setAmount(e.target.value); setAmountError(null); }} inputMode="numeric" placeholder={t('dealAmountPlaceholder')} />
         {/* "Currency needs an amount" attaches to the AMOUNT field (where the fix
@@ -275,10 +273,8 @@ export function DealsTab({ orgId }: Props): JSX.Element {
             read. Name the consequence rather than accepting a submit that would
             post without a `pipelineId`. */}
         {pipelinesFailed ? <p className="muted u-fs-12 u-m-0">{t('addDealBlockedNoPipelines')}</p> : null}
-        <Button variant="primary" type="submit" disabled={busy || !title.trim() || pipelinesFailed}>{t('addDeal')}</Button>
-        {formOpen && (rows?.length ?? 0) > 0 ? <Button variant="quiet" type="button" onClick={() => setFormOpen(false)}>{t('common:cancel')}</Button> : null}
-        <CrmExportButton entity="deals" orgId={orgId} />
-      </form> : null}
+        </CreateDialog>
+      ) : null}
       {/* One filterbar row (§4.5 rules 5+11+13): pipeline scope + gated search +
           status facet, with the SHARED view control (never a hand-rolled pair —
           Board is this collection's grid view). */}
@@ -340,7 +336,7 @@ export function DealsTab({ orgId }: Props): JSX.Element {
               action={<Button variant="secondary" onClick={() => { setQuery(''); setStatusFilter(''); }}>{t('clearFilters')}</Button>}
             />
           ) : (
-            <StateCard icon={<BriefcaseIcon />} title={t('noDealsTitle')} body={t('noDealsBody')} />
+            <StateCard icon={<BriefcaseIcon />} title={t('noDealsTitle')} body={t('noDealsBody')} action={addButton} />
           );
         if (viewMode === 'grid' && board) {
           return rows === null ? <SkeletonRows rows={3} columns={[180, 180, 180]} /> : (visibleDeals ?? []).length === 0 ? emptyState : (

@@ -33,7 +33,7 @@
  */
 import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
-import { getTutorial, listTutorials } from './tutorialsService.js';
+import { getTutorial, listTutorials, tutorialPath } from './tutorialsService.js';
 import { listTutorialProgress } from './progressStore.js';
 import { featureUnavailable, resolveFeatureAccess } from '../../host/agentToolKit.js';
 import { TUTORIALS_LABEL, TUTORIALS_TOGGLE } from './access.js';
@@ -54,8 +54,8 @@ export function registerTutorialsAgentTools(): void {
         'List the product tutorials available in this workspace, with THIS user\'s progress through each. '
         + 'Call this before recommending what someone should learn — it is the only way to know what already exists '
         + 'and how far they got. Returns: id, title, description, category, difficulty, estimatedMinutes, '
-        + 'the routes the tutorial teaches (`surfaces`), completedSteps/totalSteps, and whether the workspace has '
-        + 'customised it. You CANNOT start a tutorial for the user — tell them to open it and press "Show me".',
+        + 'the routes the tutorial teaches (`surfaces`; `*` stands for one path segment and `?key=value` names a tab), completedSteps/totalSteps, and whether the workspace has '
+        + 'customised it. `path` is where the user opens it: give it as a link. You CANNOT start a tutorial for the user — tell them to open it and press "Show me".',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     },
     async run(_input, scope: BundleScope) {
@@ -83,13 +83,15 @@ export function registerTutorialsAgentTools(): void {
             const totalSteps = t.phases.reduce((n, p) => n + p.steps.length, 0);
             return {
               id: t.id,
+              path: tutorialPath(t.id),
               title: t.title,
               description: t.description,
               category: t.category,
               ...(t.difficulty ? { difficulty: t.difficulty } : {}),
               ...(t.estimatedMinutes ? { estimatedMinutes: t.estimatedMinutes } : {}),
               ...(t.surfaces ? { surfaces: t.surfaces } : {}),
-              totalSteps,
+              // An adopter may declare phases without steps: say nothing, not "0 steps".
+              ...(totalSteps > 0 ? { totalSteps } : {}),
               // Omitted, never zeroed, when the read failed — 0 is a CLAIM.
               ...(progressUnavailable ? {} : { completedSteps: byId.get(t.id) ?? 0 }),
               source: t.source,
@@ -142,6 +144,7 @@ export function registerTutorialsAgentTools(): void {
         content: JSON.stringify({
           tutorial: {
             id: tutorial.id,
+            path: tutorialPath(tutorial.id),
             title: tutorial.title,
             ...(tutorial.goal ? { goal: tutorial.goal } : {}),
             ...(tutorial.learningObjectives ? { learningObjectives: tutorial.learningObjectives } : {}),

@@ -143,7 +143,7 @@ async function decideStrategyActivation(
       // recorded raw; the shared check (ADR 1355) resolves it again now. Still
       // unresolvable ⇒ unknown submitter, which fails closed.
       const verdict = await selfApprovalVerdict({
-        tenantId, approvalId, decider, submitters: [recorded], logTag: 'strategy_activation',
+        tenantId, approvalId, decider, submitters: [recorded, ...(approval.submitterCauses ?? [])], logTag: 'strategy_activation',
         otherApproverExists: (self, exclude) => hasDistinctScopeHolder(tenantId, 'host:members:manage', self, { orgId, alsoExclude: exclude }),
       });
       if (verdict !== 'allowed') throw selfApprovalRefusal(verdict, 'You submitted this activation, so someone else in the organization has to approve it.');

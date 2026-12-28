@@ -532,4 +532,16 @@ export const messages = {
   timelineAutonomy_rejected: "Rejected",
   timelineAutonomyWithRule: "{{label}} · {{ruleId}}",
   timelineAutonomyRule: "Review policy rule {{ruleId}}",
+  // ADR 1381 — where the run came from
+  trailTitle: 'Where this came from',
+  trailHint: 'Only administrators see this. It is kept for 30 days.',
+  trailEmpty: 'Nothing is recorded for this run.',
+  trailFailed: 'Could not load where this run came from. Reload the page to try again.',
+  trailCopied: 'Workflow copied',
+  trailStarted: 'Run started',
+  trailAnswered: 'Approval or question answered',
+  trailByLink: 'Someone with the emailed link',
+  trailUnknown: 'Someone who is not in this workspace',
+  trailFrom: 'Address {{ip}}',
+  trailSession: 'Sign-in {{code}}',
 } as const;

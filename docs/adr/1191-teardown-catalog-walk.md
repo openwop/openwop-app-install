@@ -538,3 +538,58 @@ written while the heavy slot was held: not run when committed.**
 > > - `eval-counter`: `src/host/evals/evalCounter.ts:45` (namespace declared at `:39`).
 > >
 > > Line numbers are state, not facts: re-grep before citing them.
+
+## Addition: count what a removal would delete (2026-12-26, issue 7539)
+
+`GET /host/openwop-app/admin/tenants/:tenantId/removal-preview` (admin token) answers, for
+one tenant, how many rows each SQL table and each feature store holds. It is the first half
+of offboarding a whole tenant. The removal is the next section.
+
+- **Same lists as the teardown.** SQL tables come from `Storage.countTenantData`, which walks
+  the tables `deleteAllTenantData` deletes from. Feature stores come from the D2 probe, run
+  before a teardown instead of after it, with larger limits. An adopter store that declares
+  itself is in the same catalog, so it is counted with no extra seam.
+- **It says what it does not know.** A store or table that was cut short, timed out, or
+  holds rows that do not name their tenant is `atLeast`, and `complete` is then false. The
+  D2 compare's own `complete` now follows the same rule. `notCounted` names what is never
+  read: stored files, workflow definitions, vectors, the durable queue keys, run-keyed kv
+  rows, `run_budget`, collections that declare nothing, and what the purge hooks reach
+  outside the tenant's own rows.
+- **`found: false`** means nothing at all was found: an empty tenant, or a mistyped id.
+- **`blockers`** names what a removal should refuse on: the operator's own tenant, a legal
+  hold, or people who are still members. `members_unread` means the member store could not
+  be read in full, so "no members" is not known. The preview answers in every case.
+- **It writes nothing.** Members come from the probe, because an indexed list may repair its
+  index as it reads.
+- **It is bounded.** One preview runs at a time per server (409 otherwise). SQL counts get
+  3 s each and 10 s in all, each in its own transaction; the store probe gets 12 s.
+-
+
+## Addition: remove a whole tenant (2026-12-27, issue 7539)
+
+`POST /host/openwop-app/admin/tenants/:tenantId/removal` (admin token) with
+`{ confirm: "<the tenant id again>", requestedBy, force? }`. It answers 202 once every
+refusal is past and deletes in the background; `GET` on the same path gives the state:
+`none`, `running`, `stalled` or `failed`, and the last step finished.
+
+- **One set of steps.** The account lane's steps moved to `host/tenantWipe.ts`, and both
+  lanes call them. An adopter's own stores go the way they already do: a `DurableCollection`
+  with a tenant is walked, anything else joins through `registerTenantPurgeHook`. The wipe
+  reads the legal hold itself, right before the first delete.
+- **Refused, always:** the operator's own tenant, a legal hold, a person's own workspace
+  (`user:`, deleted with their account), an id nothing is stored for, and a removal already
+  running. **Refused unless `force`:** people are still members, or the member list could
+  not be read in full.
+- **Subscriptions end first**, through the account-deletion hooks. If one cannot be ended,
+  nothing is deleted.
+- **Accounts the tenant owns go with it** (a firm's own sign-in creates them there): signed
+  out, disabled, what they delegated anywhere revoked, and removed from other workspaces,
+  except where they are the last owner. Someone who only joined keeps their account.
+- **Who ran it.** The admin token names nobody, so `requestedBy` is what the operator
+  states. `tenant.remove.start` is written to the audit log before anything is deleted, and
+  `tenant.remove.finish` with the counts after. The audit log outlives the tenant.
+- **If it fails**, the state is `failed` and accounts stay disabled. Start it again: every
+  step is safe to repeat. Nothing retries it by itself.
+- **Not covered.** Someone still working while a forced removal runs can write a row behind
+  it; the D2 compare reports that, and a second removal clears it. A person's own `user:`
+  workspace is not touched when their firm is removed. Backups keep their copy until they expire.

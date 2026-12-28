@@ -26,6 +26,8 @@ export interface ApiKeyRecord {
   tenantId: string;
   name: string;
   scopes: string[];
+  /** The only orgs the key works in (issue 7227). Absent = no limit. Set at issue, never edited. */
+  orgIds?: string[];
   tokenHash: string;
   createdBy: string;
   createdAt: string;
@@ -213,7 +215,7 @@ export function assertMayIssueDurableKey(issuer: string): void {
  */
 export async function issueApiKey(input: {
   tenantId: string; name: string; createdBy: string; scopes: unknown; expiresAt?: string;
-  rotatedFrom?: string;
+  rotatedFrom?: string; orgIds?: readonly string[];
 }): Promise<{ token: string; key: ApiKeyPublic }> {
   return issueKeyRecord(input, requiredScopes(input.scopes));
 }
@@ -266,12 +268,14 @@ export async function __issueUndeclaredLegacyKeyForTest(input: { tenantId: strin
 
 async function issueKeyRecord(input: {
   tenantId: string; name: string; createdBy: string; expiresAt?: string;
-  rotatedFrom?: string;
+  rotatedFrom?: string; orgIds?: readonly string[];
 }, scopes: string[]): Promise<{ token: string; key: ApiKeyPublic }> {
   assertMayIssueDurableKey(input.createdBy);
   // ADR 0823 — an `owk_` key resolves to `tenants: [key.tenantId]`, and `'*'` is the
   // operator WILDCARD (cross-tenant launch, read and run access). Only an operator
   // writes that, in OPENWOP_API_KEYS; a self-service key must never carry it.
+  // An empty limit is a mistake, never "no limit".
+  if (input.orgIds !== undefined && input.orgIds.length === 0) throw new OpenwopError('validation_error', 'orgIds must name at least one organization.', 400, { field: 'orgIds' });
   if (input.tenantId === '*') throw new OpenwopError('validation_error', 'a self-service key cannot be cross-tenant.', 400, {});
   void purgeDeadKeys(input.tenantId).catch(() => {});
   if ((await keys.listForTenantIndexed(input.tenantId)).filter((k) => !k.revokedAt).length >= MAX.perTenant) {
@@ -292,6 +296,7 @@ async function issueKeyRecord(input: {
     hint: keyHintOf(token),
     ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
     ...(input.rotatedFrom ? { rotatedFrom: input.rotatedFrom } : {}),
+    ...(input.orgIds !== undefined ? { orgIds: [...new Set(input.orgIds)] } : {}),
   };
   await keys.put(rec);
   await hashIndex.put({ key: rec.tokenHash, keyId: rec.keyId, tenantId: rec.tenantId });
@@ -416,7 +421,7 @@ export async function verifyApiKey(token: string, now: number = Date.now(), use:
 registerDelegationLookup(async (keyId) => {
   const rec = await keys.get(keyId);
   if (!rec || rec.revokedAt || isExpired(rec.expiresAt, Date.now())) return null;
-  return { id: rec.keyId, issuer: rec.createdBy, tenantId: rec.tenantId, declaredScopes: rec.scopes };
+  return { id: rec.keyId, issuer: rec.createdBy, tenantId: rec.tenantId, declaredScopes: rec.scopes, ...(rec.orgIds !== undefined ? { orgIds: rec.orgIds } : {}) };
 });
 // ADR 1355 — who issued a key a stored row names, dead or alive. Refuse direction only.
 registerKeyIssuerLookup(async (keyId) => {
@@ -568,6 +573,7 @@ export async function rotateApiKey(
     scopes: rec.scopes.length === 0 ? ['*'] : rec.scopes,
     ...(opts.expiresAt ? { expiresAt: opts.expiresAt } : {}),
     rotatedFrom: rec.keyId,
+    ...(rec.orgIds !== undefined ? { orgIds: rec.orgIds } : {}),
   });
   const overlapEnd = now + envInt('OPENWOP_API_KEY_ROTATION_OVERLAP_HOURS', 24) * 3_600_000;
   const oldEnd = rec.expiresAt !== undefined ? Math.min(Date.parse(rec.expiresAt), overlapEnd) : overlapEnd;

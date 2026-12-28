@@ -58,7 +58,7 @@ export async function emitCommentNotification(comment: Comment, plan: CommentNot
         priority: 'normal',
         title: copy.title,
         message: copy.message(plan.resourceTitle),
-        actionUrl: threadActionUrl(comment),
+        actionUrl: plan.resourcePath ?? threadActionUrl(comment),
         metadata: {
           commentId: comment.commentId,
           orgId: comment.orgId,

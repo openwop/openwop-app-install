@@ -483,7 +483,7 @@ export async function beginTenantTx(client: TxClient, site: string, declared?: D
     return;
   }
   const scope = resolveTxScope(declared);
-  noteScope(counters.tx, scope, site);
+  noteScope(foreign ? counters.foreignTx : counters.tx, scope, site);
   const { begin, follow } = txBeginStatements(scope);
   try {
     await client.query(withAlsoInBegin(begin, opts.alsoInBegin));
@@ -585,6 +585,10 @@ const counters = {
   tx: fresh(),
   /** Autocommit `pool.query` statements (not yet wrapped; ISO-5c). */
   statements: fresh(),
+  /** TXC-N8 — transactions on a FOREIGN database (`foreignDb`: pgvector, the SQL
+   *  surface). Kept out of `tx`, which reads as the main database's rollout gap:
+   *  an untenanted ANN query on the vector database is not a main-database gap. */
+  foreignTx: fresh(),
   /** Declared tenant ≠ ambient request tenant. */
   mismatches: 0,
 };
@@ -655,6 +659,9 @@ export interface TenantTxCounts {
   /** TXC-8 — foreign-database sites (a surface backend's own database) that
    *  refused set_config and now open bare transactions on this instance. */
   foreignLatchedSites: Array<{ site: string; at: string; error: string }>;
+  /** TXC-N8 — transactions on a foreign database (not latched), counted apart
+   *  from `transactions` so they never read as the main database's gap. */
+  foreignTransactions: { tenant: number; bypass: number; none: number; afterResponse: number; unbindable: number; aborted: number };
 }
 
 const ranked = (m: Map<string, number>): Array<{ site: string; count: number }> =>
@@ -677,6 +684,10 @@ export function tenantTxCounts(): TenantTxCounts {
     untenantedStatementSites: ranked(counters.statements.noneBySite),
     afterResponseSites: ranked(mergeCounts(counters.tx.afterResponseBySite, counters.statements.afterResponseBySite)),
     foreignLatchedSites: tenantContextForeignLatches(),
+    foreignTransactions: {
+      tenant: counters.foreignTx.tenant, bypass: counters.foreignTx.bypass, none: counters.foreignTx.none,
+      afterResponse: counters.foreignTx.afterResponse, unbindable: counters.foreignTx.unbindable, aborted: counters.foreignTx.aborted,
+    },
   };
 }
 
@@ -691,6 +702,7 @@ export function resetTenantTxCountsForTests(): void {
   counters.since = new Date().toISOString();
   counters.tx = fresh();
   counters.statements = fresh();
+  counters.foreignTx = fresh();
   counters.mismatches = 0;
 }
 

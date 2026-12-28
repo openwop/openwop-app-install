@@ -55,6 +55,7 @@ const USAGE_KIND_KEYS: Record<MediaUsageRef['refKind'], string> = {
   campaign: 'usedByKindCampaign',
   'creative-brief': 'usedByKindCreativeBrief',
   'creative-render': 'usedByKindCreativeRender',
+  project: 'usedByKindProject',
 };
 const usageKindKey = (kind: string): string => USAGE_KIND_KEYS[kind as MediaUsageRef['refKind']] ?? 'usedByKindOther';
 

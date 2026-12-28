@@ -40,7 +40,7 @@ import type { Storage } from '../storage/storage.js';
  * here, which makes registration a compile-time obligation rather than a
  * convention someone can forget.
  */
-export type IdempotentEndpoint = 'POST:/runs' | 'POST:/host/openwop-app/agents' | 'POST:/host/events/test' | 'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/grade' | 'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/route' | 'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/qualify';
+export type IdempotentEndpoint = 'POST:/runs' | 'POST:/host/openwop-app/agents' | 'POST:/host/events/test' | 'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/grade' | 'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/route' | 'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/qualify' | 'QUEUED:/host/openwop-app';
 
 /** The `POST /runs` ledger endpoint, named once so other lanes claiming the SAME
  *  ledger (ADR 0889 EVD-7 in-app eval creates) reference it, not a second literal. */
@@ -54,6 +54,7 @@ export const IDEMPOTENT_ENDPOINTS: readonly IdempotentEndpoint[] = [
   'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/grade',
   'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/route',
   'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/qualify',
+  'QUEUED:/host/openwop-app',  // ADR 0873 D14: every `replaySafe` route; the method and path are in the digest
 ];
 
 /**
@@ -125,6 +126,7 @@ const REQUEST_VERSION: Record<IdempotentEndpoint, string> = {
   'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/grade': 'v1',
   'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/route': 'v1',
   'POST:/host/openwop-app/crm/clients/:orgId/leads/:contactId/qualify': 'v1',
+  'QUEUED:/host/openwop-app': 'v1',
 };
 
 /**

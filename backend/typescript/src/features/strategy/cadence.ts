@@ -281,7 +281,7 @@ export async function applyCadenceConfig(input: {
       }
       log.warn('cadence re-register skipped — workflow is in a live collab session', { workflowId: step.workflowId });
     } else {
-      registerWorkflow(step.cadenceDef);
+      registerWorkflow(step.cadenceDef, 'host');
       // ADR 0474 — instantiation is the first revision.
       await recordRevision(config.tenantId, step.cadenceDef);
       await recordOwnership(config.tenantId, step.workflowId, { name: step.label, nodeCount: step.nodeCount });

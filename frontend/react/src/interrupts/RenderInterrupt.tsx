@@ -56,7 +56,9 @@ export function RenderInterrupt({ runId, active, onResolved }: Props) {
   };
   switch (active.kind) {
     case 'approval':
-      return <ApprovalCard {...props} />;
+      // Keyed: the run page swaps in the newest open gate, and what a person typed for one
+      // gate (a comment, an edited draft) must never be sent to the next.
+      return <ApprovalCard key={active.interruptId} {...props} />;
     case 'clarification':
       // ADR 1136 P3a — the browser agent handed a step to the person (a sign-in in
       // their own window). Continue / Stop, never a free-text answer.

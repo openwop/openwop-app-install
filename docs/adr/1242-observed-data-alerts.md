@@ -132,7 +132,7 @@ Measured on this worktree (branched from `origin/main` at `9d0a9ea6b`) on
 | Shape | `observability/logger.ts:106-127` | One JSON object per line; `severity` is the logger's own Cloud Logging field (`:7-12`). |
 | `tenant_scope_refused` | `middleware/errorEnvelope.ts:188` | **Carries `path: req.path`**, which can contain ids. A log-match alert would copy the line into the incident email. |
 | `pg_rls_enforce_blocked` | `storage/postgres/rlsShadowPolicies.ts:510` | Same fact as `rls-enforce/blocked`. |
-| `pg_pool_pressure` | `observability/saturationProbe.ts:135` | At most one line per 30 s window, only when a caller queued. Per instance. |
+| `pg_pool_pressure` | `observability/saturationProbe.ts:135` | At most one line per 30 s window, only when a caller queued. Per instance. *(Corrected 2026-12-26: "queued" now means waited ≥ 100 ms; see the D5 correction.)* |
 | `delete_engine_shutdown_cap_hit` | `host/deleteEngine.ts:1192` | Per instance, at shutdown. |
 | `spa_shell_bundle_gone` | `host/siteShell.ts:276` | Expected after each hosting release; self-heals. |
 | `backfill_batch_failed` | `host/backfill/backfillRunner.ts:407` | Also surfaced as `conversions/failing`. |
@@ -452,6 +452,43 @@ recorded with its reason:
 | log `surface_rows_gauge` `tenantsAtOrOverTrigger` | `data.storage.tenant-over-trigger` | — / ticket / ticket | > 0; `OPENWOP_SURFACE_ROW_TRIGGER`, ADR 0871 |
 | log `tenant_op_lock_fenced` | `data.lock.fenced` | — / ticket / ticket | > 5 in 1 h; chosen. **Added by ADR 1223 (#6728)** with its line. |
 
+> **CORRECTED 2026-12-26 — `data.pool.pressure`: what a window means, and the
+> count.** The row above (≥ 3 windows in 15 min) is kept as the history.
+>
+> *Measured* on the reference install (openwop-dev, 2026-12-26 11:30–14:07Z,
+> `OPENWOP_PG_POOL_MAX` 4): 379 `pg_pool_pressure` lines, which is every 30 s
+> window. 262 had `maxWaiting` 0 and `samplesWaiting` 0, so no 250 ms sample saw a
+> queue. The fraction of samples waiting was 0.000 at p50 and 0.017 at p95, and the
+> alert reported observed=30 (all 30 windows), so it could never go quiet. The
+> cause: `saturationProbe.ts` marked a window pressured when one `connect()` merely
+> STARTED while every connection was busy, which is often a handoff of microseconds.
+> 117 windows had a sample see a queue, almost all 1–4 deep, spread through every
+> hour. The real bursts (`maxWaiting` 179 at 11:40:42Z and 13:09Z on two
+> instances, 526 at 12:40:42Z; mostly `DurableCollection.get < kvGet`) each filled
+> **one** window, and the next window was back to ≤ 4.
+>
+> *Changed:*
+> 1. **A window is pressure only when a caller really waited.** The probe times
+>    every `connect()` that starts while the pool is full (callback and promise
+>    forms; no timer) and counts it only at ≥ 100 ms (`POOL_WAIT_THRESHOLD_MS`).
+>    `topCallers` lists only those callers; the line adds `maxWaitMs` and
+>    `waitThresholdMs`. A sampled queue makes a window pressured on its own only
+>    when `connect` cannot be timed (a pool without it). Where it can, pg-pool
+>    queues a caller only in exactly the state the wrapper times, so the timed wait
+>    is the direct measure and a sample landing on a sub-100 ms queue is not.
+> 2. **The count is 1 window in 15 min, `fireAfter 1`** (was 3 and the default
+>    `fireAfter 2`). Under the stricter definition a burst fills one window, and
+>    bursts came ~30 min apart, so neither 3 windows nor two consecutive 15-minute
+>    passes would ever have seen one. The deploy-overlap reason for 3 (ADR 0802)
+>    now holds only if callers really waited ≥ 100 ms in the overlap, which is
+>    worth a ticket. `clearAfter 2` and the 6 h re-fire gap still bound the rate.
+>
+> *Not measured:* how often a healthy window holds a ≥ 100 ms wait. The line's
+> `maxWaitMs` measures it from the first deploy. If the ticket is noisy, raise the
+> wait threshold, or the count with `OPENWOP_DATA_ALERT_DATA_POOL_PRESSURE`. The
+> same day `OPENWOP_PG_POOL_MAX` went 4 → 8 on the reference install (a separate
+> env change), so the next lines are not comparable with the ones above.
+
 **Integrity gauges by name.** `integrityGaugeNames()` lists
 `commerce-catalog-index`, `cms` and `tutorials`. Their numeric fields have no
 declared "bad" direction yet. Each name is therefore an exemption whose reason
@@ -713,7 +750,7 @@ decides on the rest.
 | P1 | D2 and D3: the evaluate endpoint (behind a temporary superadmin-only guard until P5), the install state and slot in epoch ms, emit-then-CAS, damping, the instance-scoped evaluation for check-sourced signals, `app_alert`, the heartbeat, the transitions counter, the D7 `alerting` check in four locales, `report.alerts` from stored state, the boot check on overrides. **Read the reference service's min-instances and CPU-throttling setting** (`gcloud run services describe`, read-only), and measure the shallow report's duration on its data shape. Record both. | First breach with `fireAfter 2` → no line; second → `firing`; same → none; 24 h → `reminder`; two clean → `resolved`; a re-fire inside the gap → none; a restarted process never emits `resolved`; two concurrent passes in one slot → one runs. Sabotages: CAS before emit, with the emit failing (the at-least-once case red); store the slot as `now / interval` and change the interval (slot case red); return `ok` for `tested` (red); add `path` to the line (item 6 red); an unknown override name boots (red). | `OPENWOP_DATA_ALERTS=off`, then revert. Older binaries ignore the `__app_meta` keys. | P0a |
 | P2 | gcp `alerts.sh` (dry run by default) with the Scheduler job, the three log metrics, four conditions and the email channel; gcp README "Alerts"; the pricing check (alert-condition SKUs, the log-metric allotment, Scheduler free jobs and the account's existing job count) | `scripts/test-gcp-alerts.sh` with a fake `gcloud` (the `test-release-bus.sh` pattern): the printed filters, the label-free `tenant_scope_refused` metric, the A1 threshold from `SLO_CATALOG`, and that a dry run changes nothing. Sabotage: rename `app_alert` in the catalog but not in the script (item 7 red). | `alerts.sh --remove`; revert. | P1; P5 for the alerts token the Scheduler job sends |
 | P3 | Apply P2 to the reference install; set `OPENWOP_RECOVERY_TIER` and `OPENWOP_ALERT_DELIVERY`; run the two-severity alert test and record it; the certify snooze in `deploy.sh` | The recorded drill: emit-to-inbox times for page and ticket, in `docs/qualification/alert-drills/`. **Sabotage on the real policy:** pause the Scheduler job (or set `OPENWOP_DATA_ALERTS=off`) for 45 minutes, observe `data.evaluator.silent` arrive, then resume. Snooze check: a certify run raises no page. | `alerts.sh --remove`; resume the job. | P2 with zero spend measured (else open question 1); the user's yes for the live monitoring change, the env change and the notification address |
-| P4 | Instance-scoped log signals: `alertSignalWindow.ts` and the counter calls at `tenant_scope_refused`, `pg_pool_pressure`, `delete_engine_shutdown_cap_hit`, `integrity_gauge_failed` and the `surface_rows_gauge` trigger | Window counts and thresholds per D5; two `pg_pool_pressure` windows do not fire, three do. Sabotages: count one window as three (red); remove the counter call at `errorEnvelope.ts:188` (behaviour test red). | Revert; the lines stay as today. | P1 |
+| P4 | Instance-scoped log signals: `alertSignalWindow.ts` and the counter calls at `tenant_scope_refused`, `pg_pool_pressure`, `delete_engine_shutdown_cap_hit`, `integrity_gauge_failed` and the `surface_rows_gauge` trigger | Window counts and thresholds per D5; two `pg_pool_pressure` windows do not fire, three do. *(Corrected 2026-12-26: one window fires; see the D5 correction.)* Sabotages: count one window as three (red); remove the counter call at `errorEnvelope.ts:188` (behaviour test red). | Revert; the lines stay as today. | P1 |
 | P5 | D8 token routes and their public-path declaration; `OPENWOP_ALERTS_TOKEN`; the test-alert route; the `alert-test` report kind; `OPENWOP_IN_GATE` in `ci.sh`; `alert-notify.mjs`, `alert-test.sh` and `silences.json`; `docker-compose.alerts.yml`; the compose README | The D8 route test through the real middleware. The test route: superadmin, CSRF, audit, rate limit. Notifier: dedupe, silences, refusal under the gate marker. Sabotages: answer 401 instead of 404 for a wrong token (red); return `params` in the body (red); let the notifier send with `OPENWOP_IN_GATE=1` (red). Compose drill on the home machine under Colima through `heavy.sh`, recorded. | Remove the overlay; unset the token (the routes 404); revert. | P1; ADR 1218 P5 (#6722) for the report route |
 | P5h | The `notifier-home` fallback, only if P2 finds spend | A recorded drill against the reference install from the home machine. | Unload the launchd job. | P5; open question 1 decided that way |
 | P6 | aws `alerts.tf` (`enable_alerts=false`) with the EventBridge driver, and azure `alerts.bicep` (`enableAlerts=false`); parity item 7; READMEs in the "unobservable until" form | Template text tests in the style of `adr1201-deploy-pack-tiers.test.ts`. Sabotage: default `enable_alerts` to `true` (red). | Revert; set the flag to false on a deployed stack. | P1, P2 (the shape it mirrors), P5 (the token) |

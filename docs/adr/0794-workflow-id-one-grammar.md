@@ -193,6 +193,22 @@ filtered the caller's workflows with `startsWith('walkthrough.')`; it reads
 `kind` now, and the ratchet's reader rule covers every family's prefix
 (`wf`, `tmpl.`, `openwop-app.`, `walkthrough.`, `agent-wf-`), not only `wf`.
 
+**D14 — Ceilings on template copies (issue 5893, 2026-12-26).** An automation
+signed in as a workspace owner made many copies in minutes. `chainCopyLimits()`
+(`routes/workflows.ts`) reads two operator settings, both off by default:
+`OPENWOP_CHAIN_COPY_CAP` caps unarchived copies of one template per workspace
+(409, `reason: 'copy_limit'`; no ids and no count, because some copies may be for a
+client the caller cannot see, ADR 1132 D2), and
+`OPENWOP_CHAIN_COPY_CAP_PER_HOUR` caps copies of any template per workspace in a
+rolling hour (429, `reason: 'copy_rate'`, with `Retry-After` set to when the next
+copy fits). Both count `wf.copy.*` ownership rows, so every instance agrees. The
+count is read before the copy is written: requests sent together can pass a
+ceiling by the number in flight. That is enough for its purpose, which is to stop a
+burst; it is not a quota to bill on. Two more limits of the count: a deleted copy
+leaves no row, so copying and deleting is not stopped; and a campaign playbook install
+also mints `wf.copy.*` workflows, which count toward both ceilings but are never
+refused, because an install half done is worse than one copy too many.
+
 ## Considered after the review, and NOT done
 
 Both were on the review's list. Measuring them changed the recommendation.
