@@ -9,6 +9,8 @@
  */
 
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportKbData } from './kbService.js';
 import { setKnowledgeBackend } from '../../host/knowledgeSurface.js';
 import { registerKbRoutes } from './routes.js';
 import { KB_FILE_TEXT, KB_REINDEX_JOB_PREFIX, readableDocumentTitles, tenantRetrieve, TENANT_SCOPED_KB_ORGS } from './kbService.js';
@@ -24,6 +26,7 @@ import { registerKbShareResolvers } from './shareResolver.js';
 export const kbFeature: BackendFeature = {
   id: 'kb',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('kb', exportKbData); // ADR 1227 P5
     registerKbShareResolvers(); // core-shrink S2 — this feature owns its share-link resolver(s)
     // ADR 0904 D1 — refuse to boot with operator-funded embeddings and no daily cap.
     assertHostEmbedderBootConfig();

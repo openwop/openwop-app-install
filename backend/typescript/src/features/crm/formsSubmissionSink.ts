@@ -34,6 +34,7 @@ import { mappedValuesOf, newContactFields, NO_FORM_CONTACT } from './formContact
 import { validateIdentifier } from './contactIdentityService.js';
 import type { FieldDef } from './entities/fieldDefs.js';
 import { suppressionBlocksSend } from './suppressionService.js';
+import { standingRefusal } from './refusalsOnDelete.js';
 
 const log = createLogger('crm.formsSink');
 
@@ -136,6 +137,9 @@ async function noteSubmissionOnExistingContact(form: FormDef, contactId: string,
   }
 }
 
+/** Did the visitor tick the form's own, optional opt-in? (The `email-consent` sink's rule.) */
+const tickedOptIn = ({ optIn, values }: Submission): boolean => !!optIn && !optIn.required && values[optIn.field] === true;
+
 /** One submission makes at most one contact, however often this sink runs.
  *  32 hex characters, not 40: `scrubSecretShaped` redacts any 40+ character token,
  *  and a redacted id can never link the visitor's session to the contact. */
@@ -184,7 +188,11 @@ export function registerCrmFormsSink(): void {
       if (mapped.email) {
         const sup = await suppressionBlocksSend(submission.tenantId, mapped.email);
         if (sup === 'unreadable') return { error: 'suppression_unreadable' };
-        if (sup === 'suppressed') return { error: 'suppressed' };
+        // ADR 0905 (correction 2026-12-23) — a copy of a no from a contact that is gone ends with the
+        // person's own yes, and a ticked opt-in is one (the `email-consent` sink records it next,
+        // for the form's own sender: the copy itself stays, and stops every other).
+        // A bounce, a complaint, a hold or an unsubscribe still refuses, ticked or not.
+        if (sup === 'suppressed' && !(tickedOptIn(submission) && (await standingRefusal(submission.tenantId, undefined, 'email', [mapped.email])) === 'kept')) return { error: 'suppressed' };
         // ADR 0837 D4 — the ONE erasure predicate the unattended lanes share
         // (a tombstone read error fails closed and is logged).
         const erasure = await subjectErasureState(submission.tenantId, mapped.email);

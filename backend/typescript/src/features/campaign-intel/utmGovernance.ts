@@ -204,3 +204,17 @@ export async function eraseUtmGovernanceActors(tenantId: string, forms: Readonly
   guard.done();
   return n;
 }
+
+/** ADR 1227 P5 (PRV-7) — each org's UTM policy. Keys begin with `${tenantId}::` and each row's
+ *  tenant is re-checked. Read only. */
+export async function exportUtmPolicies(tenantId: string): Promise<UtmPolicyRow[]> {
+  if (!tenantId) return [];
+  return (await policies.listByPrefix(`${tenantId}::`)).filter((r) => r.tenantId === tenantId);
+}
+
+/** ADR 1227 P5 (PRV-7) — the utm_campaign-to-campaign mappings. Keys begin with `${tenantId}::` and each row's
+ *  tenant is re-checked. Read only. */
+export async function exportUtmAliases(tenantId: string): Promise<UtmAlias[]> {
+  if (!tenantId) return [];
+  return (await aliases.listByPrefix(`${tenantId}::`)).filter((r) => r.tenantId === tenantId);
+}

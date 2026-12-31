@@ -115,13 +115,13 @@ export const messages = {
   // RoleCatalogPanel
   roleCatalogHeading: 'Catalogue de rôles',
   roleCatalogIntro:
-    'Rôles intégrés et portées qu’ils accordent. Les portées simples sont des portées du protocole OpenWOP ; les portées host: gèrent cette surface d’organisation/équipe/membre.',
+    'Rôles intégrés et portées qu’ils accordent. Les portées simples sont des portées du protocole OpenWOP. La plupart des portées host: gèrent l’espace de travail, et seuls les administrateurs et les propriétaires les ont. Quelques-unes, comme commenter, publier des pages et approuver les dépenses publicitaires, peuvent aussi être données à un rôle personnalisé.',
 
   // CustomRolesPanel
   customRolesHeading: 'Rôles personnalisés',
   customRolesHeadingSuffix: '· définissez les vôtres',
   customRolesIntro:
-    'Regroupez n’importe quelles portées dans un rôle nommé, puis attribuez-le aux membres et aux groupes exactement comme un rôle intégré.',
+    'Regroupez les portées ci-dessous dans un rôle nommé, puis attribuez-le aux membres et aux groupes comme un rôle intégré. Les portées qui gèrent l’espace de travail, comme les personnes, les rôles, les clés et la facturation, restent réservées aux administrateurs et aux propriétaires ; elles ne sont donc pas listées.',
   newRolePlaceholder: 'Nom du nouveau rôle',
   newRoleAriaLabel: 'Nom du nouveau rôle personnalisé',
   createRole: 'Créer un rôle',
@@ -130,13 +130,16 @@ export const messages = {
   roleStarterPublisher: "Éditeur",
   roleStarterReviewer: "Relecteur",
   roleStarterDesigner: "Design",
-  roleStarterSpender: "Responsable des dépenses",
+  roleStarterSpender: "Approbateur des dépenses publicitaires",
   scopeContentPublish: "Publier des pages : publier, planifier, retirer, restaurer et approuver des pages",
   scopeContentDesign: "Modifier l’apparence des pages et des sites",
   scopeAdsSpend: "Approuver les dépenses publicitaires",
   scopeCommentsWrite: "Commenter et annoter",
   noCustomRolesYet: 'Aucun rôle personnalisé pour le moment.',
   deleteRoleAriaLabel: 'Supprimer le rôle {{name}}',
+  editRoleAriaLabel: 'Modifier le rôle {{name}}',
+  roleNameAriaLabel: 'Nom du rôle',
+  editingRoleNote: 'Modification de {{name}}. Les changements s’appliquent à toutes les personnes qui ont ce rôle, directement ou par un groupe.',
   noScopes: 'aucune portée',
 
   // Built-in role display labels (codes are persisted wire data; these are UI copy)

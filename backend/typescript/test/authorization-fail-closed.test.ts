@@ -23,14 +23,24 @@
  * `requireProtocolScopeIn` ignores a deny; the seam answers while enforcement
  * is off; discovery advertises `authorization` while off or drops
  * `failClosed`; the workspace switch skips its membership check; the wildcard
- * operator escape is removed.
+ * operator escape is removed; a tenant-bound operator key loses its own tenant,
+ * gains another one, or outgrows the member row it has at home, or its refusal
+ * stops naming that row.
  */
 
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import type { Request } from 'express';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { createMember, createOrg, deleteMember, deleteOrg, registerMembershipRootedWorkspaces } from '../src/host/accessControlService.js';
+import { featureDefaultOrgs } from '../src/features/index.js';
+import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import { createApp } from '../src/index.js';
 import { toWireRunId } from '../src/host/v2Ids.js';
+import { ENFORCED_PROTOCOL_SCOPES, holdsProtocolScope, requireProtocolScopeIn } from '../src/host/protocolAuthorization.js';
+import { envKeyPrincipalId } from '../src/middleware/envKeyPrincipal.js';
+import { issueApiKey } from '../src/features/developer-keys/apiKeyService.js';
+import type { Principal } from '../src/types.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 
@@ -65,7 +75,7 @@ interface Res<T> {
 }
 type Login = { user: { userId: string; email: string } };
 type Decide = { allowed: boolean; scopes?: unknown; basis?: unknown };
-type ErrBody = { error?: string; code?: string; details?: { requiredScope?: string } };
+type ErrBody = { error?: string; message?: string; code?: string; details?: { requiredScope?: string } };
 type Workspace = { workspaceId: string };
 type Org = { orgId: string };
 type RunList = { runs: unknown[] };
@@ -310,5 +320,167 @@ describe('RBAC Phase 3 — enforcement ON (capability honored)', () => {
     } finally {
       delete process.env.OPENWOP_API_KEY;
     }
+  });
+});
+
+describe('RFC 0049 — an operator key is the owner of the tenant its configuration names, and only there', () => {
+  const HOME = 'env-key-home';
+  const KEY = 'envkeyhome-operator-key';
+  const BARE = 'envkeybare-operator-key';
+  let saved: string | undefined;
+  beforeAll(() => {
+    saved = process.env.OPENWOP_API_KEYS;
+    process.env.OPENWOP_API_KEYS = `${KEY}:${HOME},${BARE}`;
+  });
+  afterAll(() => {
+    if (saved === undefined) delete process.env.OPENWOP_API_KEYS; else process.env.OPENWOP_API_KEYS = saved;
+  });
+  const send = (token: string, method: string, path: string, body?: unknown): Promise<Response> =>
+    fetch(`${BASE}${path}`, {
+      method,
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+  const RUN = { workflowId: 'openwop-app.uppercase', inputs: { text: 'x' } };
+  /** A request as the auth boundary leaves it, acting in `tenantId`. */
+  const as = (principal: Partial<Principal> | undefined, tenantId = HOME): Request =>
+    ({ tenantId, ...(principal ? { principal: { principalId: envKeyPrincipalId(KEY), token: '', tenants: [], ...principal } } : {}) }) as unknown as Request;
+  const ENV: Partial<Principal> = { tenants: [HOME], auth: { kind: 'env-key' } };
+  /** The gate and its non-throwing twin must give one answer. */
+  const answers = async (req: Request, tenantId: string, scope: (typeof ENFORCED_PROTOCOL_SCOPES)[number]): Promise<{ gate: unknown; holds: boolean }> => ({
+    gate: await requireProtocolScopeIn(req, tenantId, scope).then(() => 'allowed', (e: { httpStatus?: number; code?: string }) => `${e.httpStatus} ${e.code}`),
+    holds: await holdsProtocolScope(req, scope),
+  });
+
+  it('a key with no member row starts, reads and cancels runs in its own tenant', async () => {
+    ENFORCE();
+    const created = await send(KEY, 'POST', '/runs', RUN);
+    const run = (await created.json()) as { runId?: string };
+    expect(created.status, JSON.stringify(run)).toBe(201);
+    expect((await send(KEY, 'GET', `/runs/${encodeURIComponent(run.runId!)}`)).status).toBe(200);
+    const cancelled = await send(KEY, 'POST', '/runs:bulk-cancel', { runIds: [run.runId] });
+    const cancelBody = await cancelled.text();
+    expect(cancelled.status, cancelBody).toBe(200);
+    expect(cancelBody).toContain(run.runId);
+    expect(cancelBody, 'found, and cancelled or already finished').not.toContain('not_found');
+    // A key written without a tenant is bound to `default` (ADR 0561).
+    expect((await send(BARE, 'GET', '/runs')).status).toBe(200);
+    // …and neither reads the other's run.
+    expect((await send(BARE, 'GET', `/runs/${encodeURIComponent(run.runId!)}`)).status).not.toBe(200);
+  });
+
+  it('it holds every enforced scope there, at the gate and at its non-throwing twin', async () => {
+    ENFORCE();
+    for (const scope of ENFORCED_PROTOCOL_SCOPES) {
+      expect(await answers(as(ENV), HOME, scope), scope).toEqual({ gate: 'allowed', holds: true });
+    }
+  });
+
+  describe('a member row for the key in its own tenant decides', () => {
+    const SEATED = 'env-key-seated';
+    const SMALL = 'envkeysmall-operator-key';
+    // A shared workspace: only a row in the workspace itself counts workspace-wide.
+    const ROOTED = 'env-key-rooted';
+    const ROOTED_KEY = 'envkeyrooted-operator-key';
+    beforeAll(() => { process.env.OPENWOP_API_KEYS += `,${SMALL}:${SEATED},${ROOTED_KEY}:${ROOTED}`; });
+    beforeAll(() => registerMembershipRootedWorkspaces([...featureDefaultOrgs().map((o) => o.tenantId), ROOTED]));
+    afterAll(() => registerMembershipRootedWorkspaces(featureDefaultOrgs().map((o) => o.tenantId)));
+    const seated = (principalId: string): Request => as({ principalId, tenants: [SEATED], auth: { kind: 'env-key' } }, SEATED);
+    const seat = (subject: string, roles: string[], orgId = SEATED) => createMember({ tenantId: SEATED, orgId, subject, displayName: 'Key', roles });
+    const allowed = { gate: 'allowed', holds: true };
+    const refused = { gate: '403 forbidden', holds: false };
+
+    it('a smaller role limits the key', async () => {
+      await seat(envKeyPrincipalId(SMALL), ['viewer']);
+      ENFORCE();
+      expect((await send(SMALL, 'GET', '/runs')).status, 'CONTROL: a viewer reads').toBe(200);
+      const create = await send(SMALL, 'POST', '/runs', RUN);
+      expect(create.status).toBe(403);
+      expect(((await create.json()) as ErrBody).details?.requiredScope).toBe('runs:create');
+      expect(await answers(seated(envKeyPrincipalId(SMALL)), SEATED, 'webhooks:manage')).toEqual(refused);
+    });
+
+    it('a row that gives no role refuses, in the workspace or in one of its orgs', async () => {
+      await seat('bearer:00000000000norole', []);
+      await seat('bearer:0000000000suborg', [], 'env-key-seated-client');
+      ENFORCE();
+      for (const scope of ENFORCED_PROTOCOL_SCOPES) {
+        expect(await answers(seated('bearer:00000000000norole'), SEATED, scope), scope).toEqual(refused);
+        expect(await answers(seated('bearer:0000000000suborg'), SEATED, scope), scope).toEqual(refused);
+      }
+    });
+
+    it('a row in one org of a shared workspace limits the key, the refusal says why, and a workspace role lifts it', async () => {
+      const id = envKeyPrincipalId(ROOTED_KEY);
+      ENFORCE();
+      expect((await send(ROOTED_KEY, 'POST', '/runs', RUN)).status, 'CONTROL: no row yet').toBe(201);
+      const org = await send(ROOTED_KEY, 'POST', '/host/openwop-app/orgs', { name: 'Client' });
+      expect(org.status, await org.clone().text()).toBe(201);
+      const refusal = await send(ROOTED_KEY, 'POST', '/runs', RUN);
+      expect(refusal.status).toBe(403);
+      expect(((await refusal.json()) as ErrBody).message).toContain('This key has a member row in one organization, which limits it.');
+      await createMember({ tenantId: ROOTED, orgId: ROOTED, subject: id, displayName: 'Key', roles: ['editor'] });
+      expect((await send(ROOTED_KEY, 'POST', '/runs', RUN)).status, 'the way back').toBe(201);
+    });
+
+    it('deleting the org that held the only row leaves no trace of it either', async () => {
+      const subject = 'bearer:000000orgdeleted';
+      const org = await createOrg({ tenantId: ROOTED, createdBy: subject, name: 'Short-lived', ownerSubject: subject });
+      const req = as({ principalId: subject, tenants: [ROOTED], auth: { kind: 'env-key' } }, ROOTED);
+      ENFORCE();
+      expect(await answers(req, ROOTED, 'runs:create'), 'while the org exists').toEqual(refused);
+      expect((await deleteOrg(org.orgId)).org).toBe(true);
+      expect(await answers(req, ROOTED, 'runs:create')).toEqual(allowed);
+    });
+
+    it('a key with no row is the owner, and so is one whose row was removed', async () => {
+      const row = await seat('bearer:0000000000removed', ['viewer']);
+      ENFORCE();
+      expect(await answers(seated('bearer:000000000unseated'), SEATED, 'runs:create')).toEqual(allowed);
+      expect(await answers(seated('bearer:0000000000removed'), SEATED, 'runs:create'), 'while it has the row').toEqual(refused);
+      expect(await deleteMember(row.memberId)).toBe(true);
+      expect(await answers(seated('bearer:0000000000removed'), SEATED, 'runs:create'), 'nothing is left of a removed row').toEqual(allowed);
+    });
+
+    it('when the member rows cannot be read, the key is refused', async () => {
+      ENFORCE();
+      const down = async (): Promise<never> => { throw new Error('store down'); };
+      const list = vi.spyOn(DurableCollection.prototype, 'list').mockImplementation(down);
+      const indexed = vi.spyOn(DurableCollection.prototype, 'listForTenantIndexed').mockImplementation(down);
+      try {
+        expect(await answers(seated('bearer:000000000unseated'), SEATED, 'runs:create')).toEqual(refused);
+      } finally { list.mockRestore(); indexed.mockRestore(); }
+      expect(await answers(seated('bearer:000000000unseated'), SEATED, 'runs:create'), 'CONTROL').toEqual(allowed);
+    });
+  });
+
+  it('it holds nothing in any other tenant', async () => {
+    ENFORCE();
+    for (const scope of ENFORCED_PROTOCOL_SCOPES) {
+      expect(await answers(as(ENV, 'env-key-other'), 'env-key-other', scope), scope).toEqual({ gate: '403 forbidden', holds: false });
+    }
+    // Asked about another tenant while acting in its own.
+    await expect(requireProtocolScopeIn(as(ENV), 'env-key-other', 'webhooks:manage')).rejects.toMatchObject({ httpStatus: 403, code: 'forbidden' });
+  });
+
+  it('a key bound to no tenant, a credential of unknown origin and no credential are refused', async () => {
+    ENFORCE();
+    const refused = { gate: '403 forbidden', holds: false };
+    expect(await answers(as({ tenants: [], auth: { kind: 'env-key' } }), HOME, 'runs:read'), 'no tenant').toEqual(refused);
+    // The same id and tenant, without the stamp the auth boundary sets.
+    expect(await answers(as({ tenants: [HOME] }), HOME, 'runs:read'), 'unknown origin').toEqual(refused);
+    expect(await answers(as({ tenants: [HOME], auth: { kind: 'subject' } }), HOME, 'runs:read'), 'a person').toEqual(refused);
+    expect(await answers(as(undefined), HOME, 'runs:read'), 'no credential').toEqual(refused);
+  });
+
+  it('a workspace API key never takes the operator rule: it keeps to its issuer and to what it declares', async () => {
+    ENFORCE();
+    const stranger: Partial<Principal> = { principalId: 'apikey:env-key-none', tenants: [HOME], auth: { kind: 'api-key', issuer: 'user:env-key-stranger', scopes: [] } };
+    expect(await answers(as(stranger), HOME, 'runs:create')).toEqual({ gate: '403 forbidden', holds: false });
+    const { token } = await issueApiKey({ tenantId: HOME, name: 'reads', createdBy: envKeyPrincipalId(KEY), scopes: ['runs:read'] });
+    expect((await send(token, 'GET', '/runs')).status, 'CONTROL: what it declares').toBe(200);
+    const create = await send(token, 'POST', '/runs', RUN);
+    expect(create.status).toBe(403);
+    expect(((await create.json()) as ErrBody).details?.requiredScope).toBe('runs:create');
   });
 });

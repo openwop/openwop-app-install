@@ -11,7 +11,7 @@ import { SW_SCOPE, SW_URL } from '../swUrl.js';
 import { buildHasOfflineTable, registerOfflineWorkerAtBoot } from '../bootRegistration.js';
 import { OFFLINE_CACHE_PREFIX, purgeOfflineCaches } from '../offlineCaches.js';
 import { signOut } from '../../auth/firebase.js';
-import { recordEntitlementAnswer } from '../../featureToggles/lastKnownEntitlement.js';
+import { clearLastKnownEntitlements, recordEntitlementAnswer } from '../../featureToggles/lastKnownEntitlement.js';
 import { sweepPersonalStorage } from '../../platform/storage.js';
 import { discardQueuedWrite, flushQueuedWrites, queuedWrites, retryQueuedWrite, sendOrQueue } from '../writeQueue.js';
 
@@ -120,11 +120,11 @@ describe('ADR 0873 D14 — writes queued offline', () => {
     await write('a', 1); await write('a', 2); await write('b', 3);
     await flushQueuedWrites();
     network = true; sent = [];
-    for (const [status, body] of [[503, {}], [429, {}], [401, {}], [409, { error: 'idempotency_in_flight', message: 'x' }]] as const) {
+    for (const [status, body] of [[503, {}], [429, {}], [401, {}], [409, { error: 'idempotency_in_flight', message: 'x' }], [409, { error: 'conflict', message: 'x', details: { reason: 'queued_write_owner' } }]] as const) {
       answer = () => new Response(JSON.stringify(body), { status });
       await flushQueuedWrites();
     }
-    expect(sent.map((s) => s.n), 'each stops at the first').toEqual([1, 1, 1, 1]);
+    expect(sent.map((s) => s.n), 'each stops at the first').toEqual([1, 1, 1, 1, 1]);
     expect((await queuedWrites()).every((w) => w.refused === undefined)).toBe(true);
 
     sent = [];
@@ -163,6 +163,18 @@ describe('ADR 0873 D14 — writes queued offline', () => {
     online();
     await flushQueuedWrites();
     expect(sent.map((s) => s.n)).toEqual([1]);
+  });
+
+  it('a request on its way when the person signs out is not kept', async () => {
+    let fail = (): void => undefined;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise((_, reject) => { fail = () => reject(new TypeError('Failed to fetch')); })));
+    const outcome = write('a', 1).then((o) => o.state, (e: Error) => e.message);
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
+    clearLastKnownEntitlements(); sweepPersonalStorage();
+    fail();
+    expect(await outcome).toBe('Failed to fetch');
+    online();
+    expect(await queuedWrites()).toEqual([]);
   });
 
   it('a sign-out removes them, and nobody known means the network error stands', async () => {

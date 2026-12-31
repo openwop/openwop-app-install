@@ -156,6 +156,9 @@ export interface RunEffectContext {
    * Absent outside a replay fork.
    */
   readonly replaySourceRunId?: string;
+  /** This run was started by hand by somebody other than the person it acts as
+   *  (`runOwnerActor.ts`, the only module that reads it). */
+  readonly startedByOther?: true;
   /**
    * RFC 0256 §D (ADR 1011 P2g) — set only when this node execution re-enters a
    * node whose earlier execution, at the same attempt, was cut off by a lease

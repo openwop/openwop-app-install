@@ -10,9 +10,9 @@
 | Bucket | Count | Meaning |
 |---|---|---|
 | Declared (`dependsOn`) | 16 | real hard deps, disable-lock active |
-| Undeclared → always-on target | 125 | correctly undeclared — an always-on dep can never lock (ADR 0439) |
+| Undeclared → always-on target | 126 | correctly undeclared — an always-on dep can never lock (ADR 0439) |
 | **[1] Primitive** (undeclared → toggleable) | **0** | misfiled cross-cutting infra → **extract to a `host/` seam** |
-| **[2] Soft-read** (undeclared → toggleable) | **115** | domain read, target vacuous-when-off → **leave documented** (no lock) |
+| **[2] Soft-read** (undeclared → toggleable) | **118** | domain read, target vacuous-when-off → **leave documented** (no lock) |
 | **[3] Hard-dep** (undeclared → toggleable) | **0** | target refuses when off → **declare `dependsOn`** |
 
 The goal (ADR 0446) is **not** "drive the total to zero." It is: extract the **[1]**
@@ -65,8 +65,11 @@ _None._
 | `funnels` | `cdp` | static | collectService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `service-desk` | `cdp` | static | identityService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `computer-use` | `claude-code` | static | terminalStore, pairingService, deviceChannel | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
+| `campaign-orchestration` | `comments` | static | commentsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `cms` | `comments` | dyn | commentsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `creative-briefs` | `comments` | dyn | commentsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
+| `email` | `comments` | static | commentsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
+| `funnels` | `comments` | static | commentsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `kb` | `comments` | dyn | commentsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `priority-matrix` | `comments` | dyn | commentsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `campaign-connectors` | `commerce` | static | commerceService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
@@ -83,15 +86,15 @@ _None._
 | `campaign-connectors` | `consent` | static | consentService | consent.isAllowed returns a policy boolean (permissive/deny), never breaks the consumer; the direct import is a compliance-protective coupling — do NOT extract (see ADR 0446 D.2) |
 | `campaign-journeys` | `consent` | static | consentService | consent.isAllowed returns a policy boolean (permissive/deny), never breaks the consumer; the direct import is a compliance-protective coupling — do NOT extract (see ADR 0446 D.2) |
 | `cdp` | `consent` | static | consentService | consent.isAllowed returns a policy boolean (permissive/deny), never breaks the consumer; the direct import is a compliance-protective coupling — do NOT extract (see ADR 0446 D.2) |
-| `crm` | `consent` | static | consentService, keywordLadder | consent.isAllowed returns a policy boolean (permissive/deny), never breaks the consumer; the direct import is a compliance-protective coupling — do NOT extract (see ADR 0446 D.2) |
+| `crm` | `consent` | static | consentService, topicOptOuts, clientChannelConsent, keywordLadder | consent.isAllowed returns a policy boolean (permissive/deny), never breaks the consumer; the direct import is a compliance-protective coupling — do NOT extract (see ADR 0446 D.2) |
 | `destination-sync` | `consent` | static | consentService | consent.isAllowed returns a policy boolean (permissive/deny), never breaks the consumer; the direct import is a compliance-protective coupling — do NOT extract (see ADR 0446 D.2) |
-| `email` | `consent` | static | consentService, topicOptOuts | consent.isAllowed returns a policy boolean (permissive/deny), never breaks the consumer; the direct import is a compliance-protective coupling — do NOT extract (see ADR 0446 D.2) |
+| `email` | `consent` | static | consentService, clientChannelConsent, topicOptOuts | consent.isAllowed returns a policy boolean (permissive/deny), never breaks the consumer; the direct import is a compliance-protective coupling — do NOT extract (see ADR 0446 D.2) |
 | `funnels` | `consent` | static | consentService, visitorConsent | consent.isAllowed returns a policy boolean (permissive/deny), never breaks the consumer; the direct import is a compliance-protective coupling — do NOT extract (see ADR 0446 D.2) |
 | `whatsapp` | `consent` | static | keywordLadder, consentService | consent.isAllowed returns a policy boolean (permissive/deny), never breaks the consumer; the direct import is a compliance-protective coupling — do NOT extract (see ADR 0446 D.2) |
 | `campaign-orchestration` | `creative-briefs` | static | creativeBriefsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `comments` | `creative-briefs` | static | creativeBriefsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `campaign-connectors` | `crm` | static | segmentsService, suppressionService, contactAudience | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
-| `campaign-intel` | `crm` | static | contactsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
+| `campaign-intel` | `crm` | static | entities/deals, crmMergeEventsService, contactsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `campaign-journeys` | `crm` | static | contactsService, suppressionService, channelEligibility, segmentsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `cdp` | `crm` | static | contactVisibility, contactsService, contactIdentityService, crmMergeEventsService | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |
 | `funnels` | `crm` | static | entities/activities | domain read; target vacuous-when-off — leave documented / ctx.features if coupling bites |

@@ -21,6 +21,8 @@
  */
 import type { BackendFeature } from '../types.js';
 import { buildWhatsAppSurface, WHATSAPP_SURFACE_POLICY } from './surface.js';
+import { exportWhatsAppConversations } from './whatsappService.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { bindWhatsAppStorage, recordInboundMessage, extractWaInbound, eraseWhatsAppSubject, exportWhatsAppSubject, cleanupWhatsAppConnection, claimInboundMessage, extractWaStatuses, recordDeliveryStatus } from './whatsappService.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { registerSubjectExporter } from '../../host/subjectExport.js';
@@ -28,7 +30,7 @@ import { onConnectionRevoked } from '../../host/connectionLifecycle.js';
 import { registerInboundObserver, registerInboundGate, registerInboundStatusObserver } from '../connections/inboundWebhooks.js';
 import { getConnection } from '../connections/connectionsService.js';
 import { createLogger } from '../../observability/logger.js';
-import { applyInboundKeyword, whatsappDispatchAllowed, eraseWhatsAppAttestationSubject, exportWhatsAppAttestationSubject } from './compliance.js';
+import { applyInboundKeyword, whatsappDispatchAllowed, eraseWhatsAppAttestationSubject, exportWhatsAppAttestationSubject, exportWhatsAppAttestation } from './compliance.js';
 import { registerWhatsAppRoutes } from './routes.js';
 import { sendWhatsApp } from './whatsappService.js';
 import { registerReplyTransport, type ChannelReply, type ReplyTransportResult } from '../connections/messagingOutbound.js';
@@ -43,6 +45,7 @@ export const whatsappFeature: BackendFeature = {
   // the verified-inbound observer that opens/renews the 24h window ledger.
   registerRoutes: (deps) => {
     bindWhatsAppStorage(deps.storage);
+    registerFeatureDataExporter('whatsapp', async (tenantId) => ({ ...await exportWhatsAppConversations(tenantId), ...await exportWhatsAppAttestation(tenantId) })); // ADR 1227 P5
     // Both BSP transports feed the same window ledger + keyword ladder; the
     // extractor normalizes each provider's envelope — EVERY message in a Cloud
     // batch is processed (a STOP as message 2+ counts).

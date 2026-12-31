@@ -33,8 +33,7 @@ import {
   decideReview,
   ReviewRequestError,
   type ReviewRequest,
-  type ReviewStatus,
-} from './reviewClient.js';
+  type ReviewStatus, type ReviewDecisionBody } from './reviewClient.js';
 import { subscribeReviewSignal } from '../../notifications/signalBus.js';
 import type { Notification } from '../../notifications/types.js';
 
@@ -100,7 +99,7 @@ interface ReviewStatusState {
    *  first — the drop stands, but it was not THIS decision); a
    *  `proposal_stale`/`proposal_expired` 409 (ADR 0473 — the row REOPENED
    *  server-side) restores + rethrows; other errors reconcile + rethrow. */
-  decide: (reviewId: string, action: string, body?: { value?: unknown; note?: string; expectedDefinitionHash?: string; expectedContentHash?: string }) => Promise<DecideOutcome>;
+  decide: (reviewId: string, action: string, body?: ReviewDecisionBody) => Promise<DecideOutcome>;
   /** ADR 0778 (closing review I1) — hand a kept failure to the card that will
    *  show it, ONCE: the card copies it into its own state and the entry goes,
    *  so a later remount (reopening the tab) or a second surface showing the

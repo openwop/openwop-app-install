@@ -49,51 +49,50 @@ function imageTokenOf(o: Record<string, unknown>): string {
   return '';
 }
 
-/** The alt of every picture nested BELOW `value` (the value itself is the caller's call). */
-function collectNested(value: unknown, out: string[], depth: number): void {
-  if (depth > CMS_A11Y_MAX_DEPTH) return;
-  const visit = (child: unknown): void => {
-    if (isRecord(child) && imageTokenOf(child)) out.push(str(child.alt));
-    collectNested(child, out, depth + 1);
-  };
-  if (Array.isArray(value)) value.forEach(visit);
-  else if (isRecord(value)) Object.values(value).forEach(visit);
-}
+export interface ShownPicture { token: string; alt: string; decorative: boolean }
 
-/** The alts of every picture a section renders, in document order. */
-function sectionImageAlts(s: Section): string[] {
-  const d = s.data ?? {};
-  const out: string[] = [];
+/** Every picture a section renders that owes a reader words, in document order (twin of the
+ *  server's `picturesOf`). */
+export function picturesOf(s: Pick<Section, 'type' | 'data'>): ShownPicture[] {
+  const out: ShownPicture[] = [];
+  const see = (o: Record<string, unknown>): void => {
+    const token = imageTokenOf(o);
+    if (token) out.push({ token, alt: str(o.alt).trim(), decorative: o.decorative === true });
+  };
+  const below = (value: unknown, depth: number): void => {
+    if (depth > CMS_A11Y_MAX_DEPTH) return;
+    for (const child of Array.isArray(value) ? value : isRecord(value) ? Object.values(value) : []) {
+      if (isRecord(child)) see(child);
+      below(child, depth + 1);
+    }
+  };
+  // A component's design is for whoever arranges it, not for readers.
+  const { design: _design, ...d } = s.data ?? {};
   if (s.type === 'hero') {
     // `resolveHeroVisual`: an authored visual wins; with none, a picture means
     // `image`. Only that visual's own subtree (`d[visual]`, e.g. the hub) renders.
     const visual = (HERO_VISUALS as readonly string[]).includes(str(d.visual)) ? str(d.visual) : '';
-    if ((visual === '' || visual === 'image') && str(d.imageToken)) out.push(str(d.alt));
-    if (visual && visual !== 'image' && isRecord(d[visual])) {
-      const sub = d[visual] as Record<string, unknown>;
-      if (imageTokenOf(sub)) out.push(str(sub.alt));
-      collectNested(sub, out, 1);
-    }
+    if (visual === '' || visual === 'image') see(d);
+    const shown = visual && visual !== 'image' ? d[visual] : undefined;
+    if (isRecord(shown)) { see(shown); below(shown, 1); }
     return out;
   }
-  if (s.type === 'richText') {
-    if (d.visual === 'image' && str(d.imageToken)) out.push(str(d.alt));
-    collectNested(d, out, 0);
-    return out;
-  }
-  if (imageTokenOf(d)) out.push(str(d.alt));
-  collectNested(d, out, 0);
+  if (s.type !== 'richText' || d.visual === 'image') see(d);
+  below(d, 0);
   return out;
 }
+/** Neither described nor said to be decoration. */
+export const withoutWords = (p: ShownPicture): boolean => !p.alt && !p.decorative;
+export const undescribedPictures = (sections: readonly Section[]): ReadonlySet<string> => new Set(sections.flatMap((s) => picturesOf(s).filter(withoutWords).map((p) => p.token)));
 
-export function cmsPageToA11yModel(sections: readonly Section[]): ContentA11yModel {
+export function cmsPageToA11yModel(sections: readonly Section[], without: ReadonlySet<string> = new Set()): ContentA11yModel {
   const images: ContentA11yModel['images'] = [];
   const links: ContentA11yModel['links'] = [];
   sections.forEach((s, i) => {
     const d = s.data ?? {};
     const ref = s.sectionId || `section-${i}`;
-    const alts = sectionImageAlts(s);
-    alts.forEach((alt, k) => images.push({ alt, ref: alts.length > 1 ? `${ref}#${k + 1}` : ref }));
+    const shown = picturesOf(s);
+    shown.forEach((p, k) => { if (!without.has(p.token)) images.push({ alt: p.alt, ...(p.decorative ? { decorative: true } : {}), ref: shown.length > 1 ? `${ref}#${k + 1}` : ref }); });
     if (s.type === 'hero') {
       // Hero CTAs are links; check their label text (empty/generic).
       if (str(d.ctaUrl)) links.push({ text: str(d.ctaLabel), ref });

@@ -85,6 +85,10 @@ A **per-user** daily token budget for BYOK chat dispatch, on the SAME accounting
 2. **Scope = BYOK chat dispatch** — the one path 0178 already governs (managed-tier is operator-paid; ADR 0024's tier-split). Managed-tier personal caps are an explicit non-goal for v1 (§ Open questions).
 3. **Effective cap = `min(orgCap, personalCap)`** — a personal cap **never raises** the superadmin org backstop; it only tightens it (an over-cap personal value is clamped to the org cap, or ignored). This is the load-bearing RBAC invariant.
 4. **Per-user accounting** — a new `(tenant, actingUserId, UTC-day)` counter (storage methods `getByokChatUsageByUser`/`incrementByokChatUsageByUser` mirroring the existing per-provider pair), keyed off `run.metadata.actingUserId` (IDOR-safe).
+   > **Correction (2026-12-28): API keys.** A budget belongs to a person. A chat turn that runs through an API
+   > key is under the personal budget of whoever issued the key: that cap is checked, and the use counts for
+   > them. A key that cannot be traced to a person has no personal budget; the workspace's cap still applies,
+   > so an automation does not stop for that reason. Case: `settings-prefs.test.ts`.
 5. **Hard-block = typed failure** — `byok_personal_budget_exceeded` (429), mirroring `byok_budget_exceeded`. **Never silent-empty, never a placeholder** (the LLM-exchange non-negotiable).
 6. **Alert** — the crossing surfaces (a) inline on the existing `ByokBudgetNotice` (add a `scope:'org'|'personal'` discriminant — same shape, not a new envelope) and (b) an out-of-band notification via the existing `getNotificationEmitter` seam when the personal soft threshold is crossed.
 7. **Read-out** — a personal usage panel composes ADR 0118's recorded `provider.usage` data (read-only projection; no new store, no parallel rollup).

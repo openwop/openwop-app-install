@@ -220,6 +220,29 @@ describe('ADR 0942 D7 — the interrupt lane', () => {
     expect((await storage.getRun(run.runId))?.status).toBe('failed');
   });
 
+  it('#4543 — an escalation contact who cannot act on the gate is not told what it asks; one who can is', async () => {
+    await createMember({ tenantId: T, orgId, subject: 'u-viewer-esc', displayName: 'u-viewer-esc', roles: ['viewer'] });
+    for (const [to, person, told] of [['viewer', 'u-viewer-esc', false], ['admin', 'u-admin-2', true]] as const) {
+      await setRule('plan.approve', { outcome: 'approve', approver: approver({ sla: { escalateAfterMs: MIN, expireAfterMs: 9 * MIN }, escalateTo: { roleRefs: [to] } }) });
+      const id = `wf.p4.esc.${to}`;
+      registerHostWorkflow(gateDef(id));
+      const run = await campaignRun(id);
+      expect((await executeRun(storage, run, gateDef(id))).status).toBe('waiting-approval');
+      const [open] = await storage.listOpenInterrupts(run.runId);
+      if (!open) throw new Error('expected a gate');
+      const before = await notices('approval.sla-escalated');
+      process.env.OPENWOP_AUTHORIZATION_ENFORCEMENT = 'true'; // membership decides who reads a run
+      try { await sweepApprovalSla(new Date(Date.parse(open.createdAt) + MIN + 1_000)); } finally { delete process.env.OPENWOP_AUTHORIZATION_ENFORCEMENT; }
+      const mine = (await freshSince('approval.sla-escalated', before)).filter((r) => r.recipientUserId === person);
+      expect(mine, `${to} is told once`).toHaveLength(1);
+      expect(mine[0]!.message.includes('Approve the plan?')).toBe(told);
+      // Closed by an approver the gate names (it declares `admin`): an anonymous resolve
+      // of a declared-ACL gate is refused (ADR 0899 D1).
+      await resolveAndResume(storage, hostSuite, open.interruptId, { action: 'reject' }, { decider: actor('u-admin-2') });
+      await __awaitRunResumeChainForTests(run.runId);
+    }
+  });
+
   it('delegation:"none" — an active delegate of the approver may not vote; with delegation allowed they may', async () => {
     // The delegation u-admin-2 → u-delegate is active (beforeAll).
     await setRule('plan.approve', { outcome: 'approve', approver: approver({ delegation: 'none' }) });

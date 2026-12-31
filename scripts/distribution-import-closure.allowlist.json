@@ -262,6 +262,21 @@
       "date": "2026-12-25",
       "count": 337,
       "why": "GEN-02 (ADR 1347 P6): when no topic is given, the search-article start reads the campaign's brief for a default one (its product and objective), as channelRetry and followUp read briefs. Backlog, not guarded. Measured 336 -> 337 (329 -> 330 on its own base)."
+    },
+    {
+      "date": "2026-12-25",
+      "count": 339,
+      "why": "ADR 1296 P1 (#7289, deals credited to campaigns): campaign-intel's campaignRevenue.ts reads CRM deals and contact merges, guarded on the 'crm' toggle; its page section formats money with campaign-brief's budget units, like the two sections beside it (backlog). Measured 337 -> 339."
+    },
+    {
+      "date": "2026-12-27",
+      "count": 341,
+      "why": "ADR 1326 P1 (#7327, funnel rules by answer): stepForms.ts now holds the step-to-forms lookup that formsAttributionSink.ts had, so its cms and webinars sites moved there, and it reads the form's questions; the rule editor uses the forms condition fields. No host seam fits: host/formFieldReader.ts leaves out sensitive fields, types and options. Backlog, not guarded. 2 sites gone, 4 added. Measured 337 -> 339. [Settled at merge: 339 -> 341]"
+    },
+    {
+      "date": "2026-12-28",
+      "count": 344,
+      "why": "ADR-1307 D1 (#7309): email, funnels and campaign-orchestration each register what people can comment on through comments' registerCommentTarget (ADR 0881 D11), and delete the threads with the row. Backlog, not guarded. Measured 341 -> 344."
     }
   ],
   "auditCore": {
@@ -380,7 +395,8 @@
           "test": "frontend/react/src/features/media/__tests__/assetDetailsDialog.test.tsx"
         },
         "backend/typescript/src/features/campaign-orchestration/channelChecks.ts",
-        "frontend/react/src/features/campaign-intel/CustomerCohortsSection.tsx"
+        "frontend/react/src/features/campaign-intel/CustomerCohortsSection.tsx",
+        "frontend/react/src/features/campaign-intel/CampaignRevenueSection.tsx"
       ]
     },
     "campaign-channels": {
@@ -497,7 +513,6 @@
         "backend/typescript/src/features/docs/surface.ts",
         "backend/typescript/src/features/email/demoContentMarketingSeed.ts",
         "backend/typescript/src/features/funnels/experimentSurface.ts",
-        "backend/typescript/src/features/funnels/formsAttributionSink.ts",
         "backend/typescript/src/features/funnels/funnelsService.ts",
         "backend/typescript/src/features/funnels/routes.ts",
         "backend/typescript/src/features/funnels/templates.ts",
@@ -545,14 +560,18 @@
         "frontend/react/src/features/site/CatalogView.tsx",
         "frontend/react/src/features/site/EditThisPageLink.tsx",
         "frontend/react/src/features/site/FrontPage.tsx",
-        "frontend/react/src/features/site/PricingPage.tsx"
+        "frontend/react/src/features/site/PricingPage.tsx",
+        "backend/typescript/src/features/funnels/stepForms.ts"
       ]
     },
     "comments": {
-      "why": "cms, creative-briefs, kb and priority-matrix prune comment threads when they delete a resource; document-editor and slides mount its CommentsPanel.",
+      "why": "cms, creative-briefs, kb and priority-matrix prune comment threads when they delete a resource; document-editor and slides mount its CommentsPanel; campaign-orchestration, email and funnels register their comment targets (ADR-1307 D1).",
       "sites": [
+        "backend/typescript/src/features/campaign-orchestration/commentTargets.ts",
         "backend/typescript/src/features/cms/cmsService.ts",
         "backend/typescript/src/features/creative-briefs/creativeBriefsService.ts",
+        "backend/typescript/src/features/email/commentTarget.ts",
+        "backend/typescript/src/features/funnels/commentTarget.ts",
         "backend/typescript/src/features/kb/kbService.ts",
         "backend/typescript/src/features/priority-matrix/priorityMatrixService.ts",
         "frontend/react/src/features/document-editor/DocumentEditorSurface.tsx",
@@ -638,7 +657,12 @@
         "frontend/react/src/features/dealers/dealersClient.ts",
         "frontend/react/src/features/sales-commissions/commissionsClient.ts",
         "frontend/react/src/features/sales-maps/SalesMapsPage.tsx",
-        "backend/typescript/src/features/campaign-intel/customerCohorts.ts"
+        "backend/typescript/src/features/campaign-intel/customerCohorts.ts",
+        {
+          "file": "backend/typescript/src/features/campaign-intel/campaignRevenue.ts",
+          "guard": "readCampaignRevenue resolves the 'crm' toggle before it reads a deal or a merge, and answers unavailable/feature_off when it is off, which it is for a toggle the build never registered. The deal and merge readers still ship, unrun.",
+          "test": "backend/typescript/test/adr0956-attribution-models.test.ts"
+        }
       ]
     },
     "csm": {
@@ -784,7 +808,9 @@
           "file": "backend/typescript/src/features/crm/routes.ts",
           "guard": "crm/routes.ts formsOn: both form-suggestions routes resolve the 'forms' toggle first (resolveOne, plan-checked); off (as it is for a toggle the build never registered) the read returns no suggestions and the accept is 404, so formContactMap's forms reads never run. The forms package still ships, unrun.",
           "test": "backend/typescript/test/forms-route.test.ts"
-        }
+        },
+        "backend/typescript/src/features/funnels/stepForms.ts",
+        "frontend/react/src/features/funnels/RuleConditionFields.tsx"
       ]
     },
     "funnels": {
@@ -912,10 +938,10 @@
     "webinars": {
       "why": "funnels reads marketing events; funnels' detail page lists webinar events.",
       "sites": [
-        "backend/typescript/src/features/funnels/formsAttributionSink.ts",
         "backend/typescript/src/features/funnels/funnelsService.ts",
         "backend/typescript/src/features/funnels/stepOutcome.ts",
-        "frontend/react/src/features/funnels/FunnelDetailPage.tsx"
+        "frontend/react/src/features/funnels/FunnelDetailPage.tsx",
+        "backend/typescript/src/features/funnels/stepForms.ts"
       ]
     },
     "whatsapp": {

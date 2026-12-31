@@ -196,3 +196,12 @@ export async function casJob(expected: VideoJob, next: VideoJob): Promise<VideoJ
 export async function __clearVideoJobs(): Promise<void> {
   await jobs.__clear();
 }
+
+/** ADR 1227 P5 (PRV-7) — the workspace's video generation jobs (the spend record
+ *  and replay anchor of each generation), read through the tenant index with the
+ *  tenant re-checked on every row. The produced video is a media asset, which
+ *  media exports; the job carries its id. Read only. */
+export async function exportVideoJobs(tenantId: string): Promise<VideoJob[]> {
+  if (!tenantId) return [];
+  return (await jobs.listForTenantIndexed(tenantId)).filter((j) => j.tenantId === tenantId);
+}

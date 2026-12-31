@@ -306,3 +306,20 @@ export function registerChannelConversationCascade(): void {
 
 /** ADR 1042 D8 — the erasure module's handle on the rows (deletes stay in one place per store). */
 export const channelIngressStores = { senders, pending, threads, replies, senderThreads, conversationMarkers, settings } as const;
+
+/** ADR 1227 P5 (PRV-7) — the channel-ingress business export: each channel lane's
+ *  settings, its approved senders and the external chats mapped to main-chat
+ *  conversations, read through the tenant index with the tenant re-checked on
+ *  every row. Left out: senders not yet approved (people outside the workspace
+ *  who only wrote in), the derived conversation markers and sender-thread index,
+ *  and the replies still owed (operational). The messages themselves are chat
+ *  conversations, which chat exports. Read only. */
+export async function exportChannelIngressData(tenantId: string): Promise<{ lanes: ChannelSettings[]; approvedSenders: ApprovedSender[]; threads: ChannelThread[] }> {
+  if (!tenantId) return { lanes: [], approvedSenders: [], threads: [] };
+  const own = <T extends { tenantId: string }>(rows: T[]): T[] => rows.filter((r) => r.tenantId === tenantId);
+  return {
+    lanes: own(await settings.listForTenantIndexed(tenantId)),
+    approvedSenders: own(await senders.listForTenantIndexed(tenantId)),
+    threads: own(await threads.listForTenantIndexed(tenantId)),
+  };
+}

@@ -64,6 +64,7 @@ export const messages = {
   next_makePlan: "Hacer el plan",
   next_draftChannels: "Redactar los canales",
   next_redoRejected: "Rehacer los borradores rechazados",
+  next_redraftOutOfDate: "Redactar de nuevo lo desactualizado",
   next_reviewWaiting: "Decidir lo que está en espera",
   next_launch: "Lanzar la campaña",
   next_resume: "Reanudar la campaña",

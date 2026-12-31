@@ -131,6 +131,7 @@ case "$*" in
   "run ci")
     echo "fake gate on $(git rev-parse --short HEAD): $(ls f*.txt 2>/dev/null | tr '\n' ' ')" >> "$FAKE_DIR/gates"
     echo "retry_red=${OPENWOP_TRAIN_RETRY_RED-unset} id=${TRACEGATE_TRAIN_ID-none} prs=${TRACEGATE_TRAIN_PRS-none}" >> "$FAKE_DIR/gate-env"
+    echo "${OPENWOP_HEAVY_CLASS-unset}" >> "$FAKE_DIR/gate-heavy-class"
     [ ! -f BREAK ] || exit 1
     [ "${FAKE_ALWAYS_RED:-0}" = 0 ] || exit 1
     [ -z "${FAKE_RED_FIRST_N:-}" ] || [ "$(wc -l < "$FAKE_DIR/gates" | tr -d ' ')" -gt "$FAKE_RED_FIRST_N" ] || exit 1
@@ -534,6 +535,43 @@ rc=$(OPENWOP_TRAIN_EXPECT_HEADS="1:0000000000000000000000000000000000000000" run
 [ ! -e "$TMP/fake/gates" ] && ok "  ...before any gate runs" || bad "a gate ran for a refused head"
 rc=$(OPENWOP_TRAIN_EXPECT_HEADS="1:$oid1" run_train 1 2)
 [ "$rc" = 0 ] && ok "  ...the expected head trains and lands" || bad "matching expected head: rc $rc, $(tail -3 "$TMP/out")"
+
+# ── ADR 0863 D9 P6: a remote-first train launched OUTSIDE the slot ───────────
+# The drain no longer holds the Mac's heavy slot for a remote-first train, so on a
+# fallback merge-train itself must put every heavy step in the slot as a TRAIN:
+# each install through scripts/heavy.sh --class train, and the local gate with
+# OPENWOP_HEAVY_CLASS=train (ci.sh re-execs under heavy.sh with it).
+stub_heavy() { # stub_heavy <exit code for installs, empty = run them>
+  cat > scripts/heavy.sh <<FAKE
+#!/usr/bin/env bash
+args=(); while [ "\$#" -gt 0 ] && [ "\$1" != -- ]; do args+=("\$1"); shift; done; shift
+echo "\${args[*]}" >> "$TMP/fake/heavy-calls"
+[ -z "$1" ] || exit $1
+exec "\$@"
+FAKE
+}
+echo "▶ merge-train remote-first, unslotted: a fallback puts its installs and gate in the slot as a train"
+setup; remote_setup; stub_heavy ""
+rc=$(FAKE_REMOTE=busy remote_train 1 2 4)
+[ "$rc" = 0 ] && [ "$(gates_local)" = 1 ] && ok "busy, unslotted → one local gate, and the train landed" || bad "unslotted fallback: rc $rc, $(gates_local) local gates: $(tail -3 "$TMP/out")"
+n_dep=$(grep -c -- '--class train .*-train:deps' "$TMP/fake/heavy-calls" 2>/dev/null || echo 0)
+[ "$n_dep" -ge 2 ] && ok "...its installs went through heavy.sh --class train ($n_dep)" || bad "installs through the slot as a train: $n_dep ($(cat "$TMP/fake/heavy-calls" 2>/dev/null | tr '\n' ';'))"
+[ "$(sort -u "$TMP/fake/gate-heavy-class" 2>/dev/null)" = train ] && ok "...and its local gate ran with OPENWOP_HEAVY_CLASS=train" || bad "gate heavy class: $(cat "$TMP/fake/gate-heavy-class" 2>/dev/null | tr '\n' ' ')"
+
+echo "▶ merge-train: a slot that gives up on an install stops the train as the machine, not a PR"
+setup; remote_setup; stub_heavy 75
+rc=$(FAKE_REMOTE=busy remote_train 1 2 4)
+[ "$rc" = 75 ] && grep -q 'heavy slot gave up waiting for an install' "$TMP/out" && ok "a slot give-up during an install exits 75 and says so" || bad "slot give-up: rc $rc, $(tail -3 "$TMP/out")"
+[ "$(gates_local)" = 0 ] && ok "...before any gate ran" || bad "a gate ran after the slot gave up ($(gates_local))"
+
+echo "▶ merge-train remote-first, unslotted: a red fallback re-runs its failing files alone inside the slot"
+setup; remote_setup; stub_heavy ""
+rc=$(FAKE_REMOTE=busy FAKE_ALWAYS_RED=1 OPENWOP_TRAIN_RED_FILES_CMD='echo backend/typescript/test/suite-only.test.ts' \
+  OPENWOP_TRAIN_ISOLATE_CMD='exit 0' remote_train 1 2 4)
+[ "$rc" != 0 ] && ok "a red unslotted fallback does not land (rc $rc)" || bad "a red fallback landed"
+grep -q -- '--class train .*-train:isolate' "$TMP/fake/heavy-calls" 2>/dev/null \
+  && ok "...and its solo re-run of the failing file went through heavy.sh --class train" \
+  || bad "solo re-run outside the slot: $(tr '\n' ';' < "$TMP/fake/heavy-calls" 2>/dev/null)"
 
 echo
 echo "== merge-train bisect: $pass passed, $fail failed =="

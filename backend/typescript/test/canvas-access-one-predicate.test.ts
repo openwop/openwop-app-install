@@ -36,7 +36,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { createCanvasForTenant, getCanvasForTenant, listCanvasesForCaller } from '../src/host/canvasSurface.js';
+import { createCanvasForTenant, getCanvasForTenant, listCanvasesForCaller, listCanvasesForTenant, listCanvasIdsOwnedBy } from '../src/host/canvasSurface.js';
 import { createMember } from '../src/host/accessControlService.js';
 import { createAgentToolProvider } from '../src/host/agentToolProvider.js';
 import { CAD_GET_DESIGN_TOOL_ID } from '../src/features/cad/agentTools.js';
@@ -48,7 +48,8 @@ import { dispatcherForTenant } from '../src/routes/uiPlugins.js';
 import { UI_PLUGIN_PROTOCOL } from '../src/host/uiPluginRpc.js';
 import { createLink, listLinks } from '../src/features/sharing/sharingService.js';
 import { buildAppBuilderSurface } from '../src/features/app-builder/surface.js';
-import { stepInSubWorkflow } from './helpers/subWorkflowStep.js';
+import { stepFailure, stepInSubWorkflow } from './helpers/subWorkflowStep.js';
+import { hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { getNodeRegistry } from '../src/executor/nodeRegistry.js';
 import { MCP_NODE_PREFIX } from '../src/features/app-builder/mcpControlNodes.js';
 import type { NodeContext } from '../src/executor/types.js';
@@ -280,6 +281,48 @@ describe('app-builder workflow surface + MCP node', () => {
     expect(await read({}), 'nobody behind the run').toBe('failed');
   });
 
+  it('one person\'s own app design opens only in a run that acts for them itself; anywhere else it reads as missing', async () => {
+    const tenantId = `org:cap-own-${Date.now()}-${n++}`;
+    const owner = await loginTo(tenantId, 'owner');
+    const { orgId } = (await owner.post<{ orgId: string }>('/host/openwop-app/orgs', { name: 'Acme' })).body;
+    const app = { name: 'Demo', theme: 'light', screens: [{ id: 'home', name: 'Home', isInitial: true, components: [{ type: 'text', props: { text: 'Hello' } }] }] };
+    const design = async (of: { ownerSubject: { kind: 'user'; id: string } } | { orgId: string }): Promise<string> =>
+      (await createCanvasForTenant(tenantId, { canvasTypeId: 'canvas.app-builder', initialState: app, ...of })).canvasId;
+    const [own, shared, missing] = [await design({ ownerSubject: { kind: 'user', id: owner.userId } }), await design({ orgId }), 'canvas-that-is-not-there'];
+
+    // Their own run.
+    const direct = buildAppBuilderSurface({ tenantId, actingUserId: owner.userId });
+    expect(await direct.getDesign!({ canvasId: own })).toMatchObject({ version: 1 });
+
+    // A sub-workflow of it, through the real steps.
+    const step = async (typeId: string, canvasId: string, inputs: Record<string, unknown> = {}): Promise<string> => {
+      const r = await stepInSubWorkflow(tenantId, { actingUserId: owner.userId }, typeId, { canvasId, ...inputs });
+      return r.status === 'completed' ? 'completed' : ((await stepFailure(r.childRunId)) ?? 'no reason').replaceAll(canvasId, '<id>');
+    };
+    const READ = 'feature.app-builder.nodes.propose-kanban-work';
+    const REPAIR = 'feature.app-builder.nodes.apply-repair';
+    const change = { baseVersion: 1, approval: true, artifact: { payload: { ...app, name: 'Changed' } } };
+    expect(await step(READ, shared), 'what is shared still opens').toBe('completed');
+    const notFound = await step(READ, missing);
+    expect(notFound).toContain('not found');
+    expect(await step(READ, own)).toBe(notFound);
+    expect(await step(REPAIR, own, change)).toBe(await step(REPAIR, missing, change));
+    expect(((await getCanvasForTenant(tenantId, own))?.state as { name?: unknown }).name).toBe('Demo');
+
+    // A run they started from a board card.
+    const runId = `card-${Date.now()}-${n++}`;
+    const now = new Date().toISOString();
+    const cause = { orgScopeSubject: owner.userId, orgScopeSubjectStartedRun: true };
+    await hostExtStorage().insertRun({ runId, workflowId: 'wf.card', tenantId, status: 'running', inputs: {}, metadata: { ...cause, kanbanWorkItem: {} }, configurable: {}, createdAt: now, updatedAt: now });
+    const card = buildAppBuilderSurface({ tenantId, runId, ...cause });
+    expect(await card.getDesign!({ canvasId: shared })).toMatchObject({ version: 1 });
+    const gone = (canvasId: string) => ({ code: 'not_found', httpStatus: 404, message: `canvas '${canvasId}' not found` });
+    for (const canvasId of [own, missing]) {
+      await expect(card.getDesign!({ canvasId })).rejects.toMatchObject(gone(canvasId));
+      await expect(card.export!({ target: 'html-css', canvasId })).rejects.toMatchObject(gone(canvasId));
+    }
+  });
+
   it('the MCP get-design node refuses a non-member principal', async () => {
     const f = await privateProject();
     const id = await f.canvas('canvas.app-builder');
@@ -304,5 +347,22 @@ describe('listCanvasesForCaller', () => {
     const ids = (await listCanvasesForCaller(f.tenantId, { subject: f.b.userId })).map((c) => c.canvasId);
     expect(ids).toContain(open);
     expect(ids).not.toContain(secret);
+  });
+
+  it('ADR 1220 P9c: the owner is read off the canvas row, so a tenant-index marker cannot open a canvas or claim one', async () => {
+    const f = await privateProject();
+    const secret = await f.canvas('canvas.drawing');
+    // Markers that say "tenant-shared, no owner": one over the private project's
+    // canvas, one with no row at all; and one that says the private canvas is B's.
+    const shared = (canvasId: string) => ({ canvasId, canvasTypeId: 'canvas.drawing', name: 'Planted', ownerSubject: null, orgId: null, version: 1, updatedAt: '2999-01-01T00:00:00.000Z' });
+    await hostExtStorage().kvSet(`hostextidx:canvas:${f.tenantId}:${secret}`, JSON.stringify({ id: secret, p: shared(secret) }));
+    await hostExtStorage().kvSet(`hostextidx:canvas:${f.tenantId}:cv-ghost-p9c`, JSON.stringify({ id: 'cv-ghost-p9c', p: shared('cv-ghost-p9c') }));
+    const forB = (await listCanvasesForCaller(f.tenantId, { subject: f.b.userId })).map((c) => c.canvasId);
+    expect(forB).not.toContain(secret);
+    expect(forB).not.toContain('cv-ghost-p9c');
+    expect((await listCanvasesForTenant(f.tenantId)).map((c) => c.canvasId)).not.toContain('cv-ghost-p9c');
+    await hostExtStorage().kvSet(`hostextidx:canvas:${f.tenantId}:${secret}`, JSON.stringify({ id: secret, p: { ...shared(secret), ownerSubject: { kind: 'user', id: f.b.userId } } }));
+    expect(await listCanvasIdsOwnedBy(f.tenantId, { kind: 'user', id: f.b.userId })).not.toContain(secret);
+    expect(await listCanvasIdsOwnedBy(f.tenantId, { kind: 'project', id: f.projectId })).toContain(secret);
   });
 });

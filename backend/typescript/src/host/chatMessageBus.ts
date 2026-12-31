@@ -25,6 +25,7 @@ import type { ChatMessageRecord } from '../types.js';
 import { hostExtStorage, publishHostExtEvent, subscribeHostExtEvent } from './hostExtPersistence.js';
 import { extractMessageText } from './chatMessageText.js';
 import { notifyChannelActivity } from './channelActivityNotify.js';
+import { notifyReplyWaiting } from './replyWaitingNotify.js';
 import { getConversationMeta } from './conversationStore.js';
 import { bumpMentionCounts } from './conversationReadState.js';
 import { createLogger } from '../observability/logger.js';
@@ -84,6 +85,8 @@ export function publishChatMessageAppended(record: ChatMessageRecord, tenantId?:
   // batched web-push). Internally guarded + best-effort; a no-op for the common
   // human/workflow append.
   notifyChannelActivity(tenantId, record);
+  // ADR 1390 — a person's message that waits on another person tells them so.
+  void notifyReplyWaiting(tenantId, record, BROADCAST_MENTION.test(extractMessageText(record.content)));
 }
 
 /** ADR 0195 — PUBLISH-ONLY frame for non-append lifecycle events (edit /

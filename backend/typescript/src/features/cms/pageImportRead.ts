@@ -1,12 +1,12 @@
 /**
  * ADR-1320 D2 — read one address a person gave, safely.
  *
- * Every hop goes through `guardedEgressFetch` (the host's one SSRF guard: pinned
+ * Every hop goes through `strictEgressFetch` (the host's one SSRF guard: pinned
  * resolution, denied ranges), and redirects are followed BY HAND, so each new address
  * meets the string check, the https rule and `robots.txt` before anything is sent to
  * it. The body is bounded while it is read, not after. No cookies, no credentials.
  */
-import { assertEgressUrlAllowed, EgressUrlRejectedError, guardedEgressFetch, WebhookEgressDeniedError } from '../../host/webhookEgressGuard.js';
+import { assertEgressUrlAllowed, EgressUrlRejectedError, strictEgressFetch, WebhookEgressDeniedError } from '../../host/webhookEgressGuard.js';
 import { createLogger } from '../../observability/logger.js';
 import { OpenwopError } from '../../types.js';
 
@@ -93,10 +93,10 @@ export async function readPublicResource(first: URL, opts: ReadOptions): Promise
   for (let hop = 0; ; hop += 1) {
     if (opts.beforeHop) await opts.beforeHop(url);
     try {
-      const res = await guardedEgressFetch(url.href, {
+      const res = await strictEgressFetch(url.href, {
         method: 'GET', redirect: 'manual', credentials: 'omit', signal: opts.signal,
         headers: { accept: opts.accept, 'user-agent': USER_AGENT },
-      }, { strict: true });
+      });
       const location = res.status >= 300 && res.status < 400 ? res.headers.get('location') : null;
       if (location) {
         await res.body?.cancel().catch(() => undefined);

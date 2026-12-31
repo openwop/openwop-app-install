@@ -189,7 +189,7 @@ describe('ADR 0957 P1b — client-bound outputs retain their organization', () =
     const now = new Date().toISOString();
     const runId = `client-artifact-${kind}`;
     await storage.insertRun({ runId, tenantId, workflowId: 'client-report', status: 'running', inputs: {}, configurable: {}, metadata: clientRunStamp(a.orgId), createdAt: now, updatedAt: now });
-    const result = await persistRunArtifact({ tenantId, runId, nodeId: 'preview', role: 'gate-preview', now,
+    const result = await persistRunArtifact({ tenantId, runId, nodeId: 'preview', role: 'deliverable', now,
       output: kind === 'inline' ? { orgId: b.orgId, snapshot: { spend: 123 } } : { orgId: b.orgId, contentBase64: PNG_B64, contentType: 'image/png' },
     });
     expect(result).not.toBeNull();
@@ -236,7 +236,7 @@ describe('JSON artifact titles', () => {
   it('a SAVED legacy `{` row is renamed on read (get + run list), with its stored title and bytes untouched', async () => {
     const rows = new DurableCollection<RunArtifactRecord>('runartifact', (a) => a.artifactKey);
     const content = JSON.stringify(envelope(plan([day(1)])), null, 2);
-    const base = { tenantId: 't1', orgId: 't1', runId: 'old', role: 'gate-preview' as const, kind: 'data', format: 'application/json', status: 'in-review', createdBy: 'old', createdAt: '2026-10-28T16:01:35Z' };
+    const base = { tenantId: 't1', orgId: 't1', runId: 'old', role: 'deliverable' as const, kind: 'data', format: 'application/json', status: 'in-review', createdBy: 'old', createdAt: '2026-10-28T16:01:35Z' };
     await rows.put({ ...base, artifactKey: 'old:outline-approve', nodeId: 'outline-approve', title: '{', content });
     await rows.put({ ...base, artifactKey: 'old:submit', nodeId: 'submit', title: '{', content: JSON.stringify({ approvalId: 'appr:1', state: 'submitted' }, null, 2), createdAt: '2026-10-28T16:05:00Z' });
     await rows.put({ ...base, artifactKey: 'old:named', nodeId: 'named', title: 'Chosen by the node', content: '{\n  "x": 1\n}', createdAt: '2026-10-28T16:06:00Z' });

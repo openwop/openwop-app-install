@@ -21,6 +21,7 @@ import { resolveHeadlessAi } from '../../host/headlessAi.js';
 import { OpenwopError } from '../../types.js';
 import type { ChatMessage } from '../../providers/dispatch.js';
 import { restoreItemStates, sanitizeSectionOverlay, type SectionType } from './cmsService.js';
+import { tooLongIn } from './cmsText.js';
 import { AI_PARTS_DEADLINE_MS, AI_SECTION_MAX_BATCHES, AI_SECTION_MAX_CHARS, joinParts, partReplyMismatch, planParts, PartsStopped, runParts, sectionPayload } from './aiParts.js';
 import { createLogger } from '../../observability/logger.js';
 
@@ -135,17 +136,24 @@ export async function translateSectionData(
   // never success-with-empty: `{overlay:{}}` from unparseable garbage told the
   // editor "reviewed and empty" and the chain lane failed one node late with a
   // misattributed `empty`.
-  type Reason = 'unparseable' | 'empty_object' | 'all_keys_dropped' | 'items_missing';
-  const attempt = (completion: string, part: Raw): { ok: true; reply: Raw } | { ok: false; reason: Reason } => {
+  type Reason = 'unparseable' | 'empty_object' | 'all_keys_dropped' | 'items_missing' | 'too_long';
+  const attempt = (completion: string, part: Raw): { ok: true; reply: Raw } | { ok: false; reason: Reason; say?: string } => {
     const extracted = extractJSONStrict(completion);
     if (extracted === null) return { ok: false, reason: 'unparseable' };
     if (Object.keys(extracted).length === 0) return { ok: false, reason: 'empty_object' };
     // ADR 1112 P3 — every decision the part was sent, with the same ids (`partReplyMismatch`).
     if (partReplyMismatch(part, extracted)) return { ok: false, reason: 'items_missing' };
-    if (Object.keys(sanitizeSectionOverlay(sectionType, restoreItemStates(data, extracted, sectionType))).length === 0) return { ok: false, reason: 'all_keys_dropped' };
+    try {
+      if (Object.keys(sanitizeSectionOverlay(sectionType, restoreItemStates(data, extracted, sectionType), { source: data })).length === 0) return { ok: false, reason: 'all_keys_dropped' };
+    } catch (err) {
+      const say = tooLongIn(err);
+      if (say === null) throw err;
+      return { ok: false, reason: 'too_long', say };
+    }
     return { ok: true, reply: extracted };
   };
-  const repairText = (reason: Reason, part: Raw): string => {
+  const repairText = (reason: Reason, part: Raw, say = ''): string => {
+    if (reason === 'too_long') return `Your previous reply cannot be kept: ${say} Return the whole translated JSON object again with a shorter wording there. Do not cut a sentence off.`;
     if (reason === 'all_keys_dropped') return `Your previous reply used keys that do not exist in the source JSON. Return ONLY the translated JSON object with EXACTLY the same keys as the source (no prose, no code fences, no new keys).`;
     if (reason === 'items_missing') return `Your previous reply did not have all ${(part.decisions as unknown[]).length} decisions. Return ONLY the translated JSON object with every decision, in the same order, with the same ids.`;
     return `Your previous reply was not a valid JSON object. Return ONLY the translated JSON object with exactly the same keys as the source — no prose, no code fences.`;
@@ -163,13 +171,13 @@ export async function translateSectionData(
     if (!result.ok) {
       // ONE error-fed repair: feed the bad completion back with the specific
       // failure so the model can correct it. Bounded — a second failure is final.
-      const repairMessages: ChatMessage[] = [...messages, { role: 'assistant', content: first }, { role: 'user', content: repairText(result.reason, part) }];
+      const repairMessages: ChatMessage[] = [...messages, { role: 'assistant', content: first }, { role: 'user', content: repairText(result.reason, part, result.say) }];
       const second = await dispatch(repairMessages, callOpts);
       result = attempt(second, part);
       if (!result.ok) {
         throw new OpenwopError(
           'translation_invalid',
-          'Automatic translation returned unusable output — edit the translation manually.',
+          result.say ? `The automatic translation does not fit. ${result.say}` : 'Automatic translation returned unusable output — edit the translation manually.',
           502,
           { sectionType, targetLocale, reason: result.reason, repairAttempted: true },
         );
@@ -193,7 +201,7 @@ export async function translateSectionData(
   }
 
   const merged = joinParts(replies);
-  const overlay = sanitizeSectionOverlay(sectionType, restoreItemStates(data, merged, sectionType));
+  const overlay = sanitizeSectionOverlay(sectionType, restoreItemStates(data, merged, sectionType), { source: data });
   // XCH-CMS-1 (LLM-EXCHANGE-AUDIT Wave 5): a PARTIAL key drop stays a warn —
   // observable, sanitize-gated, human-reviewed.
   const droppedKeys = Object.keys(merged).filter((k) => !(k in overlay));

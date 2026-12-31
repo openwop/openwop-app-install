@@ -29,7 +29,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import {
   ADVISORY_LOCK_CLASS, HNSW_EXACT_ONLY, createPgVectorVector, createTableSql, ensureHnswIndex, hnswIndexName, hnswLockKey, nearestSql,
   pgVectorEmbedderIndexTask, pgVectorHnswIndexTask, registerPgVectorAdapter, toVectorLiteral, verifyPgVectorBackend,
@@ -67,7 +67,12 @@ const B = 'google:gemini-embedding-001@32';
 const C = 'local:local-hash-v1@32';
 const MIN_ROWS = 2000;
 const K = 10;
-/** The recall this test states for the ANN branch on the seeded set (measured ≈ 0.99 at ef_search 100). */
+/**
+ * The recall this test states for the ANN branch on the seeded set. MEASURED 2026-12-29 on
+ * PostgreSQL 15.20 + pgvector 0.8.7, rows and queries seeded: 0.954 to 0.994 over ten index
+ * builds at ef_search 100 (the graph build has its own randomness), and ef_search 200 was no
+ * better (0.970 to 0.998). Unseeded, two runs read 0.934 and 0.940, which is why it is seeded.
+ */
 const RECALL_FLOOR = 0.95;
 const T = `vec4_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
 const tables: string[] = [T, `${T}_cent`];
@@ -86,17 +91,27 @@ const restore = () => { for (const [k, v] of saved) { if (v === undefined) delet
 /** A table of `vector(DIM)` with the seeded rows (see the header). */
 async function seed(table: string, bigRows: number, smallRows: number): Promise<void> {
   await pool!.query(createTableSql(table, DIM));
+  // A fixed seed on one session: the rows are the same every run, so the recall
+  // floor below measures the index, not the luck of the draw (it read 0.934 and
+  // 0.940 on two unseeded runs, and passed on four others).
+  const c = await pool!.connect();
+  try {
+    await c.query('SELECT setseed(0.42)');
+    await seedRows(c, table, bigRows, smallRows);
+  } finally { c.release(); }
+  await pool!.query(`ANALYZE ${table}`);
+}
+async function seedRows(c: PoolClient, table: string, bigRows: number, smallRows: number): Promise<void> {
   // 12,000 clustered rows of A in one namespace.
-  await pool!.query(`INSERT INTO ${table} (tenant, namespace, id, embedding, embedder_id)
+  await c.query(`INSERT INTO ${table} (tenant, namespace, id, embedding, embedder_id)
     SELECT 'big', 'kb', 'l' || g, (SELECT array_agg(c.v[d] + (random() - 0.5) * 0.25)::vector FROM generate_series(1, ${DIM}) d), $1
     FROM generate_series(1, ${bigRows}) g JOIN ${T}_cent c ON c.c = g % 100`, [A]);
   // 5 tenants x 2 namespaces, A 60 % / B 30 % / C 10 %.
-  await pool!.query(`INSERT INTO ${table} (tenant, namespace, id, embedding, embedder_id)
+  await c.query(`INSERT INTO ${table} (tenant, namespace, id, embedding, embedder_id)
     SELECT 't' || (g % 5), 'n' || ((g / 5) % 2), 's' || g,
       (SELECT array_agg(c.v[d] + (random() - 0.5) * 0.25)::vector FROM generate_series(1, ${DIM}) d),
       CASE WHEN (g / 10) % 10 < 6 THEN $1 WHEN (g / 10) % 10 < 9 THEN $2 ELSE $3 END
     FROM generate_series(1, ${smallRows}) g JOIN ${T}_cent c ON c.c = g % 100`, [A, B, C]);
-  await pool!.query(`ANALYZE ${table}`);
 }
 
 function boot(table: string, extra: Record<string, string> = {}): Promise<void> {
@@ -115,9 +130,17 @@ const adapter = (tenantId: string): VectorSurface =>
   resolveSurface<VectorSurface>('vector', () => { throw new Error('memory backend not expected'); }, { tenantId });
 /** The exact reference: no `annMinRows`, so `$6` = HNSW_EXACT_ONLY and no index can serve the order. */
 const exact = (tenantId: string, table = T) => createPgVectorVector({ tenantId }, { run, dim: DIM, table });
+/** mulberry32: a fixed sequence of queries, for the same reason the rows are seeded. */
+let rngState = 0x5eed;
+const rand = (): number => {
+  rngState = (rngState + 0x6d2b79f5) | 0;
+  let t = Math.imul(rngState ^ (rngState >>> 15), 1 | rngState);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
 const near = () => {
-  const c = centres[Math.floor(Math.random() * centres.length)]!;
-  return c.map((x) => Number((x + (Math.random() - 0.5) * 0.25).toFixed(4)));
+  const c = centres[Math.floor(rand() * centres.length)]!;
+  return c.map((x) => Number((x + (rand() - 0.5) * 0.25).toFixed(4)));
 };
 type Q = { matches: Array<{ id: string; score: number }> };
 const indexValid = async (name: string) => (await run(
@@ -138,8 +161,12 @@ beforeAll(async () => {
   pool = new Pool({ connectionString: dsn, max: 4 });
   run = async (sql, params) => pool!.query(sql, params as unknown[]).then((r) => ({ rows: r.rows }));
   await pool.query('CREATE EXTENSION IF NOT EXISTS vector');
-  await pool.query(`CREATE TABLE ${T}_cent AS SELECT c, (SELECT array_agg(random() - 0.5) FROM generate_series(1, ${DIM}) WHERE c >= 0) AS v
+  const cc = await pool.connect();
+  try {
+    await cc.query('SELECT setseed(0.17)');
+    await cc.query(`CREATE TABLE ${T}_cent AS SELECT c, (SELECT array_agg(random() - 0.5) FROM generate_series(1, ${DIM}) WHERE c >= 0) AS v
     FROM generate_series(0, 99) c`);
+  } finally { cc.release(); }
   centres = (await pool.query(`SELECT v FROM ${T}_cent ORDER BY c`)).rows.map((r) => (r.v as number[]).map(Number));
   await seed(T, 12_000, 8_000);
 }, 180_000);

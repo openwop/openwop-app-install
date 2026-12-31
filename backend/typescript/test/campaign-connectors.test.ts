@@ -231,6 +231,44 @@ describe('campaign-connectors — routes + sync node', () => {
     expect((await c.get(`/host/openwop-app/campaign-connectors/kpi?orgId=${orgId}`)).body).toMatchObject({ recordCount: 0 });
   });
 
+  // ADR-1304 D1 — the server half of a corrected column match: the preview and the import
+  // both read the columns they were told, not the detected ones.
+  // Sabotage (performanceService.ts): ignoring `opts.mapping` saves spend 1.
+  it('ADR-1304 D1: a corrected match changes the preview and is what gets saved', async () => {
+    const c = client();
+    expect((await c.post('/host/openwop-app/test/login', { email: `cc-map-${Date.now()}-${n++}@acme.test` })).status).toBe(201);
+    const orgId = ((await c.post('/host/openwop-app/orgs', { name: 'Acme' })).body as { orgId: string }).orgId;
+    const csv = 'Campaign,Day,Cost,Media cost\nPromo,2026-02-01,1,200';
+    const detected = await c.post('/host/openwop-app/campaign-connectors/import', { orgId, csv, dryRun: true });
+    expect(detected.body).toMatchObject({ mapping: { spend: 'Cost' } });
+    const mapping = { campaignName: 'Campaign', date: 'Day', spend: 'Media cost' };
+    const dry = await c.post('/host/openwop-app/campaign-connectors/import', { orgId, csv, mapping, dryRun: true });
+    expect((dry.body as { mapping: unknown }).mapping).toEqual(mapping);
+    expect((await c.post('/host/openwop-app/campaign-connectors/import', { orgId, csv, mapping })).status).toBe(201);
+    expect((await c.get(`/host/openwop-app/campaign-connectors/kpi?orgId=${orgId}`)).body).toMatchObject({ recordCount: 1, totals: { spend: 200 } });
+  });
+
+  // Sabotage (csvImport.ts): dropping the unknown-column check saves the row with spend 0;
+  // dropping the numbering reads the first `Cost` whichever one was chosen.
+  it('ADR-1304 D1: a match the file cannot satisfy is refused, and a repeated column name can be chosen', async () => {
+    const c = client();
+    expect((await c.post('/host/openwop-app/test/login', { email: `cc-map2-${Date.now()}-${n++}@acme.test` })).status).toBe(201);
+    const orgId = ((await c.post('/host/openwop-app/orgs', { name: 'Acme' })).body as { orgId: string }).orgId;
+    const csv = 'Campaign,Day,Cost,Cost\nPromo,2026-02-01,1,200';
+    const send = (mapping: unknown) => c.post('/host/openwop-app/campaign-connectors/import', { orgId, csv, mapping });
+    const good = { campaignName: 'Campaign', date: 'Day' };
+    for (const bad of ['Cost', ['Cost'], { ...good, spent: 'Cost' }, { ...good, spend: 3 }, { ...good, spend: null }, { ...good, spend: '' }, { ...good, spend: 'Media cost' }]) {
+      const r = await send(bad);
+      expect([r.status, (r.body as { details?: { field?: string } }).details?.field], JSON.stringify(bad)).toEqual([400, 'mapping']);
+    }
+    const kpi = async () => (await c.get(`/host/openwop-app/campaign-connectors/kpi?orgId=${orgId}`)).body;
+    expect(await kpi()).toMatchObject({ recordCount: 0 });
+    const detected = await c.post('/host/openwop-app/campaign-connectors/import', { orgId, csv, dryRun: true });
+    expect(detected.body).toMatchObject({ headers: ['Campaign', 'Day', 'Cost', 'Cost (2)'], mapping: { spend: 'Cost' } });
+    expect((await send({ ...good, spend: 'Cost (2)' })).status).toBe(201);
+    expect(await kpi()).toMatchObject({ recordCount: 1, totals: { spend: 200 } });
+  });
+
   // ADR 0215 (C2) → ADR 0907 D3: the sync node asks the feature surface for a
   // plan, reads each planned account through ctx.ads.getAccountMetrics, and
   // hands the rows back to recordAccountRows. CSV-only platforms stay

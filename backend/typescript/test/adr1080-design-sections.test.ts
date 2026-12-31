@@ -31,10 +31,19 @@ describe('ADR 1080 section types', () => {
     const base = { columns: ['Tag', 'Item'], rows: [{ cells: ['UP-07', 'Sofa'], status: 'Ready', tone: 'good' }] };
     // Unset: no new keys, so a stock section is byte-identical.
     expect(Object.keys(v('statusTable', base).data).sort()).toEqual(['columns', 'rows']);
-    const pts = ['One', '', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 42];
+    const pts = ['One', 'Two', 'Three', 'Four', 'Five', 'Six'];
     const s = v('statusTable', { ...base, head: 'split', points: pts });
     expect(s.data.head).toBe('split');
-    expect(s.data.points).toEqual(['One', 'Two', 'Three', 'Four', 'Five', 'Six']); // blanks and non-strings dropped, capped at six
+    expect(s.data.points).toEqual(pts);
+    expect(v('statusTable', { ...base, points: ['One', '', 'Two', 42] }).data.points).toEqual(['One', 'Two']); // blanks and non-strings dropped
+    // Six written points and one empty row: the row is not counted. Sabotage: `longLists(type, d, base)` in `buildSectionData`.
+    expect(v('statusTable', { ...base, points: ['One', 'Two', ' ', 'Three', 'Four', 'Five', 'Six'] }).data.points).toEqual(pts);
+    expect(() => v('statusTable', { ...base, points: [...pts, '', 'Seven'] })).toThrow(/`points` has 7 items and holds at most 6/);
+    // What is stored is drawn whole, whatever today's limit. Sabotage: cut in `objects` (designSections.ts).
+    const thirty = Array.from({ length: 30 }, (_, i) => ({ cells: [`Row ${i}`] }));
+    expect(designSectionHtml('statusTable', { columns: ['Tag'], rows: thirty }, '', esc)).toContain('Row 29');
+    // A cell keeps its place when it is empty, so it counts.
+    expect(() => v('statusTable', { ...base, rows: [{ cells: ['A', '', '', '', '', '', ''] }] })).toThrow(/`rows\/0\/cells` has 7 items and holds at most 6/);
     expect(v('statusTable', { ...base, head: 'sideways' }).data).not.toHaveProperty('head');
     const html = designSectionHtml('statusTable', s.data, '<h2>H</h2>\n', esc) ?? '';
     expect(html).toContain('<ul><li>One</li><li>Two</li>');

@@ -12,15 +12,19 @@
  * finishes without saying what Stripe keeps (5), or that notice hides a failed store (8); a
  * person can confirm an end that Stripe did not answer 404 for, unaudited, or over a legal hold
  * (9, 10), the failed erasure does not send an admin to the operator (8b), or the retry logs
- * such a row every time (11).
+ * such a row every time (11); an erasure a legal hold refuses leaves the person charged, erases
+ * or unmerges anything, cancels a doubtful or later subscription (also when two unmerged contacts list one address, or people in two clients one phone),
+ * is not on record, answers a timeout wrongly, or audits a stop twice (12-18).
  */
 import http from 'node:http';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setSecret } from '../src/byok/secretResolver.js';
 import { confirmSubscriptionEnded, getProductSubscription, retryOwedSubscriptionErasures, __putSubscriptionForTest, type ProductSubscription } from '../src/features/commerce/subscriptions.js';
-import { createContact } from '../src/features/crm/contactsService.js';
+import { createContact, getContact } from '../src/features/crm/contactsService.js';
+import { mergeContacts } from '../src/features/crm/crmMergeService.js';
+import { createOrg } from '../src/host/accessControlService.js';
 import * as stripeApi from '../src/host/stripe/stripeApi.js';
-import { clearRetentionHold, setRetentionHold } from '../src/host/retentionHold.js';
+import { clearRetentionHold, RetentionHoldError, setRetentionHold } from '../src/host/retentionHold.js';
 import { createPriceList, listPriceLists } from '../src/features/commerce/pricing.js';
 import { eraseSubject, registerSubjectEraser } from '../src/host/subjectErasure.js';
 import { hostExtStorage } from '../src/host/hostExtPersistence.js';
@@ -294,5 +298,198 @@ describe('ADR-1328 D7 — erasing a buyer stops their charge first', () => {
       await retryOwedSubscriptionErasures();
       expect(said()).toBe(4);
     } finally { vi.useRealTimers(); }
+  });
+
+  // The erasure is refused by a legal hold: nothing is erased, the charge stops all the same.
+  const refusedUnderHold = (T: string, key: string): Promise<unknown> =>
+    eraseSubject(T, key, { actor: 'user:asker' }).then(() => { throw new Error('the erasure ran under a hold'); }, (err: unknown) => {
+      if (!(err instanceof RetentionHoldError)) throw err;
+      return err.charges;
+    });
+  const asks = (T: string) => hostExtStorage().listAudit({ actionPrefix: 'commerce.subscription.stop-asked-under-hold', tenantId: T });
+
+  it('12. a request a hold refuses stops every charge of that person, once, and keeps every record, also after the hold', async () => {
+    const s = await seed();
+    const second = await s.put('second', s.buyer);
+    await setRetentionHold(s.T, 'litigation');
+    const marked: unknown[] = [];
+    const cancel = vi.spyOn(stripeApi, 'cancelStripeSubscription').mockImplementation(async (key, id) => {
+      for (const row of [s.mine, second]) marked.push((await s.read(row))?.chargeStopOwedSince);
+      return canceled(key, id);
+    });
+    expect(await refusedUnderHold(s.T, s.email)).toBe('stopped');
+    expect(cancel.mock.calls.map(([, id]) => id).sort()).toEqual([`sub_${s.T}_mine`, `sub_${s.T}_second`]);
+    expect(marked.slice(0, 2), 'both are owed on record before Stripe is first called').toEqual([expect.any(String), expect.any(String)]);
+    for (const id of [s.mine, second]) {
+      expect(await s.read(id)).toMatchObject({ status: 'canceled', contactId: s.buyer, createdBy: 'user:seller' });
+      expect(await s.read(id)).not.toHaveProperty('chargeStopOwedSince');
+      expect(await s.read(id)).not.toHaveProperty('erasureOwed');
+    }
+    expect(await getContact(s.buyer)).toMatchObject({ name: 'Ann', email: s.email });
+    expect(await s.read(s.theirs)).toMatchObject({ status: 'active', contactId: s.other });
+    const rows = await asks(s.T);
+    expect(rows.map((r) => r.resource).sort()).toEqual([s.mine, second].sort());
+    expect(rows[0]).toMatchObject({ principalId: 'user:asker', payload: { holdSince: expect.any(String), refund: 'none' } });
+    for (const personal of [s.email, s.buyer, 'Ann']) expect(JSON.stringify(rows.map((r) => r.payload))).not.toContain(personal);
+
+    expect(await refusedUnderHold(s.T, s.email), 'asked again: nothing runs any more').toBe('none');
+    await clearRetentionHold(s.T);
+    await retryOwedSubscriptionErasures();
+    expect(cancel.mock.calls.filter(([, id]) => id.startsWith(`sub_${s.T}`))).toHaveLength(2);
+    expect((await s.read(s.mine))?.contactId, 'the refused erasure is not finished behind anyone\'s back').toBe(s.buyer);
+  });
+
+  it('13. Stripe fails: the answer says so and the sweep stops the charge later, but not a subscription bought since', async () => {
+    const s = await seed();
+    await setRetentionHold(s.T, 'litigation');
+    const cancel = vi.spyOn(stripeApi, 'cancelStripeSubscription').mockRejectedValue(new Error('Stripe request failed: timed out.'));
+    expect(await refusedUnderHold(s.T, s.buyer)).toBe('retrying');
+    expect(await s.read(s.mine)).toMatchObject({ status: 'active', contactId: s.buyer, chargeStopOwedSince: expect.any(String) });
+    const later = await s.put('later', s.buyer);
+    cancel.mockClear();
+    await retryOwedSubscriptionErasures();
+    expect(cancel.mock.calls.filter(([, id]) => id.startsWith(`sub_${s.T}`))).toHaveLength(1);
+    cancel.mockImplementation(canceled);
+    await clearRetentionHold(s.T); // lifted meanwhile: the person still asked not to be charged
+    await retryOwedSubscriptionErasures();
+    expect(await s.read(s.mine)).toMatchObject({ status: 'canceled', contactId: s.buyer });
+    expect(await s.read(s.mine)).not.toHaveProperty('chargeStopOwedSince');
+    expect(await s.read(later)).toMatchObject({ status: 'active', contactId: s.buyer });
+  });
+
+  it('14. a merged address reaches only its own contact, without unmerging; one that two contacts held cancels nothing', async () => {
+    const s = await seed();
+    await mergeContacts(s.T, s.other, s.buyer); // the buyer is merged into the other contact
+    await setRetentionHold(s.T, 'litigation');
+    const cancel = vi.spyOn(stripeApi, 'cancelStripeSubscription').mockImplementation(canceled);
+    expect(await refusedUnderHold(s.T, s.email)).toBe('stopped');
+    expect(cancel.mock.calls.map(([, id]) => id)).toEqual([`sub_${s.T}_mine`]);
+    expect((await getContact(s.buyer))?.mergedInto, 'the merge is a record too').toBe(s.other);
+
+    const phone = `+1555900${String(n).padStart(4, '0')}`;
+    const both = async (name: string): Promise<string> => (await createContact({ tenantId: s.T, name, email: `${name}-${n}@x.test`, identifiers: [{ type: 'phone', value: phone, source: 'manual' }] })).contactId;
+    const cy = await both('cy'); const di = await both('di');
+    const cys = await s.put('cys', cy); const dis = await s.put('dis', di);
+    await clearRetentionHold(s.T);
+    await mergeContacts(s.T, cy, di);
+    await setRetentionHold(s.T, 'litigation');
+    cancel.mockClear();
+    expect(await refusedUnderHold(s.T, phone)).toBe('unclear');
+    expect(cancel).not.toHaveBeenCalled();
+    for (const id of [cys, dis]) {
+      expect((await s.read(id))?.status).toBe('active');
+      expect(await s.read(id)).not.toHaveProperty('chargeStopOwedSince');
+    }
+  });
+
+  it('14b. an address two unmerged contacts list cancels nothing; the contact itself, or an address that is theirs alone, does', async () => {
+    const s = await seed();
+    await setRetentionHold(s.T, 'litigation');
+    const cancel = vi.spyOn(stripeApi, 'cancelStripeSubscription').mockImplementation(canceled);
+    for (const [type, value] of [['phone', `+1555800${String(n).padStart(4, '0')}`], ['email', `family-${n}@x.test`]] as const) {
+      const make = async (name: string): Promise<{ id: string; sub: string }> => {
+        const id = (await createContact({ tenantId: s.T, name, email: `${name}-${type}-${n}@x.test`, identifiers: [{ type, value, source: 'manual' }] })).contactId;
+        return { id, sub: await s.put(`${name}-${type}`, id) };
+      };
+      const eve = await make('eve'); const fay = await make('fay'); // the index names fay, saved last
+      expect(await refusedUnderHold(s.T, value), type).toBe('unclear');
+      expect(cancel).not.toHaveBeenCalled();
+      for (const c of [eve, fay]) {
+        expect((await s.read(c.sub))?.status).toBe('active');
+        expect(await s.read(c.sub)).not.toHaveProperty('chargeStopOwedSince');
+      }
+      expect(await refusedUnderHold(s.T, eve.id)).toBe('stopped');
+      expect(cancel.mock.calls.map(([, id]) => id), 'not the other one, through the address they share').toEqual([`sub_${s.T}_eve-${type}`]);
+      expect(await refusedUnderHold(s.T, `fay-${type}-${n}@x.test`)).toBe('stopped');
+      expect((await s.read(fay.sub))?.status).toBe('canceled');
+      cancel.mockClear();
+    }
+
+    // In different clients: one email is one person, one phone number may be two.
+    const phone = `+1555700${String(n).padStart(4, '0')}`;
+    const inClient = async (name: string, client: string, email: string): Promise<{ id: string; sub: string }> => {
+      const { orgId } = await createOrg({ tenantId: s.T, createdBy: 'user:owner', name: `Client ${client}` });
+      const id = (await createContact({ tenantId: s.T, orgId, name, email, identifiers: [{ type: 'phone', value: phone, source: 'manual' }] })).contactId;
+      return { id, sub: await s.put(`${name}-${client}`, id) };
+    };
+    const gus = await inClient('gus', 'a', `gus-${n}@x.test`);
+    const hal = await inClient('hal', 'b', `hal-${n}@x.test`);
+    const ivyA = await inClient('ivy', 'c', `ivy-${n}@x.test`);
+    const ivyB = await inClient('ivy', 'd', `ivy-${n}@x.test`);
+    const asked = (): string[] => cancel.mock.calls.map(([, id]) => id).sort();
+    expect(await refusedUnderHold(s.T, phone)).toBe('unclear');
+    expect(asked()).toEqual([]);
+    for (const c of [gus, hal, ivyA, ivyB]) expect(await s.read(c.sub)).not.toHaveProperty('chargeStopOwedSince');
+    expect(await refusedUnderHold(s.T, `gus-${n}@x.test`)).toBe('stopped');
+    expect(asked(), 'by email: only the person named').toEqual([`sub_${s.T}_gus-a`]);
+    cancel.mockClear();
+    expect(await refusedUnderHold(s.T, hal.id)).toBe('stopped');
+    expect(asked(), 'by contact id: only the person named').toEqual([`sub_${s.T}_hal-b`]);
+    cancel.mockClear();
+    expect(await refusedUnderHold(s.T, `ivy-${n}@x.test`)).toBe('stopped');
+    expect(asked(), 'one email in two clients is one person').toEqual([`sub_${s.T}_ivy-c`, `sub_${s.T}_ivy-d`]);
+  });
+
+  it('15. a demo subscription makes no Stripe call; one Stripe does not know waits for the operator, who can confirm it', async () => {
+    const s = await seed();
+    const demo = await s.put('demo', s.other, { paymentMode: 'demo', stripeSubscriptionId: undefined });
+    await __putSubscriptionForTest({ ...(await s.read(s.theirs))!, status: 'canceled', canceledAt: '2026-12-02T00:00:00.000Z' });
+    await setRetentionHold(s.T, 'litigation');
+    const cancel = vi.spyOn(stripeApi, 'cancelStripeSubscription').mockRejectedValue(unknownToKey());
+    const read = vi.spyOn(stripeApi, 'getStripeSubscription').mockRejectedValue(unknownToKey());
+    expect(await refusedUnderHold(s.T, s.other)).toBe('stopped');
+    expect((await s.read(demo))?.status).toBe('canceled');
+    expect(cancel).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+
+    expect(await refusedUnderHold(s.T, s.buyer)).toBe('ask-operator');
+    expect(await confirmSubscriptionEnded(s.T, s.T, s.mine, by)).toEqual({ outcome: 'confirmed' });
+    await retryOwedSubscriptionErasures();
+    expect(await s.read(s.mine)).toMatchObject({ status: 'canceled', contactId: s.buyer });
+  });
+
+  it('16. without an audit entry nothing is cancelled, and the answer says to ask again', async () => {
+    const s = await seed();
+    await setRetentionHold(s.T, 'litigation');
+    const cancel = vi.spyOn(stripeApi, 'cancelStripeSubscription').mockImplementation(canceled);
+    vi.spyOn(hostExtStorage(), 'appendAudit').mockRejectedValueOnce(new Error('audit down'));
+    expect(await refusedUnderHold(s.T, s.buyer)).toBe('failed');
+    expect(cancel).not.toHaveBeenCalled();
+    expect(await s.read(s.mine)).not.toHaveProperty('chargeStopOwedSince');
+    expect(await refusedUnderHold(s.T, s.buyer)).toBe('stopped');
+  });
+
+  it('17. a timeout is `retrying` once every stop is saved, and `failed` before that', async () => {
+    const s = await seed();
+    await setRetentionHold(s.T, 'litigation');
+    vi.stubEnv('OPENWOP_ERASER_TIMEOUT_MS', '1000');
+    try {
+      const never = new Promise<never>(() => {});
+      vi.spyOn(hostExtStorage(), 'appendAudit').mockReturnValueOnce(never);
+      expect(await refusedUnderHold(s.T, s.buyer)).toBe('failed');
+      expect(await s.read(s.mine)).not.toHaveProperty('chargeStopOwedSince');
+      const cancel = vi.spyOn(stripeApi, 'cancelStripeSubscription').mockReturnValue(never);
+      expect(await refusedUnderHold(s.T, s.buyer)).toBe('retrying');
+      expect(await s.read(s.mine)).toMatchObject({ status: 'active', chargeStopOwedSince: expect.any(String) });
+      cancel.mockImplementation(canceled);
+      await retryOwedSubscriptionErasures();
+      expect((await s.read(s.mine))?.status).toBe('canceled');
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it('18. an erasure after the hold settles a stop still owed; the sweep then neither asks Stripe nor records a stop', async () => {
+    const s = await seed();
+    await setRetentionHold(s.T, 'litigation');
+    const cancel = vi.spyOn(stripeApi, 'cancelStripeSubscription').mockRejectedValue(new Error('Stripe request failed: timed out.'));
+    expect(await refusedUnderHold(s.T, s.buyer)).toBe('retrying');
+    await clearRetentionHold(s.T);
+    cancel.mockImplementation(canceled);
+    expect((await eraseSubject(s.T, s.buyer)).failed).toBe(0);
+    expect(await s.read(s.mine)).toMatchObject({ status: 'canceled' });
+    for (const gone of ['contactId', 'erasureOwed', 'chargeStopOwedSince']) expect(await s.read(s.mine)).not.toHaveProperty(gone);
+    cancel.mockClear();
+    await retryOwedSubscriptionErasures();
+    expect(cancel.mock.calls.filter(([, id]) => id.startsWith(`sub_${s.T}`))).toEqual([]);
+    expect(await hostExtStorage().listAudit({ actionPrefix: 'commerce.subscription.stopped-under-hold', tenantId: s.T })).toEqual([]);
   });
 });

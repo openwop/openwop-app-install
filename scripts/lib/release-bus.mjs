@@ -8,7 +8,8 @@
  * target (user decision 2026-10-27, D9 below). Nothing else may block, refuse
  * or slow a release (AGENTS.md, #4762). Every command:
  *   - finishes within OPENWOP_RELEASE_BUS_TIMEOUT_MS (default 10 s) overall
- *     (`acquire`: each poll does; its wait is bounded by OPENWOP_DEPLOY_QUEUE_MAX_MIN);
+ *     (`acquire` and `release` get 30 s per try; `release` tries twice, and the wait
+ *     of `acquire` is bounded by OPENWOP_DEPLOY_QUEUE_MAX_MIN);
  *   - exits 0, whatever happened: no gcloud, no auth, offline, a hung call or
  *     a bad bucket all print `release-bus: unavailable (…)` and return;
  *   - is a no-op with OPENWOP_RELEASE_BUS=off.
@@ -80,9 +81,13 @@ import { gcloudStorageSync } from './gcloud-storage.mjs';
 
 const BUCKET = process.env.OPENWOP_RELEASE_BUS_BUCKET || 'openwop-dev-release-queue';
 const TIMEOUT_MS = Number(process.env.OPENWOP_RELEASE_BUS_TIMEOUT_MS) || 10_000;
-/** Each bus command (and each poll of an `acquire` wait) gets TIMEOUT_MS; the wait itself does not. */
+/** `acquire` and `release` get longer. One lease update is three gcloud starts, 4-5 s
+ *  at load 16 (measured 2026-12-28), so a busy Mac overran 10 s: its deploy then went
+ *  ahead beside another machine's, or left a live lease behind it. */
+const LEASE_TIMEOUT_MS = Number(process.env.OPENWOP_RELEASE_BUS_TIMEOUT_MS) || 30_000;
+/** Each bus command (and each poll of an `acquire` wait) gets one timeout; the wait itself does not. */
 let deadline = Date.now() + TIMEOUT_MS;
-const resetDeadline = () => { deadline = Date.now() + TIMEOUT_MS; };
+const resetDeadline = (ms = TIMEOUT_MS) => { deadline = Date.now() + ms; };
 const HOST = (process.env.OPENWOP_RELEASE_BUS_HOST || hostname()).split('.')[0];
 const SESSION = process.env.CLAUDE_CODE_SESSION_ID || undefined;
 /** Typical durations (minutes); the lease is about twice that. */
@@ -282,6 +287,7 @@ function acquire(o) {
     // Skips the wait, but not the record: a live same-target lease is named, and the
     // claim lands as a running lease so the other machine can see this deploy.
     let over = null;
+    resetDeadline(LEASE_TIMEOUT_MS);
     updateQueue((q) => {
       const me = makeEntry(o);
       over = blockerFor(q, me, new Set(list(process.env.OPENWOP_RELEASE_BUS_PARENT)));
@@ -301,9 +307,14 @@ function acquire(o) {
   const t0 = Date.now();
   const queuedAt = new Date(t0).toISOString();
   const giveUpAt = t0 + (Number.isFinite(maxMin) ? maxMin : 60) * 60_000;
+  // A slow bus is not a down bus. A timeout, or any failure once we have been queued,
+  // is retried for this long before the unavailable rule below applies.
+  const retrySet = Number(process.env.OPENWOP_DEPLOY_QUEUE_RETRY_S ?? 180);
+  const retryMs = (Number.isFinite(retrySet) ? Math.max(0, retrySet) : 180) * 1000;
+  let failingSince = 0;
   let said = '';
   for (;;) {
-    resetDeadline();
+    resetDeadline(LEASE_TIMEOUT_MS);
     let outcome = null;
     try {
       updateQueue((q) => {
@@ -320,14 +331,23 @@ function acquire(o) {
         outcome = { go: true, forced: b };
         return { ...q, active: [...without(q, o.id), me] };
       });
+      failingSince = 0;
     } catch (err) {
       if (err instanceof Contended && Date.now() < giveUpAt) {
+        failingSince = 0; // a 412 is an answer
         // Busy, not down: a 412 storm is other writers, so it is no reason to stop queueing.
         console.log('release-bus: queue.json is busy (412); still queued, retrying');
         sleepMs(Math.min(pollMs, giveUpAt - Date.now()));
         continue;
       }
       const why = err instanceof Error ? err.message : String(err);
+      failingSince ||= Date.now();
+      const retryUntil = Math.min(failingSince + retryMs, giveUpAt);
+      if ((why === 'timed out' || said) && Date.now() < retryUntil) {
+        console.log(`release-bus: no answer (${why}); retrying before this deploy goes on without the queue`);
+        sleepMs(Math.min(pollMs, 5000, Math.max(0, retryUntil - Date.now())));
+        continue;
+      }
       // ADR 0991 D9 correction (2026-12-22): failing open here is what let two machines
       // deploy one target at once. A timeout on ANY poll, mid-wait included, used to
       // proceed with no lease written, so the deploy was invisible to the other machine.
@@ -335,7 +355,7 @@ function acquire(o) {
       console.log(`release-bus: unavailable (${why}); proceeding without the queue`);
       // A hand deploy may proceed (user rule), but should still be SEEN: one more
       // try, on a fresh deadline, to record it as running.
-      try { resetDeadline(); claim(o); } catch (e2) { console.log(`release-bus: unavailable (${e2 instanceof Error ? e2.message : String(e2)}); this deploy holds no lease`); }
+      try { resetDeadline(LEASE_TIMEOUT_MS); claim(o); } catch (e2) { console.log(`release-bus: unavailable (${e2 instanceof Error ? e2.message : String(e2)}); this deploy holds no lease`); }
       return;
     }
     const waited = Math.round((Date.now() - t0) / 60_000);
@@ -347,6 +367,8 @@ function acquire(o) {
       if (outcome.forced) {
         console.log(`WARN release-bus: waited ${waited} min (max ${maxMin}) for ${fmtEntry(outcome.forced.e)} on ${outcome.forced.t}; PROCEEDING anyway. Two releases now share that target.`);
       }
+      // Only a clean turn says so: the caller may then ignore what happened while it queued.
+      else if (o['turn-file']) writeFileSync(o['turn-file'], 'turn\n');
       console.log(`release-bus: acquired ${o.kind ?? 'deploy'} ${o.id} on ${list(o.targets).join(',')}${said ? ` after ${waited} min` : ''}`);
       return;
     }
@@ -377,9 +399,9 @@ function release(o) {
   // One retry on a fresh deadline: a release that timed out left a LIVE lease for up
   // to its TTL (2026-12-21: 13:07Z's and 22:20Z's), and every later same-target
   // deploy queued behind a deploy that had already ended.
-  try { updateQueue(drop); } catch (err) {
+  try { resetDeadline(LEASE_TIMEOUT_MS); updateQueue(drop); } catch (err) {
     if (!(err instanceof Unavailable)) throw err;
-    resetDeadline(); updateQueue(drop);
+    resetDeadline(LEASE_TIMEOUT_MS); updateQueue(drop);
   }
   console.log(`release-bus: released ${o.id}`);
 }

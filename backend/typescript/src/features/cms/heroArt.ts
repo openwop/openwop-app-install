@@ -20,7 +20,7 @@
  * heroArtSpec.ts` (the editor and renderer read it); `adr1060-hero-art.test.ts`
  * deep-compares the two.
  */
-import { optionalCleanContent } from '../../host/boundedStrings.js';
+import { optionalCleanContent } from './cmsText.js';
 import { OpenwopError } from '../../types.js';
 
 export type ArtField =

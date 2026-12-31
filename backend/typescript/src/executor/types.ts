@@ -1040,6 +1040,10 @@ export interface NodeModule {
    *  known-secret scrub only; the credential-shape pass still runs on every
    *  other field. Absent = everything is scrubbed in full. */
   dataFields?: NodeDataFields;
+  /** ADR 0899 — config keys, from the manifest entry's `x-keepUnsetConfig`, that the node
+   *  must be told about when they are bound to a run variable with no value: it gets `null`
+   *  instead of no key. For a node where "not set" is less strict than "set wrongly". */
+  keepUnsetConfig?: readonly string[];
   execute(ctx: NodeContext): Promise<NodeOutcome>;
 }
 
@@ -1049,16 +1053,24 @@ export interface NodeDataFields {
   resume?: readonly string[];
 }
 
+const FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
+const fieldNames = (v: unknown): string[] => Array.isArray(v)
+  ? [...new Set(v.filter((x): x is string => typeof x === 'string' && FIELD_NAME.test(x)))]
+  : [];
+
+/** See {@link NodeModule.keepUnsetConfig}. Undefined when nothing usable is declared. */
+export function readKeepUnsetConfig(entry: unknown): readonly string[] | undefined {
+  const keys = fieldNames((entry as { 'x-keepUnsetConfig'?: unknown } | null | undefined)?.['x-keepUnsetConfig']);
+  return keys.length > 0 ? keys : undefined;
+}
+
 /** ADR 0936 — read a manifest node entry's `x-dataFields`, keeping only
  *  well-formed field names. Returns undefined when nothing usable is declared. */
 export function readNodeDataFields(entry: unknown): NodeDataFields | undefined {
   const raw = (entry as { 'x-dataFields'?: unknown } | null | undefined)?.['x-dataFields'];
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const names = (v: unknown): string[] => Array.isArray(v)
-    ? [...new Set(v.filter((x): x is string => typeof x === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(x)))]
-    : [];
-  const outputs = names((raw as { outputs?: unknown }).outputs);
-  const resume = names((raw as { resume?: unknown }).resume);
+  const outputs = fieldNames((raw as { outputs?: unknown }).outputs);
+  const resume = fieldNames((raw as { resume?: unknown }).resume);
   if (outputs.length === 0 && resume.length === 0) return undefined;
   return { ...(outputs.length ? { outputs } : {}), ...(resume.length ? { resume } : {}) };
 }

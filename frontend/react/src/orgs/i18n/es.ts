@@ -115,13 +115,13 @@ export const messages = {
   // RoleCatalogPanel
   roleCatalogHeading: 'Catálogo de roles',
   roleCatalogIntro:
-    'Roles integrados y los ámbitos que conceden. Los ámbitos simples son ámbitos del protocolo OpenWOP; los ámbitos host: gestionan esta superficie de organización/equipo/miembro.',
+    'Roles integrados y los ámbitos que conceden. Los ámbitos simples son ámbitos del protocolo OpenWOP. La mayoría de los ámbitos host: gestionan el espacio de trabajo y solo los tienen los administradores y los propietarios. Algunos, como comentar, publicar páginas y aprobar gasto en anuncios, también se pueden dar a un rol personalizado.',
 
   // CustomRolesPanel
   customRolesHeading: 'Roles personalizados',
   customRolesHeadingSuffix: '· defina los suyos',
   customRolesIntro:
-    'Agrupe cualquier ámbito en un rol con nombre y luego asígnelo a miembros y grupos exactamente igual que un rol integrado.',
+    'Agrupe los ámbitos de abajo en un rol con nombre y luego asígnelo a miembros y grupos como un rol integrado. Los ámbitos que gestionan el espacio de trabajo, como personas, roles, claves y facturación, quedan reservados a administradores y propietarios, por eso no aparecen.',
   newRolePlaceholder: 'Nombre del nuevo rol',
   newRoleAriaLabel: 'Nombre del nuevo rol personalizado',
   createRole: 'Crear rol',
@@ -130,13 +130,16 @@ export const messages = {
   roleStarterPublisher: "Publicador",
   roleStarterReviewer: "Revisor",
   roleStarterDesigner: "Diseño",
-  roleStarterSpender: "Responsable de gasto",
+  roleStarterSpender: "Aprobador de gasto en anuncios",
   scopeContentPublish: "Publicar páginas: publicar, programar, retirar, restaurar y aprobar páginas",
   scopeContentDesign: "Cambiar el aspecto de las páginas y los sitios",
   scopeAdsSpend: "Aprobar gasto en anuncios",
   scopeCommentsWrite: "Comentar y anotar",
   noCustomRolesYet: 'Aún no hay roles personalizados.',
   deleteRoleAriaLabel: 'Eliminar rol {{name}}',
+  editRoleAriaLabel: 'Editar rol {{name}}',
+  roleNameAriaLabel: 'Nombre del rol',
+  editingRoleNote: 'Está editando {{name}}. Los cambios se aplican a todas las personas que tienen este rol, directamente o a través de un grupo.',
   noScopes: 'sin ámbitos',
 
   // Built-in role display labels (codes are persisted wire data; these are UI copy)

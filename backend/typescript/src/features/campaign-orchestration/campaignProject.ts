@@ -45,6 +45,11 @@ export async function getCampaignProjectId(tenantId: string, campaignId: string)
   return (await getProject(tenantId, l.projectId)) ? l.projectId : undefined;
 }
 
+/** ADR-1302 — project id → campaign id for a tenant (the calendar's milestone source). */
+export async function campaignIdsByProject(tenantId: string): Promise<Map<string, string>> {
+  return new Map((await links.listForTenantIndexed(tenantId)).map((l) => [l.projectId, l.campaignId]));
+}
+
 /** Create-or-return the campaign's project. Race-safe; a stale link (the project was deleted) is replaced. */
 export async function ensureCampaignProject(campaign: MarketingCampaign, actor: string): Promise<string> {
   const existing = await getCampaignProjectId(campaign.tenantId, campaign.id);

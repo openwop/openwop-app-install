@@ -112,7 +112,7 @@ beforeEach(() => {
   api.getProviderStatus.mockResolvedValue(connected);
   api.sendCampaign.mockResolvedValue({ ...campaign('sent'), stats: { sent: 1, failed: 0, skipped: 0 } });
   supp.listSuppressions.mockResolvedValue([]);
-  supp.removeSuppression.mockResolvedValue(true);
+  supp.removeSuppression.mockResolvedValue({ removed: true });
   confirmFn.mockResolvedValue(true);
 });
 afterEach(cleanup);
@@ -159,19 +159,113 @@ describe('ADR 0655 D10 — Suppressions panel (EM-UX-5 / EM-UX-23)', () => {
     expect(arg.body).toMatch(/receive marketing email again/i);
     expect(arg.body).toMatch(/re-suppress/i);
     expect(arg.danger).toBeFalsy();
-    await waitFor(() => expect(supp.removeSuppression).toHaveBeenCalledWith('a@x.test', { force: false }));
+    await waitFor(() => expect(supp.removeSuppression).toHaveBeenCalledWith(expect.objectContaining({ email: 'a@x.test' }), { force: false }));
     // The released row leaves the list; success is announced via toast.
     await waitFor(() => expect(screen.queryByText('a@x.test')).toBeNull());
-    expect(toasts.success).toHaveBeenCalledWith('a@x.test released — it can receive marketing email again.');
+    expect(toasts.success).toHaveBeenCalledWith('a@x.test released — it can receive marketing email again (every sender).');
 
     // The unsubscribed row: the confirm names that the recipient ASKED to stop and is
     // the operator's attestation; the call carries force.
     fireEvent.click(screen.getByRole('button', { name: /^release b@x\.test/i }));
     await waitFor(() => expect(confirmFn).toHaveBeenCalledTimes(2));
     const forced = confirmFn.mock.calls[1]![0] as { body: string; danger?: boolean };
-    expect(forced.body).toMatch(/asked to stop/i);
+    expect(forced.body).toMatch(/asked to stop.*removes their own unsubscribe/i);
     expect(forced.danger).toBe(true);
-    await waitFor(() => expect(supp.removeSuppression).toHaveBeenCalledWith('b@x.test', { force: true }));
+    await waitFor(() => expect(supp.removeSuppression).toHaveBeenCalledWith(expect.objectContaining({ email: 'b@x.test' }), { force: true }));
+  });
+
+  it('a hold on someone who unsubscribed shows both; lifting it says the unsubscribe stays, and the row stays', async () => {
+    const held: Suppression = { ...row('a@x.test', 'manual'), unsubscribedAt: new Date(Date.now() - 86_400_000).toISOString() };
+    supp.listSuppressions.mockResolvedValue([held]);
+    supp.removeSuppression.mockResolvedValue({ removed: true, suppression: row('a@x.test', 'unsubscribed') });
+    renderPage();
+    await openSuppressions();
+    expect(await screen.findByText('manual block')).toBeTruthy();
+    expect(screen.getByText('unsubscribed')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /^release /i }));
+    await waitFor(() => expect(toasts.success).toHaveBeenCalledWith('Hold on a@x.test lifted. They unsubscribed, so marketing email stays off.'));
+    const arg = confirmFn.mock.calls[0]![0] as { body: string };
+    expect(arg.body).toMatch(/marketing email stays off/i);
+    expect(supp.removeSuppression).toHaveBeenCalledWith(held, { force: false });
+    expect(screen.getByText('unsubscribed')).toBeTruthy();
+    expect(screen.queryByText('manual block')).toBeNull();
+  });
+
+  it('releasing a bounce on someone who unsubscribed: the confirm says the unsubscribe stays; removing it is a second release that says so', async () => {
+    const bounced: Suppression = { ...row('a@x.test', 'bounced'), unsubscribedAt: new Date(Date.now() - 86_400_000).toISOString() };
+    supp.listSuppressions.mockResolvedValue([bounced]);
+    supp.removeSuppression.mockResolvedValueOnce({ removed: true, suppression: row('a@x.test', 'unsubscribed') });
+    renderPage();
+    await openSuppressions();
+    fireEvent.click(await screen.findByRole('button', { name: /^release /i }));
+    await waitFor(() => expect(toasts.success).toHaveBeenCalledWith('a@x.test: block lifted (bounced). They unsubscribed, so marketing email stays off.'));
+    const bodyOf = (n: number): string => (confirmFn.mock.calls[n]![0] as { body: string }).body;
+    expect(bodyOf(0)).toMatch(/lifts one block only \(bounced\).*unsubscribe is a separate release/i);
+    expect(bodyOf(0)).not.toMatch(/will receive marketing email again/i);
+
+    await waitFor(() => expect((screen.getByRole('button', { name: /^release /i }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole('button', { name: /^release /i }));
+    await waitFor(() => expect(confirmFn).toHaveBeenCalledTimes(2));
+    expect(bodyOf(1)).toMatch(/removes their own unsubscribe/i);
+    await waitFor(() => expect(screen.queryByText('a@x.test')).toBeNull());
+  });
+
+  it('releases the row that was clicked: its channel and client are shown and sent, SMS too', async () => {
+    const wide = row('a@x.test', 'manual');
+    const scoped: Suppression = { ...row('a@x.test', 'manual'), key: 't1::#email:a@x.test:org:1', channel: 'email', address: 'a@x.test', senderOrgId: 'org:1' };
+    const sms: Suppression = { ...row('', 'manual'), key: 't1::#sms:+15550100001:org:1', channel: 'sms', address: '+15550100001', senderOrgId: 'org:1' };
+    supp.listSuppressions.mockResolvedValue([wide, scoped, sms]);
+    renderPage();
+    await openSuppressions();
+    expect(await screen.findByText('+15550100001')).toBeTruthy();
+    expect(screen.getByText('Email · every sender')).toBeTruthy();
+    expect(screen.getByText('SMS · only Acme')).toBeTruthy();
+
+    fireEvent.click(screen.getAllByRole('button', { name: /^release a@x\.test/i })[1]!);
+    await waitFor(() => expect(supp.removeSuppression).toHaveBeenCalledWith(scoped, { force: false }));
+    expect((confirmFn.mock.calls[0]![0] as { body: string }).body).toContain('Applies to: only Acme.');
+    await waitFor(() => expect(screen.queryByText('Email · only Acme')).toBeNull());
+    expect(screen.getByText('Email · every sender'), 'the workspace-wide row stays').toBeTruthy();
+
+    await waitFor(() => expect((screen.getByRole('button', { name: /^release \+1555/i }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole('button', { name: /^release \+1555/i }));
+    await waitFor(() => expect(toasts.success).toHaveBeenCalledWith('+15550100001 released — it can receive marketing SMS again (only Acme).'));
+
+    // The request itself names the row.
+    const real = await vi.importActual<typeof SC>('../suppressionsClient.js');
+    const fetched = vi.fn(async (_url: string) => new Response(JSON.stringify({ removed: true }), { status: 200 }));
+    vi.stubGlobal('fetch', fetched);
+    try { await real.removeSuppression(sms, { force: true }); } finally { vi.unstubAllGlobals(); }
+    const url = new URL(fetched.mock.calls[0]![0], 'http://x.test');
+    expect(decodeURIComponent(url.pathname)).toMatch(/\/crm\/suppressions\/\+15550100001$/);
+    expect(Object.fromEntries(url.searchParams)).toEqual({ channel: 'sms', senderOrgId: 'org:1', reason: 'manual', force: 'true' });
+  });
+
+  it('a release that removed nothing never says "released": it says so and reads the list again', async () => {
+    supp.listSuppressions.mockResolvedValueOnce([row('a@x.test', 'manual')]).mockResolvedValueOnce([]);
+    supp.removeSuppression.mockResolvedValue({ removed: false });
+    renderPage();
+    await openSuppressions();
+    fireEvent.click(await screen.findByRole('button', { name: /^release /i }));
+    await waitFor(() => expect(toasts.info).toHaveBeenCalledWith(expect.stringMatching(/nothing was released/i)));
+    expect(toasts.success).not.toHaveBeenCalled();
+    await waitFor(() => expect(supp.listSuppressions).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText(/no suppressed addresses/i)).toBeTruthy();
+  });
+
+  it('a row that changed since it was shown (409): nothing is released, it says so and reads the list again', async () => {
+    const real = await vi.importActual<typeof SC>('../suppressionsClient.js');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: 'conflict', message: 'wire', details: { reason: 'suppression_changed' } }), { status: 409 })));
+    supp.removeSuppression.mockImplementation((...a) => real.removeSuppression(...a));
+    supp.listSuppressions.mockResolvedValueOnce([row('a@x.test', 'bounced')]).mockResolvedValueOnce([row('a@x.test', 'unsubscribed')]);
+    try {
+      renderPage();
+      await openSuppressions();
+      fireEvent.click(await screen.findByRole('button', { name: /^release /i }));
+      await waitFor(() => expect(toasts.info).toHaveBeenCalledWith('a@x.test has changed since this list was loaded, so nothing was released. Check the entry and try again.'));
+    } finally { vi.unstubAllGlobals(); }
+    expect(toasts.error).not.toHaveBeenCalled();
+    expect(await screen.findByText('unsubscribed')).toBeTruthy();
   });
 
   it('Release declined: nothing is called', async () => {

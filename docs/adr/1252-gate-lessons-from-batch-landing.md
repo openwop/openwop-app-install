@@ -100,6 +100,24 @@ only in a pack version.
 > removal of an existing line, a hunk that carries a heading, and every other file are
 > still the author's to resolve.
 
+> **ADDED 2026-12-25: the hook also settles the import-closure allowlist.**
+> `ceilingHistory` in `scripts/distribution-import-closure.allowlist.json` only takes records
+> at the end, so every two PRs that add one clash, and each landing made the others merge
+> main and measure again. On a conflict in that file, `resolve` keeps main's records first
+> and unchanged, merges the two sides' sites and reasons entry by entry (a site one side
+> removed stays removed), and appends one record: the PR's own words, and the count
+> `gen-distribution.mjs` measures on the merged tree. The hook runs before any install, so
+> the measurement may borrow the main checkout's `typescript` package.
+> It never invents. It leaves the conflict to the author when the merged tree has an import
+> neither side lists, or lacks one that is listed; when both sides changed one site or one
+> reason differently; when an old record was rewritten; or when the count moved and the PR
+> gave no reason. An owner gets the same result by hand, during a merge of main:
+> `bash scripts/train-allocate-versions.sh settle-imports`.
+> The PR's words are kept as written, so do not put counts in a record's `why`: the settled
+> note at its end carries the measured ones.
+> MEASURED on two open PRs that clashed on it: #7724 settles at 336 and #7373 at 334 (main
+> had 333), and `gen-distribution.mjs --check` accepts both.
+
 **D4 — the defect-pin vocabulary check skips translation catalogs.** The creative-briefs
 size help, "Leave both empty if it is not fixed yet.", matched "NOT FIXED". The check is
 about prose in tests that blesses a defect; product copy is never that, and rewording
@@ -133,6 +151,6 @@ and the test pins both that none is read and that the catalog that triggered thi
 |---|---|
 | D1 | `scripts/ci.sh` (`# >>> keep-going statics`), `scripts/test-ci-statics-keep-going.sh` |
 | D2 | `scripts/tracegate.mjs` (`isTargetedReason`, `priority.txt`), `*/prioritySequencer.ts`, both `vitest.config.ts` |
-| D3 | `scripts/train-allocate-versions.sh`, `scripts/lib/train-allocate-versions.mjs`, `scripts/test-train-allocate-versions.mjs`, CLAUDE.md correction |
+| D3 | `scripts/train-allocate-versions.sh`, `scripts/lib/train-allocate-versions.mjs`, `scripts/test-train-allocate-versions.mjs`, CLAUDE.md correction; the import-closure allowlist (2026-12-25): `scripts/lib/settle-import-allowlist.mjs`, `scripts/test-merge-train-allocate.sh` |
 | D4 | `backend/typescript/test/defect-pin-vocabulary.test.ts` |
 | D5 | `scripts/ci.sh` (`# >>> keep-going suites`), `scripts/test-ci-suites-keep-going.sh` |

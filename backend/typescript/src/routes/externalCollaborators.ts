@@ -142,11 +142,11 @@ export function registerExternalCollaboratorRoutes(app: Express, storage: Storag
     try {
       res.set('Cache-Control', 'no-store'); // ADR 0887 S4
       const user = await resolveCallerUser(req);
-      const body = (req.body ?? {}) as { message?: unknown; attachmentIds?: unknown };
-      const turn = await runCollaboratorTurn({ storage, grantId: req.params.grantId, userId: user.userId, message: body.message, attachmentIds: body.attachmentIds });
+      const body = (req.body ?? {}) as { message?: unknown; attachmentIds?: unknown; about?: unknown };
+      const turn = await runCollaboratorTurn({ storage, grantId: req.params.grantId, userId: user.userId, message: body.message, attachmentIds: body.attachmentIds, about: body.about });
       if (turn.failed) throw new OpenwopError('service_unavailable', 'The project assistant could not answer. Try again.', 503, {});
       // The run is the firm's: its id is never handed to the outsider.
-      res.json({ reply: turn.reply });
+      res.json({ reply: turn.reply, ...(turn.aboutSent ? { aboutSent: true } : {}) });
     } catch (err) { next(err); }
   });
 

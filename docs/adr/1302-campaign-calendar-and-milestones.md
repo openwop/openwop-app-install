@@ -183,3 +183,6 @@ add it to the `pii` list of the `projects` collection, and to its eraser and exp
 - Production dates are free text. One that is not a real date is counted as `undated`, never dropped silently.
 - A source takes a reader (tenant, person, access), not a web request, so a chat tool can use the same rule as the route.
 - **The campaign read tool's "next 14 days" had no phase. It is part of P2**, with an empty answer when no person is acting.
+- **Follow-up: a releases source.** Site releases (ADR 1366) came after this ADR and can have their own time
+  (`SiteRelease.scheduledAt`). Their pages carry no publish time of their own, so the calendar does not show
+  them yet. A small PR after #7306 adds the source.

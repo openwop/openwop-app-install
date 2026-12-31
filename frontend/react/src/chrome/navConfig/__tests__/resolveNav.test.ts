@@ -14,7 +14,7 @@ import { createElement } from 'react';
 import { describe, it, expect } from 'vitest';
 import { FEATURES, WORKSPACE_NAV, ADMIN_NAV_GROUPS } from '../../features.js';
 import type { FeatureRoute, FeatureTier, IconCmp } from '../../featureTypes.js';
-import { resolveNav, mergeLayers, isCustomId, nextHeaderId } from '../resolveNav.js';
+import { resolveNav, mergeLayers, isCustomId, nextHeaderId, type NavAuthority } from '../resolveNav.js';
 import { EMPTY_MENU_CONFIG, type MenuConfig } from '../types.js';
 
 const allow = () => true;
@@ -216,6 +216,21 @@ describe('resolveNav — boundary-safe group moves', () => {
 
     const root = resolveNav({ features, access: allow, authority: { admin: true, superadmin: true, scopes: [] } });
     expect(root.admin.flatMap((g) => g.items.map((i) => i.to))).toEqual(['/admin', '/root']);
+  });
+
+  // ADR 1377 item 8. Sabotage: leave it out of the workspace menu, or add it to the admin's.
+  it('a website right shows one "Website" entry in the workspace menu and leaves the admin menu as it was', () => {
+    const inMenu = (authority: NavAuthority, user?: MenuConfig) => {
+      const r = resolveNav({ features: FEATURES, access: allow, authority, ...(user ? { user } : {}) });
+      return { workspace: r.workspace.flatMap((g) => g.items.filter((i) => i.to === '/cms').map((i) => [g.id, i.labelKey])), admin: r.admin.flatMap((g) => g.items.map((i) => i.to)) };
+    };
+    const writer: NavAuthority = { admin: false, superadmin: false, scopes: [], holds: (s) => s === 'workspace:read' };
+    expect(inMenu(writer)).toEqual({ workspace: [['Studio', 'websiteLabel']], admin: [] });
+    expect(inMenu({ ...writer, holds: () => false })).toEqual({ workspace: [], admin: [] });
+    expect(inMenu(writer, cfg({ items: { '/cms': { hidden: true } } })).workspace).toEqual([]);
+    const admin = inMenu({ ...writer, admin: true });
+    expect(admin.workspace).toEqual([]);
+    expect(admin.admin.filter((to) => to === '/cms')).toEqual(['/cms']);
   });
 
   it('removes scope-specific destinations without widening superadmin access', () => {

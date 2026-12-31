@@ -162,7 +162,7 @@ export function registerAppBuilderAgentTools(): void {
   // ── The deliverable path: validate → persist → return a real reference. ──
   registerFeatureAgentTool({
     contentTrust: 'untrusted', contentOrigin: 'workspace',
-    effect: 'write',
+    effect: 'write', ownerCheckFirst: true, // an update loads the canvas as the acting person before it writes
     def: {
       name: APP_BUILDER_RENDER_TOOL_ID,
       description:

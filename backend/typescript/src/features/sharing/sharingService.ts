@@ -1560,3 +1560,28 @@ export async function rekeySharingAtRest(): Promise<{ links: number; frames: num
   if (migratedLinks > 0 || migratedFrames > 0) log.info('sharing_rekeyed_at_rest', { migratedLinks, migratedFrames });
   return { links: migratedLinks, frames: migratedFrames };
 }
+
+/** ADR 1227 P5 (PRV-7) — the sharing feature's business export: the workspace's
+ *  share links, each with its per-frame view counts. Left out, as in the subject
+ *  export above: `tokenHash` (the link's credential digest), the recipient and its
+ *  hash (another person) and the verification state. Read through the tenant
+ *  index, with the tenant re-checked on every row. Read only. */
+export async function exportSharingData(tenantId: string): Promise<{ links: Array<Record<string, unknown>> }> {
+  if (!tenantId) return { links: [] };
+  const out: Array<Record<string, unknown>> = [];
+  for (const l of await links.listForTenantIndexed(tenantId)) {
+    if (l.tenantId !== tenantId) continue;
+    const frames = (await frameViews.listByPrefix(`${l.tokenHash}:`))
+      .filter((v) => v.tenantId === tenantId)
+      .sort((a, b) => a.frame - b.frame)
+      .map((v) => ({ frame: v.frame, count: v.count }));
+    out.push({
+      resourceType: l.resourceType, resourceId: l.resourceId, orgId: l.orgId, ...(l.label ? { label: l.label } : {}),
+      createdBy: l.createdBy, createdAt: l.createdAt, ...(l.expiresAt ? { expiresAt: l.expiresAt } : {}),
+      ...(l.maxViews !== undefined ? { maxViews: l.maxViews } : {}), ...(l.viewCount !== undefined ? { viewCount: l.viewCount } : {}),
+      ...(l.lastViewedAt ? { lastViewedAt: l.lastViewedAt } : {}), revoked: l.revoked, ...(l.revokedAt ? { revokedAt: l.revokedAt } : {}),
+      ...(l.adoptedAt ? { adoptedAt: l.adoptedAt } : {}), frameViews: frames,
+    });
+  }
+  return { links: out };
+}

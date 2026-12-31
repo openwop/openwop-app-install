@@ -28,6 +28,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
+import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import { createMember, createOrg } from '../src/host/accessControlService.js';
 import { eraseSubject } from '../src/host/subjectErasure.js';
 import type { Storage } from '../src/storage/storage.js';
@@ -428,7 +429,7 @@ describe('webhooks in a shared workspace belong to its admins', () => {
   };
 
   it('tells the admins of a shared workspace once that nobody is recorded for a webhook', async () => {
-    const { sendUnknownRegistrantNotices, UNKNOWN_REGISTRANT_NOTICE_TYPE } = await import('../src/features/operations/unknownRegistrantNotice.js');
+    const { sendUnknownRegistrantNotices, noticeWhenOperationsTurnsOn, UNKNOWN_REGISTRANT_NOTICE_TYPE } = await import('../src/features/operations/unknownRegistrantNotice.js');
     const { ws, owner, join } = await sharedWorkspace();
     const admin = await join('admin'); const editor = await join('editor');
     await oldHook(ws); await oldHook(ws); await oldHook(editor.home);
@@ -452,6 +453,25 @@ describe('webhooks in a shared workspace belong to its admins', () => {
     expect(JSON.stringify(notices)).not.toMatch(/old\.example\.com|OLD-KEY|shh-old/);
     expect(await told(editor.home), 'a personal workspace has one possible registrant').toEqual([]);
     expect(await told(quiet.ws), 'every webhook there names someone').toEqual([]);
+
+    // A process that stopped after sending and before its marker: the same ids, so nobody is told twice.
+    const markers = new DurableCollection<{ tenantId: string }>('operations:webhook-registrant-notice', (r) => r.tenantId);
+    expect(await markers.get(ws)).toBeTruthy();
+    await markers.delete(ws);
+    await sendUnknownRegistrantNotices(storage);
+    expect(await told(ws)).toHaveLength(2);
+    // With the marker back, a notice an admin deleted does not return.
+    await storage.deleteNotification(notices[0]!.notificationId);
+    expect(await sendUnknownRegistrantNotices(storage)).toBe(0);
+    expect(await told(ws)).toHaveLength(1);
+
+    // Turning it on tells them, with no restart.
+    const later = await sharedWorkspace(); await oldHook(later.ws);
+    noticeWhenOperationsTurnsOn(storage);
+    await saveConfig({ ...d, status: 'off' }, 'test');
+    expect(await told(later.ws), 'turned off').toEqual([]);
+    await saveConfig({ ...d, status: 'on' }, 'test');
+    expect(await told(later.ws), 'turned on').toHaveLength(1);
   });
 
   it('an admin keeps such a webhook, which records them, or deletes it', async () => {

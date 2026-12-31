@@ -5,6 +5,7 @@
  * (the guard that makes a below-cost SKU safe). Gated by the `promotions` toggle.
  */
 import { Button } from '../../ui/Button.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { PageHeader } from '../../ui/PageHeader.js';
@@ -68,7 +69,7 @@ export function PromotionsPage(): JSX.Element {
   const [error, setError] = useState<string | null>(null);
   /** The rows read FAILED — distinct from "this store has none yet". */
   const [rowsFailed, setRowsFailed] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
 
   const [name, setName] = useState('');
   const [type, setType] = useState<PromotionType>('cart_threshold');
@@ -97,20 +98,16 @@ export function PromotionsPage(): JSX.Element {
 
   const add = useCallback(async () => {
     if (!orgId || !name.trim()) return;
-    setBusy(true);
-    try {
-      await createPromotion(orgId, {
-        name: name.trim(), type, reward: { kind: rewardKind, value: rewardValue },
-        ...(type === 'cart_threshold' ? { minSpend } : {}),
-        ...(type === 'product_discount' || type === 'loss_leader' ? { scope: { all: true } } : {}),
-        ...(type === 'loss_leader' ? { budget: { maxDiscount: budget } } : {}),
-        ...(needsCurrency ? { currency } : {}),
-      });
-      setName('');
-      toast.success(t('promotionAdded'));
-      await load(orgId);
-    } catch (e) { toast.error(e instanceof Error ? e.message : t('addFailed')); }
-    finally { setBusy(false); }
+    await createPromotion(orgId, {
+      name: name.trim(), type, reward: { kind: rewardKind, value: rewardValue },
+      ...(type === 'cart_threshold' ? { minSpend } : {}),
+      ...(type === 'product_discount' || type === 'loss_leader' ? { scope: { all: true } } : {}),
+      ...(type === 'loss_leader' ? { budget: { maxDiscount: budget } } : {}),
+      ...(needsCurrency ? { currency } : {}),
+    });
+    setName('');
+    toast.success(t('promotionAdded'));
+    await load(orgId);
   }, [orgId, name, type, rewardKind, rewardValue, minSpend, budget, needsCurrency, currency, load, t]);
 
   const toggleActive = useCallback(async (p: Promotion) => {
@@ -252,6 +249,8 @@ export function PromotionsPage(): JSX.Element {
     );
   }
 
+  const addButton = <Button variant="primary" disabled={!orgId} onClick={() => setAddOpen(true)}>{t('addPromotion')}</Button>;
+
   return (
     <section className="u-grid u-gap-4" data-walkthrough="promotions.page">
       <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('lede')} />
@@ -277,11 +276,15 @@ export function PromotionsPage(): JSX.Element {
           the form and an empty combobox is no better there. */}
       <OrgSelectionState orgs={orgs} orgsFailed={orgsFailed} retry={retryOrgs}
         emptyBody={t('orgsEmptyClause')} failedBody={t('orgsFailedClause')} icon={<ZapIcon />}>
-      <form className="surface-card u-p-4 surface-form" onSubmit={(e) => { e.preventDefault(); void add(); }}>
+      <div className="action-bar u-items-end">
         <SelectField label={t('ui:orgPickerLabel')} value={orgId} onChange={(e) => setOrgId(e.target.value)}>
           {orgs === null ? <option value="">{t('ui:orgPickerLoading')}</option> : null}
           {(orgs ?? []).map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
         </SelectField>
+        {addButton}
+      </div>
+      {addOpen ? (
+        <CreateDialog title={t('addPromotion')} submitLabel={t('addPromotion')} canSubmit={!!orgId && !!name.trim() && formCanFire} onSubmit={add} onClose={() => setAddOpen(false)} errorFallback={t('addFailed')}>
         <TextField label={t('fieldName')} value={name} onChange={(e) => setName(e.target.value)} placeholder={t('namePlaceholder')} required />
         <SelectField label={t('fieldType')} value={type} onChange={(e) => setType(e.target.value as PromotionType)}>
           {FORM_TYPES.map((ty) => <option key={ty} value={ty}>{t(`type_${ty}`)}</option>)}
@@ -320,10 +323,9 @@ export function PromotionsPage(): JSX.Element {
             {CURRENCIES.map((c) => <option key={c} value={c}>{c}</option>)}
           </SelectField>
         ) : null}
-        <Button variant="primary" type="submit" disabled={busy || !orgId || !name.trim() || !formCanFire}>{t('addPromotion')}</Button>
-      </form>
-
-      {type === 'loss_leader' ? <Notice variant="info">{t('lossLeaderHint')}</Notice> : null}
+        {type === 'loss_leader' ? <Notice variant="info">{t('lossLeaderHint')}</Notice> : null}
+        </CreateDialog>
+      ) : null}
 
       {(rows?.length ?? 0) > 3 ? (
         <div className="filterbar" role="group" aria-label={t('filterGroup')}>
@@ -349,7 +351,7 @@ export function PromotionsPage(): JSX.Element {
           ? <SkeletonRows rows={3} columns={[160, 120, 80, 140, 70, 90, 90, 100]} />
           : query
             ? <StateCard icon={<ZapIcon />} title={t('noMatchTitle')} body={t('noMatchBody')} action={<Button variant="secondary" onClick={() => setQuery('')}>{t('clearSearch')}</Button>} />
-            : <StateCard icon={<ZapIcon />} title={t('noPromotionsTitle')} body={t('noPromotionsBody')} />}
+            : <StateCard icon={<ZapIcon />} title={t('noPromotionsTitle')} body={t('noPromotionsBody')} action={addButton} />}
       />
       </OrgSelectionState>
     </section>

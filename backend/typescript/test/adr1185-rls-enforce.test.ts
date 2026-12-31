@@ -302,7 +302,7 @@ function fakeStorage(): { storage: Storage; seen: Array<{ method: string; scope:
     return null;
   };
   const impl: Record<string, unknown> = {};
-  for (const m of ['getRun', 'listRuns', 'claimDispatchOutbox', 'deleteAllTenantData', 'getChatSession', 'listNotifications', 'getAppMeta']) impl[m] = record(m);
+  for (const m of ['getRun', 'listRuns', 'claimDispatchOutbox', 'deleteAllTenantData', 'getChatSession', 'listNotifications', 'getAppMeta', 'appendAudit']) impl[m] = record(m);
   const storage: Storage = Object.assign(Object.create(null), impl);
   return { storage: scopeStorageMethods(storage), seen };
 }
@@ -333,6 +333,21 @@ describe('the storage wrapper', () => {
     ]);
     expect(rlsCensusSnapshot().observed.runs).toEqual(['deleteAllTenantData', 'getRun', 'listRuns']);
     expect(rlsCensusSnapshot().denials.runs ?? []).toEqual([]);
+  });
+
+  it('an audit row that names no tenant is written as the host job audit-host-row, never as the request (ADR 1185 D3)', async () => {
+    const { storage, seen } = fakeStorage();
+    setRlsRuntimeTables({ bind: ['audit_log'], enforced: [] });
+    await runUnderContract(2, async () => {
+      await storage.appendAudit({ timestamp: 't', action: 'host.thing' });
+      await storage.appendAudit({ timestamp: 't', action: 'org.thing', tenantId: 'org:a' });
+      await storage.appendAudit({ timestamp: 't', action: 'org.thing', payload: { tenantId: 'org:a' } });
+    }, () => 'org:a');
+    expect(seen.map((s) => [s.method, s.scope])).toEqual([
+      ['appendAudit', { hostJob: 'audit-host-row' }],
+      ['appendAudit', { tenantId: 'org:a' }],
+      ['appendAudit', { tenantId: 'org:a' }],
+    ]);
   });
 
   it('a call admitted with a tenant keeps it when the response ends while it waits for a connection', async () => {
@@ -438,7 +453,9 @@ describe('the storage wrapper', () => {
       const fn: unknown = Reflect.get(wrapped, m);
       if (typeof fn !== 'function') throw new Error(`${m} is not wrapped`);
       const out = await Promise.resolve(Reflect.apply(fn, wrapped, [])).then(() => 'ran', () => 'refused');
-      if (e.scope.kind === 'host') expect(out, m).toBe('ran'); else { expect(out, m).toBe('refused'); refused += 1; }
+      // A tenant argument with a host reason for "no tenant" (ADR 1185 D3, appendAudit) runs as that host job here.
+      const hostWhenNone = e.scope.kind === 'tenant-arg' && e.scope.hostWhenNone !== undefined;
+      if (e.scope.kind === 'host' || hostWhenNone) expect(out, m).toBe('ran'); else { expect(out, m).toBe('refused'); refused += 1; }
     }
     expect(refused).toBeGreaterThan(30);
   });

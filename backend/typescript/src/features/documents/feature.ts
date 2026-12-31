@@ -11,6 +11,8 @@
  */
 
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportDocumentsData } from './documentsService.js';
 import { registerDocumentsRoutes } from './routes.js';
 import { registerArtifactRoutes } from './artifactRoutes.js';
 import { buildDocumentsSurface, DOCUMENTS_SURFACE_POLICY } from './surface.js';
@@ -49,6 +51,7 @@ import { registerDocumentsShareResolvers } from './shareResolver.js';
 export const documentsFeature: BackendFeature = {
   id: 'documents',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('documents', exportDocumentsData); // ADR 1227 P5
     wireDocumentArtifactSource();
     registerDocumentsShareResolvers(); // core-shrink S2 — this feature owns its share-link resolver(s)
     // ADR 1211 D6 — the owner backfill's `refs` source: the asset tokens each

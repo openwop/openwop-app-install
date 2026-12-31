@@ -31,6 +31,8 @@ function windowFor(req: Request): string | undefined {
   return sinceIsoForDays(windowDaysFor(req));
 }
 import { FORM_SUBMITTED_EVENT, isServerRecordedEvent, recordEvent, listEvents, summarizeForReport, sinceIsoForDays, trendForDays, toEventView, trackingCheck, pageBreakdown } from './analyticsService.js';
+import { pageSpeed, SPEED_DEVICES, type SpeedDevice } from './pageSpeed.js';
+import { aiVisits } from './aiVisits.js';
 import { recordNav, navReport } from './navTelemetryService.js';
 import { notePaywallEvent, isValidPaywallEvent, type PaywallEventInput } from '../../host/paywallFunnel.js';
 import { visitorHashFor } from './visitorIdentity.js';
@@ -53,7 +55,7 @@ import { liveVisitors } from './liveVisitors.js';
 import { offeredVisitorChoices } from '../consent/consentService.js';
 import { resolveExperimentStamp } from './experimentStampResolver.js';
 import { analyticsQuery, AnalyticsBudgetError, AnalyticsBusyError, AnalyticsDeadlineError, AnalyticsEngineUnavailableError, AnalyticsRangeError } from '../../host/analytics/analyticsQuery.js';
-
+import { readAnalyticsExportState } from '../../host/analytics/analyticsExporter.js';
 const FEATURE = { toggleId: 'analytics', label: 'Analytics' };
 /** Most paywall events one beacon may carry (a page shows a handful of locks). */
 const PAYWALL_BATCH_MAX = 50;
@@ -361,6 +363,26 @@ export function registerAnalyticsRoutes(deps: RouteDeps): void {
         throw new OpenwopError('validation_error', 'path must be a page address starting with "/".', 400, { field: 'path' });
       }
       res.json(await pageBreakdown(tenantId, orgId, path, windowDaysFor(req)));
+    } catch (err) { next(err); }
+  });
+
+  // ADR 1377 item 7 — speed by page for one kind of device (phones unless asked).
+  app.get(`${ORG}/page-speed`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await authz(req, 'workspace:read');
+      const device = req.query.device === undefined ? 'mobile' : req.query.device;
+      if (typeof device !== 'string' || !(SPEED_DEVICES as readonly string[]).includes(device)) {
+        throw new OpenwopError('validation_error', `Query \`device\` must be one of: ${SPEED_DEVICES.join(', ')}.`, 400, { field: 'device' });
+      }
+      res.json(await pageSpeed(tenantId, orgId, device as SpeedDevice, windowDaysFor(req)));
+    } catch (err) { next(err); }
+  });
+
+  // ADR 1377 item 19 — visits from AI tools and hits of AI crawlers, by page.
+  app.get(`${ORG}/ai-visits`, async (req, res, next) => {
+    try {
+      const { orgId, tenantId } = await authz(req, 'workspace:read');
+      res.json(await aiVisits(tenantId, orgId, windowDaysFor(req)));
     } catch (err) { next(err); }
   });
 
@@ -672,7 +694,10 @@ export function registerAnalyticsRoutes(deps: RouteDeps): void {
       try {
         const result = await analyticsQuery.eventCountsByTypeAndDay({ tenantId, from, to });
         res.setHeader('Cache-Control', 'private, no-store');
-        res.json({ from: result.from, to: result.to, files: result.files, rows: result.rows });
+        // ADR 1226 D2 — always the warehouse here; `asOf` is the last export, and
+        // closed days with fresh rollups were read from them (`rollupDays`).
+        const asOf = (await readAnalyticsExportState(deps.storage)).lastExportAt;
+        res.json({ from: result.from, to: result.to, files: result.files, rollupDays: result.rollupDays, rows: result.rows, source: 'warehouse', asOf });
       } catch (err) {
         if (err instanceof AnalyticsRangeError) throw new OpenwopError('invalid_request', err.message, 400, {});
         if (err instanceof AnalyticsBudgetError) throw new OpenwopError('invalid_request', err.message, 422, { reason: 'analytics_range_too_large', bytes: err.bytes, maxBytes: err.maxBytes });

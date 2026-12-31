@@ -37,6 +37,7 @@ export function crmActionError(e: unknown, fallbackKey: string): string {
  *  non-transport error). Exported for `revertedErr`, which prefixes it. */
 export function crmActionReason(e: unknown): string | null {
   if (!(e instanceof CrmRequestError)) return null;
+  if (e.reason === 'suppression_list_full') return i18n.t('crm:deleteRefusalListFull');
   const s = e.status;
   if (s === 400) return i18n.t('crm:httpBadRequest');
   if (s === 403) return i18n.t('crm:httpForbidden');

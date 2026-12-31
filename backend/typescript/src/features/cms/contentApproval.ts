@@ -44,7 +44,7 @@ import type { DeciderIdentity } from '../../host/approvalIdentity.js';
 import { hasContentSectionResolver } from '../../host/contentDataSources.js';
 import { getNotificationEmitter } from '../../notifications/emitter.js';
 import { createLogger } from '../../observability/logger.js';
-import { assertLiveUnmoved, assertNoPublishBlockers, assertResolvedPageFits, deliverableSectionsForPage, getContentLanguageSettings, getPage, pagesHeldByRelease, pageTranslationStatus, publishLiveDraft, resolveSharedRefs, transitionPage, type Page } from './cmsService.js';
+import { assertLiveUnmoved, assertReadyForReaders, deliverableSectionsForPage, getContentLanguageSettings, getPage, pagesHeldByRelease, pageTranslationStatus, publishLiveDraft, resolveSharedRefs, transitionPage, type Page } from './cmsService.js';
 import { SYSTEM_SITE_ORG, SYSTEM_SITE_TENANT } from '../../host/systemSite.js';
 import { autonomyToggleOn, findRule, resolveEffectivePolicy } from '../../host/autonomyPolicy/index.js';
 
@@ -380,9 +380,7 @@ async function decideContentPublish(
     // reason as the pin above: `transitionPage('approve')` would refuse anyway,
     // but only after the row was resolved, then reopened. Checked here the row
     // simply stays pending.
-    assertNoPublishBlockers(live);
-    // ADR 1112 Phase E — and the resolved size, for the same reason: refused here, the row stays pending.
-    await assertResolvedPageFits(live);
+    await assertReadyForReaders(live);
     // ADR 1356 correction — the page this draft publishes into moved since it was
     // opened. Refused here, the row stays pending: the reviewer sends it back and the
     // author chooses. (`publishLiveDraft` checks again, against the row it writes.)
@@ -496,9 +494,9 @@ export function registerContentApprovalGate(): void {
  */
 export interface QueueContentApprovalOpts {
   submittedBy?: string;
-  /** A member who CAUSED an actorless run that submitted (separation of duties only —
-   *  never notified; see `PendingApproval.submitterCauses`). */
-  causedBy?: string;
+  /** A member who CAUSED an actorless run that submitted, or everyone else behind the request
+   *  (separation of duties only — never notified; see `PendingApproval.submitterCauses`). */
+  causedBy?: string | readonly string[];
   notify: boolean;
 }
 
@@ -534,7 +532,7 @@ export async function queueContentApproval(
   const outdatedTranslationLocales = await outdatedTranslationLocalesOf(tenantId, orgId, page);
   const text = proposal ?? `Publish CMS page "${page.title}"`;
   const submitters = opts.submittedBy ? [opts.submittedBy] : [];
-  const submitterCauses = opts.causedBy ? [opts.causedBy] : [];
+  const submitterCauses = typeof opts.causedBy === 'string' ? [opts.causedBy].filter(Boolean) : [...(opts.causedBy ?? [])];
   // CMS2-M1 fold-in — a RESUBMIT re-pins the open row rather than being dropped.
   // This used to `return` on any pending row, which was correct while the row
   // carried only a title; with a version pin it is what made an edited

@@ -33,6 +33,10 @@ and the ledger state AT THAT VERSION (`stateAt`), and asks a model for findings:
 else **unexplained**. Findings are stored (`team-ledger:drift`), advisory only:
 **a drift check never blocks or fails a run.**
 
+**Correction, 2026-12-23:** a gate preview is not produced work. It is what an
+approval showed its approvers, and the findings go to the whole project, so the
+check no longer reads it. Work that exists only in a preview is not checked.
+
 Guards (the first unattended model call over produced work):
 - produced text is fenced as untrusted; the model returns findings only;
 - once per run (idempotent), skipped for runs with no produced text;

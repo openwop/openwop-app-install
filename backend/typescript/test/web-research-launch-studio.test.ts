@@ -11,9 +11,10 @@
  *
  * NO PUBLIC NETWORK (grade-tests wave 63): keyless `research()` composes the
  * demo search (a `duckduckgo.com` URL) with a real fetch. That fetch is answered
- * at the product's own seam — `ssrfGuardedFetch` dials undici's `fetch` — by a
- * passthrough mock that stubs ONLY the demo host and records the request; every
- * loopback fetch (the page server below) still goes through the real undici.
+ * at the product's own seam — every guarded fetch dials undici's `fetch` — by a
+ * passthrough mock that stubs ONLY the demo host and records the request. Page
+ * fetches are limited to the public web, so the same mock sends `pages.example` to
+ * the loopback page server below.
  */
 
 import { describe, expect, it, beforeAll, afterAll, vi } from 'vitest';
@@ -23,6 +24,7 @@ import { createApp } from '../src/index.js';
 import { buildHostSurfaceBundle } from '../src/host/inMemorySurfaces.js';
 
 const demoFetches = vi.hoisted(() => [] as string[]);
+const pageServer = vi.hoisted(() => ({ origin: '' }));
 vi.mock('undici', async (importActual) => {
   const real = await importActual<typeof import('undici')>();
   return {
@@ -33,6 +35,7 @@ vi.mock('undici', async (importActual) => {
         demoFetches.push(url);
         return new real.Response('<html><head><title>Demo SERP</title></head><body><p>stubbed demo page</p></body></html>', { status: 200, headers: { 'content-type': 'text/html' } });
       }
+      if (new URL(url).hostname === 'pages.example') return real.fetch(`${pageServer.origin}/`);
       return real.fetch(input, init);
     },
   };
@@ -40,17 +43,13 @@ vi.mock('undici', async (importActual) => {
 
 let server: http.Server;
 let mock: http.Server;
-let mockUrl: string;
+const mockUrl = 'https://pages.example/';
 let BASE: string;
 const TOKEN = 'dev-token';
 
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
   process.env.OPENWOP_AUTH_DISABLE_COOKIES = 'true';
-  // web-research egress is now SSRF-guarded (denies loopback/private by
-  // default); the mock page server below is on 127.0.0.1, so opt into
-  // private egress for the test — same flag the webhook-egress tests use.
-  process.env.OPENWOP_WEBHOOK_ALLOW_PRIVATE = 'true';
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
   mock = http.createServer((_req, res) => {
@@ -58,10 +57,9 @@ beforeAll(async () => {
     res.end('<html><head><title>Test Page</title></head><body><script>ignore()</script><p>Hello readable world.</p></body></html>');
   });
   await new Promise<void>((res) => mock.listen(0, '127.0.0.1', res));
-  mockUrl = `http://127.0.0.1:${(mock.address() as AddressInfo).port}/`;
+  pageServer.origin = `http://127.0.0.1:${(mock.address() as AddressInfo).port}`;
 });
 afterAll(async () => {
-  delete process.env.OPENWOP_WEBHOOK_ALLOW_PRIVATE;
   await new Promise<void>((res) => server.close(() => res()));
   await new Promise<void>((res) => mock.close(() => res()));
 });

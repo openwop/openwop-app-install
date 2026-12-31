@@ -90,8 +90,7 @@
       "sabotage": "docs/qualification/sabotage/adr1167-data-health.patch",
       "why": "The tier-targets branch of the backups check reports status 'ok'; the Postgres env resolves to small-team (targets present), so `byId(r, 'backups').status` is 'ok', not 'unknown'.",
       "confidence": "high",
-      "seed": "scan",
-      "open": "pending-run"
+      "seed": "scan"
     },
     {
       "id": "adr1167-data-health--2",
@@ -318,8 +317,7 @@
       "sabotage": "docs/qualification/sabotage/adr1180-kv-json-copy-postgres-live.patch",
       "why": "The Postgres kvSet passes `false` as the copy flag, so v_json stays NULL and `expect(r.v_json).toEqual({ a: 'x', b: [1, 2] })` fails.",
       "confidence": "high",
-      "seed": "scan",
-      "open": "pending-run"
+      "seed": "scan"
     },
     {
       "id": "adr1180-kv-json-copy-read-guard",
@@ -349,8 +347,7 @@
       "sabotage": "docs/qualification/sabotage/adr1180-kv-version-cas-postgres-live.patch",
       "why": "The Postgres versioned CAS replaces `AND version = $10` with a no-op `$10::bigint IS NOT NULL`, so the stale-version swap after a text ABA succeeds and `refused` is {swapped: true}.",
       "confidence": "high",
-      "seed": "scan",
-      "open": "pending-run"
+      "seed": "scan"
     },
     {
       "id": "adr1180-value-cap",
@@ -668,8 +665,7 @@
       "sabotage": "docs/qualification/sabotage/adr1189-worker-job-names.patch",
       "why": "Drops { job: 'timer-sweep' } from the timer sweep daemon's runUnderWorkerContract call, so the unnamed-call-site list is non-empty (the header's recorded witness).",
       "confidence": "high",
-      "seed": "scan",
-      "open": "pending-run"
+      "seed": "scan"
     },
     {
       "id": "adr1190-secret-envelope-migration",
@@ -916,8 +912,7 @@
       "sabotage": "docs/qualification/sabotage/pgvector-embedder-identity-live.patch",
       "why": "Loosens the exact branch of nearestSql by dropping `embedder_id = $5::text` (ADR 1184's recorded 'predicate loosened'), so A's query also returns b1; the ['a1','a2'] toEqual fails.",
       "confidence": "high",
-      "seed": "scan",
-      "open": "control-red control-red at d4464acef on local PostgreSQL 15.20 + pgvector 0.8.7, unpatched: \"an INVALID index left by a cancelled concurrent build is dropped and rebuilt; a second builder backs off\" fails (got built, expected busy). Finding: the same second-builder back-off as pgvector-hnsw-live."
+      "seed": "scan"
     },
     {
       "id": "pgvector-hnsw-live",
@@ -933,8 +928,7 @@
       "sabotage": "docs/qualification/sabotage/pgvector-hnsw-live.patch",
       "why": "Drops the `st.mine >= $6::int` one-time filter from the ANN branch, so the HNSW branch runs for small namespaces (and exact-only queries) too; the small-namespace `/never executed/` assertion fails.",
       "confidence": "high",
-      "seed": "scan",
-      "open": "control-red control-red at d4464acef on local PostgreSQL 15.20 + pgvector 0.8.7, unpatched: \"ANN results match the exact top-10 with recall >= 0.95\" (measured 0.934) and \"a second builder that does not hold the advisory lock backs off\" (got built, expected busy) fail. The named case went red under the patch, but with a red control that is not a witness. Finding: the live file does not pass here as written."
+      "seed": "scan"
     },
     {
       "id": "pgvector-vector",
@@ -965,8 +959,7 @@
       "sabotage": "docs/qualification/sabotage/ri12-approval-authority-and-retention.patch",
       "why": "approvalAuthorityHolds always returns true, so a former owner's approval is still folded and requireApproval no longer contains the probe tool (header: reds 1 and 3). Header says ADR 1169, the catalog ADR's pre-renumber number (now 1182); RI-12 is the Data A+ tracker item.",
       "confidence": "high",
-      "seed": "scan",
-      "open": "pending-run"
+      "seed": "scan"
     },
     {
       "id": "ri12-approval-authority-and-retention--2",
@@ -981,8 +974,7 @@
       "sabotage": "docs/qualification/sabotage/ri12-approval-authority-and-retention--2.patch",
       "why": "sweepStaleToolApprovals is no longer registered with the retention daemon, so the 31-day-old undecided ask survives runDefaultWindowSweeps and the 'an undecided ask past 30 days' toEqual([]) fails.",
       "confidence": "high",
-      "seed": "scan",
-      "open": "pending-run"
+      "seed": "scan"
     },
     {
       "id": "ri12-commission-orphan-claims",
@@ -1123,8 +1115,7 @@
       "sabotage": "docs/qualification/sabotage/teardown-child-drift-guard.patch",
       "why": "moves agent_run_activity into the ADR 1165 run-child set, which takes it out of tenant introspection (isTenantBulkTable false) with no run_id cascade wired, so it lands in the uncovered list.",
       "confidence": "high",
-      "seed": "scan",
-      "open": "pending-run"
+      "seed": "scan"
     },
     {
       "id": "upgrade-plan",
@@ -1440,8 +1431,7 @@
       "sabotage": "docs/qualification/sabotage/adr1218-qualification-table.patch",
       "why": "The Compose small-team install step is marked passed and names an evidence file that does not exist, so the record would claim a qualification nothing proves.",
       "confidence": "high",
-      "seed": "header",
-      "open": "pending-run"
+      "seed": "header"
     },
     {
       "id": "adr1215-upgrade-fixtures",
@@ -1471,8 +1461,7 @@
       "sabotage": "docs/qualification/sabotage/adr1215-upgrade-fixtures-postgres-live.patch",
       "why": "The same skip as the SQLite row on real Postgres: kv-namespace-stamp never runs, so check 4 fails on 0.23.0-50t (ADR 1215 P5 recorded `1493 rows left`).",
       "confidence": "high",
-      "seed": "scan",
-      "open": "pending-run"
+      "seed": "scan"
     }
   ],
   "excluded": [

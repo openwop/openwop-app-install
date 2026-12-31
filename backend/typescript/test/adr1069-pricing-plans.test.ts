@@ -48,8 +48,9 @@ describe('ADR 1069 D4 pricing.plans — validation', () => {
     const s = v({ tiers: ['pro', 'bogus'], plans: [SOLO] });
     expect(s.data.tiers).toEqual(['pro']);
     expect(v({ plans: [] }).data).not.toHaveProperty('plans');
-    // Bounded like every CMS string: over-long text is capped, not refused.
-    expect((v({ plans: [{ name: 'x'.repeat(81) }] }).data.plans as { name: string }[])[0]!.name).toHaveLength(80);
+    // Bounded like every CMS string: at the limit it is kept, past it refused.
+    expect(v({ plans: [{ name: 'x'.repeat(80) }] }).data.plans).toEqual([expect.objectContaining({ name: 'x'.repeat(80) })]);
+    expect(() => v({ plans: [{ name: 'x'.repeat(81) }] })).toThrow(/at most 80/);
   });
 });
 

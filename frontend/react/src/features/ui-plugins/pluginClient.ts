@@ -21,6 +21,9 @@ export interface ServedPlugin {
   hostApi: HostUiPluginMethod[];
   /** RFC 0130 — canvas-preview plugins: the canvas type id(s) they render. */
   canvasTypes?: string[];
+  /** ADR 1251 — artifact-viewer plugins: the artifact types the host approved this
+   *  plugin to show in chat. Absent when the host's switch is off or it is not listed. */
+  artifactTypes?: string[];
   entryPath: string;
   /** ADR 0840 (RFC 0238 §B) — the frame document the loader mounts by `src`. The
    *  host returns it; the FE never builds a plugin path itself. */

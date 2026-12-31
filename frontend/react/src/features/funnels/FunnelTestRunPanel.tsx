@@ -87,6 +87,7 @@ export function FunnelTestRunPanel({ orgId, funnel }: { orgId: string; funnel: F
                   {' — '}
                   {stop.arrivedBy === 'rule' ? t('testRunByRule', { rule: stop.rule }) : stop.arrivedBy === 'order' ? t('testRunByOrder') : t('testRunByStart')}
                   {stop.outcome ? `; ${t(`testRunSaid_${stop.outcome}`)}` : ''}
+                  {stop.untestedRules ? <span className="muted"> {t('testRunUntested')}</span> : null}
                 </li>
               ))}
             </ol>

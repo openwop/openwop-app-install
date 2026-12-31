@@ -136,7 +136,7 @@ function client() {
     const text = await res.text();
     return { status: res.status, body: JSON.parse(text === '' ? '{}' : text) as Body };
   };
-  return { get: (p: string) => call('GET', p), post: (p: string, b?: unknown) => call('POST', p, b), put: (p: string, b?: unknown) => call('PUT', p, b) };
+  return { get: (p: string) => call('GET', p), post: (p: string, b?: unknown) => call('POST', p, b), put: (p: string, b?: unknown) => call('PUT', p, b), delete: (p: string, b?: unknown) => call('DELETE', p, b), patch: (p: string, b?: unknown) => call('PATCH', p, b) };
 }
 function raw(path: string, host: string): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -291,6 +291,29 @@ describe('ADR 1363 — the site look', () => {
     }
     expect((await user.post(`${base}/undo`, { baseVersion: 1 })).status).toBe(200);
     expect(await raw('/', host)).toBe(plain);
+
+    // ADR 1377 item 8. A reviewer publishes the waiting styles they looked at, and no others.
+    // Sabotage: drop the `draftSavedAt` check, or let two saves carry one stamp.
+    const save = async (width: string) => (await user.put(`${base}/draft`, { brandId: brand.id, style: { width }, baseVersion: 2 })).body as unknown as SiteLookView;
+    const seen = await save('narrow'), newer = await save('wide');
+    expect(newer.draft!.savedAt > seen.draft!.savedAt).toBe(true);
+    // Sabotage: discard without comparing.
+    const blindDrop = await user.delete(`${base}/draft`, { draftSavedAt: seen.draft!.savedAt });
+    expect([blindDrop.status, blindDrop.body]).toMatchObject([409, { details: { reason: 'draft_moved' } }]);
+    const late = await user.post(`${base}/publish`, { baseVersion: 2, draftSavedAt: seen.draft!.savedAt });
+    expect([late.status, late.body]).toMatchObject([409, { details: { reason: 'draft_moved' } }]);
+    expect(await look()).toMatchObject({ version: 2, draft: { style: { width: 'wide' } } });
+    expect((await user.post(`${base}/publish`, { baseVersion: 2, draftSavedAt: newer.draft!.savedAt })).status).toBe(200);
+    expect(await look()).toMatchObject({ version: 3, draft: null, live: { style: { width: 'wide' } } });
+
+    // A brand chosen elsewhere moves the live look and keeps the draft. Who has seen both may
+    // publish it; who names no draft is refused, as before. Sabotage: refuse both, or neither.
+    const kept = (await user.put(`${base}/draft`, { brandId: brand.id, style: { width: 'narrow' }, baseVersion: 3 })).body as unknown as SiteLookView;
+    expect((await user.put(base.replace(/site-look$/, 'site-brand'), { brandId: brand.id })).status).toBe(200);
+    const blind = await user.post(`${base}/publish`, { baseVersion: 4 });
+    expect([blind.status, blind.body]).toMatchObject([409, { details: { reason: 'live_moved' } }]);
+    expect((await user.post(`${base}/publish`, { baseVersion: 4, draftSavedAt: kept.draft!.savedAt })).status).toBe(200);
+    expect(await look()).toMatchObject({ version: 5, draft: null, live: { style: { width: 'narrow' } } });
   });
 
   // ADR 1363 D2. Sabotage: name every font; take a font address from outside the manifest's own

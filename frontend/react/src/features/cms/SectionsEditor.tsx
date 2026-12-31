@@ -21,21 +21,30 @@ import { announce } from '../../ui/announce.js';
 import { isHeroArtVisual, type HeroArtVisual } from './heroArtSpec.js';
 import { SECTION_TYPES, type MediaAssetRef, type Section, type SectionType, type SharedSection, type TranslationStatus } from './cmsClient.js';
 import { withoutDesign } from './cmsSectionFields.js';
+import { TextLimits } from './TextLimits.js';
 import { starterSection } from './sectionStarters.js';
 import { withoutStaleMarks } from './agentUndo.js';
+import { localeLabel } from './contentLocale.js';
+import { servedOverlayTags } from './resolvePreviewLocale.js';
 import { keepingDesign, useDesignLock } from './designPolicy.js';
-
-/** Name a BCP-47 tag in the reader's language (endonym fallback to the tag). */
-export function localeLabel(tag: string): string {
-  try {
-    return new Intl.DisplayNames([tag], { type: 'language' }).of(tag) ?? tag;
-  } catch {
-    return tag;
-  }
-}
 
 /** Section `data` is an open bag; coerce reads to string for inputs. */
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+
+/** What a picture says to somebody who cannot see it: its description, or, ticked on purpose,
+ *  that it is decoration. `named`: this picture is a link or a name, so it needs its words. */
+function AltField({ of, base, set, named = false }: { of: { alt?: unknown; decorative?: unknown }; base?: Record<string, unknown> | undefined; set: (key: 'alt' | 'decorative', value: string | true | undefined) => void; named?: boolean }): JSX.Element | null {
+  const { t } = useTranslation('cms');
+  // A translation has its own description; whether there is one is the base layer's to say.
+  if (base) return base.decorative === true ? null : <label className="u-grid u-gap-1"><span className="u-label-sm">{t('altTextLabel')}</span><input value={str(of.alt)} onChange={(e) => set('alt', e.target.value)} /></label>;
+  const none = !named && of.decorative === true;
+  return (
+    <div className="u-grid u-gap-1">
+      {none ? null : <label className="u-grid u-gap-1"><span className="u-label-sm">{t('altTextLabel')}</span><input value={str(of.alt)} onChange={(e) => set('alt', e.target.value)} /></label>}
+      {named ? null : <label className="u-label-sm"><input type="checkbox" checked={none} onChange={(e) => set('decorative', e.target.checked || undefined)} /> {t('altDecorative')}</label>}
+    </div>
+  );
+}
 
 function MediaTokenField({ value, assets, onChange, label, onPickMedia }: {
   value: string;
@@ -266,7 +275,7 @@ export function SectionFields(props: { section: Section; assets: MediaAssetRef[]
   const [lookInUse] = useState(() => ['tone', 'motion', 'responsive'].some((k) => props.section.data[k] !== undefined));
   return (
     <div className="cms-section-fields">
-      <SectionFieldsBody section={props.section} assets={props.assets} onChange={onChange} onPickMedia={props.onPickMedia} baseData={props.baseData} />
+      <TextLimits type={props.section.type} data={props.section.data} baseData={props.baseData}><SectionFieldsBody section={props.section} assets={props.assets} onChange={onChange} onPickMedia={props.onPickMedia} baseData={props.baseData} /></TextLimits>
       {fillNote ? <p className="u-label-sm u-text-muted" data-alt-fill-note>{fillNote}</p> : null}
       {/* The words come first. These stay closed until wanted, and open where one is in use. */}
       {showTone || showMotion ? (
@@ -459,7 +468,7 @@ function PlayField({ d, onChange }: { d: Record<string, unknown>; onChange: (dat
 /** ADR 1047 — the hero's hub picture: the centre (label, optional eyebrow and
  *  picture with alt text) and 2–8 places, each a label, optional index and an
  *  optional icon slug from the column icon set. */
-function HubFields({ value, onChange, assets, onPickMedia }: { value: unknown; onChange: (v: Record<string, unknown>) => void; assets: MediaAssetRef[]; onPickMedia?: (() => Promise<string | null>) | undefined }): JSX.Element {
+function HubFields({ value, baseData, onChange, assets, onPickMedia }: { value: unknown; baseData: Record<string, unknown> | undefined; onChange: (v: Record<string, unknown>) => void; assets: MediaAssetRef[]; onPickMedia?: (() => Promise<string | null>) | undefined }): JSX.Element {
   const { t } = useTranslation('cms');
   const h = (typeof value === 'object' && value !== null && !Array.isArray(value) ? value : {}) as Record<string, unknown>;
   const c = (typeof h.center === 'object' && h.center !== null ? h.center : {}) as Record<string, unknown>;
@@ -476,7 +485,7 @@ function HubFields({ value, onChange, assets, onPickMedia }: { value: unknown; o
       </div>
       <MediaTokenField value={str(c.imageToken)} assets={assets} onChange={(v) => setCenter({ imageToken: v || undefined })} label={t('hubCenterImageLabel')} onPickMedia={onPickMedia} />
       {str(c.imageToken) ? (
-        <label className="u-grid u-gap-1"><span className="u-label-sm">{t('altTextLabel')}</span><input value={str(c.alt)} onChange={(e) => setCenter({ alt: e.target.value })} /></label>
+        <AltField of={c} base={baseData && {}} set={(k, v) => setCenter({ [k]: v })} />
       ) : null}
       {spokes.map((r, i) => {
         const n = formatNumber(i + 1);
@@ -685,10 +694,10 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
           {str(d.visual) === 'activity' && baseData === undefined ? <DesignOnly><PlayField d={d} onChange={onChange} /></DesignOnly> : null}
           {str(d.visual) === 'flow' ? <FlowFields value={d.flow} onChange={(v) => set('flow', v)} showState={baseData === undefined} /> : null}
           {isHeroArtVisual(str(d.visual)) ? <HeroArtFields visual={str(d.visual) as HeroArtVisual} value={d[str(d.visual)]} onChange={(v) => set(str(d.visual), Object.keys(v).length > 0 ? v : undefined)} showState={baseData === undefined} /> : null}
-          {str(d.visual) === 'hub' ? <HubFields value={d.hub} onChange={(v) => set('hub', v)} assets={assets} onPickMedia={onPickMedia} /> : null}
+          {str(d.visual) === 'hub' ? <HubFields baseData={baseData} value={d.hub} onChange={(v) => set('hub', v)} assets={assets} onPickMedia={onPickMedia} /> : null}
           <MediaTokenField value={str(d.imageToken)} assets={assets} onChange={(v) => set('imageToken', v)} label={t('heroImageLabel')} onPickMedia={onPickMedia} />
           {str(d.imageToken) ? (
-            <label className="u-grid u-gap-1"><span className="u-label-sm">{t('altTextLabel')}</span><input value={str(d.alt)} onChange={(e) => set('alt', e.target.value)} /></label>
+            <AltField of={d} base={baseData} set={set} />
           ) : null}
         </div>
       );
@@ -711,7 +720,7 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
           <HeadFields d={d} set={set} />
           <label className="u-grid u-gap-1"><span className="u-label-sm">{t('videoLedeLabel')}</span><input value={str(d.lede)} onChange={(e) => set('lede', e.target.value)} /></label>
           <MediaTokenField value={str(d.token)} assets={assets} onChange={(v) => set('token', v)} label={t('imageLabel')} onPickMedia={onPickMedia} />
-          <label className="u-grid u-gap-1"><span className="u-label-sm">{t('altTextLabel')}</span><input value={str(d.alt)} onChange={(e) => set('alt', e.target.value)} /></label>
+          <AltField of={d} base={baseData} set={set} />
           <label className="u-grid u-gap-1"><span className="u-label-sm">{t('captionLabel')}</span><input value={str(d.caption)} onChange={(e) => set('caption', e.target.value)} /></label>
           <DesignOnly><label className="u-grid u-gap-1">
             <span className="u-label-sm">{t('imageFrameLabel')}</span>
@@ -737,7 +746,7 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
               `queue` card has no form here (as on the hero) and is kept by key. */}
           <MediaTokenField value={str(d.imageToken)} assets={assets} onChange={(v) => set('imageToken', v || undefined)} label={t('ctaPhotoLabel')} onPickMedia={onPickMedia} />
           {str(d.imageToken) ? (
-            <label className="u-grid u-gap-1"><span className="u-label-sm">{t('altTextLabel')}</span><input value={str(d.alt)} onChange={(e) => set('alt', e.target.value)} /></label>
+            <AltField of={d} base={baseData} set={set} />
           ) : null}
           {/* ADR 1243 D5 — a background film and its poster (both paths on this site);
               it replaces the photo while set. */}
@@ -855,7 +864,7 @@ function SectionFieldsBody({ section, assets, onChange, onPickMedia, baseData }:
                   <MediaTokenField value={c.imageToken ?? ''} assets={assets} onChange={(v) => setCol(i, { imageToken: v || undefined })} label={t('columnImageLabel')} onPickMedia={onPickMedia} />
                   {c.imageToken ? (
                     <div className="u-grid u-gap-1 u-grid-2">
-                      <label className="u-grid u-gap-1"><span className="u-label-sm">{t('altTextLabel')}</span><input value={c.alt ?? ''} onChange={(e) => setCol(i, { alt: e.target.value })} /></label>
+                      <AltField of={c} base={baseData && {}} set={(k, v) => setCol(i, { [k]: v })} named={layout === 'logos'} />
                       <label className="u-grid u-gap-1"><span className="u-label-sm">{t('imageFrameUrlLabel')}</span><input value={c.frameUrl ?? ''} onChange={(e) => setCol(i, { frameUrl: e.target.value || undefined })} placeholder="example.com" /></label>
                     </div>
                   ) : null}
@@ -1694,7 +1703,9 @@ export function AddSectionControl({ sharedSections, onAdd }: {
   );
 }
 
-export function SectionsEditor({ sections, assets, onChange, baseLocale = 'en', locales, onTranslate, onPickMedia, libraryAlt, sharedSections, sharedFailed, onSaveShared, localeState, onSetLocaleState, translationStatus, onConfirmSource, focusRequest, translatorMode, structureElsewhere = false }: {
+export function SectionsEditor({ sections, assets, onChange, baseLocale = 'en', locales, onTranslate, onPickMedia, libraryAlt, sharedSections, sharedFailed, onSaveShared, localeState, onSetLocaleState, translationStatus, onConfirmSource, focusRequest, translatorMode, structureElsewhere = false, openLocale }: {
+  /** The language to open on, when a finding in it brought the person here. */
+  openLocale?: string | undefined;
   sections: Section[];
   assets: MediaAssetRef[];
   onChange: (sections: Section[]) => void;
@@ -1743,11 +1754,13 @@ export function SectionsEditor({ sections, assets, onChange, baseLocale = 'en', 
   structureElsewhere?: boolean;
 }): JSX.Element {
   const { t } = useTranslation('cms');
-  const localeList = locales ?? [];
+  const offered = locales ?? [];
   const showStructure = !translatorMode && !structureElsewhere;
-  const localized = localeList.length > 1;
   // Active edit locale per section (default the base).
-  const [activeLocale, setActiveLocale] = useState<Record<string, string>>({});
+  const [activeLocale, setActiveLocale] = useState<Record<string, string>>(() => (openLocale ? Object.fromEntries(sections.map((s) => [s.sectionId, openLocale])) : {}));
+  /** A stored language the organisation does not offer (yet) shows too: a reader of `pt-BR` gets `pt`, and
+   *  adding a language is refused until such words are finished, removed or withheld (ADR 1377). */
+  const localesOf = (s: Section): string[] => (translatorMode || offered.length === 0 ? offered : [...new Set([...offered, ...Object.keys(s.localizations ?? {}), ...(activeLocale[s.sectionId] ? [activeLocale[s.sectionId]!] : [])])]);
   // `sectionId:locale` currently being AI-translated (disables its button).
   const [translating, setTranslating] = useState<string | null>(null);
   // ADR 0861 D6 (CMSL2UX-3) — `sectionId:locale` being confirmed: disables the
@@ -1825,6 +1838,7 @@ export function SectionsEditor({ sections, assets, onChange, baseLocale = 'en', 
   return (
     <div className="u-grid u-gap-2" ref={rootRef}>
       {sections.map((s, i) => {
+        const localized = localesOf(s).length > 1;
         const active = localized ? (activeLocale[s.sectionId] ?? baseLocale) : baseLocale;
         const onBase = active === baseLocale;
         // The layer SectionFields edits: base `data`, or the locale overlay.
@@ -1884,7 +1898,7 @@ export function SectionsEditor({ sections, assets, onChange, baseLocale = 'en', 
               <LocaleTabs
                 section={s}
                 base={baseLocale}
-                locales={localeList}
+                locales={localesOf(s)}
                 active={active}
                 onPick={(loc) => setActiveLocale((m) => ({ ...m, [s.sectionId]: loc }))}
                 localeState={localeState}
@@ -1938,9 +1952,9 @@ export function SectionsEditor({ sections, assets, onChange, baseLocale = 'en', 
                   >{confirming === `${s.sectionId}:${active}` ? t('confirmSourcePending') : t('confirmSourceAction')}</Button>
                 ) : null}
                 {onSetLocaleState ? (
-                  localeState?.[active] === 'draft' ? (
+                  localeState?.[active] === 'draft' ? (servedOverlayTags({ [active]: {} }, offered, [], baseLocale).size === 0 ? null : (
                     <Button variant="quiet" className="u-w-auto" onClick={() => onSetLocaleState(active, 'published')}>{t('localePublishAction')}</Button>
-                  ) : (
+                  )) : (
                     <Button variant="quiet" className="u-w-auto" onClick={() => onSetLocaleState(active, 'draft')}>{t('localeWithholdAction')}</Button>
                   )
                 ) : null}

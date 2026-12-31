@@ -151,7 +151,8 @@ describe('WF-CONS-14 — the governance decision log holds no raw subject identi
     // CONS-4 legal-hold refusal row.
     // ADR 0657: +2 — `readmitSubject`'s allow row and `deleteSubject`'s mid-request hold
     // deny row (CONS-29); both hash. Raised deliberately, never silently.
-    expect(consent.length).toBe(5);
+    // ADR 1328 D7: +1 — `stopSubjectCharges`' allow row (a charge stopped under a legal hold); it hashes.
+    expect(consent.length).toBe(6);
     for (const s of consent) expect(s.subject).toMatch(/^hashSubjectKey\(/);
   });
 });

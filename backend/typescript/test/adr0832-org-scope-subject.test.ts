@@ -203,6 +203,7 @@ describe('never a grant', () => {
       'host/canvasSurface.ts', // stamped: invoking run's person
       'executor/executor.ts', // threaded into the bundle scope
       'executor/subWorkflowDispatcher.ts', // stamped: parent person
+      'host/runOwnerActor.ts', // ADR 0787 D5: NARROWS only — asks whether the run's person closed its gate themselves; anybody else marks the run "not the owner's"; never a grant
       'features/channels/channelAgentDispatch.ts', // stamped: poster
       'features/kb/surface.ts', // forwarded as SubjectCaller.orgScopeSubject (org filter only)
       'features/agent-knowledge/surface.ts', // ADR 0979 D3: NARROWS only — an ACTORLESS run's retrieve forwards it as SubjectCaller.orgScopeSubject, read only by tenantRetrieve's org filter (without it the run is tenant-trusted); never a subject, so a project-bound corpus stays refused (kb-subject-gate-doors "ADR 0979 D3" causing-member leg)
@@ -260,6 +261,10 @@ describe('never a grant', () => {
       // NARROWS: the fired run's surface calls go through bindRunToClient, which
       // checks THAT person's scope on the exact client org; absent ⇒ refused.
       'features/campaign-ops/reports/schedule.ts',
+      // ADR 0508 correction, rule 6: RENAMES, never grants. It replaces one stored visitor id with the
+      // account that visitor became, only on the fold's own record for the same workspace; what that
+      // person may do is still decided by the readers above, at fire time.
+      'host/movedVisitor.ts',
       // ADR 0787 (note of 2026-12-26): NARROWS only — a run whose workflow a key last changed
       // records its causing member among the people whose scopes narrow the key's own.
       'host/runLimits.ts',

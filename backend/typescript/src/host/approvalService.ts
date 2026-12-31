@@ -21,6 +21,7 @@
 
 import type { PlanExemptScope } from './operatorPlanExemption.js';
 import type { DeciderIdentity } from './approvalIdentity.js';
+import type { MessageAbout } from './messageAbout.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { DurableCollection } from './hostExtPersistence.js';
 import { withRunCauses } from './runLimits.js';
@@ -210,6 +211,10 @@ export interface PendingApproval {
     /** The firm's run the proposal was made in (the audit anchor). Absent when a
      *  section's button made it (ADR 1099 D12): no run, the audit chain names it. */
     runId?: string;
+    /** ADR 1099 D13 — the item it is about: an opaque kind and id, never a label. */
+    about?: MessageAbout;
+    /** The item the approving member put in its place; `null` when they removed it. */
+    aboutChosen?: MessageAbout | null;
     audience?: string;
     /** ADR 1099 P3b — the name the FIRM gave this collaborator when inviting them
      *  (`displayName`), for the review card. Redacted with the collaborator. */
@@ -1276,6 +1281,19 @@ export async function redactApprovalProposal(
   return true;
 }
 
+/** Change a decided `collab-proposal` row without overwriting a write that landed in
+ *  between (an erasure, above all). `change` returns null to leave the row alone. */
+async function amendCollabProposal(tenantId: string, approvalId: string, change: (a: PendingApproval, p: NonNullable<PendingApproval['collabProposal']>) => PendingApproval | null): Promise<PendingApproval | null> {
+  for (let i = 0; i < 5; i++) {
+    const a = await approvals.get(approvalId);
+    if (!a || a.tenantId !== tenantId || a.kind !== 'collab-proposal' || !a.collabProposal) return null;
+    const next = change(a, a.collabProposal);
+    if (!next) return null;
+    if (await approvals.compareAndSwap(a, next)) return next;
+  }
+  throw new Error(`approval ${approvalId} kept changing`);
+}
+
 /**
  * ADR 1099 D6 (P3) — a REJECTED collaborator proposal keeps no copy of the
  * collaborator's words: its `proposal`, `summary` and `payload` are redacted. The ids
@@ -1284,13 +1302,18 @@ export async function redactApprovalProposal(
  * Idempotent. Returns true when the row changed.
  */
 export async function redactRejectedCollabProposal(tenantId: string, approvalId: string): Promise<boolean> {
-  const a = await approvals.get(approvalId);
-  if (!a || a.tenantId !== tenantId || a.kind !== 'collab-proposal' || !a.collabProposal || a.status !== 'rejected') return false;
-  if (a.proposal === ERASED_SUBJECT_SENTINEL && a.collabProposal.summary === ERASED_SUBJECT_SENTINEL) return false;
   // The collaborator's label is the FIRM's name for them, not their words: it stays,
   // so the declined row still says who sent it.
-  await approvals.put({ ...a, proposal: ERASED_SUBJECT_SENTINEL, collabProposal: { ...a.collabProposal, summary: ERASED_SUBJECT_SENTINEL, payload: {} } });
-  return true;
+  return (await amendCollabProposal(tenantId, approvalId, (a, p) => (
+    a.status !== 'rejected' || (a.proposal === ERASED_SUBJECT_SENTINEL && p.summary === ERASED_SUBJECT_SENTINEL)
+      ? null
+      : { ...a, proposal: ERASED_SUBJECT_SENTINEL, collabProposal: { ...p, summary: ERASED_SUBJECT_SENTINEL, payload: {} } }
+  ))) !== null;
+}
+
+/** ADR 1099 D13 — keep what the member chose beside the client's own link. */
+export async function recordCollabAboutChoice(tenantId: string, approvalId: string, about: MessageAbout | null): Promise<PendingApproval | null> {
+  return amendCollabProposal(tenantId, approvalId, (a, p) => (a.status === 'approved' ? { ...a, collabProposal: { ...p, aboutChosen: about } } : null));
 }
 
 /**
@@ -1987,7 +2010,15 @@ export async function createAnonSurfaceWriteApproval(input: {
 /** ADR 1099 D6 (P3) — the collab-proposal decision handler, registered by
  *  `host/collabProposals.ts` at boot. It applies on APPROVE (CAS first) and writes
  *  nothing on REJECT. */
-export type CollabProposalApprovalHandler = AnonSurfaceWriteApprovalHandler;
+export type CollabProposalApprovalHandler = (
+  tenantId: string,
+  approvalId: string,
+  outcome: 'approved' | 'rejected',
+  opts: { decidedByUserId?: string; note?: string; aboutChoice?: CollabAboutChoice },
+) => Promise<{ approval: PendingApproval; changed: boolean } | null>;
+/** ADR 1099 D13 — the link a member chose while approving (`null` removes it), and the
+ *  durable user id it is checked for. */
+export interface CollabAboutChoice { about: MessageAbout | null; userId: string | undefined }
 let collabProposalApprovalHandler: CollabProposalApprovalHandler | null = null;
 export function registerCollabProposalApprovalHandler(fn: CollabProposalApprovalHandler): void {
   collabProposalApprovalHandler = fn;
@@ -3151,9 +3182,11 @@ export async function rejectPendingApprovalForPage(
    * live.
    */
   superseded = false,
+  /** Only these reviews: another page may have taken this id since (`contentApprovalIdsOfPage`). */
+  among?: ReadonlySet<string>,
 ): Promise<void> {
   const pending = (await listApprovals(tenantId, 'pending')).filter(
-    (a) => a.kind === 'content-publish' && a.pageId === pageId,
+    (a) => a.kind === 'content-publish' && a.pageId === pageId && (!among || among.has(a.approvalId)),
   );
   for (const a of pending) {
     await resolveApproval(a.approvalId, { status: 'rejected', note, ...(superseded ? { chainOutcome: 'superseded' as const } : {}) });
@@ -3318,14 +3351,19 @@ async function pruneResolved(tenantId: string, keep = RESOLVED_RETENTION): Promi
   }
 }
 
+/** ADR 1377 — the reviews a page has now, for a cascade that runs after its id may have been taken again. */
+export async function contentApprovalIdsOfPage(tenantId: string, pageId: string): Promise<ReadonlySet<string>> {
+  return new Set((await listApprovals(tenantId)).filter((a) => a.kind === 'content-publish' && a.pageId === pageId).map((a) => a.approvalId));
+}
+
 /** ADR 0859 D6 — a deleted page keeps no review rows. Called by the CMS page delete
  *  AFTER it has closed the page's pending row (the closure is on the governance chain,
  *  which is the durable audit; these rows only served the page's own review read).
  *  Returns how many rows went. */
-export async function deleteResolvedContentApprovalsForPage(tenantId: string, pageId: string): Promise<number> {
+export async function deleteResolvedContentApprovalsForPage(tenantId: string, pageId: string, among?: ReadonlySet<string>): Promise<number> {
   let removed = 0;
   for (const a of await listApprovals(tenantId)) {
-    if (a.kind !== 'content-publish' || a.pageId !== pageId || a.status === 'pending') continue;
+    if (a.kind !== 'content-publish' || a.pageId !== pageId || a.status === 'pending' || (among && !among.has(a.approvalId))) continue;
     await approvals.delete(a.approvalId);
     await approvalsByTenantStatus.delete(approvalIxId(tenantId, a.status, a.approvalId));
     removed += 1;

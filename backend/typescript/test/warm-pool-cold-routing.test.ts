@@ -281,7 +281,7 @@ describe('ADR 1237 P2 — warm/cold routing', () => {
     const files = (readdirSync(join(laneDir, 'test'), { recursive: true }) as string[]).filter((f) => f.endsWith('.ts'));
     expect(files.length).toBeGreaterThan(1000); // a floor: an empty scan cannot pass
     expect(files.filter((f) => /^[^'"`\n]*\bprocess\.env\s*=(?!=)/m.test(stripComments(readFileSync(join(laneDir, 'test', f), 'utf8'))))).toEqual([]);
-  });
+  }, 60_000); // reads every test file: a full gate on the CI VM went past the default 15 s
 
   it('9. the per-file warm reset drops the storage an earlier boot gave the managed provider', () => {
     // Read as text: importing warmReset.ts here would run it inside this file.

@@ -7,7 +7,7 @@
  *    governed route (pause / propose) — the alert itself changed nothing.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, cleanup, act, fireEvent } from '@testing-library/react';
+import { render, screen, cleanup, act, fireEvent, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import type { ReallocationPlanDto, SpendCapDto } from '../campaignIntelClient.js';
 
@@ -51,10 +51,13 @@ describe('SpendCapsPanel (ADR 0952 D2)', () => {
     createSpendCap.mockResolvedValue(CAP);
     render(<MemoryRouter><SpendCapsPanel orgId="org-1" campaigns={[]} /></MemoryRouter>);
     await act(async () => {});
+    fireEvent.click(screen.getByRole('button', { name: 'Add cap' }));
+    const dialog = screen.getByRole('dialog', { name: 'Add cap' });
     fireEvent.change(screen.getByLabelText('Limit'), { target: { value: '12.5' } });
     fireEvent.change(screen.getByLabelText('Currency'), { target: { value: 'kwd' } });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Add cap' })); });
+    await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Add cap' })); });
     expect(createSpendCap).toHaveBeenCalledWith('org-1', { scope: { kind: 'client' }, limitMinor: 12_500, currency: 'KWD', period: 'calendar-month' });
+    expect(screen.queryByRole('dialog'), 'a saved cap closes the dialog').toBeNull();
 
     listSpendCaps.mockResolvedValue([{ ...CAP, state: null }]);
     setSpendCapLimit.mockRejectedValue(new Error('Missing required scope: host:org:manage'));

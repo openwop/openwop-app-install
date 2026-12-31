@@ -34,6 +34,7 @@ import { ProjectClientMessages } from './ProjectClientMessages.js';
 // ADR 0084 correction — notebooks (Sources) + podcasts as project tabs, not standalone.
 import { useFeatureAccess, useFeatureVisible } from '../../featureToggles/FeatureAccessContext.js';
 import { featureProjectTabs } from '../registry.js';
+import { ADOPTER_PROJECT_TABS_LAYER, shapeProjectTabs } from './adopterProjectTabs.js';
 import { featureLazyProjectTabs } from '../featureExtensions.js';
 import { ProjectSourcesPanel } from '../notebooks/NotebooksPage.js';
 import { ProjectPodcastPanel } from '../podcasts/PodcastStudioPage.js';
@@ -128,12 +129,15 @@ export function ProjectDetailPage(): JSX.Element {
   }, [visible, project?.canWrite, project?.myRole]);
   // Core-shrink W2c — a contributed tab may sit right after a visible host tab
   // (`afterHostTab`); the rest follow the host tabs, as before.
-  const TABS: readonly Tab[] = [
+  const ALL_TABS: readonly Tab[] = [
     ...HOST_TABS.flatMap((h) => [h, ...contributed.filter((c) => c.afterHostTab === h).map((c) => c.key)]),
     ...contributed.filter((c) => !c.afterHostTab || !HOST_TABS.includes(c.afterHostTab as HostTab)).map((c) => c.key),
   ];
   const tabParam = searchParams.get('tab');
-  const tab: Tab = TABS.some((id) => id === tabParam) ? (tabParam as Tab) : 'overview';
+  // ADR 1090 P2 — the adopter's order and hidden tabs. A link to a hidden tab still opens it.
+  const TABS: readonly Tab[] = shapeProjectTabs(ALL_TABS, ADOPTER_PROJECT_TABS_LAYER, tabParam);
+  const home = project ? contributed.find((c) => TABS.includes(c.key) && c.isHome?.(project))?.key : undefined;
+  const tab: Tab = TABS.find((id) => id === tabParam) ?? home ?? TABS.find((id) => id === 'overview') ?? TABS[0] ?? 'overview';
   // PROJ-UX-2 — the charter editor (Overview tab) reports its dirty state here,
   // and the ONE `setTab` seam intercepts a tab click that would unmount it: the
   // tab bar sits directly above the editor, so a stray click used to destroy an

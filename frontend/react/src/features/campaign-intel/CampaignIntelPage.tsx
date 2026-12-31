@@ -30,6 +30,7 @@ import {
 } from './campaignIntelClient.js';
 import { SavedPredictionsPanel } from './SavedPredictionsPanel.js';
 import { MultiTouchSection } from './MultiTouchSection.js';
+import { CampaignRevenueSection } from './CampaignRevenueSection.js';
 import { ReconciliationSection } from './ReconciliationSection.js';
 import { CustomerCohortsSection } from './CustomerCohortsSection.js';
 import { AdMapSection } from './AdMapSection.js';
@@ -637,6 +638,7 @@ export function CampaignIntelPage(): JSX.Element {
                 </section>
               ) : null}
 
+              {orgId && attribution ? <CampaignRevenueSection orgId={orgId} /> : null}
               {orgId && attribution ? <MultiTouchSection orgId={orgId} /> : null}
               {orgId && attribution ? <ReconciliationSection orgId={orgId} /> : null}
               {orgId ? <CustomerCohortsSection orgId={orgId} /> : null}

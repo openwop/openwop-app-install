@@ -11,14 +11,19 @@
  * @see docs/adr/0953-social-publishing-and-scheduling.md
  */
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportSocialPosts } from './postService.js';
 import { registerSocialPublishingRoutes, SOCIAL_PUBLISHING_TOGGLE } from './routes.js';
 import { registerSocialPublishingErasure } from './erasure.js';
+import { registerSocialPostCalendar } from './calendarSource.js';
 
 export const socialPublishingFeature: BackendFeature = {
   id: SOCIAL_PUBLISHING_TOGGLE,
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('social-publishing', exportSocialPosts); // ADR 1227 P5
     registerSocialPublishingErasure();
     registerSocialPublishingRoutes(deps);
+    registerSocialPostCalendar(); // ADR-1302 P1 — scheduled posts on the campaign calendar
   },
   toggleDefault: {
     id: SOCIAL_PUBLISHING_TOGGLE,

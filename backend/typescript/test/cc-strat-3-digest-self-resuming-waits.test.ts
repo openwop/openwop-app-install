@@ -25,7 +25,7 @@ beforeEach(async () => { storage = await openStorage('memory://'); __resetRunDig
 async function digestFor(status: RunRecord['status']): Promise<string> {
   const runId = `r-${status}`;
   await storage.insertRun({ runId, workflowId: 'campaign-studio.campaign-orchestration', tenantId: 't1', status, inputs: {}, metadata: {}, configurable: {}, createdAt: now, updatedAt: now } as RunRecord);
-  const out = await resolveRunDigests(storage, { tenantId: 't1', refs: [{ runId, ts: 1, source: 'turn', workflowName: 'Campaign orchestration' }] });
+  const out = await resolveRunDigests(storage, { tenantId: 't1', refs: [{ runId, ts: 1, source: 'turn', workflowName: 'Campaign orchestration' }], mayReadPayload: async () => true });
   const d = out.get(runId);
   return `${d?.headline ?? ''}\n${d?.detail ?? ''}`;
 }

@@ -80,6 +80,8 @@ export const messages = {
   target_rolled_back: "Rolled back",
   apply: "Upgrade",
   applied: "Client upgraded.",
+  keptLongText: "In “{{slot}}”, a text of {{size}} characters was kept whole; its field holds {{max}}.",
+  keptPartOfList: "In “{{slot}}”, a list of {{size}} items holds {{max}}; {{left}} were left out.",
   rollback: "Roll back",
   rolledBack: "Client rolled back.",
   overwriteTitle: "Replace the changes made for {{client}}?",

@@ -1049,12 +1049,19 @@ export async function putSystemEntity(input: {
 }
 
 /** Delete one SYSTEM row (no referrer plan — system types declare no
- *  relationships; the owning feature manages its own domain cascades). */
-export async function deleteSystemEntity(input: { tenantId: string; typeName: string; entityId: string }): Promise<boolean> {
+ *  relationships; the owning feature manages its own domain cascades).
+ *  ADR 1377 — with `matches`, only the row it accepts, and only as it was read: a row that
+ *  took its id in the meantime stays, and the answer is false. */
+export async function deleteSystemEntity(input: { tenantId: string; typeName: string; entityId: string; matches?: (current: EntityRecord) => boolean }): Promise<boolean> {
   const type = await getEntityType(input.tenantId, undefined, input.typeName);
   if (!type?.system) return false;
   const rec = await records.get(recordKeyOf(type.typeId, input.entityId));
   if (!rec || rec.tenantId !== input.tenantId) return false;
+  if (input.matches) {
+    if (!input.matches(rec)) return false;
+    await beforeSystemWrite(type.name, input.tenantId, input.entityId, null);
+    if (!await records.compareAndDelete(rec)) return false;
+  }
   // §Correction (grade-data `ENT-2`) — CLEAN THE INDEXES, like `deleteEntity` does.
   // This path deleted the RECORD only. A system row may carry `termIds` (system
   // types explicitly support them), and `isTermInUse` reads `entity:term-idx`, so
@@ -1064,8 +1071,10 @@ export async function deleteSystemEntity(input: { tenantId: string; typeName: st
   // row carries nothing, so this is safe for the scalar-only system rows too.
   await syncRefIndex(rec, refTargetKeysOf(type, rec.values), []);
   await syncTermIndex(rec, rec.termIds ?? [], []);
-  await beforeSystemWrite(type.name, input.tenantId, input.entityId, null); // ADR 1110 D1 — intent
-  await records.delete(rec.recordKey);
+  if (!input.matches) {
+    await beforeSystemWrite(type.name, input.tenantId, input.entityId, null); // ADR 1110 D1 — intent
+    await records.delete(rec.recordKey);
+  }
   await bumpCount(input.tenantId, type.typeId, -1);
   await afterSystemWrite(type.name, input.tenantId, input.entityId, null);
   emitEntityWritten(input.tenantId, type.name, input.entityId, 'delete');
@@ -1951,3 +1960,21 @@ export async function purgeEntityNamespace(tenantId: string, projectId: string):
 // ADR 1110 D1 — the declared-index module reads stored rows through the kernel's own
 // point read and pager (it must not import this module at runtime).
 configureSystemIndex({ readRow: getSystemEntity, scanRows: (tenantId, typeName) => iterateSystemEntities(tenantId, typeName), countRows: countSystemEntities });
+
+/** ADR 1227 P5 (PRV-7) — the workspace's entity types and relationship rules,
+ *  through each store's tenant index with the tenant re-checked on every row. Read only. */
+export async function exportEntitySchemaRows(tenantId: string): Promise<{ types: EntityTypeRecord[]; relationships: RelationshipRecord[] }> {
+  if (!tenantId) return { types: [], relationships: [] };
+  return {
+    types: (await types.listForTenantIndexed(tenantId)).filter((t) => t.tenantId === tenantId),
+    relationships: (await relationships.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId),
+  };
+}
+
+/** ADR 1227 P5 (PRV-7) — one page of one entity type's rows. Record keys begin with
+ *  `${typeId}|`, so the page is a key range; each row is re-checked for the tenant. */
+export async function exportEntityRecordPage(tenantId: string, typeId: string, page: { afterId?: string; limit: number }): Promise<{ records: EntityRecord[]; lastId?: string }> {
+  const got = await records.listByPrefixPage(`${typeId}|`, page);
+  return { records: got.items.filter((r) => r.tenantId === tenantId), ...(got.lastId ? { lastId: got.lastId } : {}) };
+}
+

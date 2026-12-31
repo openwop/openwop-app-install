@@ -9,6 +9,7 @@ export const messages = {
   scopeTenant: 'Défaut de l’espace',
   scopeMineHint: 'Votre disposition personnelle — vous seul la voyez.',
   scopeTenantHint: 'Le défaut partagé pour tout l’espace (administrateurs uniquement).',
+  scopeTenantHintNamed: 'Le défaut pour toutes les personnes de « {{workspace}} » (administrateurs uniquement).',
   scopeMineConsequence: 'L’aperçu associe la disposition de l’espace à vos modifications personnelles non enregistrées. L’enregistrement ne change que votre menu.',
   scopeTenantConsequence: 'L’aperçu montre ce que les personnes héritent avant leurs préférences. L’enregistrement change le défaut partagé de cet espace.',
   previewTitle: 'Aperçu du menu en direct',

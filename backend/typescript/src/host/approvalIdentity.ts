@@ -12,6 +12,12 @@
  *  - GRANT (`grantIds`, `ref`): eligibility, scopes, the sole-approver exemption.
  *    Uses only the ids on the caller's own request.
  *
+ * One reader outside approvals grants from a pairing made here: `isPersonalWorkspaceOwner`
+ * (`accessControlService.ts`) asks `ownOidcIdFor` whether an account is the person a personal
+ * workspace belongs to. That is safe because the lookup is a point read of that account's OWN
+ * row and answers only when the row is filed in the home its `oidc:` id derives, so nobody can
+ * file one that names another person's workspace. It must never read `refuseIds` or `personOf`.
+ *
  * Never use `refuseIds` to admit someone, or to leave someone out of "is there
  * another approver?": that exemption is a grant.
  *
@@ -86,12 +92,17 @@ export type OwnOidcIdLookup = (userId: string) => Promise<string | undefined>;
 let ownOidcId: OwnOidcIdLookup | undefined;
 export function registerOwnOidcIdLookup(fn: OwnOidcIdLookup): void { ownOidcId = fn; }
 
+/** The `oidc:` id on the row of the account `userId`; undefined for any other id. The
+ *  lookup answers only for a row filed in that id's own home, so the pair is one person. */
+export async function ownOidcIdFor(userId: string): Promise<string | undefined> {
+  return userId.startsWith('user:') ? ownOidcId?.(userId) : undefined;
+}
+
 /** COUNT and REFUSE only: the one key every id of a person leads to. An `oidc:` id
  *  gives its derived user id; a `user:` id gives the same through its own row, so a
  *  row older than the derivation is still one person. Anything else is itself. */
 export async function personOf(ref: string): Promise<string> {
-  const own = ref.startsWith('user:') ? await ownOidcId?.(ref) : undefined;
-  return personKeyOf(own ?? ref);
+  return personKeyOf((await ownOidcIdFor(ref)) ?? ref);
 }
 
 /** The key a stored id is counted under: an `oidc:` id's durable user id, else the

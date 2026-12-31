@@ -52,8 +52,9 @@ describe('rows diagram — validation', () => {
 
   it('caps at eight boxes, needs two, and belongs to the rows layout only', () => {
     const many = Array.from({ length: 12 }, (_, i) => ({ label: `S${i}` }));
-    const capped = (data({ ...ROWS, diagram: { nodes: many } }).diagram as { nodes: { label: string }[] }).nodes;
-    expect(capped.map((n) => n.label), 'the FIRST eight, in order').toEqual(['S0', 'S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7']);
+    expect(() => data({ ...ROWS, diagram: { nodes: many.slice(0, 9) } })).toThrow(/has 9 items and holds at most 8/);
+    const kept = (data({ ...ROWS, diagram: { nodes: many.slice(0, 8) } }).diagram as { nodes: { label: string }[] }).nodes;
+    expect(kept.map((n) => n.label), 'all eight, in order').toEqual(['S0', 'S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7']);
     expect(data({ ...ROWS, diagram: { nodes: [{ label: 'Only' }] } }).diagram).toBeUndefined();
     expect(data({ ...ROWS, layout: 'cards', diagram: { nodes: NODES } }).diagram).toBeUndefined();
   });

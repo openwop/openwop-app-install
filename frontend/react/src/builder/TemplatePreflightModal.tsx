@@ -106,9 +106,11 @@ export function TemplatePreflightModal({
   const asksOrg = variables.some((v) => v.name === 'orgId') && (orgs ?? []).length > 0;
   useEffect(() => {
     if (!asksOrg || !orgs) return;
+    // Come from one client's organisation: the copy is for that client, so its people alone read it.
+    if (clients.some((o) => o.orgId === initialOrgId)) setClientOrgId((c) => c || initialOrgId!);
     const start = orgs.find((o) => o.orgId === initialOrgId) ?? (orgs.length === 1 ? orgs[0] : undefined);
     if (start) setValues((p) => (p['orgId'] ? p : { ...p, orgId: start.orgId }));
-  }, [asksOrg, orgs, initialOrgId]);
+  }, [asksOrg, orgs, clients, initialOrgId]);
 
   // The caller's own connections + the provider labels — best-effort: a fetch
   // failure (or an anon session with none) honestly reads as "not connected".
@@ -291,7 +293,12 @@ export function TemplatePreflightModal({
               <p className="muted u-fs-12">{t('preflightInputsBlurb')}</p>
             </div>
             {asksOrg ? (
-              <SelectField label={t('preflightOrgLabel')} value={String(values['orgId'] ?? '')} onChange={(e) => setValues((p) => ({ ...p, orgId: e.target.value }))}>
+              <SelectField label={t('preflightOrgLabel')} value={String(values['orgId'] ?? '')} onChange={(e) => {
+                const next = e.target.value;
+                // The client goes with the organisation, unless another one was chosen for it.
+                setClientOrgId((c) => (!c || c === values['orgId'] ? (clients.some((o) => o.orgId === next) ? next : '') : c));
+                setValues((p) => ({ ...p, orgId: next }));
+              }}>
                 <option value="">{t('preflightOrgChoose')}</option>
                 {(orgs ?? []).map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
               </SelectField>

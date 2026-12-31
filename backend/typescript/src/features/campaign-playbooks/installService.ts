@@ -385,3 +385,17 @@ export async function eraseInstallers(tenantId: string, forms: ReadonlySet<strin
     return touches ? { ...r, ...(r.pendingUpgrade && forms.has(r.pendingUpgrade.by) ? { pendingUpgrade: { ...r.pendingUpgrade, by: tombstone } } : {}), installedBy: forms.has(r.installedBy) ? tombstone : r.installedBy, history: r.history.map((h) => (forms.has(h.by) ? { ...h, by: tombstone } : h)) } : null;
   })) + (await redactRows(agencyLayers, tenantId, (a) => forms.has(a.updatedBy) ? { ...a, updatedBy: tombstone } : null));
 }
+
+/** ADR 1227 P5 (PRV-7) — the playbook installations of each client org. Read through the tenant index, tenant re-checked
+ *  on every row. Read only. */
+export async function exportPlaybookInstallations(tenantId: string): Promise<PlaybookInstallation[]> {
+  if (!tenantId) return [];
+  return (await installs.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
+}
+
+/** ADR 1227 P5 (PRV-7) — the agency config layer of each playbook. Read through the tenant index, tenant re-checked
+ *  on every row. Read only. */
+export async function exportPlaybookAgencyLayers(tenantId: string): Promise<PlaybookAgencyLayer[]> {
+  if (!tenantId) return [];
+  return (await agencyLayers.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
+}

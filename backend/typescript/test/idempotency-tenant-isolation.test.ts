@@ -713,7 +713,7 @@ describe('ADR 0549 P1 — the route releases a claim it never committed', () => 
 describe('replaySafe — writes a device sends again after being offline', () => {
   const ROUTE = 'POST /host/openwop-app/dock/:id/counts';
   let dock: http.Server; let url: string; let storage: Storage;
-  let runs = 0; let fail = false;
+  let runs = 0; let fail = false; let refuse = false;
   beforeAll(async () => {
     storage = await openStorage('memory://');
     const app = express();
@@ -726,6 +726,7 @@ describe('replaySafe — writes a device sends again after being offline', () =>
       try {
         await replaySafe(ROUTE, storage, req, res, async () => {
           if (fail) throw new Error('disk');
+          if (refuse) return { status: 409, body: { error: 'conflict', message: 'Closed.' } };
           runs += 1; return { status: 201, body: { person: 'Ada', runs } };
         });
       } catch (err) { next(err); }
@@ -756,7 +757,9 @@ describe('replaySafe — writes a device sends again after being offline', () =>
   it('a failed write can be sent again under its key', async () => {
     const key = mine(); runs = 0;
     fail = true; expect((await post(key)).status).toBe(500);
-    fail = false; expect((await post(key)).status).toBe(201);
+    fail = false;
+    refuse = true; expect(await post(key), 'a refusal the route returns').toMatchObject({ status: 409, body: { message: 'Closed.' } });
+    refuse = false; expect((await post(key)).status).toBe(201);
     expect(runs).toBe(1);
   });
 

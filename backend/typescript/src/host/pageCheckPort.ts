@@ -27,6 +27,8 @@ export interface PageCheckResult {
   /** Where it is fixed. */
   sectionId?: string;
   fixOn?: 'section' | 'page';
+  /** The stored language it is in, when that is not the base text. */
+  locale?: string;
 }
 
 export interface PageChecks {

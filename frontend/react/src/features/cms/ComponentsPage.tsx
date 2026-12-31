@@ -33,6 +33,9 @@ import { addPart, addVariant, canAdd, findNode, lookOf, movePart, nodesOf, remov
 import { useDesignPolicy } from './designPolicy.js';
 import { PublicPreviewFrame } from './PublicPreviewFrame.js';
 import { RenderSections } from './SectionRenderer.js';
+import { SYSTEM_SITE_ORG } from './siteOrg.js';
+import { isNotTheirs, SiteNoAccess } from '../../orgs/SiteNoAccess.js';
+import { useCmsOrgAccess, useHereByRight } from './useCmsOrgAccess.js';
 import './componentsPage.css';
 
 function useErrorText(): (e: unknown) => string {
@@ -50,9 +53,11 @@ export function ComponentsPage(): JSX.Element {
   const access = useFeatureAccess('cms-components');
   const { orgs, orgId: chosen, setOrgId, orgsFailed, retry: retryOrgs } = useOrgSelection<Org>(listOrgs, access.enabled);
   const orgId = routeOrgId ?? chosen;
+  const notTheirs = routeOrgId !== SYSTEM_SITE_ORG && isNotTheirs(routeOrgId, orgs);
+  const byRight = useHereByRight();
   return (
     <section className="u-grid u-gap-4">
-      <PageHeader eyebrow={t('headerEyebrow')} title={t('componentsTitle')} lede={t('componentsLede')} actions={
+      <PageHeader eyebrow={t(byRight ? 'nav:websiteLabel' : 'headerEyebrow')} title={t('componentsTitle')} lede={t('componentsLede')} actions={
         !componentId && orgs && orgs.length > 1 ? (
           <select value={orgId} className="u-w-auto" aria-label={t('ui:orgPickerLabel')} onChange={(e) => { setOrgId(e.target.value); void navigate(componentsPath(e.target.value)); }}>
             {orgs.map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
@@ -60,7 +65,7 @@ export function ComponentsPage(): JSX.Element {
         ) : undefined} />
       {!access.enabled ? <StateCard icon={<LayoutGridIcon />} title={t('componentsOffTitle')} body={t('componentsOffBody')} /> : (
         <OrgSelectionState orgs={orgs} orgsFailed={orgsFailed} retry={retryOrgs} emptyBody={t('orgsEmptyClause')} failedBody={t('orgsFailedClause')} icon={<LayoutGridIcon />}>
-          {!orgId ? <Skeleton /> : componentId ? <ComponentDetail key={componentId} orgId={orgId} componentId={componentId} /> : <ComponentList key={orgId} orgId={orgId} />}
+          {notTheirs ? <SiteNoAccess others /> : !orgId || !orgs ? <Skeleton /> : componentId ? <ComponentDetail key={componentId} orgId={orgId} componentId={componentId} /> : <ComponentList key={orgId} orgId={orgId} />}
         </OrgSelectionState>
       )}
     </section>
@@ -80,7 +85,7 @@ function ComponentList({ orgId }: { orgId: string }): JSX.Element {
   const navigate = useNavigate();
   const errorText = useErrorText();
   const all = useComponentsOf(orgId, true);
-  const mayDesign = useDesignPolicy(orgId).policy?.mayDesign !== false;
+  const { mayDesign, mayWrite, translator } = useMayDesign(orgId);
   const [name, setName] = useState('');
   const [from, setFrom] = useState<Starter>('card');
   const [creating, setCreating] = useState(false);
@@ -96,7 +101,7 @@ function ComponentList({ orgId }: { orgId: string }): JSX.Element {
     <>
       {mayDesign ? (
         <div className="action-bar"><Button variant="primary" onClick={() => setCreating(true)}><PlusIcon size={14} /> {t('componentNew')}</Button></div>
-      ) : <Notice variant="info">{t('componentDesignersOnly')}</Notice>}
+      ) : <Notice variant="info">{t(mayWrite ? 'componentDesignersOnly' : translator ? 'lookOnlyTranslator' : 'lookOnly')}</Notice>}
       {creating ? (
         <CreateDialog title={t('componentNew')} submitLabel={t('componentCreate')} canSubmit={name.trim() !== ''} onSubmit={create} onClose={() => setCreating(false)} errorFallback={t('componentActionFailed')}>
           <TextField label={t('componentName')} required maxLength={120} placeholder={t('componentNamePlaceholder')} value={name} onChange={(e) => setName(e.target.value)} />
@@ -107,7 +112,7 @@ function ComponentList({ orgId }: { orgId: string }): JSX.Element {
       ) : null}
       {all.state === 'failed' ? <StateCard announce title={t('componentsLoadFailed')} body={t('releasesLoadFailedBody')} action={<Button variant="secondary" size="sm" onClick={all.retry}>{t('releaseRetry')}</Button>} />
         : all.state === 'loading' ? <SkeletonRows rows={3} columns={['40%', '20%', '40%']} />
-          : all.components.length === 0 ? <StateCard icon={<LayoutGridIcon />} title={t('componentsEmptyTitle')} body={t('componentsEmptyBody')} />
+          : all.components.length === 0 ? <StateCard icon={<LayoutGridIcon />} title={t('componentsEmptyTitle')} body={mayDesign ? t('componentsEmptyBody') : undefined} />
             : <DataTable caption={t('componentsTitle')} columns={columns} rows={all.components} rowKey={(c) => c.componentId} />}
     </>
   );
@@ -120,11 +125,18 @@ const isEdited = (d: Draft, c: PageComponent): boolean => d.name !== c.name || J
 /** The most pages the server brings up to date in one call. */
 const PAGES_AT_ONCE = 100;
 
+/** Components are changed by whoever may write, or by designers where design is locked. */
+function useMayDesign(orgId: string): { mayDesign: boolean; mayWrite: boolean; translator: boolean } {
+  const { canWrite, translator } = useCmsOrgAccess(orgId, null);
+  const mayWrite = canWrite !== false;
+  return { translator, mayDesign: useDesignPolicy(orgId).policy?.mayDesign !== false && mayWrite, mayWrite };
+}
+
 export function ComponentDetail({ orgId, componentId }: { orgId: string; componentId: string }): JSX.Element {
   const { t } = useTranslation('cms');
   const navigate = useNavigate();
   const errorText = useErrorText();
-  const mayDesign = useDesignPolicy(orgId).policy?.mayDesign !== false;
+  const { mayDesign, mayWrite, translator } = useMayDesign(orgId);
   const [c, setC] = useState<PageComponentDetail | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [failed, setFailed] = useState(false);
@@ -206,7 +218,7 @@ export function ComponentDetail({ orgId, componentId }: { orgId: string; compone
         ) : null}
       </div>
       {error ? <Notice variant="error" announce={error}>{error}</Notice> : null}
-      {mayDesign ? null : <Notice variant="info">{t('componentDesignersOnly')}</Notice>}
+      {mayDesign ? null : <Notice variant="info">{t(mayWrite ? 'componentDesignersOnly' : translator ? 'lookOnlyTranslator' : 'lookOnly')}</Notice>}
       {problem ? <Notice variant="warning">{t(problem.at === 'fields' ? 'componentNeedsWords' : 'componentNotReady')}</Notice> : null}
       <fieldset className="cmp-fieldset" disabled={!mayDesign || busy}>
         <TextField label={t('componentName')} required maxLength={120} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
@@ -217,7 +229,7 @@ export function ComponentDetail({ orgId, componentId }: { orgId: string; compone
         <h2 id="component-uses" className="u-fs-16 u-m-0">{t('componentUses')}</h2>
         <p className="u-label-sm u-m-0">{t('componentUsesLede')}</p>
         {c.uses.length === 0 ? <p className="u-m-0">{t('componentUsesNone')}</p> : <Uses orgId={orgId} uses={c.uses} latest={c.version} />}
-        {stale.length > 0 ? <Button variant="secondary" className="u-w-auto" disabled={busy || dirty} onClick={() => void bringUp()}>{t('componentUpdatePages', { count: stale.length })}</Button> : null}
+        {mayWrite && stale.length > 0 ? <Button variant="secondary" className="u-w-auto" disabled={busy || dirty} onClick={() => void bringUp()}>{t('componentUpdatePages', { count: stale.length })}</Button> : null}
         {outcome && outcome.skipped.length > 0 ? (
           <Notice variant="warning" announce={t('componentSkipped')}>
             {t('componentSkipped')}

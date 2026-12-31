@@ -11,7 +11,8 @@
  * project tabs (`features/projects/ProjectDetailPage.tsx`), "Record as decision"
  * recorders (`chat/decisions/useRecordDecision.tsx`) and channel members-pane panels
  * (`chat/conversations/MembersPane.tsx`), and (core-shrink W2) chat mounts
- * (`chat/ChatFeatureMounts.tsx`) and My Profile tabs (`features/profiles/ProfilePage.tsx`).
+ * (`chat/ChatFeatureMounts.tsx`) and My Profile tabs (`features/profiles/ProfilePage.tsx`),
+ * and next steps on a finished run (`chat/RunResultActions.tsx`).
  *
  * A feature declares them on `FrontendFeature.lazyExtensions`
  * (`() => import('./extensions.js').then((m) => m.extensions)`), so its entry-chunk cost is that one line;
@@ -46,6 +47,7 @@ import {
   type FeatureReviewArtifactRenderer,
   type FeatureSharedCanvasViewer,
   type FeatureReviewCardSection,
+  type FeatureRunResultAction,
   type FrontendFeature,
   type ProjectTab,
 } from './registry.js';
@@ -205,4 +207,12 @@ export function featureChatMounts(
   loaded: ReadonlyArray<{ feature: Pick<FrontendFeature, 'id'>; ext: FeatureLazyExtensions }> = LOADED,
 ): Array<FeatureChatMount & { featureId: string }> {
   return loaded.flatMap(({ feature, ext }) => (ext.chatMounts ?? []).map((m) => ({ ...m, featureId: feature.id })));
+}
+
+/** Issue 5793 — next steps on a finished run's card, with their owner, in registry
+ *  order. `loaded` is a test seam (`loadFeatureExtensions(features)`). */
+export function featureRunResultActions(
+  loaded: ReadonlyArray<{ feature: Pick<FrontendFeature, 'id'>; ext: FeatureLazyExtensions }> = LOADED,
+): Array<FeatureRunResultAction & { featureId: string }> {
+  return loaded.flatMap(({ feature, ext }) => (ext.runResultActions ?? []).map((a) => ({ ...a, featureId: feature.id })));
 }

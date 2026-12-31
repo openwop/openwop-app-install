@@ -24,6 +24,7 @@ import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { checkByokChatBudget, recordByokChatUsage } from '../src/aiProviders/byokChatBudget.js';
+import { issueApiKey } from '../src/features/developer-keys/apiKeyService.js';
 import { resolveEnvelopeReasoning } from '../src/host/envelopeReasoningConfig.js';
 import { getUserByokUsage, __resetSettingsStores } from '../src/features/settings/prefsStore.js';
 import { hostExtStorage } from '../src/host/hostExtPersistence.js';
@@ -159,6 +160,38 @@ describe('personal BYOK budget lane (min() with the org backstop)', () => {
     const other = await login(tenantId);
     const otherCheck = await checkByokChatBudget(tenantId, 'anthropic', other.userId);
     expect(otherCheck.personal).toBeUndefined();
+  });
+
+  // ADR 0396 P3 — a run that acts through an API key is under its issuer's budget.
+  it('a call made through a key is under the budget of the person who issued it; an untraced key has only the workspace cap', async () => {
+    await __resetSettingsStores();
+    const tenantId = `org:test-keybudget-${Date.now()}`;
+    const { c, userId } = await login(tenantId);
+    const other = await login(tenantId);
+    const keyOf = async (createdBy: string) => `apikey:${(await issueApiKey({ tenantId, name: 'k', createdBy, scopes: ['runs:create'] })).key.keyId}`;
+    const key = await keyOf(userId);
+    const day = new Date().toISOString().slice(0, 10);
+    const usedBy = async (who: string) => { const u = await getUserByokUsage(tenantId, who, day); return u.inputTokens + u.outputTokens; };
+
+    expect((await checkByokChatBudget(tenantId, 'anthropic', key)).personal, 'no cap set').toBeUndefined();
+    expect((await c.put<PrefsBody>(PREFS, { personalBudget: { dailyTokenCap: 100 } })).status).toBe(200);
+    await recordByokChatUsage(tenantId, 'anthropic', 40, 20, userId);
+    expect((await checkByokChatBudget(tenantId, 'anthropic', key)).personal).toMatchObject({ exceeded: false, used: 60, cap: 100 });
+    await recordByokChatUsage(tenantId, 'anthropic', 40, 20, key);
+    expect([await usedBy(userId), await usedBy(key)], 'counted once, for the person').toEqual([120, 0]);
+    for (const who of [key, userId]) expect((await checkByokChatBudget(tenantId, 'anthropic', who)).personal, who).toMatchObject({ exceeded: true, used: 120, cap: 100 });
+    expect((await checkByokChatBudget(tenantId, 'anthropic', await keyOf(other.userId))).personal, "control: somebody else's key").toBeUndefined();
+
+    const untraced = 'apikey:dk:gone';
+    process.env.OPENWOP_BYOK_DAILY_TOKEN_CAP = '130';
+    try {
+      expect(await checkByokChatBudget(tenantId, 'anthropic', untraced), 'the workspace cap').toMatchObject({ exceeded: false, used: 120, cap: 130 });
+      await recordByokChatUsage(tenantId, 'anthropic', 10, 0, untraced);
+      const after = await checkByokChatBudget(tenantId, 'anthropic', untraced);
+      expect(after, 'its use still counts for the workspace').toMatchObject({ exceeded: true, used: 130 });
+      expect(after.personal).toBeUndefined();
+    } finally { delete process.env.OPENWOP_BYOK_DAILY_TOKEN_CAP; }
+    expect([await usedBy(untraced), await usedBy(userId)]).toEqual([0, 120]);
   });
 });
 

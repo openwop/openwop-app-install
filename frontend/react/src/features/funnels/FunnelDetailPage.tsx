@@ -41,6 +41,8 @@ import { useFormat } from '../../i18n/useFormat.js';
 import { listPages, type Page } from '../cms/cmsClient.js';
 import { listWebinarEvents, type MarketingEvent } from '../webinars/webinarsClient.js';
 import { listForms, type FormDef } from '../forms/formsClient.js';
+import type { AnswerField } from '../forms/AnswerConditionFields.js';
+import { RuleConditionFields, hasAnswerProblem } from './RuleConditionFields.js';
 import { listDomains } from '../custom-domains/domainsClient.js';
 import {
   listOrgs, getFunnel, updateFunnel, deleteFunnel,
@@ -62,7 +64,11 @@ const FunnelFlowCanvas = lazy(() => import('./FunnelFlowCanvas.js').then((m) => 
 /** A step id minted here, so a new step can be linked before its first save. */
 const newStepId = (): string => globalThis.crypto.randomUUID();
 
-interface EditStep { stepId?: string; kind: FunnelStepKind; pageId: string; name?: string; position?: { x: number; y: number } | null; routing?: StepRule[]; webinar?: { marketingEventId: string } | null; application?: { formId: string } | null }
+interface EditStep { stepId?: string; kind: FunnelStepKind; pageId: string; name?: string; position?: { x: number; y: number } | null; routing?: StepRule[]; webinar?: { marketingEventId: string } | null; application?: { formId: string } | null; whenUnavailable?: string | null }
+/** Kinds that wait for their page unless a fallback is named (backend `NEVER_SKIPPED_STEP_KINDS`);
+ *  a checkout takes no fallback at all. */
+const NEVER_SKIPPED: readonly FunnelStepKind[] = ['checkout', 'upsell', 'downsell', 'application'];
+const NO_FIELDS: Readonly<Record<string, AnswerField[]>> = {};
 
 const statusChip = (status: Funnel['status']): string =>
   status === 'published' ? 'chip chip--success' : status === 'archived' ? 'chip chip--muted' : 'chip chip--warning';
@@ -78,6 +84,7 @@ export function FunnelDetailPage(): JSX.Element {
   // rendered regardless of its toggle — and the org effect's `if (!enabled …)`
   // guard was dead the same way, so a disabled feature still hit the network.
   const access = useFeatureAccess('funnels');
+  const comments = useFeatureAccess('comments'); // ADR-1307 D1
   const { funnelId = '' } = useParams<{ funnelId: string }>();
   const navigate = useNavigate();
 
@@ -190,7 +197,7 @@ export function FunnelDetailPage(): JSX.Element {
     try {
       const f = await getFunnel(orgId, funnelId);
       setFunnel(f);
-      resetSteps(f.steps.map((s) => ({ stepId: s.stepId, kind: s.kind, pageId: s.pageId, ...(s.name ? { name: s.name } : {}), ...(s.position ? { position: s.position } : {}), ...(s.routing ? { routing: s.routing } : {}), ...(s.webinar ? { webinar: s.webinar } : {}), ...(s.application ? { application: s.application } : {}) })));
+      resetSteps(f.steps.map((s) => ({ stepId: s.stepId, kind: s.kind, pageId: s.pageId, ...(s.name ? { name: s.name } : {}), ...(s.position ? { position: s.position } : {}), ...(s.routing ? { routing: s.routing } : {}), ...(s.webinar ? { webinar: s.webinar } : {}), ...(s.application ? { application: s.application } : {}), ...(s.whenUnavailable ? { whenUnavailable: s.whenUnavailable } : {}) })));
       setCtaLabel(f.completionCta?.label ?? '');
       setPrimaryHost(f.primaryHostname ?? '');
       setCtaUrl(f.completionCta?.url ?? '');
@@ -327,6 +334,10 @@ export function FunnelDetailPage(): JSX.Element {
     } catch (e) { toast.error(funnelsErrorText(e, t, 'deleteFailed')); }
   }, [funnel, orgId, navigate, t]);
 
+  // The questions of each step's form AS SAVED: a page changed here is known after a save.
+  const answerFields = funnel?.answerFields ?? NO_FIELDS;
+  const fieldsOf = useCallback((stepId: string | undefined): AnswerField[] => (stepId ? answerFields[stepId] : undefined) ?? [], [answerFields]);
+
   const saveSteps = useCallback(async () => {
     if (!funnel) return;
     // FN-B-7 — name the two rejections the server would 400 raw: an unset
@@ -334,6 +345,10 @@ export function FunnelDetailPage(): JSX.Element {
     const unset = editSteps.find((s) => (s.routing ?? []).some((r) => !r.goto));
     if (unset) { toast.error(t('ruleTargetUnset', { step: unset.name || t(`kind_${unset.kind}`) })); return; }
     const ids = new Set(editSteps.map((s) => s.stepId));
+    const unmet = editSteps.find((s) => (s.routing ?? []).some((r) => hasAnswerProblem(r, fieldsOf(s.stepId))));
+    if (unmet) { toast.error(t('ruleAnswerUnmet', { step: unmet.name || t(`kind_${unmet.kind}`) })); return; }
+    const noFallback = editSteps.find((s) => s.whenUnavailable && !ids.has(s.whenUnavailable));
+    if (noFallback) { toast.error(t('fallbackGone', { step: noFallback.name || t(`kind_${noFallback.kind}`) })); return; }
     const dangling = editSteps.find((s) => (s.routing ?? []).some((r) => r.goto && !ids.has(r.goto)));
     if (dangling) { toast.error(t('ruleTargetGone', { step: dangling.name || t(`kind_${dangling.kind}`) })); return; }
     setBusy(true);
@@ -347,7 +362,7 @@ export function FunnelDetailPage(): JSX.Element {
       if (isStaleEdit(e)) await reload();
     }
     finally { setBusy(false); }
-  }, [funnel, orgId, editSteps, reload, t]);
+  }, [funnel, orgId, editSteps, fieldsOf, reload, t]);
 
   const startExperiment = useCallback(async () => {
     if (!funnel || !expStepId || !expChallenger) return;
@@ -539,6 +554,7 @@ export function FunnelDetailPage(): JSX.Element {
         actions={
           <>
             {backLink}
+            {comments.enabled ? <Link className="btn secondary" to={`/comments?${new URLSearchParams({ orgId, resourceType: 'funnels.funnel', resourceId: funnel.funnelId }).toString()}`}>{t('openComments')}</Link> : null}
             <span className={statusChip(funnel.status)}>{t(`status_${funnel.status}`)}</span>
             {orgAccess.canWrite ? <Button variant="danger" onClick={() => void remove()}><TrashIcon size={14} /> {t('common:delete')}</Button> : null}
           </>
@@ -621,6 +637,7 @@ export function FunnelDetailPage(): JSX.Element {
             <FunnelFlowCanvas
               steps={editSteps}
               pageTitle={pageTitle}
+              answerFields={answerFields}
               readOnly={locked}
               onChange={setEditSteps}
               onReplace={(next) => typeSteps(() => next)}
@@ -650,7 +667,7 @@ export function FunnelDetailPage(): JSX.Element {
                 if (i !== ix) return p;
                 // A binding belongs to its own kind only; switching kind drops it (the server refuses a mismatch).
                 const { webinar: _w, application: _a, ...rest } = p;
-                return { ...rest, kind, ...(kind === 'webinar' && p.webinar ? { webinar: p.webinar } : {}), ...(kind === 'application' && p.application ? { application: p.application } : {}) };
+                return { ...rest, kind, ...(kind === 'webinar' && p.webinar ? { webinar: p.webinar } : {}), ...(kind === 'application' && p.application ? { application: p.application } : {}), ...(kind === 'checkout' && p.whenUnavailable ? { whenUnavailable: null } : {}) };
               })); }} disabled={locked}>
                 {FUNNEL_STEP_KINDS.map((k) => <option key={k} value={k}>{t(`kind_${k}`)}</option>)}
               </select>
@@ -717,40 +734,32 @@ export function FunnelDetailPage(): JSX.Element {
             ) : null}
             <div className="u-grid u-gap-1">
               {(s.routing ?? []).map((rule, rIx) => (
-                <span key={rIx} className="action-bar">
-                  <select
-                    value={rule.when?.outcome ?? (rule.when?.utm ? 'utm' : 'always')}
-                    onChange={(e) => {
-                      const v = e.target.value;
-                      if (v === 'always') setRule(ix, rIx, (prev) => ({ goto: prev.goto }));
-                      else if (v === 'utm') setRule(ix, rIx, (prev) => ({ goto: prev.goto, when: { utm: { key: 'source', value: '' } } }));
-                      else setRule(ix, rIx, (prev) => ({ goto: prev.goto, when: { outcome: v as 'accepted' | 'declined' } }));
-                    }}
-                    aria-label={t('ruleConditionLabel', { ix: rIx + 1 })}
-                    disabled={locked}
-                  >
-                    <option value="always">{t('ruleAlways')}</option>
-                    <option value="accepted">{t('ruleAccepted')}</option>
-                    <option value="declined">{t('ruleDeclined')}</option>
-                    <option value="utm">{t('ruleUtm')}</option>
-                  </select>
-                  {rule.when?.utm ? (
-                    <>
-                      <input value={rule.when.utm.key} onChange={(e) => setRule(ix, rIx, (prev) => ({ goto: prev.goto, when: { utm: { key: e.target.value, value: prev.when?.utm?.value ?? '' } } }), true)} placeholder={t('ruleUtmKey')} aria-label={t('ruleUtmKey')} disabled={locked} />
-                      <input value={rule.when.utm.value} onChange={(e) => setRule(ix, rIx, (prev) => ({ goto: prev.goto, when: { utm: { key: prev.when?.utm?.key ?? '', value: e.target.value } } }), true)} placeholder={t('ruleUtmValue')} aria-label={t('ruleUtmValue')} disabled={locked} />
-                    </>
-                  ) : null}
+                <div key={rIx} className="action-bar">
+                  <RuleConditionFields rule={rule} fields={fieldsOf(s.stepId)} disabled={locked} conditionLabel={t('ruleConditionLabel', { ix: rIx + 1 })} onChange={(next, typing) => setRule(ix, rIx, next, typing)} />
                   <span>→</span>
                   <select value={rule.goto} onChange={(e) => setRule(ix, rIx, (prev) => ({ ...prev, goto: e.target.value }))} aria-label={t('ruleGotoLabel', { ix: rIx + 1 })} disabled={locked}>
                     <option value="">{t('pickStep')}</option>
                     {editSteps.filter((_, i2) => i2 !== ix).map((st2, i2) => <option key={st2.stepId ?? i2} value={st2.stepId ?? ''}>{st2.name ?? t(`kind_${st2.kind}`)}</option>)}
                   </select>
                   <Button variant="quiet" onClick={() => setRule(ix, rIx, null)} disabled={locked} aria-label={t('removeRuleLabel', { ix: rIx + 1 })}>{t('common:delete')}</Button>
-                </span>
+                </div>
               ))}
               <span className="action-bar">
                 <Button variant="quiet" onClick={() => setRule(ix, (s.routing ?? []).length, { goto: '' })} disabled={locked || !s.stepId}>{t('addRule')}</Button>
               </span>
+              {/* ADR-1326 D1 — where visitors go while this step's page is not published.
+                  Visitors enter at the first step, so there is nowhere to divert them from. */}
+              {s.kind !== 'checkout' && (ix > 0 || s.whenUnavailable) ? (
+                <label className="u-grid u-gap-1">
+                  <span className="u-label-sm">{t('fieldWhenUnavailable')}</span>
+                  <select value={s.whenUnavailable ?? ''} disabled={locked}
+                    onChange={(e) => { const v = e.target.value; setEditSteps((prev) => prev.map((p, i) => (i === ix ? { ...p, whenUnavailable: v || null } : p))); }}>
+                    <option value="">{t(NEVER_SKIPPED.includes(s.kind) ? 'unavailableStop' : 'unavailableNext')}</option>
+                    {editSteps.filter((o) => o.stepId && o.stepId !== s.stepId && (ix > 0 || o.stepId === s.whenUnavailable)).map((o) => <option key={o.stepId} value={o.stepId}>{o.name ?? t(`kind_${o.kind}`)}</option>)}
+                    {s.whenUnavailable && !editSteps.some((o) => o.stepId === s.whenUnavailable) ? <option value={s.whenUnavailable}>{t('unavailableRemoved')}</option> : null}
+                  </select>
+                </label>
+              ) : null}
             </div>
             <span className="action-bar">
               <Button variant="quiet" onClick={() => setEditSteps((prev) => { const next = prev.slice(); [next[ix - 1], next[ix]] = [next[ix]!, next[ix - 1]!]; return next; })} disabled={ix === 0 || locked} aria-label={t('moveStepUpLabel', { ix: ix + 1 })}><ArrowUpIcon /></Button>

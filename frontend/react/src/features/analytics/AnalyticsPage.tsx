@@ -9,13 +9,17 @@ import { ChatPocket } from '../../chat/ChatPocket.js';
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '../../ui/Button.js';
 import { useTranslation } from 'react-i18next';
+import { useSearchParams } from 'react-router-dom';
 import { formatNumber } from '../../i18n/format.js';
 import { useFormat } from '../../i18n/useFormat.js';
 import { InlineState } from '../../ui/InlineState.js';
 import { TableScroll } from '../../ui/DataTable.js';
 import { PageHeader } from '../../ui/PageHeader.js';
 import { TrackingCheck } from './TrackingCheck.js';
+import { AiVisits } from './AiVisits.js';
+import { PageSpeed } from './PageSpeed.js';
 import { Notice } from '../../ui/Notice.js';
+import { DeepLinkMissNotice } from '../../ui/DeepLinkMissNotice.js';
 import { StateCard } from '../../ui/StateCard.js';
 import { useOrgSelection } from '../../ui/useOrgSelection.js';
 import { OrgSelectionState } from '../../ui/OrgSelectionState.js';
@@ -30,7 +34,7 @@ import { PageBreakdownPanel } from './PageBreakdownPanel.js';
 import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
 import { useOrgEffectiveAccess } from '../../client/useEffectiveAccess.js';
 import { ActivityIcon, GlobeIcon, LockIcon } from '../../ui/icons/index.js';
-import { getEvents, getSummary, listOrgs, type AnalyticsComparison, type AnalyticsEvent, type AnalyticsSummary, type AnalyticsWindow, type Org , getNavReport, type NavReport , getTrend, type TrendPoint, getBehaviorSettings, type BehaviorSettings, setReplayEligibility, type PageVitals } from './analyticsClient.js';
+import { getEvents, getSummary, listOrgs, type AnalyticsComparison, type AnalyticsEvent, type AnalyticsSummary, type AnalyticsWindow, type Org , getNavReport, type NavReport , getTrend, type TrendPoint, getBehaviorSettings, type BehaviorSettings, setReplayEligibility } from './analyticsClient.js';
 
 /** Figure key → event-type filter. 'events'/'sessions' are non-filtering totals. */
 const FIGURE_FILTER: Record<string, AnalyticsEvent['type'] | undefined> = {
@@ -46,10 +50,14 @@ export function AnalyticsPage(): JSX.Element {
   // consented visitors (202, nothing stored, otherwise), so every figure below is
   // a consent-filtered count. Say so rather than present it as all traffic.
   const consentOn = useFeatureAccess('consent').enabled;
+  // ADR 0951 P5 — a link to a heat map names its client. Read once: the heat maps write
+  // the address as filters change, and that must not steer the client picker.
+  const [searchParams] = useSearchParams();
+  const [linkedOrg, setLinkedOrg] = useState(() => searchParams.get('org') ?? '');
   // `.catch(() => setOrgs([]))` rendered the "No organizations — create one
   // first" instruction over a failed read, and left `orgId` '' so the page's
   // own read never started. Both facts, one value.
-  const { orgs, orgId, setOrgId, orgsFailed, retry: retryOrgs } = useOrgSelection<Org>(listOrgs);
+  const { orgs, orgId, setOrgId, orgsFailed, retry: retryOrgs } = useOrgSelection<Org>(listOrgs, true, linkedOrg);
   const [summary, setSummary] = useState<AnalyticsSummary | null>(null);
   const [excludedAutomated, setExcludedAutomated] = useState(0);
   const [comparison, setComparison] = useState<AnalyticsComparison | null>(null);
@@ -155,20 +163,6 @@ export function AnalyticsPage(): JSX.Element {
     { key: 'p75', header: t('vitalP75'), align: 'right', width: '120px', cellClassName: 'u-tabular', sortValue: (r) => r.p75, render: (r) => (r.metric === 'CLS' ? f.number(r.p75) : t('vitalMs', { n: f.number(r.p75) })) },
     { key: 'rating', header: t('vitalRating'), width: '160px', sortValue: (r) => r.rating, render: (r) => <span className={`chip ${r.rating === 'good' ? 'chip--success' : r.rating === 'poor' ? 'chip--danger' : 'chip--warning'}`}>{t(`rating_${r.rating}`)}</span> },
     { key: 'count', header: t('vitalSamples'), align: 'right', width: '100px', cellClassName: 'u-tabular', sortValue: (r) => r.count, render: (r) => f.number(r.count) },
-  ], [t, f]);
-
-  // ADR 1370 D4 — the same readings by page and device.
-  const pageVitalColumns: DataColumn<PageVitals>[] = useMemo(() => [
-    { key: 'path', header: t('colPath'), width: '1fr', sortValue: (r) => r.path, render: (r) => <code>{r.path}</code> },
-    { key: 'device', header: t('vitalDevice'), width: '110px', sortValue: (r) => r.device, render: (r) => t(`vitalDevice_${r.device}`, { defaultValue: t('vitalDevice_unknown') }) },
-    ...(['LCP', 'INP', 'CLS'] as const).map((m): DataColumn<PageVitals> => ({
-      key: m, header: t(`vitalName_${m}`), width: '190px', sortValue: (r) => r.metrics[m]?.p75 ?? -1,
-      render: (r) => {
-        const v = r.metrics[m];
-        if (!v) return <span className="muted">{t('vitalTooFew')}</span>;
-        return <span className={`chip ${v.rating === 'good' ? 'chip--success' : v.rating === 'poor' ? 'chip--danger' : 'chip--warning'}`}>{m === 'CLS' ? f.number(v.p75) : t('vitalMs', { n: f.number(v.p75) })} · {t(`rating_${v.rating}`)}</span>;
-      },
-    })),
   ], [t, f]);
 
   if (access.loading) return <Skeleton />;
@@ -362,6 +356,7 @@ export function AnalyticsPage(): JSX.Element {
           the summary read never starts and `summary` never leaves `null`. */}
       <OrgSelectionState orgs={orgs} orgsFailed={orgsFailed} retry={retryOrgs}
         emptyBody={t('orgsEmptyClause')} failedBody={t('orgsFailedClause')} icon={<GlobeIcon />}>
+      <DeepLinkMissNotice show={Boolean(linkedOrg && orgs && !orgs.some((o) => o.orgId === linkedOrg))} onClear={() => setLinkedOrg('')} />
       {error && !summary ? (
         // R2 AN-SP-1 — a failed summary read used to leave a PERMANENT
         // skeleton. The Notice above carries the message; here we stop
@@ -464,9 +459,6 @@ export function AnalyticsPage(): JSX.Element {
                 caption={t('captionVitals')}
                 initialSort={{ key: 'metric', dir: 'asc' }}
               />
-              {summary.pageVitals && summary.pageVitals.length > 0 ? (
-                <DataTable stack rows={summary.pageVitals} rowKey={(v) => `${v.device} ${v.path}`} columns={pageVitalColumns} caption={t('captionPageVitals')} />
-              ) : null}
             </section>
           ) : null}
 
@@ -474,6 +466,8 @@ export function AnalyticsPage(): JSX.Element {
         </div>
       )}
       </OrgSelectionState>
+      {orgId ? <PageSpeed orgId={orgId} days={days} /> : null}
+      {orgId ? <AiVisits orgId={orgId} days={days} /> : null}
       <NavTelemetrySection />
       {orgId ? <BehaviorCaptureSection orgId={orgId} /> : null}
       {orgId ? <TrackingCheck orgId={orgId} /> : null}

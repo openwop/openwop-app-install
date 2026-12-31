@@ -18,7 +18,7 @@
  *    inputs and never place cache_control INSIDE a tool's `input_schema`.
  *  - WIRE-INVISIBLE. cache_control is an Anthropic request-body detail; it never
  *    reaches an OpenWOP run event or capability. The only run-event touch is the
- *    existing `providerUsage.cacheHit` boolean (set elsewhere).
+ *    `providerUsage.cacheReadTokens`/`cacheWriteTokens` counts (set elsewhere).
  *  - Below Anthropic's minimum cacheable prefix (~1024 tok) the API silently
  *    skips caching — no error, just no benefit. So we always mark; never gate on
  *    a length estimate of our own.

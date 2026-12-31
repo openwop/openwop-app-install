@@ -57,8 +57,10 @@ import {
   verifySlackSignature,
 } from '../src/features/connections/inboundWebhooks.js';
 import { __resetTriggerBridgeStore } from '../src/host/triggerBridgeService.js';
+import { withoutReplyCredentials } from '../src/features/connections/channelReplySecrets.js';
+import { registerWorkflow as registerHostWorkflow } from '../src/host/workflowsRegistry.js';
 import { createOrg, createMember, __resetAccessStores } from '../src/host/accessControlService.js';
-import { createHmac } from 'node:crypto';
+import { createHmac, generateKeyPairSync, sign } from 'node:crypto';
 import type { Storage } from '../src/storage/storage.js';
 
 /** ADR 1214 P2 — the resolver may answer `{ unavailable }`; these cases expect a credential. */
@@ -451,6 +453,55 @@ describe('Inbound provider webhooks (ADR 0024 §6 / Phase C)', () => {
     expect(bad.status).toBe('unauthorized');
     const missing = await handleInboundEvent(deps, { connectionId: 'conn:nope', rawBody: raw, body: JSON.parse(raw), headers: signed(raw, now), now });
     expect(missing.status).toBe('not_found');
+  });
+
+  it('a channel reply credential stays with the host: neither a new run nor an answer gets it', async () => {
+    const wf = 'adr0175.reply-credential';
+    registerHostWorkflow({ workflowId: wf, nodes: [{ nodeId: 'ask', typeId: 'core.interrupt', config: { kind: 'clarification', data: { prompt: 'Which one?' } } }], edges: [] });
+    const connectionId = await freshInbound();
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const signingSecret = Buffer.from(publicKey.export({ format: 'der', type: 'spki' })).subarray(-32).toString('hex');
+    await setInboundConfig({ tenantId: 'tin', connectionId, provider: 'discord', workflowId: wf, signingSecret });
+    const command = async (id: string, words: string) => {
+      const now = Date.now();
+      const ts = String(Math.floor(now / 1000));
+      const raw = JSON.stringify({ id, type: 2, token: `reply-credential-${id}`, channel_id: 'C1', data: { name: 'ask', options: [{ name: 'token', value: words }] } });
+      const out = await handleInboundEvent(deps, {
+        connectionId, rawBody: raw, body: JSON.parse(raw), now,
+        headers: { discordTimestamp: ts, discordSignature: sign(null, Buffer.from(`${ts}${raw}`, 'utf8'), privateKey).toString('hex') },
+      });
+      if (out.status !== 'accepted' || !out.runId) throw new Error(`no run: ${JSON.stringify(out)}`);
+      return out.runId;
+    };
+
+    const runId = await command('i-1', 'which shirt');
+    const open = await vi.waitFor(async () => {
+      const [it_] = await deps.storage.listOpenInterrupts(runId);
+      if (!it_) throw new Error('no question yet');
+      return it_;
+    }, { timeout: 20_000, interval: 50 });
+    const run = await deps.storage.getRun(runId);
+    expect(run?.inputs, 'the message itself arrives whole').toEqual({
+      event: { id: 'i-1', type: 2, channel_id: 'C1', data: { name: 'ask', options: [{ name: 'token', value: 'which shirt' }] } },
+    });
+
+    expect(await command('i-2', 'the blue one')).toBe(runId);
+    await vi.waitFor(async () => { expect((await deps.storage.getRun(runId))?.status).toBe('completed'); }, { timeout: 20_000, interval: 50 });
+    const answered = JSON.stringify((await deps.storage.getInterrupt(open.interruptId))?.resolvedValue);
+    expect(answered).toContain('the blue one');
+    expect(answered).not.toContain('reply-credential-');
+    expect(JSON.stringify(await deps.storage.listEvents(runId, { fromSeq: -1, limit: 1000 }))).not.toContain('reply-credential-');
+  });
+
+  it('drops the reply credentials of every channel, at any depth, and nothing else', () => {
+    expect(withoutReplyCredentials({
+      type: 'function_executed', bot_access_token: 'x', inputs: { note: 'my token is lost' },
+      nested: [{ response_url: 'x', trigger_id: 'x', response_urls: ['x'], assistant: { action_token: 'x', thread_ts: '1.2' } }],
+    })).toEqual({ type: 'function_executed', inputs: { note: 'my token is lost' }, nested: [{ assistant: { thread_ts: '1.2' } }] });
+    expect(withoutReplyCredentials({ responseUrl: 'x', accessToken: 'x', botToken: 'x', 'x-token': 'x', triggerId: 'x', TOKEN: 'x', text: 'hi' }), 'however it is spelled').toEqual({ text: 'hi' });
+    const plain = { update_id: 1, message: { text: 'hi', photo: [{ file_id: 'a', file_unique_id: 'b' }], tokens: 3, token_type: 'bot', tokenType: 'bot' } };
+    expect(withoutReplyCredentials(plain)).toEqual(plain);
+    expect(withoutReplyCredentials(undefined)).toBeNull();
   });
 
   it('teardown drops the config + signing secret so inbound stops accepting', async () => {

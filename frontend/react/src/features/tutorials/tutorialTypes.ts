@@ -97,5 +97,37 @@ export interface TutorialData {
   /** ADR 0488 D7 — routes this tutorial teaches. Drives the contextual
    *  "Teach me this" affordance (`TutorialHint`). Identifiers, not copy. */
   surfaces?: string[];
+  /** ADR 1378 D2 — finer placements than `surfaces`: a route pattern with
+   *  params, a query match, one phase. Read by the hint from the in-tree copy
+   *  only (the server's tutorial rows do not carry them). */
+  placements?: TutorialPlacement[];
   phases: TutorialPhase[];
+}
+
+/**
+ * ADR 1378 D2 — one place a tutorial (or one phase of it) is offered.
+ *
+ * `surfaces` strings keep their meaning (the route or a child of it, `*` for one
+ * segment, `?key=value` for a tab: ADR 0490, 2026-12-26). A
+ * placement says more: `path` is a react-router pattern matched against the
+ * whole address (`/things/:id/budget`), `query` names search params that must
+ * all be present with these values (a tab of a tabbed page: `{ tab: 'money' }`),
+ * `hash` names the fragment of a page that opens one section at a time by it
+ * (`/settings#billing`), and `phase` makes the hint open the tutorial at that phase.
+ */
+export interface TutorialPlacement {
+  /** A react-router path pattern, e.g. `/things/:id/budget`. */
+  path: string;
+  /** Search params that must all match, e.g. `{ tab: 'money' }`. */
+  query?: Readonly<Record<string, string>>;
+  /**
+   * The address's fragment, without the `#`, for a section of a page that opens
+   * one section at a time by its fragment (`/settings#billing`: `'billing'`).
+   * Compared whole, after decoding. Outranks the same match without one.
+   */
+  hash?: string;
+  /** The phase (its `number`) this place teaches. Omitted: the whole tutorial. */
+  phase?: number;
+  /** Also match pages under `path` (the least specific kind of match). */
+  children?: boolean;
 }

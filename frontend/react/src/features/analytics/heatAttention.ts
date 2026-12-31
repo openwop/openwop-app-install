@@ -14,6 +14,42 @@
  */
 import type { HeatmapView, HeatSectionLabel } from './analyticsClient.js';
 
+/** ADR 0951 P5 (BEH-14) — where on the page the time goes. No name from eye tracking is
+ *  used: this measures sections held in view, not where people look. */
+export type ReadingPattern = 'top_heavy' | 'even' | 'skips_ahead' | 'unclear';
+export const PATTERN_MIN_VIEWS = 100;
+export const PATTERN_MIN_SECTIONS = 5;
+/** Share of all time that must fall in the first third of the sections. */
+export const TOP_HEAVY_SHARE = 0.6;
+/** "Even": the section held longest got at most this many times the shortest. */
+export const EVEN_RATIO = 2;
+/** "Skips ahead": a section got more time than at least this many sections above it. */
+export const SKIPPED_SECTIONS = 2;
+
+/**
+ * The pattern, or null when there is too little to say (under 100 page views, or under
+ * five sections whose place on the page is known).
+ *
+ * A section's time is its TOTAL (average × the page views that held it), so a section
+ * few people reached counts for little. A section on the page with no row counts as
+ * zero, but is never called skipped: it may be hidden on the device looked at (ADR 1287),
+ * which the read does not say. The first third is rounded up: two sections of five.
+ */
+export function readingPattern(attention: HeatmapView['attention'], sections: readonly HeatSectionLabel[] | undefined, views: number): ReadingPattern | null {
+  const placed = (sections ?? []).filter((s) => s.position !== undefined).sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+  if (views < PATTERN_MIN_VIEWS || placed.length < PATTERN_MIN_SECTIONS) return null;
+  const time = new Map(attention.map((a) => [a.section, a.avgMs * a.views]));
+  const held = placed.map((s) => time.get(s.id) ?? 0);
+  const total = held.reduce((n, x) => n + x, 0);
+  if (total <= 0) return 'unclear';
+  const top = held.slice(0, Math.ceil(held.length / 3)).reduce((n, x) => n + x, 0);
+  if (top / total >= TOP_HEAVY_SHARE) return 'top_heavy';
+  const least = Math.min(...held);
+  if (least > 0 && Math.max(...held) <= least * EVEN_RATIO) return 'even';
+  if (held.some((x, i) => held.slice(0, i).filter((above) => above > 0 && above < x).length >= SKIPPED_SECTIONS)) return 'skips_ahead';
+  return 'unclear';
+}
+
 export type AttentionLevel = 'hot' | 'warm' | 'cold' | 'none';
 export interface AttentionRow { section: string; level: AttentionLevel; avgMs: number | null; views: number }
 

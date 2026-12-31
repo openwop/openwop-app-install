@@ -204,9 +204,17 @@ export interface MediaAsset {
   /** ADR 1211 D5.1 — the project that owns this asset (`kind: 'project'` only). Its
    *  org is always `orgId`. Absent: owned by the org. Mirrored onto the byte row. */
   ownerSubject?: MediaOwnerSubject;
+  /** ADR-1320 — until this time the library does not show the asset and nothing can use it: whoever
+   *  made it may still remove it. Cleared by `shareHeldAsset`. When it passes, the asset is shown. */
+  heldUntil?: string;
   createdAt: string;
   updatedAt: string;
 }
+
+/** ADR-1320 — how long a held asset stays hidden if nobody says that it stays, so that a server
+ *  that stopped in between hides nothing for good. */
+export const HELD_ASSET_MS = 60 * 60 * 1000;
+const isHeld = (a: Pick<MediaAsset, 'heldUntil'>, at = Date.now()): boolean => a.heldUntil !== undefined && at < Date.parse(a.heldUntil);
 
 /** ADR 0363 P1 — provenance of an asset's alt text. `human` = hand-authored;
  *  `ai` = generated via the vision seam then user-applied; `decorative` = the
@@ -722,7 +730,8 @@ export function parseServeToken(raw: string): string | null {
 }
 
 export function viewAsset(a: MediaAsset): MediaAssetView {
-  return { ...a, serveUrl: mediaStorage.serveUrl(a.serveToken) };
+  const { heldUntil: _internal, ...shown } = a;
+  return { ...shown, serveUrl: mediaStorage.serveUrl(a.serveToken) };
 }
 
 // ── Collections ─────────────────────────────────────────────────────────────
@@ -871,6 +880,8 @@ export async function createAsset(input: {
    *  the dimensions are read without a storage round trip. Absent: read from the stored
    *  bytes' head (`mediaStorage.readHead`), so EVERY create lane gets them. */
   bytes?: Buffer;
+  /** ADR-1320 — SERVER-ONLY: hide it for `HELD_ASSET_MS`, or until `shareHeldAsset`. */
+  held?: boolean;
 }): Promise<MediaAsset> {
   // Capacity (count + bytes) is asserted in the route BEFORE bytes are stored —
   // see assertOrgCapacity — so no over-cap upload reaches here with orphaned bytes.
@@ -913,6 +924,7 @@ export async function createAsset(input: {
     ...(dims ? { width: dims.width, height: dims.height } : {}),
     ...(videoFacts ? { videoFacts } : {}),
     ...(input.ownerSubject ? { ownerSubject: { kind: 'project' as const, id: input.ownerSubject.id } } : {}),
+    ...(input.held ? { heldUntil: new Date(Date.parse(ts) + HELD_ASSET_MS).toISOString() } : {}),
     createdAt: ts,
     updatedAt: ts,
   };
@@ -1082,13 +1094,30 @@ export async function getAssetByServeTokenForTenant(tenantId: string, token: str
   const idx = await tokenIndex.get(key);
   if (idx && idx.tenantId === tenantId) {
     const a = await assets.get(idx.assetId);
-    if (a && a.tenantId === tenantId && a.serveToken === token) return a;
+    if (a && a.tenantId === tenantId && a.serveToken === token) return isHeld(a) ? null : a;
     await tokenIndex.delete(key).catch(() => undefined); // stale row — heal below
   }
   const hit = (await assets.listForTenantIndexed(tenantId)).find((a) => a.tenantId === tenantId && a.serveToken === token);
   if (!hit) return null;
   await tokenIndex.put({ key, tenantId, assetId: hit.assetId }).catch(() => undefined);
-  return hit;
+  return isHeld(hit) ? null : hit;
+}
+
+/** Does `token` serve a held asset? Index only, like the two reads below. */
+async function isHeldToken(tenantId: string, token: string): Promise<boolean> {
+  const idx = await tokenIndex.get(tokenKey(tenantId, token));
+  if (!idx || idx.tenantId !== tenantId) return false;
+  const a = await assets.get(idx.assetId);
+  return !!a && a.tenantId === tenantId && a.serveToken === token && isHeld(a);
+}
+
+/** ADR-1320 — refuse a NEW use of a held asset's serve token; the answer is the one for a file that
+ *  does not exist. `kept`: what the record already shows, and what the caller itself holds. */
+export async function assertNotHeld(tenantId: string, tokens: Iterable<string>, kept: Iterable<string>): Promise<void> {
+  const before = new Set(kept);
+  for (const token of new Set(tokens)) {
+    if (!before.has(token) && (await isHeldToken(tenantId, token))) throw new OpenwopError('not_found', 'Media asset not found.', 404, {});
+  }
 }
 
 /** ADR 1122 P1c — the org that owns a library asset served by `token`: the index
@@ -1235,7 +1264,7 @@ export function unreadableMessage(message: string, subject: string | undefined):
 export async function readTokenAs(tenantId: string, orgId: string, token: string, subject: string | undefined): Promise<Awaited<ReturnType<typeof resolveMediaAsset>>> {
   const e = await resolveMediaAsset(token);
   if (e?.tenantId === HOST_BRAND_TENANT) return e;
-  if (!e || e.tenantId !== tenantId) return null;
+  if (!e || e.tenantId !== tenantId || (await isHeldToken(tenantId, token))) return null;
   const owner = e.orgId ? { orgId: e.orgId, ...(e.ownerSubject ? { ownerSubject: e.ownerSubject } : {}) } : await ownerOfServeTokenIndexed(tenantId, token);
   if (!owner) return e; // no owner is recorded anywhere: the tenant decided
   if (owner.orgId !== tenantId && owner.orgId !== orgId) return null;
@@ -1368,7 +1397,7 @@ export async function mergeAssetMetadataOnDedup(
  *  byte-store rows have neither (the collection's validator now also enforces
  *  this at the persistence boundary; the filter stays as belt-and-braces). */
 export async function listAssetsForTenant(tenantId: string): Promise<MediaAsset[]> {
-  return (await assets.listForTenantIndexed(tenantId)).filter((a) => a.tenantId === tenantId && typeof a.assetId === 'string' && typeof a.orgId === 'string');
+  return (await assets.listForTenantIndexed(tenantId)).filter((a) => a.tenantId === tenantId && typeof a.assetId === 'string' && typeof a.orgId === 'string' && !isHeld(a));
 }
 
 export interface AssetFilter { collectionId?: string; q?: string; tag?: string }
@@ -1381,7 +1410,7 @@ function assetFilter(filter: AssetFilter): (a: MediaAsset) => boolean {
     if (filter.collectionId === UNCATEGORIZED) return a.collectionId === undefined; // server-side uncategorized
     return a.collectionId === filter.collectionId;
   };
-  return (a) => collectionMatch(a) && (!q || a.name.toLowerCase().includes(q)) && (!tag || a.tags.includes(tag));
+  return (a) => !isHeld(a) && collectionMatch(a) && (!q || a.name.toLowerCase().includes(q)) && (!tag || a.tags.includes(tag));
 }
 
 /** The org slice a filter reads: one collection's (`col`), else every asset's (`at`). */
@@ -1453,6 +1482,7 @@ export async function listAssetsPage(tenantId: string, orgId: string, query: Ass
     for (const [i, row] of page.rows.entries()) {
       const a = byId.get(row.id); // a stale marker (row gone) is skipped, like a corrupt row
       if (reads && !(a && (await reads(a)))) continue; // hidden, or gone and so unknown
+      if (a && isHeld(a)) continue; // ADR-1320 — passed over too; `total` counts it for the moment it is held
       seen += 1;
       cursor = row.cursor;
       if (a && keep(a)) out.push(a);
@@ -1498,6 +1528,12 @@ async function opensEveryProject(tenantId: string, orgId: string, subject: strin
 }
 
 export async function getAsset(tenantId: string, orgId: string, assetId: string): Promise<MediaAsset | null> {
+  const a = await storedAsset(tenantId, orgId, assetId);
+  return a && !isHeld(a) ? a : null;
+}
+
+/** `getAsset`, held assets included: for the media service's own bookkeeping. */
+async function storedAsset(tenantId: string, orgId: string, assetId: string): Promise<MediaAsset | null> {
   const a = await assets.get(assetId);
   return a && a.tenantId === tenantId && a.orgId === orgId ? a : null;
 }
@@ -1508,9 +1544,10 @@ export async function getAsset(tenantId: string, orgId: string, assetId: string)
 async function mutateAsset(
   tenantId: string, orgId: string, assetId: string,
   change: (current: MediaAsset) => MediaAsset | null | Promise<MediaAsset | null>,
+  read = getAsset,
 ): Promise<{ asset: MediaAsset; updated: boolean } | null> {
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    const current = await getAsset(tenantId, orgId, assetId);
+    const current = await read(tenantId, orgId, assetId);
     if (!current) return null;
     const next = await change(current);
     if (!next) return { asset: current, updated: false };
@@ -1525,7 +1562,20 @@ async function mutateAsset(
  *  asset. */
 export async function getAssetByIdForTenant(tenantId: string, assetId: string): Promise<MediaAsset | null> {
   const a = await assets.get(assetId);
-  return a && a.tenantId === tenantId ? a : null;
+  return a && a.tenantId === tenantId && !isHeld(a) ? a : null;
+}
+
+/** ADR-1320 — a held asset stays: show it, and let it be found by its bytes (`findAssetByContentHash`).
+ *  Its maker creates it without a hash, so nothing relies on it before this. */
+export async function shareHeldAsset(tenantId: string, orgId: string, assetId: string, contentHash: string): Promise<void> {
+  await mutateAsset(tenantId, orgId, assetId, ({ heldUntil: _over, ...a }) => ({ ...a, contentHash: a.contentHash ?? contentHash }), storedAsset);
+}
+
+/** ADR-1320 — remove an asset its maker does not need. Only while it is still held, with a minute to
+ *  spare: until then nothing can have used it. Later somebody may have, so it stays. */
+export async function dropHeldAsset(tenantId: string, orgId: string, assetId: string): Promise<boolean> {
+  const a = await storedAsset(tenantId, orgId, assetId);
+  return !!a && isHeld(a, Date.now() + 60_000) && removeAsset(a);
 }
 
 export async function updateAsset(
@@ -1629,7 +1679,11 @@ export async function updateAsset(
  */
 export async function deleteAsset(tenantId: string, orgId: string, assetId: string): Promise<boolean> {
   const a = await getAsset(tenantId, orgId, assetId);
-  if (!a) return false;
+  return a !== null && removeAsset(a);
+}
+
+async function removeAsset(a: MediaAsset): Promise<boolean> {
+  const { tenantId, orgId, assetId } = a;
   // MED2-R3 — refuse ONLY when the bytes are someone else's and therefore stay
   // reachable. `absent` means there is nothing left to leak, so the row must
   // stay deletable: treating it as a failure (the first cut did) left an asset
@@ -1785,7 +1839,7 @@ export async function syncUsageRefs(
       // "de-referenced" and empty a valid "where used" edge. Confirm via the
       // authoritative point `get` before deleting: a live asset whose token is
       // still referenced is refreshed instead.
-      const live = await getAsset(tenantId, orgId, row.assetId);
+      const live = await storedAsset(tenantId, orgId, row.assetId);
       if (live && tokenSet.has(live.serveToken)) {
         await usageRefs.put({ ...row, refLabel: ref.label, lastSeenAt: now });
       } else {
@@ -1939,7 +1993,7 @@ export async function selectAssets(tenantId: string, orgId: string, criteria: Se
   // (score → updatedAt → assetId), and the recency normalization depends only
   // on the pool's CONTENTS, which are identical.
   const pool = (await assetsForOrg(tenantId, orgId)).filter((a) =>
-    a.contentType.startsWith('image/')
+    a.contentType.startsWith('image/') && !isHeld(a)
     && (!criteria.collectionId || a.collectionId === criteria.collectionId));
   // ADR 1211 D5.1 — a project's private assets never enter the ranking for a
   // caller who cannot read the project.
@@ -2080,4 +2134,21 @@ export async function generateAltText(tenantId: string, orgId: string, assetId: 
   if (/^decorative[.!\s]*$/i.test(text)) return { assetId, altText: '' };
   if (!text) throw new OpenwopError('internal_error', 'The vision model returned no usable alt-text.', 502, { assetId });
   return { assetId, altText: text };
+}
+
+/** ADR 1227 P5 (PRV-7) — the media business export: folders, library assets and
+ *  their "used by" edges, through each store's tenant index with the tenant
+ *  re-checked on every row. An asset's bytes stay in object storage and the row
+ *  carries its storage ref; its `serveToken` is a credential and is removed. The
+ *  token-hash lookup is derived from the assets, and the daily upload budget is
+ *  operational; both stay out. The bytes themselves (`media:bytes`, keyed by the
+ *  serve token) are not in this export: handing them back needs a byte manifest
+ *  the door can stream, recorded as open in ADR 1227 P5. Read only. */
+export async function exportMediaData(tenantId: string): Promise<{ folders: MediaCollection[]; assets: Array<Omit<MediaAsset, 'serveToken'>>; usage: MediaUsageRef[] }> {
+  if (!tenantId) return { folders: [], assets: [], usage: [] };
+  return {
+    folders: (await collections.listForTenantIndexed(tenantId)).filter((c) => c.tenantId === tenantId),
+    assets: (await assets.listForTenantIndexed(tenantId)).filter((a) => a.tenantId === tenantId).map((a) => { const out: Partial<MediaAsset> = { ...a }; delete out.serveToken; return out as Omit<MediaAsset, 'serveToken'>; }),
+    usage: (await usageRefs.listForTenantIndexed(tenantId)).filter((u) => u.tenantId === tenantId),
+  };
 }

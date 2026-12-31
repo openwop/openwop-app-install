@@ -60,6 +60,14 @@ export function isPersonalTenantId(tenantId: string | undefined): tenantId is st
   return tenantId !== undefined && (tenantId.startsWith('user:') || tenantId.startsWith('anon:'));
 }
 
+/** The job's workspace, when it is the caller's own personal one: the stamp
+ *  `routes/runs.ts` puts on a run they start by hand (ADR 0627 D3). Asked of the JOB's
+ *  tenant, not the active one: a personal schedule (`owner: 'me'`) is made and edited
+ *  from any workspace. */
+export function ownPersonalStamp(req: Request, jobTenant: string): { personalTenant?: string } {
+  return isPersonalTenantId(jobTenant) && personalTenantOf(req) === jobTenant ? { personalTenant: jobTenant } : {};
+}
+
 /** True iff `tenantId` is an ephemeral anonymous session's sandbox (`anon:<sid>`).
  *  ADR 0786 D5 — the ONE host-level spelling of the rule commerce-connect's
  *  `isFoldEligibleTenant` (ADR 0385 GEN-CC-1) and billing both enforce: an anon

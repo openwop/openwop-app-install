@@ -304,6 +304,12 @@ export async function dispatchSubWorkflow(
     }
   }
 
+  // ADR 0787 D5 — the stamps are read again AFTER the parent's values were taken. A
+  // colleague who closes a gate marks the waiting parent before their value reaches it
+  // (`markClosedByOther`), so a child that was handed that value is always marked too.
+  const parentNow = await storage.getRun(opts.parentRunId);
+  const inheritedStamps = inheritedRunMetadata((parentNow?.metadata as Record<string, unknown> | undefined) ?? parentMetadata);
+
   // ADR 0832 D3 (review B1) — a child run carries no actor (it must not inherit
   // the parent person's credentials or recall), which made every nested chain a
   // system run that stepped around the seam's org floor. The parent's person
@@ -330,7 +336,7 @@ export async function dispatchSubWorkflow(
     inputs: childInputs,
     // ADR 0941 D2b — registered host stamps (the campaign run tag + frozen goal)
     // are projected from the PARENT ROW, after the handoff strip.
-    metadata: { ...stripReservedRunMetadata(opts.childMetadata), ...inheritedRunMetadata(parentMetadata), ...limitsForChildRun(parentMetadata), ...(parentPerson ? { orgScopeSubject: parentPerson } : {}), ...(parentPersonStarted ? { orgScopeSubjectStartedRun: true } : {}), ...childExemption, ...parentStepStamp(opts.parentRunId) },
+    metadata: { ...stripReservedRunMetadata(opts.childMetadata), ...inheritedStamps, ...limitsForChildRun(parentMetadata), ...(parentPerson ? { orgScopeSubject: parentPerson } : {}), ...(parentPersonStarted ? { orgScopeSubjectStartedRun: true } : {}), ...childExemption, ...parentStepStamp(opts.parentRunId) },
     configurable: {
       ...(opts.parentCredentialRefs && opts.parentCredentialRefs.length > 0 ? { credentialRefs: [...opts.parentCredentialRefs] } : {}),
       ...(opts.parentAi ? { ai: { ...opts.parentAi } } : {}),

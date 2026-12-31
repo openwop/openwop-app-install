@@ -25,6 +25,10 @@ import { timeoutApprovalGateIfDue } from '../executor/approvalGateTimeout.js';
 import { mayViewApproval } from './approvalAudience.js';
 import { featureApprovalKind } from './approvalKindRegistry.js';
 import { clientProjectTool } from './clientProjectTools.js';
+import { aboutChoosable, aboutResolver, type ResolvedAbout } from './messageAbout.js';
+import { levelSatisfies, resolveSubjectAccess } from './subjectAccess.js';
+import type { Subject } from './subject.js';
+import { decideStanding, interruptTitleOnly, mayReadInterruptData, type InterruptDecider, type InterruptReadCtx } from './interruptAuthority.js';
 import { gateAclOf, gateApproverRefs, isEligibleApprover, policyApproverRefs, type ApproverRefs } from './approverResolution.js';
 import { resolveEffectiveAccess, type EffectiveAccess } from './accessControlService.js';
 import { personRunReviewAccess, type RunReviewAccess } from './runClientAccess.js';
@@ -108,6 +112,12 @@ export interface CollabProposalReview {
   toolId: string;
   /** Who may decide, when the tool names one ("the project's lead designer"). */
   deciderLabel?: string;
+  /** ADR 1099 D13 — the item it is about, as THIS member sees it. Never stored. */
+  about?: ResolvedAbout;
+  /** A member may change that item while approving (`GET …/about-options`). */
+  aboutChoosable?: true;
+  /** It has an item that this member can't be shown, and may remove or replace. */
+  aboutHidden?: true;
 }
 
 export interface ReviewRequest extends FeatureReviewFields {
@@ -227,16 +237,14 @@ export interface ReviewRequest extends FeatureReviewFields {
 }
 
 /** Authorization context the projection needs (the deciding subject). */
-export interface ReviewAuthCtx {
-  tenantId: string;
+export interface ReviewAuthCtx extends InterruptReadCtx {
   /** The caller's subject ref (req.userId ?? principal.principalId), for org RBAC. */
   subjectRef?: string;
-  /** ADR 0778 D8 — what the decide route would check, computed ONCE per request
-   *  by the route: `holdsRespond` = the D2 floor (`approvals:respond`), and
-   *  `reviewerRef` = the D6 reviewer identity, `answersRun` = who may answer a
-   *  refinement or a cancellation on a run (absent ⇒ not stated for those two).
-   *  Absent ⇒ no `canDecide`. */
-  decider?: { holdsRespond: boolean; reviewerRef?: string; answersRun?: (run: RunRecord, kind: string) => Promise<boolean> };
+  // ADR 0778 D8 — `decider` (from `InterruptReadCtx`) is what the decide route would
+  // check, computed ONCE per request by the route: `holdsRespond` = the D2 floor
+  // (`approvals:respond`), `reviewerRef` = the D6 reviewer identity, `answersRun` =
+  // who may answer a refinement or a cancellation on a run (absent ⇒ not stated for
+  // those two). Absent ⇒ no `canDecide`.
   /** ADR 0862 — the two REQUEST-level exits the assistant card's read gate honours
    *  (wildcard operator; own personal workspace). Absent ⇒ neither applies. */
   viewerExits?: { isOperator: boolean; isPersonalOwner: boolean };
@@ -244,6 +252,9 @@ export interface ReviewAuthCtx {
    *  (`requestRunReviewAccess`). Absent (a caller with no request) ⇒ `subjectRef`'s
    *  own, so leaving it out never shows more. */
   runAccess?: RunReviewAccess;
+  /** ADR 1099 D13 — the durable user id behind the request (a key's issuer), looked up
+   *  only when a card has a link to name. Absent, or no person ⇒ no link is shown. */
+  memberUserId?: () => Promise<string | undefined>;
 }
 
 /** ADR 0778 D2 correction (2026-12-23) — the two kinds whose answer steers the run
@@ -316,30 +327,44 @@ export async function mayViewInterruptReview(storage: Storage, ctx: ReviewAuthCt
   return !!it && !!run && run.tenantId === ctx.tenantId && interruptVisible(it, run, ctx, newReadMemo());
 }
 
-/** ADR 0778 D8 — the decide authority for an interrupt review, mirroring the
- *  route: a refinement or a cancellation needs what `answersRun` says; the other
- *  non-approval kinds are answerable by anyone who can see them; an
- *  approval gate with a declared ACL admits its approvers (and their delegates);
- *  an open one needs the D2 floor. */
+/** The caller's decider for `run`'s gates: the route's floor reads the client half
+ *  of `approvals:respond` through the request's run access (ADR 1121), as before. */
+function deciderOf(ctx: ReviewAuthCtx, memo: ReadMemo): InterruptDecider | undefined {
+  if (!ctx.decider) return undefined;
+  return { ...ctx.decider, respondsOnRun: ctx.decider.respondsOnRun ?? runAccessOf(ctx, memo).mayRespond };
+}
+
+/** ADR 0778 D8 — may this caller decide it, by the routes' own rule. An override is not
+ *  offered by any card, so a caller who holds only that is not told they can decide.
+ *  A refinement or a cancellation without `answersRun` is not stated. */
 async function interruptCanDecide(it: InterruptRecord, run: RunRecord, ctx: ReviewAuthCtx, memo: ReadMemo): Promise<boolean | undefined> {
-  const decider = ctx.decider;
+  const decider = deciderOf(ctx, memo);
   if (!decider) return undefined;
-  const acl = gateAclOf(it.data);
-  // A declared ACL binds on EVERY kind (`assertEligibleApprover` does not read
-  // the kind), so it decides here before the kind does (grade-code `APCD-8`).
-  if (!acl.declared) {
-    if (isRunControlKind(it.kind)) return decider.answersRun?.(run, it.kind);
-    if (it.kind !== 'approval') return true;
-    // An open QUORUM gate counts identified voters only: a caller with no
-    // reviewer identity (an `apikey:`) is refused there whatever its scopes.
-    const required = (it.data as { requiredApprovals?: unknown } | null)?.requiredApprovals;
-    if (typeof required === 'number' && required > 1 && !decider.reviewerRef) return false;
-    // The route's floor (`holdsDecideFloor`): the scope in the workspace AND, for a
-    // client's run, in that client.
-    return decider.holdsRespond && runAccessOf(ctx, memo).mayRespond(run);
-  }
-  if (!decider.reviewerRef) return false;
-  return isNamedApprover(it, run, decider.reviewerRef, memo);
+  if (isRunControlKind(it.kind) && !gateAclOf(it.data).declared && !decider.answersRun) return undefined;
+  return (await decideStanding(it, run, decider, eligibleBy(memo))) === 'decides';
+}
+
+const eligibleBy = (memo: ReadMemo) => (ref: string, refs: ApproverRefs, ctx: { tenantId: string; orgId?: string }): Promise<boolean> => memoEligible(memo, ref, refs, ctx);
+
+/** The record a caller outside {@link mayReadInterruptData} is projected from: the
+ *  title, the verb list (which verbs a gate takes is not what it asks), and the
+ *  conversation it belongs to. A field added to `data` later is withheld by default. */
+function withoutInterruptData(it: InterruptRecord): InterruptRecord {
+  const { actions, conversationId } = (it.data ?? {}) as { actions?: unknown; conversationId?: unknown };
+  const { title } = interruptTitleOnly(it.data);
+  return {
+    ...it,
+    resumeSchema: undefined,
+    data: { ...(title ? { summary: title } : {}), ...(actions !== undefined ? { actions } : {}), ...(conversationId !== undefined ? { conversationId } : {}) },
+  };
+}
+
+/** One interrupt as `ctx` may see it, with the quorum count, media and campaign both reads add. */
+async function interruptReviewFor(it: InterruptRecord, run: RunRecord, ctx: ReviewAuthCtx, memo: ReadMemo): Promise<ReviewRequest> {
+  const decider = deciderOf(ctx, memo);
+  const readCtx = decider ? { ...ctx, decider } : ctx;
+  const shown = (await mayReadInterruptData(it, run, readCtx, eligibleBy(memo))) ? it : withoutInterruptData(it);
+  return withBriefCampaign(await withMediaAssets(await withQuorumPolicy(interruptToReview(shown, run), it), ctx), run, ctx, memo);
 }
 
 /** Approval-source `canDecide`, only where it can be stated honestly: a QUORUM
@@ -662,11 +687,11 @@ async function enrichAssetMedia(asset: ReviewAsset, ctx: ReviewAuthCtx): Promise
   // Only an artifact-bound asset can be a media asset; an inline-content option is text.
   // Already-populated `url` (defensive) is left as-is.
   if (!asset.artifactId || asset.url) return asset;
-  const artifact = await getArtifact(ctx.tenantId, ctx.subjectRef, asset.artifactId);
+  const artifact = await getArtifact(ctx.tenantId, ctx.subjectRef, asset.artifactId, async () => ctx);
   if (!artifact || artifact.source !== 'media') return asset;
   const revisionId = asset.revisionId ?? artifact.latestRevisionId;
   const rev = revisionId
-    ? await getArtifactRevision(ctx.tenantId, ctx.subjectRef, asset.artifactId, revisionId)
+    ? await getArtifactRevision(ctx.tenantId, ctx.subjectRef, asset.artifactId, revisionId, async () => ctx)
     : null;
   return {
     ...asset,
@@ -674,6 +699,45 @@ async function enrichAssetMedia(asset: ReviewAsset, ctx: ReviewAuthCtx): Promise
     ...(artifact.format ? { mimeType: artifact.format } : {}),
     ...(rev?.content ? { url: rev.content } : {}),
   };
+}
+
+function takesAbout(toolId: string): boolean {
+  const tool = clientProjectTool(toolId);
+  return tool?.effect === 'propose' && tool.takesAbout === true;
+}
+
+/** One request's answers, so two messages about one item ask once. */
+const aboutMemo = new WeakMap<ReviewAuthCtx, { startedAt: number; resolvers: Map<string, Promise<ReturnType<typeof aboutResolver> | null>> }>();
+/** The most one inbox read spends naming items before it shows the rest without links. */
+const ABOUT_BUDGET_MS = 5_000;
+
+/** ADR 1099 D13 — name the item a held client message is about, for this member.
+ *  Asked on every read. A card is shown to everyone who may write in the org, which is
+ *  wider than a private project (ADR 1118), so the host checks the project first and
+ *  does not leave that to the item's owner. A fault leaves the link out. */
+export async function withCollabAbout(review: ReviewRequest, a: PendingApproval, ctx: ReviewAuthCtx): Promise<ReviewRequest> {
+  const p = a.kind === 'collab-proposal' ? a.collabProposal : undefined;
+  const { subjectRef, memberUserId } = ctx;
+  // What the approving member chose, once decided; else the client's own.
+  const link = p?.aboutChosen !== undefined ? p.aboutChosen : p?.about;
+  if (!p || !link || !a.orgId || !review.collabProposal || !subjectRef || !memberUserId) return review;
+  const hidden: ReviewRequest = review.collabProposal.aboutChoosable ? { ...review, collabProposal: { ...review.collabProposal, aboutHidden: true } } : review;
+  const { tenantId, orgId } = a;
+  const memo = aboutMemo.get(ctx) ?? { startedAt: Date.now(), resolvers: new Map() };
+  aboutMemo.set(ctx, memo);
+  // The inbox reads its rows one by one, so slow answers add up: stop asking.
+  if (Date.now() - memo.startedAt > ABOUT_BUDGET_MS) return hidden;
+  const key = JSON.stringify([tenantId, orgId, p.resource.kind, p.resource.id]);
+  const resolver = memo.resolvers.get(key) ?? (async () => {
+    // `null` (a kind nobody answers for) is a no here: unchecked is not allowed.
+    const level = await resolveSubjectAccess(tenantId, { kind: p.resource.kind, id: p.resource.id } as Subject, subjectRef);
+    if (level === null || !levelSatisfies(level, 'read')) return null;
+    const userId = await memberUserId();
+    return userId ? aboutResolver({ as: 'member', userId, tenantId, orgId, resourceKind: p.resource.kind, resourceId: p.resource.id }) : null;
+  })().catch(() => null);
+  memo.resolvers.set(key, resolver);
+  const about = (await (await resolver)?.(link)) ?? null;
+  return about ? { ...review, collabProposal: { ...review.collabProposal, about } } : hidden;
 }
 
 function approvalStatusToReview(s: ApprovalStatus): ReviewStatus {
@@ -909,6 +973,7 @@ export function approvalToReview(a: PendingApproval): ReviewRequest {
     ...(collab
       ? {
           collabProposal: {
+            ...(a.status === 'pending' && aboutChoosable(collab.resource.kind) && takesAbout(collab.toolId) ? { aboutChoosable: true as const } : {}),
             groupKey: collab.groupKey,
             resourceKind: collab.resource.kind,
             resourceId: collab.resource.id,
@@ -1023,7 +1088,7 @@ export async function listReviews(storage: Storage, ctx: ReviewAuthCtx, opts: Li
       // RFC 0093 §D lazy enforcement: an overdue approval gate auto-rejects here
       // and drops out of the inbox.
       if (await timeoutApprovalGateIfDue(storage, it)) continue;
-      const review = await withBriefCampaign(await withMediaAssets(await withQuorumPolicy(interruptToReview(it, run), it), ctx), run, ctx, memo);
+      const review = await interruptReviewFor(it, run, ctx, memo);
       const canDecide = await interruptCanDecide(it, run, ctx, memo);
       out.push(canDecide === undefined ? review : { ...review, canDecide });
     }
@@ -1038,7 +1103,7 @@ export async function listReviews(storage: Storage, ctx: ReviewAuthCtx, opts: Li
       if (await approvalVisible(a, ctx, memo)) {
         // COS-14 — assistant-action rows carry the ADR 0027 safety signals via
         // `withAssistantActionView` (mutually exclusive kind with composed).
-        const review = await withAssistantActionView(await withComposedLiveView(await withApprovalQuorumPolicy(approvalToReview(a), a), a), a, ctx);
+        const review = await withCollabAbout(await withAssistantActionView(await withComposedLiveView(await withApprovalQuorumPolicy(approvalToReview(a), a), a), a, ctx), a, ctx);
         const canDecide = a.status === 'pending' ? await approvalCanDecide(a, ctx, memo) : undefined;
         out.push(review.canDecide === false || canDecide === undefined ? review : { ...review, canDecide });
       }
@@ -1072,7 +1137,7 @@ export async function getReview(storage: Storage, ctx: ReviewAuthCtx, reviewId: 
     if (!it.resolvedAt && isTerminalRunStatus(run.status)) return null;
     const memo = newReadMemo();
     if (!(await interruptVisible(it, run, ctx, memo))) return null; // ADR 1121 / 1133 — as private as its run
-    const review = await withBriefCampaign(await withMediaAssets(await withQuorumPolicy(interruptToReview(it, run), it), ctx), run, ctx, memo);
+    const review = await interruptReviewFor(it, run, ctx, memo);
     const canDecide = it.resolvedAt ? undefined : await interruptCanDecide(it, run, ctx, memo);
     return canDecide === undefined ? review : { ...review, canDecide };
   }
@@ -1081,7 +1146,7 @@ export async function getReview(storage: Storage, ctx: ReviewAuthCtx, reviewId: 
     if (!a || a.tenantId !== ctx.tenantId) return null;
     const memo = newReadMemo();
     if (!(await approvalVisible(a, ctx, memo))) return null;
-    const review = await withAssistantActionView(await withComposedLiveView(await withApprovalQuorumPolicy(approvalToReview(a), a), a), a, ctx);
+    const review = await withCollabAbout(await withAssistantActionView(await withComposedLiveView(await withApprovalQuorumPolicy(approvalToReview(a), a), a), a, ctx), a, ctx);
     const canDecide = a.status === 'pending' ? await approvalCanDecide(a, ctx, memo) : undefined;
     return review.canDecide === false || canDecide === undefined ? review : { ...review, canDecide };
   }

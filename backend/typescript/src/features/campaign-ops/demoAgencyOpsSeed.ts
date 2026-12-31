@@ -62,7 +62,7 @@ export async function seedAgencyOpsDemo(tenantId: string, _storage?: Storage): P
     let page = await getPage(tenantId, c.orgId, pageId);
     if (!page) {
       page = await createPage({
-        tenantId, orgId: c.orgId, pageId, createdBy: ACTOR,
+        tenantId, orgId: c.orgId, pageId, createdBy: ACTOR, longText: 'keep',
         title: `Webinar: ${c.webinar} (synthetic)`,
         sections: [
           { type: 'hero', data: { heading: `${c.webinar} — Tuesday, Nov 3 at 11:00 ET`, subheading: 'A 40-minute live session with Q&A. Seats are limited to the first 200 registrants.' } },

@@ -591,13 +591,32 @@ export function makeGuardedAgent(opts: {
 
 let strictDispatcher: Agent | null = null;
 
-/** The dispatcher for `guardedEgressFetch`'s `strict` form: neither
+/** The dispatcher for `strictEgressFetch`: neither
  *  `OPENWOP_WEBHOOK_ALLOW_PRIVATE` nor `OPENWOP_WEBHOOK_ALLOW_ORIGINS` opens
  *  anything here. Same replay guard, on every call, as the one above. */
 function strictEgressDispatcher(): Agent {
   assertEffectAllowed('network-egress', 'undici strict egress dispatcher');
   strictDispatcher ??= makeGuardedAgent({ allowPrivate: () => false });
   return strictDispatcher;
+}
+
+/**
+ * The guarded fetch for an address a person typed or a run supplied, whose answer that person
+ * sees. The same posture as `guardedEgressFetch`, except that neither operator relaxation
+ * (`OPENWOP_WEBHOOK_ALLOW_PRIVATE`, `OPENWOP_WEBHOOK_ALLOW_ORIGINS`) applies, at the precheck or
+ * at connect time, on the first request or on a redirect. https only, unless the caller reads
+ * the public web and says `plainHttp`.
+ */
+export async function strictEgressFetch(
+  url: string,
+  init: Parameters<typeof undiciFetch>[1] = {},
+  opts: { plainHttp?: boolean } = {},
+): Promise<Awaited<ReturnType<typeof undiciFetch>>> {
+  if (!URL.canParse(url)) throw new Error('strictEgressFetch: invalid URL');
+  const { hostname, protocol } = new URL(url);
+  if (isDeniedWebhookHost(hostname)) throw new WebhookEgressDeniedError(hostname, hostname);
+  if (protocol !== 'https:' && !(opts.plainHttp && protocol === 'http:')) throw new Error('strictEgressFetch: endpoint must be https');
+  return undiciFetch(url, { redirect: 'error', ...init, dispatcher: strictEgressDispatcher() });
 }
 
 /**
@@ -612,10 +631,8 @@ function strictEgressDispatcher(): Agent {
  *   4. `redirect: 'error'` by default — a 3xx to an internal host is an SSRF bypass; a
  *      caller that genuinely needs redirect-following can pass `init.redirect`.
  *
- * `policy.strict` ignores both operator relaxations (`OPENWOP_WEBHOOK_ALLOW_PRIVATE`
- * and `OPENWOP_WEBHOOK_ALLOW_ORIGINS`) at the precheck AND at connect time. Use it when
- * the response is shown to the person who typed the address: the relaxations are for
- * destinations the operator chose.
+ * For destinations the operator chose. An address a person typed, or a run supplied, goes
+ * through {@link strictEgressFetch}.
  *
  * Throws {@link WebhookEgressDeniedError} (denied host) or a plain Error (insecure
  * scheme / bad URL) BEFORE fetching; callers map these to their own typed error shape.
@@ -624,7 +641,6 @@ function strictEgressDispatcher(): Agent {
 export async function guardedEgressFetch(
   url: string,
   init: Parameters<typeof undiciFetch>[1] = {},
-  policy: { strict?: boolean } = {},
 ): Promise<Awaited<ReturnType<typeof undiciFetch>>> {
   let parsed: URL;
   try {
@@ -632,7 +648,7 @@ export async function guardedEgressFetch(
   } catch {
     throw new Error(`guardedEgressFetch: invalid URL`);
   }
-  if (policy.strict || !webhookPrivateEgressAllowedFor(parsed)) {
+  if (!webhookPrivateEgressAllowedFor(parsed)) {
     if (isDeniedWebhookHost(parsed.hostname)) {
       throw new WebhookEgressDeniedError(parsed.hostname, parsed.hostname);
     }
@@ -640,7 +656,6 @@ export async function guardedEgressFetch(
       throw new Error('guardedEgressFetch: endpoint must be https');
     }
   }
-  if (policy.strict) return undiciFetch(url, { redirect: 'error', ...init, dispatcher: strictEgressDispatcher() });
   return undiciFetch(url, {
     redirect: 'error',
     ...init,

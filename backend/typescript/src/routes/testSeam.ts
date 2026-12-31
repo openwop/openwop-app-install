@@ -356,7 +356,6 @@ export function registerTestSeamRoutes(app: Express, deps: { storage: Storage })
       outputTokens: OUTPUT,
       cacheReadTokens: hit ? INPUT : 0,
       cacheWriteTokens: hit ? 0 : INPUT,
-      cacheHit: hit,
     });
   });
 

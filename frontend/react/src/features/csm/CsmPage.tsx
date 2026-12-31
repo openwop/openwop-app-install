@@ -9,6 +9,7 @@
  * `healthFactors` breakdown + "computed <relative time>" stamp when present.
  */
 import { Button } from '../../ui/Button.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
@@ -201,7 +202,7 @@ export function CsmPage(): JSX.Element {
   const [arr, setArr] = useState('');
   const [arrCurrency, setArrCurrency] = useState('');
   const [ownerUserId, setOwnerUserId] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
   // ADR 0882 D3 — the people an account can belong to, and every spelling of
   // "me" (the server's, so "Mine" matches whichever one an owner was stored as).
   const [assignees, setAssignees] = useState<Assignee[] | null>(null);
@@ -471,15 +472,14 @@ export function CsmPage(): JSX.Element {
 
   const add = useCallback(async () => {
     if (!name.trim()) return;
-    setBusy(true);
+    const arrNum = arr.trim() ? Number(arr) : undefined;
+    // ADR 0582 §4 — an EMPTY score field is now a legitimate answer: the
+    // account is created UNSCORED. Only a non-empty value has to be in range.
+    const scoreNum = scoreText.trim() === '' ? undefined : Number(scoreText);
+    if (scoreNum !== undefined && (!Number.isFinite(scoreNum) || scoreNum < 0 || scoreNum > 100)) {
+      throw new Error(t('scoreOutOfRange'));
+    }
     try {
-      const arrNum = arr.trim() ? Number(arr) : undefined;
-      // ADR 0582 §4 — an EMPTY score field is now a legitimate answer: the
-      // account is created UNSCORED. Only a non-empty value has to be in range.
-      const scoreNum = scoreText.trim() === '' ? undefined : Number(scoreText);
-      if (scoreNum !== undefined && (!Number.isFinite(scoreNum) || scoreNum < 0 || scoreNum > 100)) {
-        toast.error(t('scoreOutOfRange')); setBusy(false); return;
-      }
       await createAccount({
         name: name.trim(),
         ...(scoreNum !== undefined ? { healthScore: Math.trunc(scoreNum) } : {}),
@@ -488,14 +488,10 @@ export function CsmPage(): JSX.Element {
         ...(arrNum !== undefined && Number.isFinite(arrNum) && arrCurrency.trim() ? { arrCurrency: arrCurrency.trim().toUpperCase() } : {}),
         ...(ownerUserId ? { ownerUserId } : {}),
       });
-      setName(''); setScoreText(''); setRenewal(''); setArr(''); setArrCurrency(''); setOwnerUserId('');
-      load();
-      toast.success(t('accountAdded'));
-    } catch (err) {
-      toast.error(failureCopy(err, 'addFailed').title);
-    } finally {
-      setBusy(false);
-    }
+    } catch (err) { throw new Error(failureCopy(err, 'addFailed').title); }
+    setName(''); setScoreText(''); setRenewal(''); setArr(''); setArrCurrency(''); setOwnerUserId('');
+    load();
+    toast.success(t('accountAdded'));
   }, [name, scoreText, renewal, arr, arrCurrency, ownerUserId, load, t, failureCopy]);
 
   const remove = useCallback(async (id: string, name: string) => {
@@ -794,6 +790,8 @@ export function CsmPage(): JSX.Element {
     );
   }
 
+  const addButton = <Button variant="primary" onClick={() => setAddOpen(true)}>{t('addAccount')}</Button>;
+
   return (
     <section className="u-grid u-gap-4" data-walkthrough="csm.page">
       <PageHeader
@@ -874,7 +872,9 @@ export function CsmPage(): JSX.Element {
       {!canWrite ? (
         <p className="muted u-fs-13">{t('readOnlyNote')}</p>
       ) : null}
-      {canWrite ? <form className="surface-card u-p-4 surface-form" onSubmit={(e) => { e.preventDefault(); void add(); }}>
+      {canWrite ? <div className="action-bar">{addButton}</div> : null}
+      {canWrite && addOpen ? (
+        <CreateDialog title={t('addAccount')} submitLabel={t('addAccount')} canSubmit={!!name.trim()} onSubmit={add} onClose={() => setAddOpen(false)} errorFallback={t('addFailed')}>
         <label className="u-grid u-gap-1">
           <span className="u-label-sm">{t('fieldAccount')}</span>
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder={t('accountNamePlaceholder')} />
@@ -893,7 +893,7 @@ export function CsmPage(): JSX.Element {
               button, nothing was announced, and a keyboard user was left with
               an open form behind them. `autoFocus` is the house idiom (13+
               features use it for exactly this). */}
-          <input type="number" min={0} max={100} value={scoreText} onChange={(e) => setScoreText(e.target.value)} className="csm-score-input" placeholder={t('healthOptionalPlaceholder')} />
+          <input type="number" min={0} max={100} value={scoreText} onChange={(e) => setScoreText(e.target.value)} placeholder={t('healthOptionalPlaceholder')} />
           <span className="muted u-fs-12">{t('fieldHealthHint')}</span>
         </label>
         <label className="u-grid u-gap-1 is-narrow">
@@ -909,10 +909,8 @@ export function CsmPage(): JSX.Element {
           <input type="date" value={renewal} onChange={(e) => setRenewal(e.target.value)} />
         </label>
         {ownerSelect(ownerUserId, setOwnerUserId)}
-        <Button variant="primary" type="submit" disabled={busy || !name.trim()}>
-          {t('addAccount')}
-        </Button>
-      </form> : null}
+        </CreateDialog>
+      ) : null}
 
       {/* CSM-UX-5 — the account editor. Same inline `surface-form` shape as the
           link editor below, keyed by `editingAccountId`. Before this, six of the
@@ -1091,7 +1089,7 @@ export function CsmPage(): JSX.Element {
               action={<Button variant="secondary" onClick={() => { setQuery(''); setHealthFilter(''); setRenewalFilter(''); setOwnerFilter(''); }}>{t('clearFilters')}</Button>}
             />
           ) : (
-            <StateCard icon={<ActivityIcon />} title={t('noAccountsTitle')} body={t('noAccountsBody')} />
+            <StateCard icon={<ActivityIcon />} title={t('noAccountsTitle')} body={t('noAccountsBody')} action={canWrite ? addButton : undefined} />
           );
         if (viewMode === 'grid' && accounts !== null && accounts.length > 0) {
           return visibleAccounts.length === 0 ? emptyState : (

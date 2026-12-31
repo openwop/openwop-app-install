@@ -36,6 +36,8 @@
  */
 
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportAssistantData } from './assistantService.js';
 import { registerAssistantRoutes } from './routes.js';
 import { buildAssistantSurface } from './surface.js';
 import { LOOP_JOB_PREFIX, onLoopRunTerminal, registerAssistantLoopWorkflows } from './loops.js';
@@ -60,6 +62,7 @@ const log = createLogger('features.assistant');
 export const assistantFeature: BackendFeature = {
   id: 'assistant',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('assistant', exportAssistantData); // ADR 1227 P5
     registerAssistantRoutes(deps);
     // ADR 0023 §12 T2 — the loop workflow definitions enter the catalog at
     // boot (tenant-agnostic; activation is the per-tenant scheduler job).

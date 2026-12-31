@@ -84,7 +84,7 @@ export function registerCustomDomainsRoutes(deps: RouteDeps): void {
     try {
       const { orgId, tenantId } = await authorizeOrgScope(req, FEATURE, 'workspace:write');
       await mayStyle(req, tenantId, orgId);
-      await discardSiteLookDraft(tenantId, orgId);
+      await discardSiteLookDraft(tenantId, orgId, (req.body ?? {}).draftSavedAt);
       res.json(await readSiteLook(tenantId, orgId));
     } catch (err) { next(err); }
   });
@@ -95,7 +95,7 @@ export function registerCustomDomainsRoutes(deps: RouteDeps): void {
         const { user, orgId, tenantId } = await authorizeOrgScope(req, FEATURE, 'host:content:publish');
         await mayStyle(req, tenantId, orgId);
         await publishSiteLook(tenantId, orgId, {
-          baseVersion: (req.body ?? {}).baseVersion, by: user.userId, undo: action === 'undo',
+          baseVersion: (req.body ?? {}).baseVersion, draftSavedAt: (req.body ?? {}).draftSavedAt, by: user.userId, undo: action === 'undo',
           siteName: (await getOrg(orgId))?.name ?? orgId,
           mayEditBrand: (brand) => requireGovernanceAuthority(req, brand),
         });

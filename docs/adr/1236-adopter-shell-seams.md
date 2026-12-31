@@ -260,6 +260,18 @@ a row says so.
 | 9 | 1106 P3 | The D4 import-closure check in `gen-distribution.mjs` | — | Script test: a core module importing an excluded package fails; a listed guarded site passes; today's tree lists the known edges |
 | 10+ | 1106 P4 then P5 | **Core-shrinking, last.** Group A (plus `data-health`, N5), two or three features per PR; then group B one dependent seam at a time, then the move | 9 | Per feature: toggle on/off; off removes its nav and its routes answer through `requireFeatureEnabled`; its daemon does not start; an excluding distribution passes `check-whitelabel-build.sh`. Per group-B seam: a route test with the feature off showing the dependent degrade (empty, not 500) |
 
+> **PR 5 as built (2026-12-29).** `appFooterText` is on the runtime brand, the Appearance
+> screen and `VITE_BRAND_APP_FOOTER_TEXT`; `chrome/AppFooter.tsx` draws it. As the row says,
+> it falls back to nothing, so an install that set `footerText` loses that line inside the
+> signed-in app until it sets the new one. `--app-footer-font/-case` follow the PR 4 pattern.
+> The `StatusBadge` ratchet is in `ui/__tests__/inlineCreateFormRatchet.test.ts`. The
+> sidebar foot was looked at in a browser, light and dark, in a 460px-high window with the
+> app's text tokens raised to 17-22px: no overlap, the menu scrolls and ends where the foot
+> begins.
+
+> **PR 7 as built (2026-12-29).** `features/dashboard/adopterHome.ts`; see the correction
+> at ADR 1107 D2. PRs 3, 4, 6, 8 and 9 have also merged.
+
 > **PR 1 as built (2026-12-08).** Where the code differs from 1106 D2 or the PR 1 row
 > above, the code wins and this note says why:
 >
@@ -345,6 +357,19 @@ can break:**
 > closed-world check refuses anything but a list of paths, and refuses `/` (it matches the
 > chat page alone, not every page); `adopterMenu.test.ts` refuses a path with no page at or
 > under it. `superadminOnly` is still PR 2.
+
+> **PR 2 remainder as built (2026-12-29).** The adopter layer's `superadminOnly: true` is
+> folded into the declared entry (`adopterNarrowed`, `resolveNav.ts`) before
+> `authorityAllows`, so the rails, the command palette, the admin overview, the settings
+> index and Menu settings narrow together. Where this differs from O2:
+> - It applies to a `lockVisible` entry too. The lock is against `hidden`; a superadmin
+>   still has Menu settings to repair a menu with.
+> - `false` is refused by the check rather than ignored.
+> - The Class H table is in `resolveNav.adopterLayer.test.ts`: ten entries, each with its
+>   route file and the test that is refused without the right. Two refusals were missing or
+>   loose and are now pinned: the audit log, and the data catalog.
+> - **Still open:** the four hub pages' tab names do not take an adopter rename (their
+>   `tab_*` strings win over the entry's label).
 
 ## 5. RFC verdict
 

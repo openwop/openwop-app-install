@@ -691,6 +691,8 @@ body:has(.app-shell, .app-gate) {
   --focus-ring-width: var(--app-focus-ring-width);
   --focus-ring-offset: var(--app-focus-ring-offset);
   --control-height: var(--app-control-height);
+  --footer-font: var(--app-footer-font);
+  --footer-case: var(--app-footer-case);
   /* ADR 1267 — the Material 3 look. Read only by styles/primitives/material3.css,
    * whose rules are app-scoped too; the aliases carry the stock values. */
   --field-height: var(--app-field-height);
@@ -1307,10 +1309,10 @@ h1.brand-mark em {
   padding: var(--space-3) var(--space-5);
   border-top: 1px solid var(--rule);
   color: var(--ink-3);
-  font-family: var(--mono);
+  font-family: var(--footer-font, var(--mono));
   font-size: 10.5px;
   letter-spacing: 0.06em;
-  text-transform: uppercase;
+  text-transform: var(--footer-case, uppercase);
   text-align: center;
 }
 
@@ -1572,6 +1574,8 @@ input[type="checkbox"], input[type="radio"] {
 /* AdvisoryBoardPage living-persona acknowledgement — a readable body sentence
  * beside the checkbox, NOT the mono-uppercase field-label register. */
 .advisory-ack { max-width: 64ch; }
+/* A count is a sentence, also inside a label set in small capitals (ADR 1377). */
+[data-limit] { font-family: var(--sans); font-size: var(--text-sm); text-transform: none; letter-spacing: normal; }
 .advisory-ack > span { font-family: var(--sans); font-size: var(--text-sm); text-transform: none; letter-spacing: normal; line-height: var(--leading); color: var(--ink-3); }
 .advisory-ack input[type="checkbox"] { margin-top: 2px; }
 
@@ -1991,6 +1995,8 @@ pre {
   .table--stack tbody tr { display: block; padding: var(--space-2) 0; border-bottom: 1px solid var(--rule); }
   .table--stack tbody tr:last-child { border-bottom: 0; }
   .table--stack tbody td { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); border-bottom: 0; text-align: start; }
+  /* a cell of two or more lines, in step with the one-line cells above and below it */
+  .table--stack tbody :is(td, th).stack-end { text-align: end; }
   .table--stack tbody :is(td, th) .data-stack-label { display: inline; font-weight: var(--weight-head); font-size: 12px; color: var(--ink-3); flex-shrink: 0; }
 }
 
@@ -2100,6 +2106,8 @@ pre {
   border-radius: var(--radius);
   transition: top 0.15s ease;
 }
+/* `top` alone leaves it in sight inside a page that starts lower (a banner above it). */
+.skip-link:not(:focus) { clip-path: inset(50%); }
 .skip-link:focus { top: var(--space-2); }
 
 /* DataTable bulk-select column + bulk-action bar */
@@ -8937,6 +8945,15 @@ button.teampage-skill-chip:not(:disabled):hover { background: var(--clay-soft); 
   .chat-pocket-launcher { inset-inline-end: var(--space-4); inset-block-end: calc(var(--space-4) + var(--chat-pocket-bottom-reserve)); }
   .chat-pocket-launcher__kbd { display: none; }
 }
+/* ADR 1377 — the button floats over the last row of a table that ends the page. Room below it lets
+   that row be scrolled clear of the button, at every width. A page without a table is unchanged. */
+body:has(> .chat-pocket-launcher:not([hidden])) .app-main:has(:is(.table-scroll, .data-table))::after { content: ''; display: block; block-size: calc(56px + var(--space-4) + var(--tutorial-hint-occupied-bottom)); }
+/* On a phone a stacked table fills the width, so a button that floats is always on
+   somebody's row. There it stands after the page instead, and covers nothing. */
+@media (max-width: 640px) {
+  body:has(.app-shell .table--stack) .chat-pocket-launcher:not([hidden]) { position: static; display: flex; inline-size: fit-content; margin-block: var(--space-4) calc(var(--space-4) + var(--chat-pocket-bottom-reserve)); margin-inline: auto; }
+  body:has(> .chat-pocket-launcher:not([hidden])) .app-main:has(.table--stack)::after { content: none; }
+}
 .cms-hero-heading { font-size: 1.2em; }
 .cms-richtext { margin: 0; white-space: pre-wrap; }
 .cms-img { max-width: 100%; border-radius: var(--radius); }
@@ -9653,6 +9670,8 @@ button.teampage-skill-chip:not(:disabled):hover { background: var(--clay-soft); 
 .cms-mode-tabs { margin: 0; }
 .cms-ws-canvas { display: grid; gap: var(--space-3); min-width: 0; }
 .cms-page-settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: var(--space-4); align-items: start; }
+/* A group of settings that is off for this person: only its fields change, not its place. */
+.cms-as-is { display: contents; }
 .cms-page-group { display: grid; gap: var(--space-3); padding: var(--space-4); border: 1px solid var(--rule); border-radius: var(--radius-lg); background: var(--paper); min-width: 0; }
 .cms-page-group > *, .cms-page-group label { min-width: 0; }
 .cms-page-group :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea) { max-width: 100%; box-sizing: border-box; }
@@ -11198,6 +11217,12 @@ a.fp-post__share { text-decoration: none; }
 .review-card__meta-row { display: flex; align-items: center; gap: var(--space-2); }
 .review-card__meta-row dt { display: flex; align-items: center; gap: var(--space-1-5); margin: 0; min-width: 6.5rem; flex: 0 0 auto; color: var(--ink-3); font-size: 0.8125rem; }
 .review-card__meta-row dd { margin: 0; min-width: 0; flex: 1 1 auto; color: var(--ink); font-size: 0.8125rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The item a message is about (ADR 1099 D13): the whole name matters, so it wraps. */
+.review-card__meta-row--about { align-items: flex-start; }
+.review-card__meta-row--about dd { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
+/* Its search takes the card's full width, and the results may hang below the row. */
+.review-card__meta-row--about.is-editing { flex-wrap: wrap; }
+.review-card__meta-row--about.is-editing dd { flex-basis: 100%; }
 .review-card__due { font-weight: var(--weight-emphasis); font-variant-numeric: tabular-nums; }
 
 /* Provenance refs (run / node / artifact ids) are debug context, not reviewer
@@ -13221,6 +13246,16 @@ a.dash-activity__row:hover .dash-activity__name { color: var(--clay-text); text-
   font-size: var(--text-sm);
 }
 .tutorial-hint__text { min-width: 0; }
+/* The two actions keep one line each; the sentence beside them is what wraps. */
+.tutorial-hint > :is(.btn-link, button) { flex: none; white-space: nowrap; }
+/* ADR 1378 D2 — a page with more than one tutorial. The first row is the hint as
+   it always was; the closed "More for this page" disclosure takes a row of its
+   own under it. Each target keeps the 24px floor (WCAG 2.5.8). */
+.tutorial-hint--more { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; }
+.tutorial-hint__more { grid-column: 1 / -1; }
+.tutorial-hint__more summary { min-block-size: 24px; cursor: pointer; }
+.tutorial-hint__more-list { margin: var(--space-1) 0 0; padding-inline-start: var(--space-4); display: grid; gap: var(--space-1); }
+.tutorial-hint__more-list a { display: inline-flex; align-items: center; min-block-size: 24px; }
 @media (max-width: 719px) { .tutorial-hint { display: none; } }
 
 

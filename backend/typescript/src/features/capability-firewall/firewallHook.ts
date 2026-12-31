@@ -21,7 +21,7 @@ import { evaluateComposition, classesOf, namesEffect } from './compositionEvalua
 import { resolveMessageEffect, resolveToolCapability } from './toolCapabilityResolver.js';
 import type { ApprovalOrigin, CapabilityRule, CapabilityVerdict, FirewallMode, ToolCapabilityDescriptor } from './types.js';
 
-const CAPABILITY_FIREWALL_KEY = 'capabilityFirewall';
+export const CAPABILITY_FIREWALL_KEY = 'capabilityFirewall';
 
 export interface FirewallHook {
   /** `input` + `callKey` (ADR 0834 FW2-D1): the held call's arguments and a per-call key,

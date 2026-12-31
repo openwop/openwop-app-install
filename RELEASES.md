@@ -67,6 +67,15 @@ upgrade is neither: list it in `breakingConfig`.
 
 ## Version log
 
+### v0.29.0 — 2026-12-29
+
+- **Required stop:** no. **Rolling-safe:** yes, from 0.28.0.
+- **Schema:** sqlite 69 / postgres 67 (unchanged) · **App migrations:** none (28).
+- **Background conversions:** `media-bytes-to-table` (moves media files out of their rows by default, where there is no object storage).
+- **Added:** redirects for a site's old addresses, page speed on visitors' own devices, client messages that name the item they are about, an inbox notice when somebody waits on your reply, a wider business data export, comments on campaigns and funnels, heat maps drawn on the page, a contact limit for a plan, and, for a distribution of its own, a home page, operator-only menu entries, project tabs, tutorials and a footer line for the signed-in app.
+- **Breaking:** with authorization enforcement on, an `OPENWOP_API_KEYS` key without a member row has the owner's rights in its own tenant; run comparison and diagnosis follow the run page's rule on who sees results; intranet pages can no longer be read through the webhook settings; website content that is too long is refused instead of cut; workflows no longer receive a provider's reply credential; the public footer text leaves the signed-in app; two contact templates must be copied again in a workspace with clients; a saved default menu must be saved once more; the approval step `core.hitl.approval-request` now enforces its approvers, quorum and deadline.
+- **Operator action:** media files now move out of their rows by default, and after that you cannot roll back past 0.28.0; set `OPENWOP_MEDIA_BYTES=inline` before upgrading to keep them in place. Check `OPENWOP_ROW_EXPIRY_SWEEP`. See [CHANGELOG](./CHANGELOG.md#0290--2026-12-29).
+
 ### v0.28.0 — 2026-12-27
 
 - **Required stop:** no. **Rolling-safe:** yes, from 0.27.0. A Postgres contract that is not granted no longer stops the migrations after it (ADR 1374).

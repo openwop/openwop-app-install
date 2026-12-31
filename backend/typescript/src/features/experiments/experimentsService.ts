@@ -18,6 +18,7 @@ import { deleteExperimentRow, getExperimentRow, insertExperimentRowIfAbsent, lis
 import type { Arm, Experiment, ExperimentRationale, ExperimentStatus, PlanInput } from '../../host/experiments/types.js';
 import { thompsonWeights } from '../../host/experiments/stats.js';
 import { observeExperiment, verdictFromCells } from '../../host/experiments/observe.js';
+import { recordOutcome } from '../../host/experiments/outcome.js';
 import { ASSIGNMENT_HASH, hashString } from '../../host/variantAssignment.js';
 import { epochAt } from '../../host/experiments/runFreeze.js';
 import { countFirstExposures, deleteFirstExposures, FIRST_EXPOSURE_CAP } from '../../host/experiments/sticky.js';
@@ -30,6 +31,7 @@ export const MAX = { arms: MAX_ARMS, name: 120, hypothesis: 1000, rationale: 100
 
 const nowIso = (): string => new Date().toISOString();
 const watchLog = createLogger('experiments.split-watch');
+const outcomeLog = createLogger('experiments.outcome');
 const bad = (field: string, message: string, extra: Record<string, unknown> = {}): never => {
   throw new OpenwopError('validation_error', message, 400, { field, ...extra });
 };
@@ -258,7 +260,30 @@ export async function stop(tenantId: string, orgId: string, experimentId: string
   if (cur!.legacy === true) conflict('legacy_experiment', 'This experiment predates Experiments; stop it where it was created.');
   if (cur!.status === 'stopped') return cur!;
   if (cur!.status !== 'running') conflict('not_running', `Only a running experiment can be stopped (status: ${cur!.status}).`, { status: cur!.status });
-  return adapterFor(cur!.surface.kind).stop(cur!, actor);
+  return withOutcome(await adapterFor(cur!.surface.kind).stop(cur!, actor));
+}
+
+/** ADR 0949 D14 — store how the test came out. The stop has already happened, so a
+ *  failure here is logged and left to the hourly pass; it never fails the stop. */
+async function withOutcome(ended: Experiment): Promise<Experiment> {
+  try {
+    return (await recordOutcome(ended.tenantId, ended.orgId, ended.experimentId, nowIso())) ?? ended;
+  } catch (err) {
+    outcomeLog.warn('experiment_outcome_failed', { orgId: ended.orgId, experimentId: ended.experimentId, error: err instanceof Error ? err.message : String(err) });
+    return ended;
+  }
+}
+
+/** ADR 1377 — takes the word off that the page was changed since its rollback, once a person has seen it.
+ *  A rollback that still waits for a draft is not somebody's to wave away: the page shows the version that lost. */
+export async function dismissRollbackNote(tenantId: string, orgId: string, experimentId: string): Promise<Experiment> {
+  const next = await mutateExperimentRow(tenantId, orgId, experimentId, (row) => {
+    if (!row.promotion?.rollbackHeld) return null;
+    if (!row.promotion.rollbackHeld.changed) conflict('rollback_waits', 'This rollback still waits for a draft. Publish or discard that draft.');
+    const { rollbackHeld: _seen, ...promotion } = row.promotion;
+    return { ...row, promotion };
+  });
+  return next ?? notFound();
 }
 
 const ABANDONABLE: ReadonlyArray<ExperimentStatus> = ['draft', 'running', 'stopped'];
@@ -272,7 +297,7 @@ export async function abandon(tenantId: string, orgId: string, experimentId: str
   if (cur!.status === 'running') cur = await adapterFor(cur!.surface.kind).stop(cur!, actor);
   const at = nowIso();
   const next = await mutateExperimentRow(tenantId, orgId, experimentId, (row) => ({ ...row, status: 'abandoned', updatedAt: at, ...(row.stoppedAt ? {} : { stoppedAt: at }) }));
-  return next ?? notFound();
+  return withOutcome(next ?? notFound());
 }
 
 /** Delete a draft that never launched (nothing was served, nothing to keep). */

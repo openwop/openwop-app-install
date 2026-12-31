@@ -19,7 +19,7 @@
  * caller reports "not checked".
  *
  * Nothing here blocks a publish. The hard stops stay `publishBlockers` and
- * `assertResolvedPageFits` in cms.
+ * `assertReadyForReaders` in cms.
  */
 import { isDeepStrictEqual } from 'node:util';
 import { assertOrgScope } from '../../host/accessControlService.js';
@@ -29,15 +29,17 @@ import type { PageCheckRequest, PageCheckResult, PageChecks } from '../../host/p
 import { publicFormPort, type FormPublishState } from '../../host/publicFormPort.js';
 import { OpenwopError } from '../../types.js';
 import {
-  getContentLanguageSettings, getPage, HERO_VISUALS, listPages, PAGE_SECTIONS_MAX_BYTES, recordPageChecks,
-  resolvedPageOversize, resolveSharedRefs, TODO_MARKER,
-  type Page, type Section,
+  getContentLanguageSettings, getPage, HERO_VISUALS, PAGE_SECTIONS_MAX_BYTES, recordPageChecks,
+  resolvedPageOversize, resolveSharedRefs, publishBlockers, newNotes, pictureBlockers, seenByReaders, undescribedPictures, CMS_FIELD_LIMITS,
+  type NoteCounts, type Page, type Section,
 } from '../cms/cmsService.js';
+import { heldTexts, isOverLong } from '../cms/cmsSectionFields.js';
+import { picturesOf } from '../cms/pictureAlt.js';
+import { answeredByRedirect, isReserved, readSite } from '../cms/redirectService.js';
 import { getSeo, type PageSeo } from './publishingService.js';
 
-type Data = Record<string, unknown>;
 /** The parts of a page the rules read (the shared case table supplies exactly these). */
-export type CheckedPage = Pick<Page, 'title' | 'slug' | 'kind' | 'authorId' | 'localePublishState'> & { sections: readonly Section[] };
+export type CheckedPage = Pick<Page, 'title' | 'slug' | 'kind' | 'authorId' | 'localePublishState' | 'leftOut'> & { sections: readonly Section[] };
 
 export interface PageCheckInputs {
   /** The page's sections with shared-section references replaced by their content. */
@@ -50,20 +52,18 @@ export interface PageCheckInputs {
   formStates: ReadonlyMap<string, FormPublishState>;
   /** Every page of the org. */
   sitePages: ReadonlyArray<Pick<Page, 'slug' | 'status' | 'title'>>;
+  /** The pictures without a description that readers of this page see already. */
+  livePictures?: ReadonlySet<string>;
+  /** The notes readers see already. Absent: none. */
+  liveNotes?: NoteCounts;
+  /** The old addresses whose redirect works. Absent: `/contact` and the like are not judged. */
+  redirectsFrom?: readonly string[];
   /** Visits to this workspace's public pages are counted. */
   measured: boolean;
 }
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 const text = (v: unknown): string => str(v).trim();
-const isRecord = (v: unknown): v is Data => v !== null && typeof v === 'object' && !Array.isArray(v);
-
-function strings(v: unknown, out: string[] = []): string[] {
-  if (typeof v === 'string') out.push(v);
-  else if (Array.isArray(v)) v.forEach((x) => strings(x, out));
-  else if (isRecord(v)) Object.values(v).forEach((x) => strings(x, out));
-  return out;
-}
 
 function isEmptySection(s: Section): boolean {
   if (s.ref) return false;
@@ -89,48 +89,30 @@ function sitePageSlugOf(href: string): string | null {
   try { return decodeURIComponent(m[1]!); } catch { return null; }
 }
 
+/** An address of one part, `/contact`, that nothing on this site answers: pages are under `/p/`. Null for
+ *  every other link, and for what the host, another language of the site or a redirect answers.
+ *  LOCKSTEP with the same in the editor's `publishChecks.ts`. */
+function emptyAddressOf(href: string, own: string, input: PageCheckInputs): string | null {
+  const m = /^\/([^/?#]+)\/?(?:[?#].*)?$/.exec(href);
+  if (!m || !input.redirectsFrom) return null;
+  let part: string;
+  try { part = decodeURIComponent(m[1]!); } catch { return null; }
+  const at = `/${part}`.toLowerCase();
+  const answered = (at === '/pricing' && (own === 'pricing' || input.sitePages.some((p) => p.slug === 'pricing' && p.status === 'published'))) || isReserved(at) || input.locales.some((l) => l !== input.baseLocale && at === `/${l.toLowerCase()}`)
+    || input.redirectsFrom.some((from) => { try { return decodeURIComponent(from).toLowerCase() === at; } catch { return false; } });
+  return answered ? null : `/${part}`;
+}
+
 // ── pictures and links for the accessibility rules (twin of `cmsA11y.ts`) ──
 
-const A11Y_MAX_DEPTH = 4;
-const pictureOf = (o: Data): string => str(o.token) || str(o.imageToken);
-
-function nestedAlts(value: unknown, out: string[], depth: number): void {
-  if (depth > A11Y_MAX_DEPTH) return;
-  const visit = (child: unknown): void => {
-    if (isRecord(child) && pictureOf(child)) out.push(str(child.alt));
-    nestedAlts(child, out, depth + 1);
-  };
-  if (Array.isArray(value)) value.forEach(visit);
-  else if (isRecord(value)) Object.values(value).forEach(visit);
-}
-
-/** The description of every picture a section shows, in document order. */
-function pictureAlts(s: Section): string[] {
-  const d = s.data;
-  const out: string[] = [];
-  if (s.type === 'hero') {
-    // Only the chosen visual is shown; with none chosen, a picture means `image`.
-    const visual = (HERO_VISUALS as readonly string[]).includes(str(d.visual)) ? str(d.visual) : '';
-    if ((visual === '' || visual === 'image') && str(d.imageToken)) out.push(str(d.alt));
-    const shown = visual && visual !== 'image' ? d[visual] : undefined;
-    if (isRecord(shown)) {
-      if (pictureOf(shown)) out.push(str(shown.alt));
-      nestedAlts(shown, out, 1);
-    }
-    return out;
-  }
-  if (s.type === 'richText' ? d.visual === 'image' && str(d.imageToken) : pictureOf(d)) out.push(str(d.alt));
-  nestedAlts(d, out, 0);
-  return out;
-}
-
 /** Issue refs are plain section ids: the result names a section, not a picture. */
-function a11yModel(sections: readonly Section[]): ContentA11yModel {
+function a11yModel(sections: readonly Section[], blocked: ReadonlySet<string>): ContentA11yModel {
   const images: ContentA11yModel['images'] = [];
   const links: ContentA11yModel['links'] = [];
   for (const s of sections) {
     const ref = s.sectionId;
-    for (const alt of pictureAlts(s)) images.push({ alt, ref });
+    // A picture that keeps the page from going live is said by itself.
+    for (const p of picturesOf(s, HERO_VISUALS)) if (!blocked.has(p.token)) images.push({ alt: p.alt, decorative: p.decorative, ref });
     if (s.type === 'hero') {
       if (str(s.data.ctaUrl)) links.push({ text: str(s.data.ctaLabel), ref });
       if (str(s.data.ctaUrl2)) links.push({ text: str(s.data.ctaLabel2), ref });
@@ -149,12 +131,30 @@ export function pageCheckResults(page: CheckedPage, input: PageCheckInputs): Pag
   const at = (sectionId: string): Pick<PageCheckResult, 'sectionId' | 'fixOn'> => ({ sectionId, fixOn: 'section' });
 
   if (!page.title.trim()) out.push({ id: 'title', level: 'fix', key: 'checkNoTitle', fixOn: 'page' });
-  // The resolved sections: a shared section's text reaches readers like the page's own.
-  const todo = input.resolvedSections.filter((s) => strings(s.data).some((x) => TODO_MARKER.test(x)));
-  for (const s of todo) out.push({ id: `todo:${s.sectionId}`, level: 'fix', key: 'checkTodo', ...at(s.sectionId) });
-  if (todo.length === 0) out.push({ id: 'todo', level: 'ok', key: 'checkTodoOk' });
+  // The resolved sections, in every stored language that is served: what readers get, and what the publish gate reads.
+  const live = input.livePictures ?? new Set<string>();
+  const asRead = { sections: [...input.resolvedSections], ...(page.localePublishState ? { localePublishState: page.localePublishState } : {}) };
+  const offered = { supportedLocales: [...input.locales], baseLocale: input.baseLocale };
+  const notes = publishBlockers(asRead, offered);
+  const fresh = newNotes(asRead, input.liveNotes ?? new Map(), offered);
+  const todo = [...fresh, ...pictureBlockers(input.resolvedSections, live)];
+  for (const b of todo) out.push({ id: `${b.words ? 'words' : 'todo'}:${b.sectionId}${b.locale ? `:${b.locale}` : ''}`, level: 'fix', key: b.words ? 'checkPictureWords' : 'checkTodo', ...(b.locale ? { locale: b.locale } : {}), ...at(b.sectionId) });
+  // Readers see these already: worth finishing, and no reason to hold back another change.
+  const said = (b: { sectionId: string; locale?: string }): string => `${b.sectionId}:${b.locale ?? ''}`;
+  const isFresh = new Set(fresh.map(said));
+  for (const b of notes) if (!isFresh.has(said(b))) out.push({ id: `todo:${b.sectionId}${b.locale ? `:${b.locale}` : ''}`, level: 'warn', key: 'checkTodo', ...(b.locale ? { locale: b.locale } : {}), ...at(b.sectionId) });
+  if (todo.length === 0 && notes.length === 0) out.push({ id: 'todo', level: 'ok', key: 'checkTodoOk' });
 
   for (const s of page.sections.filter(isEmptySection)) out.push({ id: `empty:${s.sectionId}`, level: 'warn', key: 'checkEmptySection', ...at(s.sectionId) });
+  // ADR 1377 item 27 — kept whole, or left out for want of room, when nobody was there to ask.
+  if (page.title.trim().length > CMS_FIELD_LIMITS.title) out.push({ id: 'long:title', level: 'warn', key: 'checkLongTitle', values: { limit: CMS_FIELD_LIMITS.title }, fixOn: 'page' });
+  for (const s of input.resolvedSections) {
+    const count = [s.data, ...Object.values(s.localizations ?? {})].flatMap((d) => heldTexts(s.type, d)).filter(isOverLong).length;
+    if (count > 0) out.push({ id: `long:${s.sectionId}`, level: 'warn', key: 'checkLongText', values: { count }, ...at(s.sectionId) });
+  }
+  for (const x of page.leftOut ?? []) {
+    out.push({ id: `leftout:${x.sectionId ?? 'page'}:${x.field}`, level: 'warn', key: x.sectionId ? 'checkLeftOut' : 'checkSectionsLeftOut', values: { count: x.count - x.max, limit: x.max }, ...(x.sectionId ? at(x.sectionId) : {}) });
+  }
   if (page.sections.length === 0) out.push({ id: 'nosections', level: 'warn', key: 'checkNoSections' });
   // Delivery drops a shared section that no longer exists, so readers see nothing there.
   const resolvedIds = new Set(input.resolvedSections.map((s) => s.sectionId));
@@ -188,6 +188,9 @@ export function pageCheckResults(page: CheckedPage, input: PageCheckInputs): Pag
         values: { target: target?.title.trim() || slug }, ...at(s.sectionId),
       });
     }
+    for (const target of new Set(buttonsOf(s).map((href) => emptyAddressOf(href, page.slug, input)))) {
+      if (target !== null) out.push({ id: `link:${s.sectionId}:${target}`, level: 'warn', key: 'checkLinkNoAddress', values: { target }, ...at(s.sectionId) });
+    }
   }
 
   // A section whose form is not published shows nothing on the public page.
@@ -212,7 +215,7 @@ export function pageCheckResults(page: CheckedPage, input: PageCheckInputs): Pag
   else out.push({ id: 'description', level: 'ok', key: 'checkDescriptionOk', values: { count } });
   if (post) out.push(input.seo.ogImageToken ? { id: 'social', level: 'ok', key: 'checkSocialOk' } : { id: 'social', level: 'warn', key: 'checkNoSocial', fixOn: 'page' });
 
-  const issues = checkContentA11y(a11yModel(input.resolvedSections));
+  const issues = checkContentA11y(a11yModel(input.resolvedSections, new Set([...undescribedPictures(input.resolvedSections)].filter((t) => !live.has(t)))));
   const first = issues[0]?.nodeRef;
   if (issues.length === 0) out.push({ id: 'a11y', level: 'ok', key: 'checkA11yOk' });
   else out.push({ id: 'a11y', level: 'warn', key: 'checkA11y', values: { count: issues.length }, fixOn: 'section', ...(first ? { sectionId: first } : {}) });
@@ -258,19 +261,24 @@ async function formStatesOf(sections: readonly Section[], who: PageCheckRequest)
 /** What the rules need about `page`, except its forms: those depend on who asks. */
 async function readInputs(page: Page): Promise<Omit<PageCheckInputs, 'formStates'>> {
   const { tenantId, orgId, pageId } = page;
-  const [resolved, seo, settings, sitePages, analytics] = await Promise.all([
-    resolveSharedRefs(page), getSeo(tenantId, orgId, pageId), getContentLanguageSettings(tenantId, orgId), listPages(tenantId, orgId),
+  const [resolved, seo, settings, site, analytics, live] = await Promise.all([
+    resolveSharedRefs(page), getSeo(tenantId, orgId, pageId), getContentLanguageSettings(tenantId, orgId), readSite(tenantId, orgId),
     // The workspace's toggle, not the asker's: a visit is counted for the workspace, and
     // a kept result must not read as out of date to one reader only. A plan limits the
     // reports, not the counting, so the toggle is all there is to read.
     resolveToggle('analytics', { tenantId }),
+    seenByReaders(page),
   ]);
   return {
     resolvedSections: resolved.sections,
     seo: seo ?? {},
     baseLocale: settings.baseLocale,
     locales: [settings.baseLocale, ...settings.supportedLocales],
-    sitePages,
+    sitePages: site.pages,
+    ...(site.withApp ? {} : { redirectsFrom: answeredByRedirect(site) }),
+    // A picture of a version nobody kept is a warning here too, as it is at the gate.
+    livePictures: live.pictures ?? undescribedPictures(resolved.sections),
+    liveNotes: live.notes,
     measured: analytics?.enabled === true,
   };
 }

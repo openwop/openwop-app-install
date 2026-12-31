@@ -71,9 +71,10 @@ describe('cleanSiteNav links (ADR 1113)', () => {
       ],
     });
     // Caps follow the page-level fields.
-    const [l] = cleanSiteNav({ links: [{ label: 'x'.repeat(60), href: '/a', group: 'trust', description: 'y'.repeat(120) }] })?.links ?? [];
-    expect(l?.label).toHaveLength(40);
-    expect(l?.description).toHaveLength(90);
+    const link = (over: object): unknown => cleanSiteNav({ links: [{ label: 'x', href: '/a', group: 'trust', ...over }] });
+    expect(link({ label: 'x'.repeat(40), description: 'y'.repeat(90) })).toMatchObject({ links: [{ label: 'x'.repeat(40), description: 'y'.repeat(90) }] });
+    expect(() => link({ label: 'x'.repeat(41) })).toThrow(/at most 40/);
+    expect(() => link({ description: 'y'.repeat(91) })).toThrow(/at most 90/);
   });
 
   it('treats an empty list as absent', () => {

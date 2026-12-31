@@ -10,6 +10,8 @@
  */
 
 import { Button } from '../../ui/Button.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
+import { toast } from '../../ui/toast.js';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useUnsavedChangesWarning, useConfirmDiscardUnsaved } from '../../ui/useUnsavedChangesWarning.js';
 import { useNavigate } from 'react-router-dom';
@@ -415,7 +417,7 @@ function FederatedPeersAdmin(props: { onError: (m: string) => void; onChanged: (
   const [peersFailed, setPeersFailed] = useState(false);
   const [label, setLabel] = useState('');
   const [baseUrl, setBaseUrl] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
   /** PM4UX-6 — adding/removing a peer and the workspace-shared credential are
    *  superadmin-only on the server; everyone else is offered only their OWN credential.
    *  `false` until the answer is in, so no control flashes on then vanishes. */
@@ -432,13 +434,10 @@ function FederatedPeersAdmin(props: { onError: (m: string) => void; onChanged: (
   }, []);
   useEffect(() => { void refresh(); }, [refresh]);
 
-  const onAdd = async (e: React.FormEvent): Promise<void> => {
-    e.preventDefault();
-    if (!label.trim() || !baseUrl.trim() || busy) return;
-    setBusy(true);
-    try { await addPeer(label.trim(), baseUrl.trim()); setLabel(''); setBaseUrl(''); await refresh(); props.onChanged(); }
-    catch (er) { props.onError(er instanceof Error ? er.message : t('addPeerFailed')); }
-    finally { setBusy(false); }
+  const onAdd = async (): Promise<void> => {
+    await addPeer(label.trim(), baseUrl.trim());
+    setLabel(''); setBaseUrl(''); toast.success(t('peerAdded'));
+    void refresh(); props.onChanged();
   };
   const onDelete = async (id: string, label: string): Promise<void> => {
     if (!(await confirm({ title: t('removePeerConfirm', { label }), danger: true, confirmLabel: t('common:remove') }))) return;
@@ -452,11 +451,11 @@ function FederatedPeersAdmin(props: { onError: (m: string) => void; onChanged: (
       {peersFailed ? (
         <Notice variant="warning" announce={t('peersLoadFailed')}>{t('peersLoadFailed')} <Button variant="link" onClick={() => void refresh()}>{t('common:retry')}</Button></Notice>
       ) : null}
-      {superadmin ? <form className="surface-form u-mt-2" onSubmit={(e) => void onAdd(e)}>
+      {superadmin ? <div className="u-mt-2"><Button variant="secondary" onClick={() => setAddOpen(true)}><PlusIcon size={14} /> {t('addPeer')}</Button></div> : null}
+      {superadmin && addOpen ? <CreateDialog title={t('addPeer')} submitLabel={t('addPeer')} canSubmit={!!label.trim() && !!baseUrl.trim()} onSubmit={onAdd} onClose={() => setAddOpen(false)} errorFallback={t('addPeerFailed')}>
         <TextField label={t('peerLabel')} value={label} onChange={(e) => setLabel(e.target.value)} placeholder={t('peerLabelPlaceholder')} />
         <TextField label={t('baseUrl')} value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder={t('baseUrlPlaceholder')} />
-        <Button variant="primary" type="submit" disabled={!label.trim() || !baseUrl.trim() || busy}><PlusIcon size={14} /> {t('addPeer')}</Button>
-      </form> : null}
+      </CreateDialog> : null}
       {peers.length > 0 ? (
         <ul className="u-mt-2 u-flex u-flex-col u-gap-2 u-list-none u-p-0">
           {peers.map((p) => (

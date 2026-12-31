@@ -123,6 +123,16 @@ export function sanitizeAnswerCondition(raw: unknown, path: string, keys: Readon
   return { type: c.type, left: host.path, ...('value' in host ? { right: host.value } : {}) };
 }
 
+/** A number field may be kept as a number or as the text that was typed, and an author
+ *  types text: compare both as text. */
+const asText = (v: unknown): unknown => (typeof v === 'number' ? String(v) : v);
+
+/** ADR-1326 D1 — whether the kept answers meet EVERY condition (a funnel rule). */
+export function answersMeet(conditions: ReadonlyArray<FieldWhen>, values: Readonly<Record<string, unknown>>): boolean {
+  const fields = Object.fromEntries(Object.entries(values).map(([k, v]) => [k, asText(v)]));
+  return conditions.every((c) => evaluateCondition(mapEdgeCondition('right' in c ? { ...c, right: asText(c.right) } : c, 'answer'), { fields }));
+}
+
 /** The first rule whose condition the kept answers meet, in authored order. */
 export function firstMatchingRule<T extends { when: FieldWhen }>(rules: ReadonlyArray<T>, values: Record<string, unknown>): T | undefined {
   return rules.find((r) => evaluateCondition(mapEdgeCondition(r.when, 'ending'), { fields: values }));

@@ -20,6 +20,10 @@ export function funnelsErrorText(e: unknown, t: TFunction, fallbackKey: string, 
     // FUN-06 — the server's text names the steps in English; the funnel's own page
     // lists them in the reader's language.
     if (e.reason === 'funnel_structure') return t('funnels:errStructure');
+    if (e.reason === 'first_step_no_fallback') return t('funnels:errFirstStepFallback');
+    if (e.reason === 'checkout_not_skippable') return t('funnels:errCheckoutFallback');
+    if (e.reason === 'answer_field_missing' && e.question) return t('funnels:errAnswerMissing', { question: e.question });
+    if (e.reason === 'answer_takes_several' && e.question) return t('funnels:errAnswerSeveral', { question: e.question });
     if (e.status === 400 && e.message) return e.message;
     // Any other conflict is still "something changed": say so, not "could not save".
     if (e.status === 409) return t('funnels:errConflict');

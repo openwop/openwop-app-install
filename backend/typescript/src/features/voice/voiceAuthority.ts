@@ -15,11 +15,12 @@
  *
  * Every predicate is the one the request lane already uses — `resolveOne`
  * (toggle + paywall), `assertSessionSubjectLive` (erased / disabled / signed out),
- * `isWorkspaceMember`, `decideProtocolAuthorization` — never a voice-local copy.
+ * `isWorkspaceMember`, `decideCallerScope` — never a voice-local copy.
  */
 import type { Request } from 'express';
+import type { Principal } from '../../types.js';
 import { requireFeatureEnabled, toggleSubjectOf } from '../featureRoute.js';
-import { requireProtocolScope, decideProtocolAuthorization, isAuthorizationEnforced } from '../../host/protocolAuthorization.js';
+import { requireProtocolScope, decideCallerScope, isAuthorizationEnforced } from '../../host/protocolAuthorization.js';
 import { callerSubject, isOwnPersonalWorkspace, personalTenantOf, tenantOf } from '../../host/requestSubject.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import type { ToggleSubject } from '../../host/featureToggles/types.js';
@@ -47,6 +48,8 @@ export interface VoiceAuthoritySnapshot {
   lane: 'session' | 'api-key' | 'env-key' | 'wildcard';
   /** `api-key` lane: the `apikey:<id>` principal whose delegation is re-checked. */
   principalId?: string;
+  /** `env-key` lane: what the connect decision read, so the re-check reads the same. */
+  credential?: Pick<Principal, 'auth' | 'tenants'>;
   /** Wildcard bearer / own personal workspace: the escapes `requireProtocolScopeIn` grants. */
   scopeEscape: boolean;
   /** `session` lane: the caller's own personal tenant (`req.personalTenant`), when known. */
@@ -74,6 +77,7 @@ export function snapshotVoiceAuthority(req: Request): VoiceAuthoritySnapshot {
     lane,
     ...(subject ? { subject } : {}),
     ...(lane === 'api-key' && req.principal?.principalId ? { principalId: req.principal.principalId } : {}),
+    ...(lane === 'env-key' && req.principal ? { credential: { auth: req.principal.auth, tenants: req.principal.tenants } } : {}),
     scopeEscape: wildcard || isOwnPersonalWorkspace(req),
     ...(personalTenant ? { personalTenant } : {}),
     ...(req.cookieSession ? { cookieSession: req.cookieSession } : {}),
@@ -139,7 +143,7 @@ export async function voiceAuthorityHolds(snap: VoiceAuthoritySnapshot): Promise
     }
     if (!(await stillPresent(snap))) return { ok: false, reason: 'not_a_member' };
     if (isAuthorizationEnforced() && !snap.scopeEscape) {
-      const decision = await decideProtocolAuthorization(snap.tenantId, snap.subject, 'runs:create');
+      const decision = await decideCallerScope(snap.credential, snap.tenantId, snap.subject, 'runs:create');
       if (!decision.allowed) return { ok: false, reason: 'missing_scope' };
     }
     return { ok: true };

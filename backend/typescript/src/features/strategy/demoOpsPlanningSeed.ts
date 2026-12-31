@@ -193,7 +193,7 @@ export async function seedDemoOpsPlanning(tenantId: string): Promise<{ created: 
     // the consistent primary scan instead, matching the other board seeders.
     const gtmExists = (await listAdvisoryBoards(tenantId, undefined)).some((b) => b.handle === 'gtm-advisory');
     if (advisors.length && !gtmExists) {
-      await createAdvisoryBoard(tenantId, orgId, ACTOR, { name: 'Go-to-Market Advisory', handle: 'gtm-advisory', advisors, contextRefs: strategyIds.map((strategyId) => ({ kind: 'strategy' as const, strategyId })), visibility: 'shared', personaKind: 'original' }).then(() => { created += 1; }).catch((e) => log.warn('advisory_board_skipped', { error: e instanceof Error ? e.message : String(e) }));
+      await createAdvisoryBoard(tenantId, orgId, ACTOR, { name: 'Go-to-Market Advisory', handle: 'gtm-advisory', advisors, contextRefs: strategyIds.map((strategyId) => ({ kind: 'strategy' as const, strategyId })), visibility: 'shared', personaKind: 'original' }, { ownStrategies: true }).then(() => { created += 1; }).catch((e) => log.warn('advisory_board_skipped', { error: e instanceof Error ? e.message : String(e) }));
     }
   } else if (!strategyIds.length) skipped.push('advisory-board (no strategy)');
 

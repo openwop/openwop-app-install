@@ -37,10 +37,11 @@ import { registerWorkflow as registerHostWorkflow } from '../src/host/workflowsR
 import { executeRun } from '../src/executor/executor.js';
 import { subjectConversationId } from '../src/host/conversationStore.js';
 import { createSuggestion, eraseSuggestionSubject, getSuggestion, listSuggestions } from '../src/features/team-intent-ledger/suggestions.js';
-import { classifyDrift, DRIFT_FEATURE_ID, DRIFT_PROMPT, parseFindings, processDriftQueue, type Finding } from '../src/features/team-intent-ledger/driftCheck.js';
+import { classifyDrift, DRIFT_FEATURE_ID, DRIFT_PROMPT, parseFindings, processDriftQueue, producedText, type Finding } from '../src/features/team-intent-ledger/driftCheck.js';
 import type { WorkflowDefinition } from '../src/executor/types.js';
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import type { RunRecord } from '../src/types.js';
+import { persistRunArtifact } from '../src/host/runArtifactStore.js';
 
 let BASE: string;
 let server: http.Server;
@@ -140,6 +141,18 @@ describe('ADR 0855 D1/D2 — the drift check', () => {
     const [note, ...more] = await notices(s.chat);
     expect(more).toHaveLength(0);
     expect(note).toContain('departs from the team ledger in 3 ways');
+  });
+
+  it('what an approval showed its approvers is not part of the produced work', async () => {
+    const s = await setup();
+    const runId = await runOn(s);
+    const now = new Date().toISOString();
+    await persistRunArtifact({ tenantId: s.tenantId, runId, nodeId: 'gate', role: 'gate-preview', output: 'Only the approvers saw this.', now });
+    await persistRunArtifact({ tenantId: s.tenantId, runId, nodeId: 'write', role: 'deliverable', output: 'The finished announcement.', now });
+    const produced = await producedText(storage, s.tenantId, runId);
+    expect(produced).toContain('The finished announcement.');
+    expect(produced).toContain('Launching in the US and EU next week.');
+    expect(produced).not.toContain('Only the approvers saw this.');
   });
 
   it('not enqueued: a run on no project (the first test is the positive control)', async () => {

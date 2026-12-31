@@ -7,18 +7,32 @@
  * rather than hard-failing. research() composes search→fetchBatch.
  *
  * NO PUBLIC NETWORK (grade-tests wave 63): the mock provider's results point at
- * pages served by the SAME loopback server, so research() fetches only
- * 127.0.0.1 and the test asserts the requests the product made (the search
+ * `pages.example`, which the undici mock sends to the SAME loopback server (page
+ * fetches are limited to the public web), so research() reaches only 127.0.0.1 and the test asserts the requests the product made (the search
  * query, then each page). The old fixture pointed at https://example.com and
  * asserted `typeof content === 'string'`, which a failed fetch (`''`) also
  * satisfies (probe 8fw4g4-wrb-research-content, vacuous).
  */
 
-import { describe, expect, it, beforeAll, afterAll, afterEach } from 'vitest';
+import { describe, expect, it, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../src/index.js';
 import { buildHostSurfaceBundle } from '../src/host/inMemorySurfaces.js';
+
+const PAGES = 'https://pages.example';
+vi.mock('undici', async (importActual) => {
+  const real = await importActual<typeof import('undici')>();
+  return {
+    ...real,
+    fetch: async (input: Parameters<typeof real.fetch>[0], init?: Parameters<typeof real.fetch>[1]) => {
+      const url = new URL(String(input));
+      if (url.hostname !== 'pages.example') return real.fetch(input, init);
+      const served = await real.fetch(`${origin}${url.pathname}`);
+      return new real.Response(await served.text(), { status: served.status, headers: { 'content-type': 'text/html' } });
+    },
+  };
+});
 
 let app: http.Server;
 let provider: http.Server;
@@ -32,9 +46,8 @@ let providerStatus = 200;
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
   process.env.OPENWOP_AUTH_DISABLE_COOKIES = 'true';
-  // The mock search provider below runs on 127.0.0.1; web-research egress is
-  // now SSRF-guarded (denies loopback by default), so opt into private egress
-  // for the test — same flag the webhook-egress tests use.
+  // The mock search provider below runs on 127.0.0.1, an address the operator
+  // chooses, so opt into private egress for it — same flag the webhook-egress tests use.
   process.env.OPENWOP_WEBHOOK_ALLOW_PRIVATE = 'true';
   const a = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   await new Promise<void>((res) => { app = a.listen(0, '127.0.0.1', res); });
@@ -52,8 +65,8 @@ beforeAll(async () => {
     if (providerStatus !== 200) { res.writeHead(providerStatus).end('err'); return; }
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ web: { results: [
-      { url: `${origin}/page-a`, title: 'Result A', description: 'snippet A' },
-      { url: `${origin}/page-b`, title: 'Result B', description: 'snippet B' },
+      { url: `${PAGES}/page-a`, title: 'Result A', description: 'snippet A' },
+      { url: `${PAGES}/page-b`, title: 'Result B', description: 'snippet B' },
     ] } }));
   });
   await new Promise<void>((res) => provider.listen(0, '127.0.0.1', res));
@@ -87,7 +100,7 @@ describe('host.webResearch.search BYOK provider', () => {
     const r = await wr().search({ query: 'openwop protocol', maxResults: 5 });
     expect(r.engine).toBe('brave');
     expect(r.results).toHaveLength(2);
-    expect(r.results[0]!.url).toBe(`${origin}/page-a`);
+    expect(r.results[0]!.url).toBe(`${PAGES}/page-a`);
     expect(lastQuery, 'the query reaches the provider unchanged').toBe('openwop protocol');
     expect(r.results[0]!.snippet).toBe('snippet A');
     expect(r.results[1]!.rank).toBe(2);
@@ -130,8 +143,8 @@ describe('host.webResearch.search BYOK provider', () => {
     expect([...pagesFetched].sort()).toEqual(['/page-a', '/page-b']);
     // …and each citation carries that page's extracted title + readable text.
     expect(r.citations.map((c) => [c.url, c.title, c.content])).toEqual([
-      [`${origin}/page-a`, 'Alpha page', 'Alpha page Alpha readable body.'],
-      [`${origin}/page-b`, 'Beta page', 'Beta page Beta readable body.'],
+      [`${PAGES}/page-a`, 'Alpha page', 'Alpha page Alpha readable body.'],
+      [`${PAGES}/page-b`, 'Beta page', 'Beta page Beta readable body.'],
     ]);
   });
 });

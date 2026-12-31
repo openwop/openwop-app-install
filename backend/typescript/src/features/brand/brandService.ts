@@ -380,6 +380,7 @@ function sanitizeIdentity(raw: unknown): BrandIdentity | undefined {
     wordmark,
     tagline: optionalCleanContent(r.tagline, NAME_MAX, 'tagline'),
     footerText: optionalCleanContent(r.footerText, TEXT_MAX, 'footerText'),
+    appFooterText: optionalCleanContent(r.appFooterText, TEXT_MAX, 'appFooterText'),
     instanceName: optionalCleanContent(r.instanceName, NAME_MAX, 'instanceName'),
     assistantName: optionalCleanContent(r.assistantName, NAME_MAX, 'assistantName'),
     documentTitle: optionalCleanContent(r.documentTitle, NAME_MAX, 'documentTitle'),
@@ -390,6 +391,8 @@ function sanitizeIdentity(raw: unknown): BrandIdentity | undefined {
     domains,
     chromePolicy,
   });
+  // ADR 1107 D4 — a stored '' clears a line the build set, so `compact` may not drop it.
+  if (typeof r.appFooterText === 'string' && !r.appFooterText.trim()) return { ...(identity as BrandIdentity | undefined), appFooterText: '' };
   return identity as BrandIdentity | undefined;
 }
 
@@ -881,5 +884,14 @@ export async function listBrandRowsForSubjectExport(tenantId: string): Promise<{
   return {
     brands: (await brands.listByPrefix(`${tenantId}::`)).filter((b) => b.tenantId === tenantId),
     audit: (await brandAudit.listByPrefix(`${tenantId}:`)).filter((r) => r.tenantId === tenantId),
+  };
+}
+
+/** ADR 1227 P5 — the workspace's brands and their change history. Keys begin with the
+ *  tenant id, and tenant ids contain colons, so each row's tenant is re-checked. */
+export async function exportBrandRows(tenantId: string): Promise<{ brands: Brand[]; brandAudit: BrandAuditRow[] }> {
+  return {
+    brands: (await brands.listByPrefix(`${tenantId}::`)).filter((b) => b.tenantId === tenantId),
+    brandAudit: (await brandAudit.listByPrefix(`${tenantId}:`)).filter((r) => r.tenantId === tenantId),
   };
 }

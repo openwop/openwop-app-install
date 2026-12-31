@@ -19,6 +19,9 @@
  *    address" red; (review S2) drop the ident-index check in
  *    `claimPrimaryEmailOrThrow` → "legacy unclaimed row" + the merge-release
  *    case red;
+ *  - release a claim by contact id alone (drop the row check in `releaseContactKey`)
+ *    → "SAME new email" and "assigned twice" red; never release while the contact
+ *    exists → "the refused address" and "assigned twice" red;
  *  - (w4) a tenant-blind claim key → "is tenant-scoped" red (each tenant's claim
  *    is read back). The "legacy" and "grace window" cases address the claim row by
  *    its raw storage key, so they also red on that sabotage — a fixture coupling,
@@ -28,13 +31,14 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { openStorage } from '../src/storage/index.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import {
-  createContact, ensureContact, listContacts, deleteContact, updateContact, getContactKeyClaim, duplicateEmailContactIdOf,
+  assignContacts, contactVersion, createContact, ensureContact, getContact, listContacts, deleteContact, updateContact, getContactKeyClaim, duplicateEmailContactIdOf,
   CLAIM_INFLIGHT_GRACE_MS,
 } from '../src/features/crm/contactsService.js';
 import type { Storage } from '../src/storage/storage.js';
 import { mergeContacts, unmergeContacts } from '../src/features/crm/crmMergeService.js';
 import { listMergeEvents } from '../src/features/crm/crmMergeEventsService.js';
 import { OpenwopError } from '../src/types.js';
+import { createOrg } from '../src/host/accessControlService.js';
 
 const T = 'tenant-email-claim';
 
@@ -144,6 +148,43 @@ describe('ADR 0627 D6 — the claim follows the PRIMARY holder (lifecycle decisi
     // A value-equal / case-only re-PATCH of its OWN address is not a collision.
     await updateContact(mover.contactId, { email: 'Mover@Acme.Test' });
     expect(await getContactKeyClaim(T, 'mover@acme.test')).toMatchObject({ contactId: mover.contactId });
+  });
+
+  it('two saves of one contact to the SAME new email: one lands, the refused one leaves the claim', async () => {
+    const c = await createContact({ tenantId: T, name: 'Twice', email: 'before@acme.test' });
+    const ifVersion = contactVersion((await getContact(c.contactId))!);
+    const save = () => updateContact(c.contactId, { email: 'after@acme.test' }, {}, { ifVersion });
+    const results = await Promise.allSettled([save(), save()]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const lost = results.find((r) => r.status === 'rejected') as PromiseRejectedResult;
+    expect((lost.reason as OpenwopError).details).toMatchObject({ reason: 'contact_changed' });
+    expect((await getContact(c.contactId))?.email).toBe('after@acme.test');
+    expect(await getContactKeyClaim(T, 'after@acme.test'), 'the contact holds the address').toMatchObject({ contactId: c.contactId });
+    expect(await getContactKeyClaim(T, 'before@acme.test'), 'the address it left is free').toBeNull();
+  });
+
+  it('two saves of one contact to DIFFERENT emails: the refused address is free again', async () => {
+    const c = await createContact({ tenantId: T, name: 'Either', email: 'start@acme.test' });
+    const ifVersion = contactVersion((await getContact(c.contactId))!);
+    const emails = ['one@acme.test', 'two@acme.test'];
+    const results = await Promise.allSettled(emails.map((email) => updateContact(c.contactId, { email }, {}, { ifVersion })));
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const kept = (await getContact(c.contactId))!.email!;
+    const refused = emails.find((e) => e !== kept)!;
+    expect(emails).toContain(kept);
+    expect(await getContactKeyClaim(T, kept)).toMatchObject({ contactId: c.contactId });
+    expect(await getContactKeyClaim(T, refused)).toBeNull();
+    await createContact({ tenantId: T, name: 'Someone else', email: refused }); // no 409
+  });
+
+  it('one contact assigned twice at once to a client keeps its claim there, and the old one is released', async () => {
+    const { orgId } = await createOrg({ tenantId: T, name: 'Client', createdBy: 'admin' });
+    const c = await createContact({ tenantId: T, name: 'Assigned', email: 'assigned@acme.test' });
+    const assign = () => assignContacts(T, [c.contactId], orgId, 'admin');
+    const outcomes = (await Promise.all([assign(), assign()])).map((r) => r[0]?.outcome).sort();
+    expect(outcomes).toEqual(['assigned', 'unchanged']);
+    expect(await getContactKeyClaim(T, 'assigned@acme.test', orgId)).toMatchObject({ contactId: c.contactId });
+    expect(await getContactKeyClaim(T, 'assigned@acme.test'), 'no longer held outside the client').toBeNull();
   });
 
   it('MERGE where the survivor ADOPTS the source email → the claim re-points to the survivor', async () => {

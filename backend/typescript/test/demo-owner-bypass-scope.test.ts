@@ -5,7 +5,8 @@
  * `resolveEffectiveAccess` (`host/accessControlService.ts`) returns full OWNER scopes
  * for a subject with no matching member row when `OPENWOP_DEMO_MODE=true` (LEAK-9).
  * Its stated rationale is that "the tenant is a one-principal sandbox (tenant ==
- * principal)". That is true for `anon:`/`user:`/`default`, and FALSE for a shared
+ * principal)". That is true for `anon:`, true for a `user:` workspace only of its owner
+ * (`adr0795-key-authority.test.ts` holds those cases), and FALSE for a shared
  * `ws:` workspace, which ADR 0015 defines as multi-member — there, "no member row for
  * this org" means the caller is NOT a member, the case that must fail closed.
  * Unnarrowed, a workspace VIEWER querying a sub-org they do not belong to resolves to
@@ -24,9 +25,10 @@
  *
  * TST-CUE-8. Red when the bypass drops its `isSinglePrincipalTenant` narrowing
  * (cases 1–2), when the demo bypass is disabled outright (case 3), or when the
- * allowlist becomes a `ws:` denylist (case 4). The SAML case: red when `default` is
- * single-principal whatever SAML says, or when `assertRunOrgScope` lets demo mode
- * alone open the root org.
+ * allowlist becomes a `ws:` denylist (case 4). Case 3 is also red when `default` or an
+ * unknown subject in a `user:` workspace is the owner again. The SAML case: red when
+ * `default` is single-principal whatever SAML says, or when `assertRunOrgScope` lets demo
+ * mode alone open the root org.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { openStorage } from '../src/storage/index.js';
@@ -87,7 +89,7 @@ describe('GC-6 — the demo owner bypass is scoped to single-principal tenants',
     expect(access.roles).toEqual([]);
   });
 
-  it('the personal/anon demo path is UNCHANGED — the bypass still applies where it belongs', async () => {
+  it('the anon demo path is UNCHANGED; an unknown subject in a personal workspace or `default` is nobody', async () => {
     // The regression direction. Narrowing this must not break the demo experience it
     // exists for: an anonymous visitor who never set up RBAC members still reads.
     for (const tenantId of ['anon:gc6-session', 'user:gc6-personal', 'default']) {
@@ -96,8 +98,9 @@ describe('GC-6 — the demo owner bypass is scoped to single-principal tenants',
         subject: 'user:gc6-solo-unknown',
         orgId: org.orgId,
       });
-      expect(access.roles, `${tenantId} is single-principal — the demo bypass still applies`).toEqual(['owner']);
-      expect(access.basis).toBe('tenant-owner');
+      const alone = tenantId.startsWith('anon:');
+      expect(access.roles, tenantId).toEqual(alone ? ['owner'] : []);
+      expect(access.basis, tenantId).toBe(alone ? 'tenant-owner' : 'none');
     }
   });
 
@@ -125,7 +128,6 @@ describe('GC-6 — the demo owner bypass is scoped to single-principal tenants',
     vi.stubEnv('OPENWOP_SAML_TENANT', undefined);
     // Three of the four values: SAML is off, so nothing changes.
     expect(isSinglePrincipalTenant('default')).toBe(true);
-    expect((await ask()).roles).toEqual(['owner']);
     await expect(rootRun()).resolves.toBeUndefined();
     expect(await keyIssuer()).toContain('host:members:manage');
 
@@ -139,6 +141,7 @@ describe('GC-6 — the demo owner bypass is scoped to single-principal tenants',
     // SAML users live somewhere else: `default` is as it was.
     vi.stubEnv('OPENWOP_SAML_TENANT', 'acme');
     expect(isSinglePrincipalTenant('default')).toBe(true);
-    expect((await ask()).roles).toEqual(['owner']);
+    await expect(rootRun()).resolves.toBeUndefined();
+    expect(await ask(), 'the demo exception never names an owner for `default`').toEqual(none);
   });
 });

@@ -71,12 +71,12 @@ function refusal(fn: () => unknown): OpenwopError {
 }
 
 describe('cleanSiteNav (ADR 1049)', () => {
-  it('accepts the closed shape, drops unknown keys, trims and caps strings', () => {
+  it('accepts the closed shape, drops unknown keys, trims strings and refuses long ones', () => {
     expect(cleanSiteNav({ group: 'trust', label: '  Security  ', description: 'How we protect data', order: 20, primary: true, rogue: 'x' }))
       .toEqual({ group: 'trust', label: 'Security', description: 'How we protect data', order: 20, primary: true });
-    const long = cleanSiteNav({ label: 'L'.repeat(80), description: 'D'.repeat(200) });
-    expect(long?.label).toHaveLength(40);
-    expect(long?.description).toHaveLength(90);
+    // ADR 1377 item 27: too long is refused with the limit, never cut.
+    expect(() => cleanSiteNav({ label: 'L'.repeat(41) })).toThrow(/siteNav\.label.*at most 40/);
+    expect(() => cleanSiteNav({ description: 'D'.repeat(91) })).toThrow(/at most 90/);
     // `resources` (added 2026-11-10, DeckTalk) is an authorable group.
     expect(cleanSiteNav({ group: 'resources', label: 'Guides' })).toEqual({ group: 'resources', label: 'Guides' });
     expect(cleanSiteNav({ order: 0 })).toEqual({ order: 0 });

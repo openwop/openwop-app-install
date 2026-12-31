@@ -409,6 +409,11 @@ export interface Storage {
    *  never the computed figure: a cancel×executor terminal race otherwise
    *  folds one run's spend twice into the budget counter). */
   mergeRunMetadata(runId: string, patch: Record<string, unknown>, opts?: { ifAbsentKey?: string }): Promise<boolean>;
+  /** Whether the run's row carries top-level metadata key `key` with JSON `true`, asked by
+   *  primary key without returning the row. The executor asks it before every step (ADR 0787
+   *  D5), where `getRun` would load inputs, outputs and the whole metadata each time. Any
+   *  other value, an absent key and a missing run are false. */
+  isRunMetadataFlagSet(runId: string, key: string): Promise<boolean>;
   /** Newest first (`created_at DESC, run_id DESC` — the tie-break makes the order total, so a
    *  keyset cursor is exact). `before` (RFC 0182 `listRuns` pagination, ADR 0658) returns
    *  only runs strictly older than the given (createdAt, runId) pair — the last item of the
@@ -822,7 +827,8 @@ export interface Storage {
   insertInterrupt(record: InterruptRecord): Promise<void>;
   getInterrupt(interruptId: string): Promise<InterruptRecord | null>;
   getInterruptByToken(token: string): Promise<InterruptRecord | null>;
-  getInterruptByNode(runId: string, nodeId: string): Promise<InterruptRecord | null>;
+  /** The newest OPEN interrupt of this node; with `includeResolved`, the newest of any state. */
+  getInterruptByNode(runId: string, nodeId: string, opts?: { includeResolved?: boolean }): Promise<InterruptRecord | null>;
   /** ADR 1001 D3.2 — the newest RESOLVED interrupt of this run and node whose
    *  re-invoke resume key (`data.__resumeKey`) equals `resumeKey`, or null. The
    *  served-by-key read behind an opt-in `durable` ctx.suspend: a node that
@@ -2207,6 +2213,10 @@ export interface Storage {
   /** ADR 1220 D3 — build one declared index from its spec (`hostExtIndexDdl.ts`);
    *  `CONCURRENTLY` on Postgres, so it never blocks writes. Idempotent. */
   buildHostExtIndex?(spec: HostExtIndexSpec): Promise<void>;
+  /** ADR 1220 P8c — builds the shared no-copy index the indexed read's second leg
+   *  searches (Postgres only; SQLite reads `v` and has no second leg). Rebuilds an
+   *  INVALID one. Returns what it found or did. */
+  ensureHostExtNoCopyIndex?(): Promise<'ready' | 'built' | 'rebuilt' | 'failed'>;
   /** ADR 1220 D3 — drop one declared index by name. Refuses a name that is not
    *  `hek_i_` + 8 hex, so it can never drop an index it did not build. */
   dropHostExtIndex?(name: string): Promise<void>;
@@ -2214,8 +2224,10 @@ export interface Storage {
    *  index: equality on the declared fields, an optional range on `order`, keys
    *  after `afterKey` in key order, at most `limit`. Each row's version goes to
    *  `onVersion`, as `kvList` does. Call it only when the reconciler recorded the
-   *  index `ready` (`DurableCollection.listByIndex` checks). OPTIONAL: absent
-   *  (Postgres until P8b, pg-mem, memory), the collection reads the slow path. */
+   *  index `ready` (`DurableCollection.listByIndex` checks). Postgres (P8b) reads
+   *  two legs: the declared index over the JSONB copy, and the rows with no copy,
+   *  filtered from `v`; both in byte order of the key. OPTIONAL: absent (pg-mem,
+   *  memory), the collection reads the slow path. */
   kvListByIndex?(spec: HostExtIndexSpec, q: HostExtIndexQuery, onVersion?: (key: string, version: number) => void): Promise<Array<{ key: string; value: string }>>;
   /**
    * ADR 1220 D4 / P4 — the `kv-expiry-stamp` conversion's page: rows in

@@ -43,6 +43,7 @@ import { emitTerminalFailure, executeRun, RUN_DISPATCH_LEASE_MS, snapshotFromEve
 import { forkDispatchOptions } from '../executor/forkInterrupts.js';
 import { requestRunPause, clearRunPause, abortRunForPause, type RunPauseRequest } from '../executor/runLifecycle.js';
 import { buildRunRecord, dispatchRunInBackground, stripCallerAttribution } from '../host/runDispatch.js';
+import { runPerson, STARTED_BY_OTHER_KEY } from '../host/runOwnerActor.js';
 import { CALLER_LINKAGE_KEYS } from '../host/runLinkage.js';
 import { ownerStampFromRequest, runOwner, runOwnerV2, type RunOwnerBlock, type RunOwnerBlockV2 } from '../host/runOwner.js';
 import { chargedAdmission, insertRunWithStartContext } from '../host/runInsert.js';
@@ -93,6 +94,7 @@ import { managedAnonSignInRequired } from '../host/deployPosture.js';
 import { requireProtocolScope, requireKeyLaneScope, holdsProtocolScope, grantMayStandIn, withdrawScopeChallenge } from '../host/protocolAuthorization.js';
 import { runStartGrantFor, RUN_START_GRANT_METADATA_KEY, type RunStartStamp } from '../host/runStartGrant.js';
 import { mayReadRunPayload, runPayloadReader, withoutEventPayload, withoutRunPayload } from '../host/runPayloadAccess.js';
+import { RESULTS_WITHHELD_HEADER } from '../middleware/cors.js';
 import { decideTokenProjector } from './interrupts.js';
 import { dataResidencyEnabled, dataResidencyRegions, residencyRegionAdmissible, readResidencyRegion } from '../features/cdp/dataResidency.js';
 import { loadReadableRun, loadOwnedRun } from '../host/runAccess.js';
@@ -101,6 +103,8 @@ import { storedRunId } from '../host/evals/runIds.js';
 import { resolveRunArtifact } from '../host/runArtifactRead.js';
 import { artifact10 } from '../host/a2aCodec10.js';
 import { callerSubject as actingSubjectOf, isPersonalTenantId, personalTenantOf } from '../host/requestSubject.js';
+import { interruptReadCtx } from './interrupts.js';
+import { interruptTitleOnly, mayReadInterruptData } from '../host/interruptAuthority.js';
 import { RUN_KEY_ISSUER_METADATA_KEY } from '../host/untrustedWriteHold.js';
 import { PLAN_EXEMPT_METADATA_KEY, PLAN_EXEMPT_PERSONAL_TENANT_KEY, planExemptStampOf } from '../host/operatorPlanExemption.js';
 import {
@@ -1184,16 +1188,20 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
       // #4543 — the diff compares the same snapshots the reads return.
       const readerA = await runPayloadReader(req, runA.tenantId);
       const readerB = runA.tenantId === runB.tenantId ? readerA : await runPayloadReader(req, runB.tenantId);
+      // Events and snapshots are reduced BEFORE the comparison, on both sides or neither: the
+      // diff then speaks only about what the caller may read, and the two stay comparable.
+      const fullEvents = readerA(runA) && readerB(runB);
       const snapA = projectRunSnapshot(runA, compA.get(runA.runId));
       const snapB = projectRunSnapshot(runB, compB.get(runB.runId));
       const diff = computeRunDiff(
         runId,
         against,
-        eventsA,
-        eventsB,
-        readerA(runA) ? snapA : withoutRunPayload(snapA),
-        readerB(runB) ? snapB : withoutRunPayload(snapB),
+        fullEvents ? eventsA : eventsA.map(withoutEventPayload),
+        fullEvents ? eventsB : eventsB.map(withoutEventPayload),
+        fullEvents ? snapA : withoutRunPayload(snapA),
+        fullEvents ? snapB : withoutRunPayload(snapB),
       );
+      if (!fullEvents) res.set(RESULTS_WITHHELD_HEADER, 'true');
       res.json(diff);
     } catch (err) {
       next(err);
@@ -1273,7 +1281,8 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
       const compensation = await resolveCompensationStatuses(run.tenantId, [run.runId]);
       // #4543 — a member who is not an admin reads only their own run's payload.
       const projected = projectRunSnapshot(run, compensation.get(run.runId));
-      const snapshot = (await runPayloadReader(req, run.tenantId))(run) ? projected : withoutRunPayload(projected);
+      const readsPayload = (await runPayloadReader(req, run.tenantId))(run);
+      const snapshot = readsPayload ? projected : withoutRunPayload(projected);
       // Surface the current open interrupt (if any) for waiting-*
       // runs per `interrupt.md §Signed-token callback`. The first
       // open interrupt's token + callbackUrl is the externally-
@@ -1308,7 +1317,10 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
           // grant — runAccess.ts's own rule for `loadOwnedRun`).
           // ADR 0778 D2 (`APCD-1`) — and an approval gate's token only to a caller
           // who clears the always-on decide floor (`decideTokenProjector`).
-          const mayResolve = typeof req.query?.streamToken !== 'string'
+          // #4543 — what the gate asks, only to who may act on it or read the run's payload.
+          const session = typeof req.query?.streamToken !== 'string';
+          const readsData = readsPayload || (session && await mayReadInterruptData(first, run, await interruptReadCtx(req, run.tenantId)));
+          const mayResolve = session && readsData
             && (await decideTokenProjector(req, run, await holdsProtocolScope(req, 'approvals:respond'))(first));
           snapshot.interrupt = {
             kind: first.kind,
@@ -1319,7 +1331,7 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
                   callbackUrl: `${req.protocol}://${req.get('host')}/interrupts/${encodeURIComponent(first.token)}`,
                 }
               : {}),
-            data: first.data,
+            data: readsData ? first.data : interruptTitleOnly(first.data),
           };
         }
       }
@@ -1901,7 +1913,7 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
       }
       const request: RunPauseRequest = { ...(typeof body.reason === 'string' ? { reason: body.reason } : {}), drainPolicy, requestedAt: new Date().toISOString() };
       const response = { runId: run.runId, status: 'paused' };
-      await storage.updateRun(run.runId, { metadata: { ...meta, pauseRequest: request, ...(idemKey ? { pauseIdempotencyKey: idemKey, pauseResponse: response } : {}) } as never });
+      await storage.mergeRunMetadata(run.runId, { pauseRequest: request, ...(idemKey ? { pauseIdempotencyKey: idemKey, pauseResponse: response } : {}) });
       requestRunPause(run.runId, request);
       if (drainPolicy === 'immediate') {
         abortRunForPause(run.runId);
@@ -1951,8 +1963,6 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
       const resolved = await resolveRunDefinition(run, hostSuite.workflowCatalog);
       if (!resolved) { sendError(res, 404, 'not_found', `workflow ${run.workflowId} not found`); return; }
       const wf = { workflowId: run.workflowId, definition: resolved.definition };
-      const meta = { ...((run.metadata ?? {}) as Record<string, unknown>) };
-      delete meta.pauseRequest; delete meta.pausedAt; delete meta.pauseIdempotencyKey; delete meta.pauseResponse; delete meta.pausedNodeIds;
       const resumedAt = new Date().toISOString();
       const resumeFrom = run.schedulerSnapshot
         ? { resumeSnapshot: JSON.parse(run.schedulerSnapshot) as SerializedSnapshot }
@@ -1973,8 +1983,12 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
         if (status === undefined) { sendError(res, 404, 'not_found', `run ${run.runId} not found`); return; }
         sendError(res, 409, isTerminalRunStatus(status) ? 'run_terminal' : 'run_state_conflict', `Run ${run.runId} changed before it could be resumed; it is ${status}.`, { runStatus: status }); return;
       }
+      // `null` deletes the key. Read again after it, so the run resumes with every mark made
+      // since this request read it (`runOwnerActor.ts`).
+      let resuming = run;
       try {
-        await storage.updateRun(run.runId, { metadata: meta as never });
+        await storage.mergeRunMetadata(run.runId, { pauseRequest: null, pausedAt: null, pauseIdempotencyKey: null, pauseResponse: null, pausedNodeIds: null });
+        resuming = (await storage.getRun(run.runId)) ?? run;
       } catch (err) {
         // Nothing has started, so the run stays paused and can be resumed again.
         if (claim) await storage.updateRun(run.runId, { status: 'paused' }).catch(() => undefined);
@@ -1994,7 +2008,7 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
       // run itself still continues detached.
       let started!: () => void;
       const startedOrSettled = new Promise<void>((resolve) => { started = resolve; });
-      void executeRun(storage, { ...run, metadata: meta as never }, wf.definition, {
+      void executeRun(storage, { ...run, metadata: resuming.metadata }, wf.definition, {
         ...resumeFrom,
         ...(claim === 'claimed' ? { executionPreclaimed: true } : {}),
         ...(hostSuite.providerPolicyResolver ? { policyResolver: hostSuite.providerPolicyResolver } : {}),
@@ -2227,6 +2241,10 @@ export function registerRunRoutes(app: Express, deps: Deps): void {
         // story, not the fork's; carrying it would poison stats segmentation.
         metadata: (() => {
           const m: Record<string, unknown> = { ...((sourceRun.metadata as Record<string, unknown> | undefined) ?? {}), actingUserId: forkingUserId };
+          // Somebody else's fork is that person's own run; the source's person forking
+          // it does not make a run a colleague started theirs (`runOwnerActor.ts`). A dispatched
+          // child has no actor, so its person is the member who caused it.
+          if (forkingUserId !== undefined && forkingUserId !== runPerson(sourceRun.metadata as Record<string, unknown> | undefined)) delete m[STARTED_BY_OTHER_KEY];
           delete m.costUsd; delete m.costTokens; delete m.costByNode; delete m.costStampV; delete m.costInheritedUsd; delete m.costByModel; delete m.debug; delete m.eval; delete m.redriveOf; delete m.onlineEvalScored;
           // ADR 0627 D3 (review S2) — the personal tenant is the FORKING caller's
           // too (the same confused-deputy rule as `actingUserId`): a copied value

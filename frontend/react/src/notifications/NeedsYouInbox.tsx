@@ -6,7 +6,9 @@
  *     assistant-action draft (Approve / Reject / Edit, with risk + taint +
  *     citations), AND
  *   - board BLOCKERS — a task parked in an agent's Waiting lane (Open board; no
- *     resume API, so the action is honestly just navigation).
+ *     resume API, so the action is honestly just navigation), AND
+ *   - CLIENT REQUESTS that wait on the agency (ADR-1307 D6): a question to answer or
+ *     a change to send, each opened in Operations.
  *
  * A List / Grid toggle sits at the TOP (matching the agents page). Every item is
  * a `.surface-card` whose CONTENT is a horizontal row — so it reads identically
@@ -16,7 +18,7 @@
 import { Button } from '../ui/Button.js';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { Notice } from '../ui/Notice.js';
 import { toast } from '../ui/toast.js';
 import { AgentAvatar } from '../agents/AgentAvatar.js';
@@ -24,6 +26,8 @@ import { roleThemeForAgent } from '../agents/roleTemplates.js';
 import { useWorkflowNames } from '../agents/useWorkflowNames.js';
 import { loadAgentViews, statusRingColor, type AgentView } from '../agents/agentViewModel.js';
 import { relativeLabel } from './relativeLabel.js';
+import { useFeatureAccess } from '../featureToggles/FeatureAccessContext.js';
+import { clientRequestPath, listClientRequests, type ClientRequestItem } from './clientRequestsClient.js';
 import {
   listApprovals, claimApproval, rejectApproval, editAssistantAction, approvalErrorInfo, ApprovalApiError,
   type PendingApproval,
@@ -72,12 +76,15 @@ function ItemHead({ persona, role, ringColor, avatarUrl, theme, age }: {
   );
 }
 
-export function NeedsYouInbox({ onResolved, focusApprovalId, onApprovalFocused, onCountChange }: {
+export function NeedsYouInbox({ onResolved, focusApprovalId, onApprovalFocused, onCountChange, onReadFailed }: {
   onResolved?: () => void;
   /** ADR 1125 D4 (issue 5909) — this queue's item count, reported up so the page shows
    *  ONE count (open requests plus these) and owns the "nothing needs you" state.
    *  The queue used to decide "all caught up" alone, beside a tab showing three. */
   onCountChange?: (count: number) => void;
+  /** ADR-1307 D6 — part of the queue could not be read, so the page must not say that
+   *  nothing needs this person. */
+  onReadFailed?: (failed: boolean) => void;
   /** ADR 0862 — `/inbox?approval=<id>`: scroll to + focus THIS approval's card (the one
    *  that shows its fields and its decide buttons), once the list has loaded. */
   focusApprovalId?: string;
@@ -93,10 +100,25 @@ export function NeedsYouInbox({ onResolved, focusApprovalId, onApprovalFocused, 
   const [approvals, setApprovals] = useState<PendingApproval[] | null>(null);
   const [views, setViews] = useState<AgentView[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [requests, setRequests] = useState<ClientRequestItem[]>([]);
+  const [requestsCut, setRequestsCut] = useState(false);
+  const [requestsFailed, setRequestsFailed] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [mode, setMode] = useState<ViewMode>('list');
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
+
+  // ADR-1307 D6 — read only where both features are on, and apart from the approvals:
+  // a slow or failed read here never delays or hides them.
+  const studioOn = useFeatureAccess('campaign-orchestration').enabled;
+  const opsOn = useFeatureAccess('campaign-ops').enabled;
+  const showRequests = studioOn && opsOn;
+  const refreshRequests = useCallback(async () => {
+    if (!showRequests) { setRequests([]); setRequestsCut(false); setRequestsFailed(false); return; }
+    try { const r = await listClientRequests(); setRequests(r.items); setRequestsCut(r.truncated); setRequestsFailed(false); }
+    catch { setRequestsFailed(true); }
+  }, [showRequests]);
+  useEffect(() => { void refreshRequests(); }, [refreshRequests]);
 
   const refresh = useCallback(async () => {
     try {
@@ -110,7 +132,7 @@ export function NeedsYouInbox({ onResolved, focusApprovalId, onApprovalFocused, 
   // ADR 0074 — when a review is decided on ANY surface/client, the broadcast
   // signal lands here; re-pull the pending list so a resolved approval drops out
   // live (the inbox owns a separate approvals list, so it reconciles by refetch).
-  useEffect(() => subscribeReviewSignal(() => { void refresh(); }), [refresh]);
+  useEffect(() => subscribeReviewSignal(() => { void refresh(); void refreshRequests(); }), [refresh, refreshRequests]);
 
   // ADR 0862 (UX Blocker) — the agent drawer's "Review" link lands here. One-shot per id:
   // a later refresh must not yank focus back while the human works the list.
@@ -226,11 +248,14 @@ export function NeedsYouInbox({ onResolved, focusApprovalId, onApprovalFocused, 
 
   const viewByRoster = new Map(views.map((v) => [v.entry.rosterId, v]));
   const blockers = views.filter((v) => v.status === 'waiting');
-  const total = (approvals?.length ?? 0) + blockers.length;
-  useEffect(() => { if (approvals !== null) onCountChange?.(total); }, [approvals, total, onCountChange]);
+  const total = (approvals?.length ?? 0) + blockers.length + requests.length;
+  const known = approvals !== null || requests.length > 0;
+  useEffect(() => { if (known) onCountChange?.(total); }, [known, total, onCountChange]);
+  const readFailed = error !== null || requestsFailed;
+  useEffect(() => { onReadFailed?.(readFailed); }, [readFailed, onReadFailed]);
 
   // Nothing of its own: the page shows the one empty state (ADR 1125 D4).
-  if (approvals !== null && total === 0 && !error) return null;
+  if (approvals !== null && total === 0 && !readFailed) return null;
 
   /** One approval as a card whose body is a horizontal row (list/grid agnostic). */
   const ApprovalItem = (a: PendingApproval): JSX.Element => {
@@ -386,6 +411,24 @@ export function NeedsYouInbox({ onResolved, focusApprovalId, onApprovalFocused, 
     );
   };
 
+  /** ADR-1307 D6 — one client request as a card. It is answered in Operations. */
+  const RequestItem = (r: ClientRequestItem): JSX.Element => {
+    const age = relativeLabel(r.updatedAt, t);
+    return (
+      <article className="surface-card u-gap-2" key={`${r.orgId}:${r.requestId}`} data-testid="client-request-card">
+        <div className="u-flex u-items-center u-gap-2 u-wrap">
+          <span className="chip chip--warning">{t('clientRequestLabel')}</span>
+          {age ? <span className="chip chip--muted"><ClockIcon size={11} aria-hidden /> {age}</span> : null}
+        </div>
+        <p className="u-m-0">{r.text}</p>
+        <p className="muted u-m-0 u-fs-13">{t(`clientRequestWhy_${r.reason}`, { client: r.clientName })}</p>
+        <div className="action-bar u-justify-end">
+          <Link className="btn secondary btn-sm" to={clientRequestPath(r)} aria-label={`${t('clientRequestOpen')}: ${r.text}`}>{t('clientRequestOpen')}</Link>
+        </div>
+      </article>
+    );
+  };
+
   return (
     <div className="surface-card">
       <div className="u-flex u-items-center u-gap-2 u-mb-2">
@@ -401,10 +444,18 @@ export function NeedsYouInbox({ onResolved, focusApprovalId, onApprovalFocused, 
         {t('needsYouLede')}
       </p>
       {error && <Notice variant="error">{error}</Notice>}
+      {requestsFailed && (
+        <Notice variant="error" announce={t('clientRequestsLoadFailed')}>
+          {t('clientRequestsLoadFailed')}{' '}
+          <Button variant="quiet" size="sm" onClick={() => void refreshRequests()}>{t('common:retry')}</Button>
+        </Notice>
+      )}
       <div className={mode === 'grid' ? 'card-grid' : 'u-grid u-gap-2'}>
         {(approvals ?? []).map(ApprovalItem)}
+        {requests.map(RequestItem)}
         {blockers.map(BlockerItem)}
       </div>
+      {requestsCut && <p className="muted u-fs-13">{t('clientRequestsCut', { shown: requests.length })} <Link to="/campaign-ops">{t('clientRequestsCutLink')}</Link></p>}
     </div>
   );
 }

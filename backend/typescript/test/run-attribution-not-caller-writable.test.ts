@@ -22,6 +22,7 @@ import { extractRunAttribution } from '../src/host/agentRunActivityIndex.js';
 import { fromWireRunId } from '../src/host/v2Ids.js';
 import { getJob } from '../src/host/schedulingService.js';
 import { runOwner } from '../src/host/runOwner.js';
+import { STARTED_BY_OTHER_KEY } from '../src/host/runOwnerActor.js';
 import { anonRunOwner } from '../src/host/anonymousActor.js';
 
 describe('run attribution is not caller-writable (POST /runs)', () => {
@@ -64,11 +65,11 @@ describe('run attribution is not caller-writable (POST /runs)', () => {
   // /runs wrote the host value only for workflows with group/role gates, so on any
   // other workflow a caller's value survived; the scheduler copied job metadata onto
   // every run it starts. Both entry points now strip it.
-  it('a caller-supplied approverOrgId is stripped on POST /runs; other metadata survives', async () => {
+  it('a caller-supplied approverOrgId, or "started by somebody else" mark, is stripped on POST /runs; other metadata survives', async () => {
     const res = await fetch(`${BASE}/runs`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: 'Bearer dev-token' },
-      body: JSON.stringify({ workflowId, inputs: {}, metadata: { approverOrgId: 'org-chosen-by-caller', note: 'mine' } }),
+      body: JSON.stringify({ workflowId, inputs: {}, metadata: { approverOrgId: 'org-chosen-by-caller', [STARTED_BY_OTHER_KEY]: true, note: 'mine' } }),
     });
     const body = await res.json() as { runId: string };
     expect(res.status, JSON.stringify(body)).toBe(201);
@@ -76,6 +77,7 @@ describe('run attribution is not caller-writable (POST /runs)', () => {
     if (!id.ok) throw new Error(`unexpected tenant segment in ${body.runId}`);
     const md = (await storage.getRun(id.runId))!.metadata as Record<string, unknown>;
     expect(md.approverOrgId).toBeUndefined();
+    expect(md).not.toHaveProperty([STARTED_BY_OTHER_KEY]);
     expect(md.note).toBe('mine');
   });
 

@@ -9,6 +9,7 @@ export const messages = {
   scopeTenant: 'Padrão do workspace',
   scopeMineHint: 'Seu arranjo pessoal — só você vê.',
   scopeTenantHint: 'O padrão compartilhado para todo o workspace (apenas administradores).',
+  scopeTenantHintNamed: 'O padrão para todas as pessoas de “{{workspace}}” (apenas administradores).',
   scopeMineConsequence: 'A prévia combina o padrão do espaço com suas alterações pessoais não salvas. Salvar altera apenas o seu menu.',
   scopeTenantConsequence: 'A prévia mostra o que as pessoas herdam antes das preferências pessoais. Salvar altera o padrão compartilhado deste espaço.',
   previewTitle: 'Prévia do menu em tempo real',

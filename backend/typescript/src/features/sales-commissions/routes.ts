@@ -19,7 +19,7 @@ import { authorizeOrgScope, deciderIdentityOf } from '../featureRoute.js';
 import { closePendingCommissionStatementApprovals, listApprovals } from '../../host/approvalService.js';
 
 import { createPlan, listPlans, getPlan, updatePlan, deletePlan, plansVisibleTo } from './entities/plan.js';
-import { computeStatement, listStatements, getStatementRaw, markStatementPaid, planNonDraftStatementCount, deleteDraftStatementsForPlan, isPayee, sameSubject } from './entities/statement.js';
+import { computeStatement, listStatements, getStatementRaw, markStatementPaid, planNonDraftStatementCount, deleteDraftStatementsForPlan, sameSubject } from './entities/statement.js';
 import { commissionMutated } from './emit.js';
 import { submitStatementForReview } from './pin.js';
 import { DEAL_CONFLICT_NOTE } from './statementApproval.js';
@@ -228,14 +228,10 @@ export function registerCommissionRoutes(deps: RouteDeps): void {
   app.post(`${BASE}/statements/:statementId/pay`, async (req, res, next) => {
     try {
       const { user, orgId, tenantId } = await authorize(req, 'host:commissions:manage');
-      // ADR 1355 — the payee under another of their ids; `markStatementPaid` repeats the
-      // check for the id it records.
+      // ADR 1355 — `markStatementPaid` refuses the payee under any of their ids.
       const payer = await deciderIdentityOf(req, { canonical: true });
-      const due = await getStatementRaw(tenantId, orgId, req.params.statementId);
-      if (due?.status === 'approved' && (!payer || await isPayee(tenantId, payer, due.subjectId))) {
-        throw new OpenwopError('forbidden_scope', 'You cannot mark your own commission statement paid.', 403, { statementId: due.statementId });
-      }
-      const statement = await markStatementPaid(tenantId, orgId, req.params.statementId, user.userId);
+      if (!payer) throw new OpenwopError('forbidden_scope', 'Marking a commission statement paid requires an identified person.', 403, { statementId: req.params.statementId });
+      const statement = await markStatementPaid(tenantId, orgId, req.params.statementId, user.userId, payer);
       commissionMutated({ entity: 'statement', verb: 'paid', tenantId, orgId, actor: user.userId, entityId: statement.statementId });
       res.json(statement);
     } catch (err) {

@@ -39,7 +39,7 @@ import { recordRevision, listRevisions, getRevision, revisionVisibleTo, markRevi
 import { listEvalSets, listEvalResults } from '../host/workflowEvalSets.js';
 import { revisionHashOf } from '../host/definitionHash.js';
 import { loadOwnedRun } from '../host/runAccess.js';
-import { aggregateFleetStats } from '../host/workflowFleetStats.js';
+import { aggregateFleetStats, withWarehouseCostHistory } from '../host/workflowFleetStats.js';
 import { estimateWorkflowCost } from '../host/workflowCostEstimate.js';
 import { listBudgetsForTenant, listTodaySpendForTenant } from '../host/workflowBudgets.js';
 import type { Storage } from '../storage/storage.js';
@@ -918,7 +918,8 @@ export function registerWorkflowRoutes(app: Express, deps: { hostSuite: HostAdap
 
   app.get('/host/openwop-app/workflows/stats', async (req, res, next) => {
     try {
-      const stats = await aggregateFleetStats(deps.storage, tenantOf(req));
+      // ADR 1226 D2 — the daily cost history may come from the rollups; `source` says which.
+      const stats = await withWarehouseCostHistory(deps.storage, tenantOf(req), await aggregateFleetStats(deps.storage, tenantOf(req)));
       // ADR 1132 — the cache is tenant-wide; the caller sees only the rows of definitions they may read.
       const owned = new Map((await listOwned(tenantOf(req))).map((o) => [o.workflowId, o]));
       const may = workflowClientReader(req);

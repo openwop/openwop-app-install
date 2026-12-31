@@ -96,6 +96,7 @@ beforeAll(async () => {
   await createMember({ tenantId: TENANT, orgId: TENANT, subject: VIEWER_SUBJECT, displayName: 'Viewer', roles: ['viewer'] });
   EDITOR = (await issueApiKey({ scopes: ['*'], tenantId: TENANT, name: 'editor', createdBy: EDITOR_SUBJECT })).token;
   VIEWER = (await issueApiKey({ scopes: ['*'], tenantId: TENANT, name: 'viewer', createdBy: VIEWER_SUBJECT })).token;
+  await createMember({ tenantId: PERSONAL, orgId: PERSONAL, subject: 'user:solo-subject-0770', displayName: 'Solo', roles: ['owner'] });
   PERSONAL_KEY = (await issueApiKey({ scopes: ['*'], tenantId: PERSONAL, name: 'solo', createdBy: 'user:solo-subject-0770' })).token;
 });
 
@@ -286,9 +287,16 @@ describe('issue 5893 — ceilings on template copies', () => {
   const CHAIN = 'tutorial.connect-your-ai';
   const LIMITS = ['OPENWOP_CHAIN_COPY_CAP', 'OPENWOP_CHAIN_COPY_CAP_PER_HOUR'] as const;
   afterEach(() => { for (const k of LIMITS) delete process.env[k]; });
+  /** The key of a personal workspace's owner. */
+  const ownerKey = async (name: string): Promise<string> => {
+    const tenantId = `user:${name}-5893`;
+    const createdBy = `user:${name}-subject-5893`;
+    await createMember({ tenantId, orgId: tenantId, subject: createdBy, displayName: name, roles: ['owner'] });
+    return (await issueApiKey({ scopes: ['*'], tenantId, name, createdBy })).token;
+  };
   /** A workspace of its own, so other cases' copies are not counted. */
   const workspace = async (name: string): Promise<(chainId?: string) => ReturnType<typeof call>> => {
-    const key = (await issueApiKey({ scopes: ['*'], tenantId: `user:${name}-5893`, name, createdBy: `user:${name}-subject-5893` })).token;
+    const key = await ownerKey(name);
     return (chainId = CHAIN) => call('POST', host('/workflows/from-chain'), { key, body: { chainId } });
   };
 
@@ -299,7 +307,7 @@ describe('issue 5893 — ceilings on template copies', () => {
   });
 
   it('live copies: the one past the ceiling is a 409; archiving one makes room', async () => {
-    const key = (await issueApiKey({ scopes: ['*'], tenantId: 'user:live-5893', name: 'live', createdBy: 'user:live-subject-5893' })).token;
+    const key = await ownerKey('live');
     const copy = () => call('POST', host('/workflows/from-chain'), { key, body: { chainId: CHAIN } });
     process.env.OPENWOP_CHAIN_COPY_CAP = '1';
     const first = await copy();

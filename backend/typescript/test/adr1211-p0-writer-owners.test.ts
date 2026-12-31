@@ -109,6 +109,7 @@ const SAFE = new Set([
   'findAssetByContentHash', // only a file with the same owner as the one being stored
   'setAssetOwnerSubject', // checks both projects itself
   'readAssetForGrant', // the granted project's own file, else `readAssetAs` with no person (ADR 1099 D11)
+  'exportMediaData', // the whole workspace's business export behind the admin-class portability route (host:billing:manage, ADR 0820 §7 / ADR 1227 P5): no person reads one file through it
 ]);
 
 /**

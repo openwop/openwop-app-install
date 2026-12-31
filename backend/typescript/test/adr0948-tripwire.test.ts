@@ -186,6 +186,12 @@ describe('ADR 0948 — the tripwire blueprint', () => {
       expect(sent, marker).toContain('Landscape course'); // the brief
       expect(sent, marker).toContain(productName); // the product this step sells
       expect(sent, marker).toContain(`${productName} — the description`);
+      // AGT-14 — through the real run, all of it sits in the fence and nothing follows it.
+      const turn = calls.find((x) => JSON.stringify(x).includes(marker))!.messages.map((x) => String(x.content)).join('\n');
+      const [lead, ...fenced] = turn.split('BEGIN UNTRUSTED CONTENT (from the campaign brief and product records)');
+      expect(fenced, marker).toHaveLength(1);
+      expect(turn.endsWith('\nEND UNTRUSTED CONTENT'), marker).toBe(true);
+      for (const v of ['Landscape course', productName]) { expect(lead, marker).not.toContain(v); expect(fenced[0], marker).toContain(v); }
       for (const leak of ['"cost"', 'tenantId', 'createdBy', 'updatedAt', 'downloadAssetTokens', '"price"', t.tenantId]) {
         expect(sent, `${marker}: ${leak}`).not.toContain(leak);
       }

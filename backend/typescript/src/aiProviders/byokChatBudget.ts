@@ -19,6 +19,7 @@
  * this module stays free of that dependency (no import cycle).
  */
 import type { Storage } from '../storage/storage.js';
+import { isDelegatedSubject, issuerOfStoredKey } from '../host/delegatedSubject.js';
 import { createLogger } from '../observability/logger.js';
 
 const log = createLogger('aiProviders.byokChatBudget');
@@ -129,6 +130,13 @@ export function configurePersonalByokBudget(lane: PersonalByokBudgetLane | null)
   personalLane = lane;
 }
 
+/** Whose personal budget a call is under. A budget belongs to a person, so a run that acts
+ *  through an API key is under the budget of whoever issued the key. A key that cannot be
+ *  traced to a person has none: only the workspace's cap applies to it. */
+async function budgetPerson(tenantId: string, actingUserId: string): Promise<string | null> {
+  return isDelegatedSubject(actingUserId) ? issuerOfStoredKey(tenantId, actingUserId) : actingUserId;
+}
+
 /**
  * Has the tenant reached its daily BYOK token budget for `provider`? Returns
  * `{ exceeded:false, warn:false }` immediately when uncapped (cap 0) or no store
@@ -163,9 +171,10 @@ export async function checkByokChatBudget(
   // call the user pays for).
   if (personalLane && actingUserId && tenantId) {
     try {
-      const personalCap = await personalLane.resolveCap(tenantId, actingUserId);
-      if (personalCap && personalCap.dailyTokenCap > 0) {
-        const used = await personalLane.getUsed(tenantId, actingUserId, todayUtc());
+      const person = await budgetPerson(tenantId, actingUserId);
+      const personalCap = person ? await personalLane.resolveCap(tenantId, person) : null;
+      if (person && personalCap && personalCap.dailyTokenCap > 0) {
+        const used = await personalLane.getUsed(tenantId, person, todayUtc());
         const usedPct = Math.round((used / personalCap.dailyTokenCap) * 100);
         org = {
           ...org,
@@ -217,7 +226,8 @@ export async function recordByokChatUsage(
   // ADR 0396 P3 — the personal counter rides along (best-effort, same posture).
   if (personalLane && actingUserId) {
     try {
-      await personalLane.record(tenantId, actingUserId, todayUtc(), inTok, outTok);
+      const person = await budgetPerson(tenantId, actingUserId);
+      if (person) await personalLane.record(tenantId, person, todayUtc(), inTok, outTok);
     } catch (err) {
       log.warn('byok_personal_usage_record_failed', {
         tenantId,

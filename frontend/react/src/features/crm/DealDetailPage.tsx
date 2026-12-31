@@ -25,6 +25,7 @@ import { formatDate } from '../../i18n/format.js';
 import { announce } from '../../ui/announce.js';
 import { UserPicker } from '../../orgs/UserPicker.js';
 import {
+  DEAL_LOSS_REASONS,
   DEAL_STATUSES,
   deleteDeal,
   getCompany,
@@ -33,6 +34,7 @@ import {
   updateDeal,
   type Company,
   type Deal,
+  type DealLossReason,
   type DealStatus,
   type Pipeline,
   createTask, listTasks, setTaskStatus, type Task,
@@ -150,12 +152,13 @@ export function DealDetailPage(): JSX.Element {
 
   // Rethrows on failure (rather than toasting itself) so the optimistic
   // selects below (CRMGAP-FE-4) can revert their local pick before toasting.
-  const setField = useCallback(async (patch: { stageId?: string; status?: DealStatus }) => {
+  const setField = useCallback(async (patch: { stageId?: string; status?: DealStatus; lossReason?: DealLossReason | null }) => {
     const next = await updateDeal(orgId, dealId, patch);
     setDeal(next);
   }, [orgId, dealId]);
   const [stageId, setStageId] = useOptimisticField<string>(deal?.stageId ?? '', (next) => setField({ stageId: next }));
   const [status, setStatus] = useOptimisticField<DealStatus>(deal?.status ?? 'open', (next) => setField({ status: next }));
+  const [lossReason, setLossReason] = useOptimisticField<DealLossReason | ''>(deal?.lossReason ?? '', (next) => setField({ lossReason: next === '' ? null : next }));
 
   if (crm.loading) return <Skeleton />;
   if (!crm.enabled) {
@@ -228,6 +231,16 @@ export function DealDetailPage(): JSX.Element {
                 {DEAL_STATUSES.map((s) => <option key={s} value={s}>{t(`dealStatus_${s}`)}</option>)}
               </select>
             </label>
+            {/* ADR 1296 D4 — the SAVED status decides: the server refuses a reason on a deal not yet lost. */}
+            {deal.status === 'lost' ? (
+              <label className="u-iflex u-items-center u-gap-2">
+                <span className="u-label-sm">{t('lossReasonLabel')}</span>
+                <select value={lossReason} onChange={(e) => void setLossReason(DEAL_LOSS_REASONS.find((r) => r === e.target.value) ?? '').catch(revertedErr)} className="u-w-auto">
+                  <option value="">{t('lossReason_none')}</option>
+                  {DEAL_LOSS_REASONS.map((r) => <option key={r} value={r}>{t(`lossReason_${r}`)}</option>)}
+                </select>
+              </label>
+            ) : null}
             {company ? (
               <Link to={`/crm/companies/${encodeURIComponent(company.companyId)}?org=${encodeURIComponent(orgId)}`}>{company.name}</Link>
             ) : companyFailed ? (

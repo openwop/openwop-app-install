@@ -26,6 +26,7 @@ import { getApproval, listApprovals, resolveApproval, type PendingApproval } fro
 import { hostExtStorage } from './hostExtPersistence.js';
 import { gateApproverRefs, resolveNotificationRecipients } from './approverResolution.js';
 import { splitRunReaders } from './runClientAccess.js';
+import { interruptTitleOnly, mayReadInterruptData, personInterruptReadCtx } from './interruptAuthority.js';
 import { openInterruptsForSweep } from '../executor/openInterruptSweep.js';
 import { resumeRunsAwaitingApproval } from './autonomyPolicy/waiters.js';
 import { activeDelegations } from './approvalDelegations.js';
@@ -294,11 +295,16 @@ async function escalate(
   delegationOff: boolean, title: string, target: { approvalId: string; actionUrl: string },
   /** ADR 1140 — keeps only the people who can open what is escalated. A run's gate passes it. */
   whoCanOpen: (userIds: readonly string[]) => Promise<readonly string[]> = async (ids) => ids,
+  /** #4543 — what one escalation contact may be shown of it. Absent ⇒ `title` for all. */
+  titleFor?: (ref: string) => Promise<string>,
 ): Promise<void> {
   if (escalateTo?.length) {
     const recipients = await whoCanOpen((await resolveNotificationRecipients({ approverRoleRefs: escalateTo }, { tenantId, ...(orgId ? { orgId } : {}) })) ?? []);
     if (recipients.length) {
-      await notifyRefs(tenantId, recipients, { type: 'approval.sla-escalated', priority: 'high', title: 'Escalated to you', message: `“${title}” passed its escalation deadline.`, approvalId: target.approvalId });
+      for (const ref of recipients) {
+        const shown = titleFor ? await titleFor(ref) : title;
+        await notifyRefs(tenantId, [ref], { type: 'approval.sla-escalated', priority: 'high', title: 'Escalated to you', message: `“${shown}” passed its escalation deadline.`, approvalId: target.approvalId });
+      }
       return;
     }
   }
@@ -342,6 +348,10 @@ async function sweepAutonomyInterruptSla(now: Date): Promise<number> {
     }
     const orgId = (run.metadata as Record<string, unknown> | undefined)?.approverOrgId;
     const title = typeof data.prompt === 'string' && data.prompt ? (data.prompt.length > 80 ? `${data.prompt.slice(0, 77)}…` : data.prompt) : 'A campaign step';
+    // #4543 — `escalateTo` names a role, not approvers: a contact who may not read the gate
+    // gets its title. Approvers, delegates and operators read the prompt as before.
+    const titleFor = async (ref: string): Promise<string> =>
+      (await mayReadInterruptData(it, run, await personInterruptReadCtx(run, ref))) ? title : (interruptTitleOnly(it.data).title ?? 'A campaign step');
     fires += await fireOnce(interruptSla, existing, due, async (rung) => {
       const named = await resolveNotificationRecipients(gateApproverRefs(it.data), { tenantId: run.tenantId, ...(typeof orgId === 'string' ? { orgId } : {}) });
       // ADR 1140 (#5951) — a reminder goes only to approvers who can open the run,
@@ -354,7 +364,8 @@ async function sweepAutonomyInterruptSla(now: Date): Promise<number> {
       }
       await escalate(run.tenantId, typeof orgId === 'string' ? orgId : undefined, data.autonomy?.escalateTo?.roleRefs, refs ?? [], data.allowDelegation === false, title, target,
         // ADR 1140 — `escalate` reads delegates and roles afresh, so the cut above does not cover them.
-        async (ids) => (await splitRunReaders(run, ids)).readers);
+        async (ids) => (await splitRunReaders(run, ids)).readers,
+        titleFor);
     }, { interruptId: it.interruptId });
   }
   return fires;

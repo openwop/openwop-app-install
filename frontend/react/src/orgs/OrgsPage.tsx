@@ -109,7 +109,10 @@ export function OrgsPage(): JSX.Element {
           roleScopes={c.roleScopes}
           setRoleScopes={c.setRoleScopes}
           assignableScopes={c.assignableScopes}
-          onCreateRole={c.onCreateRole}
+          onSubmitRole={c.onSubmitRole}
+          editingRole={c.editingRole}
+          startEditRole={c.startEditRole}
+          cancelEditRole={c.cancelEditRole}
           onDeleteRole={c.onDeleteRole}
           can={c.can}
           roleLabel={c.roleLabel}

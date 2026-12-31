@@ -20,6 +20,7 @@ import { projectLegacyResults, type SignificanceWithheld } from '../../host/expe
 import { foldDailyCells, readExperimentRollup, totalsByArm, writeExperimentRollup, type UnitObservation } from '../../host/experiments/rollup.js';
 import { createLogger } from '../../observability/logger.js';
 import { HEAT_SOURCES, type HeatSource } from '../../host/traffic/heatSource.js';
+import { STEP_DEVICES, type StepDevice } from './funnelRouting.js';
 import { collectedEventsRetainedSince, listCollectedEvents, type CollectedEvent } from '../cdp/collectService.js';
 import { listOrders } from '../commerce/commerceService.js';
 import { getFunnel, listFunnels, listFunnelScopes, type Funnel, type StepExperiment } from './funnelsService.js';
@@ -63,11 +64,10 @@ export interface FunnelStepDayStat {
   bySource?: Partial<Record<StepSource, StepSplitCell>>;
 }
 
-/** ADR 1322 D3 — the three device classes and eight source words a step splits by.
- *  The same closed sets the heat map uses; a stored event naming anything else is
- *  not measured. */
-export const STEP_DEVICES = ['mobile', 'tablet', 'desktop'] as const;
-export type StepDevice = (typeof STEP_DEVICES)[number];
+/** ADR 1322 D3 — the three device classes (the ones a rule may name, `funnelRouting.ts`)
+ *  and eight source words a step splits by. The same closed sets the heat map uses; a
+ *  stored event naming anything else is not measured. */
+export { STEP_DEVICES, type StepDevice };
 export const STEP_SOURCES = HEAT_SOURCES;
 export type StepSource = HeatSource;
 export interface StepSplitCell { views: number; completions: number }

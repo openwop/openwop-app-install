@@ -13,6 +13,7 @@ import { registerChainBackedWorkflow } from '../../host/chainBackedWorkflows.js'
 import { AUTOPILOT_CHAIN_ID, AUTOPILOT_TOGGLE, LAUNCH_CHAIN_ID } from './ids.js';
 import { setStageRunDeps } from './stageRun.js';
 import { registerCampaignAutopilotRoutes } from './routes.js';
+import { registerScheduledLaunchCalendar } from './calendarSource.js';
 import { buildCampaignAutopilotSurface } from './surface.js';
 import { registerScheduledJobFireGate } from '../../host/scheduledJobFireGates.js';
 import { onCampaignDeleted } from '../../host/campaignLifecycle.js';
@@ -35,6 +36,7 @@ export const campaignAutopilotFeature: BackendFeature = {
     registerChainBackedWorkflow(LAUNCH_CHAIN_ID, { featureId: AUTOPILOT_TOGGLE });
     setStageRunDeps({ storage: deps.storage, hostSuite: deps.hostSuite });
     registerCampaignAutopilotRoutes(deps);
+    registerScheduledLaunchCalendar(); // ADR-1302 P1 — launch times on the campaign calendar
     // ADR 1246 D5 — scheduled launch: a one-shot job on the one scheduler. Its gate
     // makes Go Live's checks when the job is due, as the person who set it.
     setLaunchFireChecks({

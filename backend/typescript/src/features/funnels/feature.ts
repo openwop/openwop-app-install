@@ -18,6 +18,7 @@ import { registerFunnelsAgentTools } from './agentTools.js';
 import { buildFunnelsSurface } from './surface.js';
 import { startFunnelStatsSweep } from './funnelStats.js';
 import { registerFunnelExperimentSurface } from './experimentSurface.js';
+import { registerFunnelCommentTarget } from './commentTarget.js';
 import { registerCampaignExperimentSection } from './campaignExperimentSection.js';
 import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { exportFunnelsData } from './dataExport.js';
@@ -39,6 +40,7 @@ export const funnelsFeature: BackendFeature = {
     registerFunnelPublishApprovalGate(deps.storage);
     // Phase 3 — the derived stats rebuild sweep (reservation/affinity clone).
     startFunnelStatsSweep();
+    registerFunnelCommentTarget(); // ADR-1307 D1 — comments on a funnel
     registerFunnelExperimentSurface(); // ADR 0949 P2a — the `funnel.step` experiment adapter
     registerCampaignExperimentSection(); // ADR 1246 P7 — the Measure step's suggested experiment
   },

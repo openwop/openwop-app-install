@@ -19,9 +19,9 @@ import { DurableCollection } from './hostExtPersistence.js';
 import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 import {
-  createPage, getPage, transitionPage, updatePage, type Section,
+  createPage, getPage, type Section,
 } from '../features/cms/cmsService.js';
-import { ensureSystemSite, SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG } from './systemSite.js';
+import { ensureSystemSite, putSeedLive, SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG } from './systemSite.js';
 import { demoMode } from './demoMode.js';
 import { systemSiteSeedEnabled } from './systemSiteConfig.js';
 import { StorageScopedOnce } from './storageScopedOnce.js';
@@ -247,20 +247,6 @@ declareCollection('marketing-content-pages-seed', { // ADR 1169 P2
 // ADR 1237 P2 — once per bound storage, not per process (storageScopedOnce.ts).
 const ensuring = new StorageScopedOnce<void>();
 
-/** Replace a page's sections with the built-in copy + republish (system
- *  authority), keeping `updatedBy = system` so the page stays "unedited".
- *  Self-heals a mid-sequence storage error (left draft → next ensure republishes). */
-async function applyDefault(spec: PageSpec): Promise<void> {
-  const pageId = pageIdFor(spec.slug);
-  const p = await getPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, pageId);
-  if (!p) return;
-  if (p.status === 'published' || p.status === 'archived') {
-    await transitionPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, pageId, 'unpublish', SYSTEM_ACTOR);
-  }
-  await updatePage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, pageId, { title: spec.title, sections: spec.sections }, SYSTEM_ACTOR);
-  await transitionPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, pageId, 'publish', SYSTEM_ACTOR);
-}
-
 async function doEnsure(): Promise<void> {
   // ADR 0931 — a distribution can turn this seed off. It then writes nothing;
   // pages it wrote before stay as they are.
@@ -272,17 +258,16 @@ async function doEnsure(): Promise<void> {
     if (!existing) {
       await createPage({
         tenantId: SYSTEM_SITE_TENANT, orgId: SYSTEM_SITE_ORG, pageId,
-        title: spec.title, slug: spec.slug, sections: spec.sections, createdBy: SYSTEM_ACTOR,
+        title: spec.title, slug: spec.slug, sections: spec.sections, createdBy: SYSTEM_ACTOR, longText: 'keep',
       });
-      await transitionPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, pageId, 'publish', SYSTEM_ACTOR);
+      if (!await putSeedLive(pageId)) continue;
       await seedMarker.put({ id: spec.slug, version: SEED_VERSION });
       log.info('marketing_content_page_seeded', { slug: spec.slug, seedVersion: SEED_VERSION });
     } else if (existing.updatedBy === SYSTEM_ACTOR) {
       // Adopt the unedited placeholder draft (or refresh on a SEED_VERSION bump) —
       // a human edit freezes it (updatedBy off `system`), so the operator's copy wins.
       const marker = await seedMarker.get(spec.slug);
-      if (marker?.version !== SEED_VERSION) {
-        await applyDefault(spec);
+      if (marker?.version !== SEED_VERSION && await putSeedLive(pageId, { title: spec.title, sections: spec.sections })) {
         await seedMarker.put({ id: spec.slug, version: SEED_VERSION });
         log.info('marketing_content_page_refreshed', { slug: spec.slug, to: SEED_VERSION });
       }

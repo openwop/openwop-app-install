@@ -62,3 +62,10 @@ export async function getLegacyMetric(tenantId: string, metricId: string): Promi
 export async function __metricsForErasure(tenantId: string): Promise<MetricDef[]> {
   return (await metrics.listForTenantIndexed(tenantId)).filter((m) => m.tenantId === tenantId);
 }
+
+/** ADR 1227 P5 (PRV-7) — the BI business export: every stored metric definition,
+ *  through the tenant index with the tenant re-checked on every row. Read only. */
+export async function exportBiData(tenantId: string): Promise<{ metrics: MetricDef[] }> {
+  if (!tenantId) return { metrics: [] };
+  return { metrics: (await metrics.listForTenantIndexed(tenantId)).filter((m) => m.tenantId === tenantId) };
+}

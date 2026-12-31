@@ -10,6 +10,8 @@
  * @see docs/adr/0176-subscriptions-billing.md
  */
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportBillingData } from './billingService.js';
 import { registerBillingRoutes } from './routes.js';
 import { registerBillingAccountDeletionHook } from './accountDeletionHook.js';
 import { setManagedBalanceProvider } from '../../host/managedBalanceHook.js';
@@ -29,6 +31,7 @@ export async function billingPlanLimitsResolver(tenantId: string): Promise<Recor
 export const billingFeature: BackendFeature = {
   id: 'billing',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('billing', exportBillingData); // ADR 1227 P5
     registerBillingRoutes(deps);
     registerBillingAccountDeletionHook(); // core-shrink S9 — cancels the tenant's Stripe subscriptions at account self-delete (MyndHyve R2)
     // ADR 0176 Phase 2 — wire the prepaid-balance hook so the managed provider draws

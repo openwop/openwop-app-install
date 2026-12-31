@@ -45,6 +45,8 @@ import { registerLocalKeyRewrapBackfill } from '../src/byok/localKeyRewrap.js';
 import { registerSecretEnvelopeBackfill } from '../src/byok/secretEnvelopeMigration.js';
 import { configureSecretResolver } from '../src/byok/secretResolver.js';
 import { initHostExtPersistence, __resetHostExtPersistence } from '../src/host/hostExtPersistence.js';
+import { reconcileHostExtIndexes } from '../src/host/hostExtIndexes.js';
+import '../src/features/index.js'; // every feature's declarations, so the catalog names every declared index
 import { listProjects } from '../src/features/projects/projectsService.js';
 import { listWorkspacesForSubject } from '../src/host/accessControlService.js';
 
@@ -127,6 +129,9 @@ async function boot(url: string): Promise<{ storage: Storage; appliedApp: number
     if (out.every((o) => o.outcome === 'done' || o.outcome === 'already-done' || o.outcome === 'not-applicable')) break;
     if (out.some((o) => o.outcome === 'errored')) throw new Error(`a conversion errored: ${JSON.stringify(out)}`);
   }
+  // The app builds the declared indexes after `listen` (ADR 1220 D3), and a release from 0.28.0 on
+  // saved them in its fixture. An index this build no longer declares still reads as extra.
+  expect((await reconcileHostExtIndexes(storage)).ran).toBe(true);
   return { storage, appliedApp: applied };
 }
 

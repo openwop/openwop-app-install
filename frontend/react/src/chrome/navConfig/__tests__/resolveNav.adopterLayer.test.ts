@@ -29,6 +29,8 @@ import { FEATURES, navItemIsActive } from '../../features.js';
 import type { FeatureRoute, FeatureTier, IconCmp } from '../../featureTypes.js';
 import { navGroupTitle, navLabel, navHint } from '../../navText.js';
 import { ADOPTER_MENU_LAYER } from '../adopterMenu.js';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { resolveNav, type ResolvedNav } from '../resolveNav.js';
 import { EMPTY_ADOPTER_MENU, EMPTY_MENU_CONFIG, type AdopterMenuConfig, type MenuConfig } from '../types.js';
 
@@ -243,4 +245,61 @@ describe('issue 7256 — the adopter says which pages light an entry', () => {
     const tenant = { items: { '/a': { activeFor: ['/setup'] } }, headers: [] } as MenuConfig;
     expect(lit(itemA({ tenant }))).toEqual(['/a', '/a-old']);
   });
+});
+
+// ADR 1236 O2/O3. Red when: `adopterNarrowed` is not applied in `resolveNav`, reads the merged
+// layers instead of the adopter's, or replaces the declared nav's restriction.
+describe('adopter superadminOnly', () => {
+  const admin = [
+    feat('/models', 'admin', 'Operations', { order: 1 }),
+    feat('/menu', 'admin', 'Operations', { order: 2, lockVisible: true }),
+    feat('/root', 'admin', 'Operations', { order: 3, superadminOnly: true }),
+    feat('/right', 'admin', 'Operations', { order: 4 }),
+  ];
+  const adopter: AdopterMenuConfig = { items: { '/models': { superadminOnly: true }, '/menu': { superadminOnly: true }, '/root': { order: 3 } }, headers: [] };
+  const paths = (superadmin: boolean, stored: MenuConfig = EMPTY_MENU_CONFIG): string[] =>
+    resolveNav({ features: admin, adopter, tenant: stored, user: stored, access: allow, authority: { admin: true, superadmin, scopes: [] } })
+      .admin.flatMap((g) => g.items.map((i) => i.to));
+
+  it('hides the entry from a workspace admin, a locked one included, and shows it to a superadmin', () => {
+    expect(paths(false)).toEqual(['/right']);
+    expect(paths(true)).toEqual(['/models', '/menu', '/root', '/right']);
+  });
+
+  it('no stored layer can lift it or set it', () => {
+    // A row the server would never store: the resolver must not read the field from it either.
+    const stored = { items: { '/models': { hidden: false, superadminOnly: false }, '/right': { superadminOnly: true } }, headers: [] } as unknown as MenuConfig;
+    expect(paths(false, stored)).toEqual(['/right']);
+  });
+});
+
+/** Class H (ADR 1236 O2): each host-global console → the route file whose `requireSuperadmin`
+ *  it projects, and the backend test that signs in without that right and is refused. */
+const CLASS_H: Record<string, [routes: string, witness: string]> = {
+  '/feature-toggles': ['src/routes/featureToggles.ts', 'test/feature-toggles-superadmin.test.ts'],
+  '/agent-allowlists': ['src/routes/agentAllowlists.ts', 'test/agent-allowlists-routes.test.ts'],
+  '/audit-log': ['src/routes/governance.ts', 'test/governance.test.ts'],
+  '/data-health': ['src/features/data-health/routes.ts', 'test/adr1167-data-health.test.ts'],
+  '/data-catalog': ['src/features/data-health/routes.ts', 'test/adr1169-data-catalog-route.test.ts'],
+  '/data-retention': ['src/features/data-health/routes.ts', 'test/adr1167-data-health.test.ts'],
+  '/heartbeat-settings': ['src/features/heartbeat-admin/routes.ts', 'test/heartbeat-admin-routes.test.ts'],
+  '/free-tier-settings': ['src/features/managed-tier-admin/routes.ts', 'test/managed-tier-admin-routes.test.ts'],
+  '/operations': ['src/features/operations/routes.ts', 'test/operations-dispatch-outbox.test.ts'],
+  '/runtime-posture': ['src/features/runtime-posture/routes.ts', 'test/adr0742-runtime-posture.test.ts'],
+};
+
+// Red when an entry gains or loses `superadminOnly` without a row here, or its route file drops the gate.
+it('every superadmin-only entry matches a route the server keeps to superadmins', () => {
+  const backend = join(process.cwd(), '..', '..', 'backend', 'typescript');
+  expect(FEATURES.filter((f) => f.nav?.superadminOnly).map((f) => f.path).sort()).toEqual(Object.keys(CLASS_H).sort());
+  for (const [path, [routes, witness]] of Object.entries(CLASS_H)) {
+    expect(readFileSync(join(backend, routes), 'utf8'), path).toMatch(/requireSuperadmin\(req/);
+    expect(readFileSync(join(backend, witness), 'utf8'), path).toContain('toBe(403)');
+  }
+});
+
+it('the consoles an adopter would group together have distinct icons (ADR 1236 N3)', () => {
+  const icons = ['/operations', '/heartbeat-settings', '/runtime-posture'].map((p) => FEATURES.find((f) => f.path === p)?.nav?.icon);
+  expect(icons).not.toContain(undefined);
+  expect(new Set(icons).size).toBe(3);
 });

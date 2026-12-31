@@ -171,7 +171,7 @@ describe('UsersPage — Sign out everywhere (USERS-UX-11)', () => {
 
 describe('UsersPage — Delete (USERS-UX-15)', () => {
   it('the confirm names the blast radius; a legal-hold 409 renders a localized warning notice', async () => {
-    mocks.deleteUser.mockRejectedValue(new UsersApiError('This workspace is under legal hold (audit)', 409, { error: 'legal_hold', message: 'This workspace is under legal hold (audit)' }));
+    mocks.deleteUser.mockRejectedValue(new UsersApiError('This workspace is under legal hold (audit)', 409, { error: 'legal_hold', message: 'This workspace is under legal hold (audit)', details: { charges: 'retrying' } }));
     render(<><UsersPage /><Toaster /><ConfirmRoot /></>);
     const dialogName = 'Delete user "Bob Builder"?';
     fireEvent.click(await screen.findByRole('button', { name: 'Delete Bob Builder' }));
@@ -189,7 +189,8 @@ describe('UsersPage — Delete (USERS-UX-15)', () => {
     fireEvent.click(within(second).getByRole('button', { name: 'Delete' }));
     await waitFor(() => expect(mocks.deleteUser).toHaveBeenCalledWith('u-bob'));
     expect(mocks.deleteUser).toHaveBeenCalledTimes(1);
-    await screen.findByText(/under legal hold, so user data cannot be erased/);
+    // ADR 1328 D7 — and what became of the person's subscription charges.
+    await screen.findByText(/under legal hold, so user data cannot be erased.*may still be charged/);
     // A WARNING notice: announced politely, never on the assertive channel.
     await waitFor(() => expect(currentAnnouncements().polite).toMatch(/under legal hold, so user data cannot be erased/));
     expect(currentAnnouncements().assertive).not.toMatch(/under legal hold, so user data cannot be erased/);

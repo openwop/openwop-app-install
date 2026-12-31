@@ -35,13 +35,15 @@ const h = vi.hoisted(() => ({
 }));
 vi.mock('../collabClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), ...h }));
 
-function Due({ data, actions, onAction, assetUrl }: PortalSectionProps): JSX.Element {
+function Due({ data, actions, onAction, assetUrl, ask }: PortalSectionProps): JSX.Element {
   const rows = Array.isArray(data.due) ? (data.due as Array<{ decision: string }>) : [];
   return (
     <>
       <ul>{rows.map((r) => <li key={r.decision}>{r.decision}</li>)}</ul>
       {data.photo === true ? <img alt="Tile sample" src={assetUrl?.('as/1')} /> : null}
       {actions?.includes('approve') ? <button type="button" onClick={() => { void onAction?.('approve', { option: 'a' }); }}>Approve option A</button> : null}
+      {ask ? <button type="button" onClick={() => ask('About the shower tile: ')}>Ask about this</button> : null}
+      {ask ? <button type="button" onClick={() => ask('Is this right?', { about: { kind: 'acme.invoice', id: 'inv-1', label: 'Invoice 1' } })}>Ask about invoice 1</button> : null}
     </>
   );
 }
@@ -51,7 +53,7 @@ const SECTIONS: FeaturePortalSection[] = [
   { kind: 'project', id: 'acme.dates', titleKey: 'intakeHistory', i18nNamespace: 'collab', component: Dates },
   { kind: 'project', id: 'acme.unlisted', titleKey: 'retry', i18nNamespace: 'collab', component: () => <p>MUST NOT MOUNT</p> },
 ];
-vi.mock('../../featureExtensions.js', () => ({ featurePortalSections: () => SECTIONS }));
+vi.mock('../../featureExtensions.js', () => ({ featurePortalSections: () => SECTIONS, featureRunResultActions: () => [] }));
 
 import { CollabGrantPage } from '../CollabPages.js';
 import { CollabError } from '../collabClient.js';
@@ -91,14 +93,14 @@ describe('the portal chat (D9)', () => {
 
   it('sends a turn, shows the reply, and re-reads the sections', async () => {
     h.getGrant.mockResolvedValue(grant(true));
-    h.sendPortalTurn.mockResolvedValue('Pick the tile by Friday.');
+    h.sendPortalTurn.mockResolvedValue({ reply: 'Pick the tile by Friday.' });
     at();
     const chat = await screen.findByRole('region', { name: 'Ask about your project' });
     await waitFor(() => expect(h.readPortalSection).toHaveBeenCalledTimes(2));
     fireEvent.change(within(chat).getByRole('combobox'), { target: { value: 'What next?' } });
     fireEvent.keyDown(within(chat).getByRole('combobox'), { key: 'Enter' });
     expect(await within(chat).findByText('Pick the tile by Friday.')).toBeTruthy();
-    expect(h.sendPortalTurn).toHaveBeenCalledWith('cgr_p', 'What next?');
+    expect(h.sendPortalTurn).toHaveBeenCalledWith('cgr_p', 'What next?', {});
     await waitFor(() => expect(h.readPortalSection).toHaveBeenCalledTimes(4));
   });
 
@@ -111,6 +113,89 @@ describe('the portal chat (D9)', () => {
     fireEvent.keyDown(within(chat).getByRole('combobox'), { key: 'Enter' });
     expect(await within(chat).findByText('The assistant has reached its limit for today. Try again tomorrow.')).toBeTruthy();
     expect(within(chat).queryByText('Hello?')).toBeNull();
+  });
+
+  it('a section puts its question under the typed text, and sends nothing', async () => {
+    h.getGrant.mockResolvedValue(grant(true));
+    at();
+    const box = within(await screen.findByRole('region', { name: 'Ask about your project' }));
+    const input = await box.findByRole<HTMLTextAreaElement>('combobox');
+    fireEvent.change(input, { target: { value: 'Hello' } });
+    const button = await screen.findByRole('button', { name: 'Ask about this' });
+    fireEvent.click(button);
+    await waitFor(() => expect(input.value).toBe('Hello\n\nAbout the shower tile:'));
+    expect(document.activeElement).toBe(input);
+    fireEvent.click(button);
+    await waitFor(() => expect(input.value).toBe('Hello\n\nAbout the shower tile:\n\nAbout the shower tile:'));
+    expect(h.sendPortalTurn).not.toHaveBeenCalled();
+  });
+
+  it('a linked question carries its item, in sight, until a message went with it', async () => {
+    h.getGrant.mockResolvedValue(grant(true));
+    at();
+    const box = within(await screen.findByRole('region', { name: 'Ask about your project' }));
+    const input = await box.findByRole<HTMLTextAreaElement>('combobox');
+    const link = { about: { kind: 'acme.invoice', id: 'inv-1', label: 'Invoice 1' } };
+    const say = async (text: string): Promise<void> => {
+      const n = h.sendPortalTurn.mock.calls.length;
+      fireEvent.change(input, { target: { value: text } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      await waitFor(() => expect(h.sendPortalTurn).toHaveBeenCalledTimes(n + 1));
+    };
+    const askInvoice = await screen.findByRole('button', { name: 'Ask about invoice 1' });
+    // On a phone the chat is below the sections, so the page goes to it.
+    const scrolled = vi.fn();
+    window.HTMLElement.prototype.scrollIntoView = scrolled;
+    fireEvent.click(askInvoice);
+    expect(await box.findByText('About: Invoice 1')).toBeTruthy();
+    expect(scrolled).toHaveBeenCalledWith({ block: 'center' });
+
+    // The agent only answered: nothing went to the firm, so the link stays.
+    h.sendPortalTurn.mockResolvedValueOnce({ reply: 'Shall I pass that on?' });
+    await say('Is this right?');
+    expect(h.sendPortalTurn).toHaveBeenLastCalledWith('cgr_p', 'Is this right?', link);
+    await box.findByText('Shall I pass that on?');
+    expect(box.getByText('About: Invoice 1')).toBeTruthy();
+    // Now a message went with it, and the next one is about nothing.
+    h.sendPortalTurn.mockResolvedValueOnce({ reply: 'Sent to the firm.', aboutSent: true });
+    await say('Yes');
+    expect(h.sendPortalTurn).toHaveBeenLastCalledWith('cgr_p', 'Yes', link);
+    await waitFor(() => expect(box.queryByText('About: Invoice 1')).toBeNull());
+
+    // The person can remove it, and a later question without an item drops it.
+    fireEvent.click(askInvoice);
+    fireEvent.click(await box.findByRole('button', { name: 'Don’t link this message to Invoice 1' }));
+    expect(box.queryByText('About: Invoice 1')).toBeNull();
+    fireEvent.click(askInvoice);
+    await box.findByText('About: Invoice 1');
+    fireEvent.click(screen.getByRole('button', { name: 'Ask about this' }));
+    await waitFor(() => expect(box.queryByText('About: Invoice 1')).toBeNull());
+    h.sendPortalTurn.mockResolvedValueOnce({ reply: 'Fine.' });
+    await say('Unlinked');
+    expect(h.sendPortalTurn).toHaveBeenLastCalledWith('cgr_p', 'Unlinked', {});
+  });
+
+  it('the request names the item by kind and id only: the label stays on the page', async () => {
+    const real = await vi.importActual<typeof C>('../collabClient.js');
+    const fetched = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ reply: 'Sent.' })));
+    const about = { kind: 'acme.invoice', id: 'inv-1', label: 'Invoice 1' };
+    await real.sendPortalTurn('cgr_p', 'Is this right?', { about });
+    expect(JSON.parse(String(fetched.mock.calls[0]![1]!.body))).toEqual({ message: 'Is this right?', about: { kind: 'acme.invoice', id: 'inv-1' } });
+    fetched.mockRestore();
+  });
+
+  it('no question can be asked where the chat is missing or did not load', async () => {
+    h.getGrant.mockResolvedValue(grant(false));
+    at();
+    expect(await screen.findByText('Shower tile')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Ask about this' })).toBeNull();
+    cleanup();
+    h.getGrant.mockResolvedValue(grant(true));
+    h.listPortalTurns.mockRejectedValue(new CollabError('down', 500));
+    at();
+    expect(await screen.findByText('Shower tile')).toBeTruthy();
+    expect(await screen.findByRole('button', { name: 'Try again' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Ask about this' })).toBeNull();
   });
 
   it('a grant without chat has no chat and no skip link', async () => {

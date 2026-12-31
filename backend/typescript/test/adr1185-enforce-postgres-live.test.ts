@@ -26,7 +26,9 @@
  * only with the marker; (10) the escape lever and `off`; (12) the real gate on
  * a real census: a rehearsing adapter flushes it, and only the table that is
  * clean, long enough and seen enough is enforced (time is the one thing
- * simulated, by moving the stored window's start back).
+ * simulated, by moving the stored window's start back); (19) group 2: the seven
+ * group-2 tables enforced here by a passing gate (the real gate refuses them),
+ * and each of their 36 classified methods called with its declared scope.
  *
  * Sabotage witnesses: recorded in the ADR 1185 correction (2026-12-03).
  */
@@ -39,15 +41,15 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Storage } from '../src/storage/storage.js';
-import type { RunRecord } from '../src/types.js';
+import type { RunRecord, WebhookDeliveryRecord, WebhookSubscriptionRecord } from '../src/types.js';
 import { lastRunChildFkReconcile } from '../src/storage/postgres/runChildFks.js';
 import { openPostgresStorage } from '../src/storage/postgres/index.js';
 import { runUnderContract, runUnderWorkerContract, withHostScope, withTenantScope } from '../src/storage/eventEraAdapter.js';
 import {
-  ENFORCE_POLICY, enforcedTablesInCatalog, reconcileRlsShadow, resetRlsShadowStateForTests, rlsShadowGroup1, rlsShadowReconcileSettled, SHADOW_POLICY,
+  ENFORCE_POLICY, enforcedTablesInCatalog, reconcileRlsShadow, resetRlsShadowStateForTests, rlsShadowGroup1, rlsShadowManagedTables, rlsShadowReconcileSettled, SHADOW_POLICY,
   type EnforceGate,
 } from '../src/storage/postgres/rlsShadowPolicies.js';
-import { RLS_DIRECT_VERIFIED } from './helpers/rlsReplayCoverage.js';
+import { RLS_DIRECT_VERIFIED, RLS_DIRECT_VERIFIED_GROUP2 } from './helpers/rlsReplayCoverage.js';
 import {
   enforceGateFromCensus, parsePersistedCensus, parseRlsEnforceState, readOtherLogins, resetRlsEnforceForTests, RLS_CENSUS_META_KEY, RLS_STATE_META_KEY, rlsCensusSnapshot, rlsRuntimeTables,
   setRlsRuntimeTables, TenantScopeMismatchError, TenantScopeMissingError,
@@ -420,6 +422,8 @@ describe.skipIf(!dsn)('ADR 1185 — enforcement on real Postgres', () => {
     await asTenant(A, () => s.mergeRunMetadata(`${B}-r1`, { forged: true }));
     await asTenant(B, () => s.mergeRunMetadata(`${B}-r1`, { mine: true }));
     expect(await one(`SELECT metadata::text FROM runs WHERE run_id = '${B}-r1'`)).toBe('{"mine": true}');
+    expect(await asTenant(B, () => s.isRunMetadataFlagSet(`${B}-r1`, 'mine'))).toBe(true);
+    expect(await asTenant(A, () => s.isRunMetadataFlagSet(`${B}-r1`, 'mine'))).toBe(false);
     // The tenant activity report reads every tenant under a prefix, from inside one tenant's request.
     const activity = await asTenant(A, () => s.listTenantActivity('tenant-', 50));
     expect(activity.map((x) => x.tenantId)).toEqual(expect.arrayContaining([A, B]));
@@ -587,7 +591,8 @@ describe.skipIf(!dsn)('ADR 1185 — enforcement on real Postgres', () => {
     // Read here, before case 7 starts "a new process" and forgets the census:
     // this is every classified method cases 4 to 6 called with a scope.
     const reached = [...new Set(Object.values(rlsCensusSnapshot().observed).flat())].sort();
-    expect(reached).toEqual([...RLS_DIRECT_VERIFIED].sort());
+    // Group 2's methods run in case 19, once its tables are enforced.
+    expect(reached).toEqual(RLS_DIRECT_VERIFIED.filter((m) => !RLS_DIRECT_VERIFIED_GROUP2.includes(m)).sort());
   });
 
   it('7. a boot against an enforced database binds from its first statement, whatever its env says', async () => {
@@ -1042,5 +1047,157 @@ describe.skipIf(!dsn)('ADR 1185 — enforcement on real Postgres', () => {
     } finally {
       if (saved === undefined) delete process.env.OPENWOP_PG_RLS; else process.env.OPENWOP_PG_RLS = saved;
     }
+  });
+
+  // ADR 1185 group 2, step three. `rlsEnforceReadiness` marks every group-2 table
+  // `not-eligible` (nullable tenant column), so no install can enforce one. Here a
+  // passing gate enforces all seven in the scratch database, to show what each
+  // group-2 method does under the policy: by-id and named-tenant calls stay in
+  // the caller's tenant, host jobs see every tenant, and one write is refused.
+  it('19. group 2 under enforcement: each group-2 method runs with its declared scope and stays inside its tenant', async () => {
+    const { owner, admin: su, storage: s } = live();
+    const worker = <T>(fn: () => Promise<T>): Promise<T> => runUnderWorkerContract(fn, { job: 'test-daemon' });
+    const one = async (sql: string): Promise<unknown> => Object.values((await su.query(sql)).rows[0] ?? {})[0];
+    const G2 = rlsShadowManagedTables().filter((t) => !GROUP1.includes(t)).sort();
+    expect(G2).toEqual(['audit_log', 'events', 'interrupts', 'invocation_claim', 'invocation_log', 'webhook_deliveries', 'webhooks']);
+    const RA = `${A}-r5`;
+    const RB = `${B}-r5`;
+    resetRlsEnforceForTests();
+    try {
+      const on = await reconcileRlsShadow(owner, { ...ENFORCE, OPENWOP_PG_RLS_GROUPS: '1,2' }, { enforceGate: PASS });
+      expect(on.tables.filter((t) => G2.includes(t.table)).map((t) => [t.table, t.state]).sort()).toEqual(G2.map((t) => [t, 'enforce']));
+      expect([...rlsRuntimeTables().enforced].sort()).toEqual([...GROUP1, ...G2].sort());
+
+      // ── events ──
+      await asTenant(A, () => s.appendEventsBatch([{ eventId: `ev-g2-${SUFFIX}-a`, runId: RA, type: 'node.completed', nodeId: 'n1', payload: { k: 'v' }, timestamp: T0 }]));
+      await asTenant(B, () => s.appendEventsBatch([{ eventId: `ev-g2-${SUFFIX}-b`, runId: RB, type: 'node.completed', nodeId: 'n1', payload: { k: 'v' }, timestamp: T0 }]));
+      await expect(s.listEvents(RA)).rejects.toBeInstanceOf(TenantScopeMissingError);
+      expect((await asTenant(A, () => s.listEvents(RA))).map((e) => e.eventId)).toEqual([`ev-g2-${SUFFIX}-a`]);
+      expect(await asTenant(A, () => s.listEvents(RB))).toEqual([]);
+      const maxB = await asTenant(B, () => s.getMaxSequence(RB));
+      expect(maxB, 'B sees its own event (sequences start at 0)').toBeGreaterThanOrEqual(0);
+      expect(await asTenant(A, () => s.getMaxSequence(RB)), 'A sees no event of B: the empty answer is -1').toBe(-1);
+      expect((await asTenant(A, () => s.findFirstEventByPayload(RA, 'node.completed', 'k', 'v')))?.eventId).toBe(`ev-g2-${SUFFIX}-a`);
+      expect(await asTenant(A, () => s.findFirstEventByPayload(RB, 'node.completed', 'k', 'v'))).toBeNull();
+      if (!s.runLogClosedBy) throw new Error('the adapter does not implement runLogClosedBy');
+      expect(await asTenant(A, () => s.runLogClosedBy!(RA))).toBeNull();
+
+      // ── interrupts ──
+      await asTenant(A, () => s.insertInterrupt({ interruptId: 'g2-int-a', runId: RA, nodeId: 'gate', kind: 'approval', token: `tok-g2a-${SUFFIX}`, data: {}, createdAt: T0 }));
+      await asTenant(B, () => s.insertInterrupt({ interruptId: 'g2-int-b', runId: RB, nodeId: 'gate', kind: 'approval', token: `tok-g2b-${SUFFIX}`, data: {}, createdAt: T0 }));
+      expect(await one(`SELECT tenant_id FROM interrupts WHERE interrupt_id = 'g2-int-b'`)).toBe(B);
+      expect((await asTenant(A, () => s.getInterrupt('g2-int-a')))?.runId).toBe(RA);
+      expect(await asTenant(A, () => s.getInterrupt('g2-int-b'))).toBeNull();
+      expect((await asTenant(A, () => s.getInterruptByNode(RA, 'gate')))?.interruptId).toBe('g2-int-a');
+      expect(await asTenant(A, () => s.getInterruptByNode(RB, 'gate'))).toBeNull();
+      expect((await asTenant(A, () => s.listOpenInterrupts(RA))).map((i) => i.interruptId)).toEqual(['g2-int-a']);
+      expect(await asTenant(A, () => s.listOpenInterrupts(RB))).toEqual([]);
+      // Host by declaration: the token is the credential, so A's request finds B's row by it.
+      expect((await asTenant(A, () => s.getInterruptByToken(`tok-g2b-${SUFFIX}`)))?.interruptId).toBe('g2-int-b');
+      expect((await asTenant(A, () => s.listOpenInterruptsAll(500))).map((i) => i.interruptId)).toEqual(expect.arrayContaining(['g2-int-a', 'g2-int-b']));
+      expect(await asTenant(A, () => s.resolveInterrupt('g2-int-b', { forged: true }, T0))).toBe(false);
+      expect(await one(`SELECT resolved_at FROM interrupts WHERE interrupt_id = 'g2-int-b'`)).toBeNull();
+      expect(await asTenant(B, () => s.resolveInterrupt('g2-int-b', { ok: true }, T0))).toBe(true);
+      expect(await asTenant(A, () => s.getResolvedInterruptByKey(RB, 'gate', 'k'))).toBeNull();
+      await asTenant(B, () => s.getResolvedInterruptByKey(RB, 'gate', 'k'));
+
+      // ── invocation_log and invocation_claim ──
+      const invA = { runId: RA, nodeId: 'n1', attempt: 1, invocationId: 'g2-inv-a' };
+      const invB = { runId: RB, nodeId: 'n1', attempt: 1, invocationId: 'g2-inv-b' };
+      await asTenant(A, () => s.putInvocation(invA, { ok: 'a' }));
+      await asTenant(B, () => s.putInvocation(invB, { ok: 'b' }));
+      expect(await one(`SELECT tenant_id FROM invocation_log WHERE invocation_id = 'g2-inv-b'`)).toBe(B);
+      expect(await asTenant(A, () => s.getInvocation(invA))).not.toBeNull();
+      expect(await asTenant(A, () => s.getInvocation(invB))).toBeNull();
+      expect(await asTenant(A, () => s.getLatestInvocation({ runId: RA, nodeId: 'n1', invocationId: 'g2-inv-a' }))).not.toBeNull();
+      expect(await asTenant(A, () => s.getLatestInvocation({ runId: RB, nodeId: 'n1', invocationId: 'g2-inv-b' }))).toBeNull();
+      expect(await asTenant(A, () => s.getInvocationLlmCacheKey(invB))).toBeNull();
+      await asTenant(A, () => s.getInvocationLlmCacheKey(invA));
+      expect(await asTenant(A, () => s.listRunEffects(RB))).toEqual([]);
+      await asTenant(B, () => s.listRunEffects(RB));
+      const claim = { runId: RB, nodeId: 'n2', invocationId: 'g2-claim-b' };
+      expect(await asTenant(B, () => s.claimInvocation(claim, { nowMs: Date.now(), staleAfterMs: 60_000 }))).toBe(true);
+      await asTenant(A, () => s.releaseInvocationClaim(claim));
+      expect(await one(`SELECT count(*)::int FROM invocation_claim WHERE invocation_id = 'g2-claim-b'`)).toBe(1);
+      await asTenant(B, () => s.releaseInvocationClaim(claim));
+      expect(await one(`SELECT count(*)::int FROM invocation_claim WHERE invocation_id = 'g2-claim-b'`)).toBe(0);
+
+      // ── webhooks ──
+      const hook = (id: string, tenantId: string): WebhookSubscriptionRecord => ({ subscriptionId: id, tenantId, url: `https://hooks.example/${id}`, events: ['run.completed'], secret: 's1', createdAt: T0 });
+      await asTenant(A, () => s.insertWebhook(hook('g2-wh-a', A)));
+      await asTenant(B, () => s.insertWebhook(hook('g2-wh-b', B)));
+      await expect(asTenant(B, () => s.insertWebhook(hook('g2-wh-x', A)))).rejects.toBeInstanceOf(TenantScopeMismatchError);
+      expect((await asTenant(A, () => s.listWebhooks({ tenantId: A }))).map((w) => w.subscriptionId)).toEqual(['g2-wh-a']);
+      await expect(asTenant(A, () => s.listWebhooks({ tenantId: B }))).rejects.toBeInstanceOf(TenantScopeMismatchError);
+      expect((await asTenant(A, () => s.getWebhook('g2-wh-a')))?.tenantId).toBe(A);
+      expect(await asTenant(A, () => s.getWebhook('g2-wh-b'))).toBeNull();
+      const rotation = { secret: 's2', rotatedAt: Date.now() - 2000, previousSecretExpiresAt: Date.now() - 1000 };
+      expect(await asTenant(A, () => s.rotateWebhookSecret('g2-wh-b', rotation))).toBe(false);
+      expect(await asTenant(B, () => s.rotateWebhookSecret('g2-wh-b', rotation))).toBe(true);
+      // Host by declaration, from inside A's request: B's expired previous secret is cleared.
+      expect(await asTenant(A, () => s.retireExpiredWebhookSecrets(Date.now()))).toBeGreaterThanOrEqual(1);
+      expect([...(await asTenant(A, () => s.listTenantsWithUnknownWebhookCreators()))]).toEqual(expect.arrayContaining([A, B]));
+      expect(await asTenant(A, () => s.setWebhookCreator(B, 'g2-wh-b', null, 'user:b1'))).toBe(true);
+      expect(await one(`SELECT created_by FROM webhooks WHERE subscription_id = 'g2-wh-b'`)).toBe('user:b1');
+
+      // ── webhook_deliveries ──
+      const now = Date.now();
+      const delivery = (id: string, sub: string, tenantId: string): WebhookDeliveryRecord => ({
+        deliveryId: id, subscriptionId: sub, tenantId, url: 'https://hooks.example/d', secret: 's1', eventType: 'run.completed', payload: '{}',
+        status: 'pending', attempts: 0, maxAttempts: 3, nextAttemptAt: 0, createdAt: now, updatedAt: now,
+      });
+      expect(await asTenant(A, () => s.enqueueWebhookDelivery(delivery('g2-d-a', 'g2-wh-a', A)))).toBe(true);
+      expect(await asTenant(B, () => s.enqueueWebhookDelivery(delivery('g2-d-b', 'g2-wh-b', B)))).toBe(true);
+      await expect(asTenant(B, () => s.enqueueWebhookDelivery(delivery('g2-d-x', 'g2-wh-a', A)))).rejects.toBeInstanceOf(TenantScopeMismatchError);
+      expect((await asTenant(A, () => s.listWebhookDeliveries({ subscriptionIds: ['g2-wh-a', 'g2-wh-b'] }))).map((d) => d.deliveryId)).toEqual(['g2-d-a']);
+      expect((await worker(() => s.claimDueWebhookDeliveries('g2-w', Date.now(), 60_000, 50))).map((d) => d.deliveryId)).toEqual(expect.arrayContaining(['g2-d-a', 'g2-d-b']));
+      const status = (id: string): Promise<unknown> => one(`SELECT status FROM webhook_deliveries WHERE delivery_id = '${id}'`);
+      await asTenant(B, () => s.markWebhookDeliveryDelivered('g2-d-a', Date.now()));
+      expect(await status('g2-d-a')).toBe('pending');
+      await asTenant(A, () => s.markWebhookDeliveryDelivered('g2-d-a', Date.now()));
+      expect(await status('g2-d-a')).toBe('delivered');
+      await asTenant(A, () => s.rescheduleWebhookDelivery('g2-d-b', Date.now(), Date.now(), true, 'forged'));
+      expect(await status('g2-d-b')).toBe('pending');
+      await worker(() => s.rescheduleWebhookDelivery('g2-d-b', Date.now(), Date.now(), true, 'gave up'));
+      expect(await status('g2-d-b')).toBe('dead');
+      expect(await asTenant(A, () => s.retryWebhookDelivery('g2-d-b', Date.now()))).toBe(false);
+      expect(await asTenant(B, () => s.retryWebhookDelivery('g2-d-b', Date.now()))).toBe(true);
+      expect(await status('g2-d-b')).toBe('pending');
+      expect(typeof (await asTenant(A, () => s.blankTerminalDeliverySecrets(100)))).toBe('number');
+      expect(await asTenant(A, () => s.pruneWebhookDeliveries(Date.now() + 60_000))).toBeGreaterThanOrEqual(1);
+      expect(await one(`SELECT count(*)::int FROM webhook_deliveries WHERE delivery_id = 'g2-d-a'`)).toBe(0);
+      await asTenant(A, () => s.deleteWebhook('g2-wh-b'));
+      expect(await one(`SELECT count(*)::int FROM webhooks WHERE subscription_id = 'g2-wh-b'`)).toBe(1);
+      await asTenant(B, () => s.deleteWebhook('g2-wh-b'));
+      expect(await one(`SELECT count(*)::int FROM webhooks WHERE subscription_id = 'g2-wh-b'`)).toBe(0);
+
+      // ── audit_log ──
+      await asTenant(A, () => s.appendAudit({ timestamp: T0, action: 'g2.tenant', tenantId: A }));
+      await asTenant(B, () => s.appendAudit({ timestamp: T0, action: 'g2.tenant', payload: { tenantId: B } }));
+      await expect(asTenant(B, () => s.appendAudit({ timestamp: T0, action: 'g2.tenant', tenantId: A }))).rejects.toBeInstanceOf(TenantScopeMismatchError);
+      // A host-level row (no tenant) is written as the host job audit-host-row
+      // (ADR 1185 D3, group 2 step four), even from inside a tenant request:
+      // the policy admits it, the row keeps a NULL tenant, and tenant A cannot
+      // read it back. From a host job it is written the same way.
+      await asTenant(A, () => s.appendAudit({ timestamp: T0, action: 'g2.host' }));
+      expect(await one(`SELECT count(*)::int FROM audit_log WHERE action = 'g2.host' AND tenant_id IS NULL`)).toBe(1);
+      await worker(() => s.appendAudit({ timestamp: T0, action: 'g2.host' }));
+      expect(await one(`SELECT count(*)::int FROM audit_log WHERE action = 'g2.host' AND tenant_id IS NULL`)).toBe(2);
+      expect((await asTenant(A, () => s.listAudit({ actionPrefix: 'g2.', tenantId: A }))).map((r) => r.action)).toEqual(['g2.tenant']);
+      await expect(asTenant(A, () => s.listAudit({ actionPrefix: 'g2.', tenantId: B }))).rejects.toBeInstanceOf(TenantScopeMismatchError);
+      expect(await asTenant(A, () => s.countAuditRows())).toBeGreaterThanOrEqual(3);
+      expect((await worker(() => s.backfillAuditTenant(null, 100))).updated).toBeGreaterThanOrEqual(0);
+
+      // Every method this case called on a group-2 table, and nothing else: the
+      // pinned group-2 list plus the four seeding calls cases 4 to 6 already pin.
+      const g2 = new Set(G2);
+      const seen = [...new Set(Object.entries(rlsCensusSnapshot().observed).filter(([t]) => g2.has(t)).flatMap(([, ms]) => ms))].sort();
+      expect(seen).toEqual([...RLS_DIRECT_VERIFIED_GROUP2, 'appendEventsBatch', 'claimInvocation', 'insertInterrupt', 'putInvocation'].sort());
+    } finally {
+      // The rollback lever drops every enforcing policy, group 2's included.
+      await reconcileRlsShadow(owner, { ...ESCAPE_OFF, OPENWOP_PG_RLS: 'off', OPENWOP_PG_RLS_GROUPS: '1,2' });
+    }
+    expect(rlsRuntimeTables()).toEqual({ bind: [], enforced: [] });
+    expect(await enforcedTablesInCatalog(owner)).toEqual([]);
   });
 });

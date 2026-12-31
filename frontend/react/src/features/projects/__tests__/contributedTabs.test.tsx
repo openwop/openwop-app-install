@@ -10,6 +10,8 @@ import { MemoryRouter } from 'react-router-dom';
 
 const getProject = vi.fn();
 const visible = vi.hoisted(() => ({ ids: new Set<string>(['demo']) }));
+const shape = vi.hoisted(() => ({ hidden: undefined as string[] | undefined, order: undefined as string[] | undefined }));
+vi.mock('../adopterProjectTabs.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), ADOPTER_PROJECT_TABS_LAYER: shape }));
 
 vi.mock('../projectsClient.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
@@ -31,12 +33,13 @@ vi.mock('../../registry.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
   featureProjectTabs: () => [
     { featureId: 'demo', key: 'client-view', label: 'Client view', forRoles: ['observer'], render: () => <p>client</p> },
-    { featureId: 'demo', key: 'home', label: 'Studio home', order: 1, render: (p: { project: { name: string }; canWrite: boolean }) => <p>Home for {p.project.name}, {p.canWrite ? 'writable' : 'read only'}</p> },
+    { featureId: 'demo', key: 'home', label: 'Studio home', order: 1, isHome: (p: { id: string }) => p.id === 'p-home', render: (p: { project: { name: string }; canWrite: boolean }) => <p>Home for {p.project.name}, {p.canWrite ? 'writable' : 'read only'}</p> },
     { featureId: 'demo', key: 'members', label: 'Shadow members', render: () => <p>shadow</p> },
   ],
 }));
 
 import { ProjectDetailPage } from '../ProjectDetailPage.js';
+import { collectAdopterProjectTabs, projectTabsProblems, shapeProjectTabs } from '../adopterProjectTabs.js';
 
 const settle = async (): Promise<void> => { await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); };
 const show = (url: string) => render(<MemoryRouter initialEntries={[url]}><ProjectDetailPage /></MemoryRouter>);
@@ -45,6 +48,7 @@ beforeEach(() => {
   getProject.mockReset();
   getProject.mockResolvedValue({ id: 'p1', tenantId: 't', orgId: 'org-1', name: 'Atlas', workflows: [], boardId: 'b1', canWrite: true });
   visible.ids = new Set(['demo']);
+  shape.hidden = undefined; shape.order = undefined;
 });
 afterEach(cleanup);
 
@@ -92,5 +96,56 @@ describe('ADR 1090 — contributed project tabs', () => {
     await waitFor(() => expect(screen.getAllByRole('tab').length).toBeGreaterThan(0));
     expect(screen.queryByRole('tab', { name: 'Studio home' })).toBeNull();
     expect(screen.getByRole('tab', { selected: true }).textContent).toMatch(/overview/i);
+  });
+});
+
+describe('ADR 1090 P2 — the tab a project opens on, and the adopter\'s tab bar (issue 5793)', () => {
+  const at = (id: string) => ({ id, tenantId: 't', orgId: 'org-1', name: 'Atlas', workflows: [], boardId: 'b1', canWrite: true });
+  const opened = async (url: string): Promise<string | null> => {
+    show(url); await settle();
+    await waitFor(() => expect(screen.getAllByRole('tab').length).toBeGreaterThan(0));
+    return screen.getByRole('tab', { selected: true }).textContent;
+  };
+  const bar = () => screen.getAllByRole('tab').map((t) => t.textContent);
+
+  it('opens on the tab that calls the project home; the address wins, and an unrecognised project opens on Overview', async () => {
+    getProject.mockResolvedValue(at('p-home'));
+    expect(await opened('/projects/p-home')).toBe('Studio home');
+    cleanup();
+    expect(await opened('/projects/p-home?tab=overview')).toBe('Overview');
+    cleanup();
+    visible.ids = new Set();
+    expect(await opened('/projects/p-home'), 'a feature that is off has no home').toBe('Overview');
+    cleanup();
+    visible.ids = new Set(['demo']);
+    getProject.mockResolvedValue(at('p1'));
+    expect(await opened('/projects/p1')).toBe('Overview');
+  });
+
+  it('hides and reorders tabs; a link to a hidden tab still opens it, and hiding Overview opens the first tab', async () => {
+    shape.order = ['home', 'board'];
+    shape.hidden = ['members', 'overview'];
+    expect(await opened('/projects/p1')).toBe('Studio home');
+    expect(bar().slice(0, 2)).toEqual(['Studio home', 'Board']);
+    expect(bar()).not.toContain('Members');
+    expect(bar()).not.toContain('Overview');
+    expect(bar()).toContain('Memory');
+    cleanup();
+    expect(await opened('/projects/p1?tab=members')).toBe('Members');
+    expect(bar()).not.toContain('Overview');
+  });
+
+  it('shape and check: unlisted tabs keep their order, and a wrong value is named', () => {
+    const keys = ['overview', 'board', 'memory', 'files'];
+    expect(shapeProjectTabs(keys, {}, null)).toEqual(keys);
+    expect(shapeProjectTabs(keys, { order: ['files', 'gone', 'files'], hidden: ['board'] }, null)).toEqual(['files', 'overview', 'memory']);
+    expect(collectAdopterProjectTabs({})).toEqual({});
+    expect(projectTabsProblems({ order: ['files'], hidden: ['memory'] }, keys)).toEqual([]);
+    const typo: Record<string, string[]> = { hide: ['memory'], hidden: ['memry', 'board'], order: ['board', 'board'] };
+    expect(projectTabsProblems(typo, keys)).toEqual([
+      'unknown field hide', 'hidden: no project tab "memry"', 'order: "board" is listed twice',
+      '"board" is both hidden and ordered', '"board" is both hidden and ordered',
+    ]);
+    expect(projectTabsProblems({ hidden: keys }, keys)).toEqual(['every tab is hidden']);
   });
 });

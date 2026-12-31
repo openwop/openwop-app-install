@@ -65,7 +65,7 @@ import { scrubSecretShaped } from './redactSecrets.js';
 import { listToolApprovals, dropApprovalsWithoutAuthority, recordToolApprovalRequested, claimApprovedToolApprovals, claimApprovedCallsToRun, dropLapsedSealedInputs, returnUnspentToolApprovals, makeApprovalGrant, deleteSpentCallApprovals, scopeFoldRows, toolInputDigest, askedTurnDigest, type ApprovalGrant, type ApprovalLine, type ToolApprovalRecord } from './conversationTools/approvalLedger.js';
 import { holdModeFor } from './untrustedWriteHold.js';
 import { runHasUntrustedContext } from './approvalTrust.js';
-import { computeFirewallStamp } from '../features/capability-firewall/firewallHook.js';
+import { CAPABILITY_FIREWALL_KEY, computeFirewallStamp } from '../features/capability-firewall/firewallHook.js';
 import { buildLaneFirewall, safeModeBaseline } from './laneFirewall.js';
 import { resolveConversationToolGate } from './conversationToolScope.js';
 import { isPrivateTurn, toolAuthorityHolds } from './conversationVisibility.js';
@@ -79,6 +79,7 @@ import type { Storage } from '../storage/storage.js';
 import { resolveWebSearchPreference } from './webSearchPreference.js';
 import { createModelCallLog, modelsCalledSuffix, type NoteModelCall } from './exchange/modelsCalled.js';
 import { planExemptOfRunMetadata } from './operatorPlanExemption.js';
+import { noteProviderWait, withoutProviderWaits } from '../providers/providerWaits.js';
 
 /** ADR 1009 P2b — owner spellings that are not a person (cf. `NON_PERSON_PREFIX`, `autonomyPolicy/selfApproval.ts`). */
 const NON_PERSON_OWNER = /^(agent|bearer|apikey|workload|service|system|anon|collab):/i;
@@ -412,6 +413,7 @@ export function withRateLimitRetry(
       }
       log.warn(isProviderRateLimited(err) ? 'provider_rate_limited_retrying_once' : 'provider_unavailable_retrying_once',
         { provider: r.provider, model: r.model, backoffMs, ...providerFailureFields(err) });
+      noteProviderWait(backoffMs);
       await new Promise((resolve) => setTimeout(resolve, backoffMs));
       try {
         return await call(r);
@@ -906,7 +908,8 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
   // misrepresented as ungoverned. It does not drive evaluation (re-resolved live).
   if (params.storage && (fw.rules.length > 0 || fw.mode !== 'default-allow' || fw.platformRules.length > 0)) {
     const md = computeFirewallStamp(run.metadata ?? {}, fw.rules, new Date().toISOString(), { mode: fw.mode, defaultDenyVerdict: fw.defaultDenyVerdict, platformRules: fw.platformRules });
-    if (md) { try { await params.storage.updateRun(run.runId, { metadata: md }); run.metadata = md; } catch { /* best-effort */ } }
+    // Only this key: a whole-metadata write from the turn's copy erases what landed since.
+    if (md) { try { await params.storage.mergeRunMetadata(run.runId, { [CAPABILITY_FIREWALL_KEY]: md[CAPABILITY_FIREWALL_KEY] }); run.metadata = md; } catch { /* best-effort */ } }
   }
 
   // ADR 1009 P2b (RFC 0256 §C) — the untrusted-write hold on the chat lane. A held
@@ -960,13 +963,23 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
     ...(typeof chatSessionId === 'string' && chatSessionId ? { conversationId: chatSessionId } : {}),
     ...(typeof actingUserId === 'string' && actingUserId ? { actingUserId } : {}),
   });
-  const chatExecuteTool = await maybeCaptureExecuteTool(summaryStrippedExecuteTool, { tenantId: run.tenantId, runId, agentId: agent.agentId, segment: nodeId, lane: 'chat' });
+  // Issue 7729 — a tool runs outside the turn's wait scope, so nothing it does or starts
+  // (a workflow, an agent evaluation) can tell this chat that ITS provider call is waiting.
+  const capturedExecuteTool = await maybeCaptureExecuteTool(summaryStrippedExecuteTool, { tenantId: run.tenantId, runId, agentId: agent.agentId, segment: nodeId, lane: 'chat' });
+  const chatExecuteTool: typeof capturedExecuteTool = (call) => withoutProviderWaits(() => capturedExecuteTool(call));
 
   // ADR 0834 (2026-12-16) — what the turn already did, across a model fallback. A failed
   // attempt's calls and results go on to the fallback model, and each call's result is kept
   // under its private key, so a card reports the call its approval let through.
   let carried: ToolLoopCarry | undefined;
   const returned = new Map<string, AgentEvent>();
+  // A colleague's message can spend the owner's one-call approval on something private to
+  // the owner: the owner check refuses it before it does anything. That approval goes back after
+  // the turn, and its card stays open, so the owner's next message runs it. Not on a channel
+  // turn: its approvals answer the outside sender, who is never the owner.
+  const notOwnerCalls = new Set<string>();
+  const keptForOwner = (): ToolApprovalRecord[] => (channelTurn ? [] : (turnApprovals.grant.spentCalls?.() ?? []))
+    .filter(({ row, callKey }) => row.grain === 'call' && notOwnerCalls.has(callKey)).map(({ row }) => row);
   const runOnce = async (model: string) => {
     const native = openNativeSession?.();
     const attempt = await runChatToolLoop(
@@ -992,6 +1005,7 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
       ...(carried ? { carried } : approvedCalls.length ? { approvedCalls } : {}),
       ...(params.turnAbandoned ? { turnAbandoned: params.turnAbandoned } : {}),
       onCallReturned: (key, event) => { returned.set(key, event); },
+      onCallNotOwner: (key) => { notOwnerCalls.add(key); },
       ...(onEvent ? { onEvent } : {}),
     },
     { callAIWithTools: native ? withRateLimitRetry(native.callAIWithTools) : callAIWithTools, executeTool: chatExecuteTool, ...(native ? { toolRoundObserver: native } : {}) },
@@ -1004,7 +1018,10 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
   const loopRun = runLoopWithBumpFallback(runOnce, loopModel, loopFallbackModel);
   // CHAN-F3 — whether the loop returns or throws, spent claims stay deleted (the call
   // they allowed has run) and the rest go back.
-  const { result: loop, modelUsed } = await loopRun.finally(() => turnApprovals.settle());
+  const { result: loop, modelUsed } = await loopRun.finally(async () => {
+    await turnApprovals.settle();
+    await returnUnspentToolApprovals(keptForOwner(), new Set());
+  });
 
   // ADR 0132 Phase 3 — record any tool call the agent deferred for approval, with the
   // ask's origin and arguments, so the composer's conversation-tools control shows it
@@ -1017,11 +1034,12 @@ export async function runConversationAgentToolTurn(params: AgentToolTurnParams):
   // ADR 1156 — the cards: which held calls now wait (and on which turn), and what became
   // of earlier cards' approvals (ran, refused, or overtaken by a different ask).
   const heldCalls: HeldCallAsk[] = [];
-  const settledApprovals: SettledApproval[] = actsAsOwner ? settledFromSpent(turnApprovals.grant.spentCalls?.() ?? [], returned) : [];
+  const kept = new Set(keptForOwner());
+  const settledApprovals: SettledApproval[] = actsAsOwner ? settledFromSpent((turnApprovals.grant.spentCalls?.() ?? []).filter(({ row }) => !kept.has(row)), returned) : [];
   // ADR 1156 P2 — an approved call a gate refused before it could spend its approval still
   // settles its card: it did not run, and the card says why.
   for (const { row } of approvedRun.toRun) {
-    if (!row.askId || settledApprovals.some((a) => a.askId === row.askId && a.toolName === row.toolName)) continue;
+    if (!row.askId || kept.has(row) || settledApprovals.some((a) => a.askId === row.askId && a.toolName === row.toolName)) continue;
     settledApprovals.push(settledUnspent(row, [...returned.values()]));
   }
   for (const p of actsAsOwner ? pendingApprovals : []) {

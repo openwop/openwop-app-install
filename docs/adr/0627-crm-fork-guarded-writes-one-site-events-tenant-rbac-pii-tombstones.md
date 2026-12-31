@@ -129,3 +129,15 @@ had no index entry, and a repeat at the same id returned it as finished.
   or deleted, the entry is removed. Also when the row cannot be read.
 - A contact with a random id has no repeat. Erasure finds it without the index: ADR 0464
   §10.
+
+## Correction 2026-12-27: a claim is released only when the contact has left the address
+
+D6 released a claim when the releasing write named the contact that holds it. Two writes of
+one contact to the same address share one claim, so a refused write now leaves the claim to
+the write that landed: `releaseContactKey` reads the contact's row first and keeps the claim
+while the row still has that address as its primary, in that client. This holds for an edit,
+a suggestion that is accepted, and an assignment to a client. A deleted or merged-away
+contact, and an address the contact did not end up with, are released as before.
+
+Limit: the row is read before the claim is deleted, not in one step with it. The identifier
+index stays the second guard, as D6 says.

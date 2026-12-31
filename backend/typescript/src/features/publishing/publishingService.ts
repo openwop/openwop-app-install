@@ -22,6 +22,7 @@ import { createLogger } from '../../observability/logger.js';
 import { stripSourceMarkersDeep } from '../../host/contentRules/sourceMarkers.js';
 import { assertReadablePicks } from '../media/mediaService.js';
 import { assertExpectedStatus, auditCms, getContentLanguageSettings, getPage, getPublishedBySlug, getVersion, listLivePages, localizePage, pagesHeldByRelease, resolveSharedRefs, validateSections, withheldLocales, type Page, type PageListFilter, type PageSiteNav, type PageStatus, type Section, type SiteNavFeatured } from '../cms/cmsService.js';
+import { asStored } from '../cms/cmsText.js';
 // ADR 0593 D1 — the ONE approval-gate predicate (see the class-enumeration note
 // in `putSeo`). Publishing already depends on cms for its page reads.
 import { liveEditRefusal, refuseLiveEdit } from '../cms/contentApproval.js';
@@ -1054,7 +1055,7 @@ export async function editedPageProjection(
   const live = stored.draftOf ? await getPage(tenantId, orgId, stored.draftOf) : null;
   const at = live ?? stored;
   const settings = await getContentLanguageSettings(tenantId, orgId);
-  const sections = validateSections(edited.sections, settings.baseLocale, tenantId);
+  const sections = asStored(() => validateSections(edited.sections, settings.baseLocale, tenantId)); // a preview shows a long text; the save refuses it
   const page = stripSourceMarkersDeep(await resolveSharedRefs({ ...at, title: edited.title ?? stored.title, sections }));
   const { page: localized, locale, served } = localizePage(page, edited.locale ?? settings.baseLocale, settings);
   const seo = await seoStore.get(`${tenantId}:${orgId}:${at.pageId}`);
@@ -1119,3 +1120,11 @@ export async function exportPublishingSeoSubject(tenantId: string, subjectKey: s
   return out.length ? { pageSeo: out } : {};
 }
 registerSubjectExporter(exportPublishingSeoSubject, { mirrors: ['erasePublishingSeoSubject'] });
+
+/** ADR 1227 P5 (PRV-7) — the publishing business export: the SEO settings of each
+ *  page. Keys begin with the tenant id and tenant ids can contain colons, so each
+ *  row's tenant is re-checked. Read only. */
+export async function exportPublishingData(tenantId: string): Promise<{ seo: PageSeo[] }> {
+  if (!tenantId) return { seo: [] };
+  return { seo: (await seoStore.listByPrefix(`${tenantId}:`)).filter((s) => s.tenantId === tenantId) };
+}

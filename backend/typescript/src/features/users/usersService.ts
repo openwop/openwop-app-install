@@ -843,3 +843,20 @@ export async function __resetUsersStore(): Promise<void> {
   await store.__clear();
   await canonicalByTenant.__clear();
 }
+
+/** ADR 1227 P5 (PRV-7) — the users business export: the accounts of this
+ *  workspace (login identity, email, display name, IdP groups, source, status),
+ *  narrowed in the database to rows naming the tenant, then matched exactly. The session epoch
+ *  and the revoked refresh-token families are sign-in state, not business data,
+ *  and are removed. The canonical-user pointer is derived and stays out. Read only. */
+export async function exportUsersData(tenantId: string): Promise<{ users: Array<Omit<User, 'sessionEpoch' | 'revokedFamilies'>> }> {
+  if (!tenantId) return { users: [] };
+  return {
+    users: (await store.listContainingText(tenantId, (u) => u.tenantId === tenantId)).map((u) => {
+      const out: Partial<User> = { ...u };
+      delete out.sessionEpoch;
+      delete out.revokedFamilies;
+      return out as Omit<User, 'sessionEpoch' | 'revokedFamilies'>;
+    }),
+  };
+}

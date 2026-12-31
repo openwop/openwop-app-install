@@ -78,9 +78,9 @@ describe('REC-G2: the preview separates the three empty outcomes', () => {
     // The resolver returns a bare `{ products: [] }` in this case — no placementId.
     await runPreview({ products: [] });
     const notice = await screen.findByText(/no active placement matches/i);
-    // Scoped to the notice: the placements EMPTY STATE uses the same "add a
-    // placement above" phrase, so an unscoped query matches both.
-    expect(notice.textContent ?? '').toMatch(/add a placement above/i);
+    // Scoped to the notice: the placements EMPTY STATE says "add a placement"
+    // too, so an unscoped query matches both.
+    expect(notice.textContent ?? '').toMatch(/add a placement\./i);
     // And it names the slot being previewed — by its LOCALIZED label, which is
     // what the merchandiser picked in the dropdown, not the raw `pdp` code.
     expect(notice.textContent ?? '').toMatch(/product page/i);

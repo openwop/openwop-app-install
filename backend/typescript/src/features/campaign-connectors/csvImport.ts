@@ -8,6 +8,7 @@
  * @see docs/adr/0159-campaign-studio-connectors-performance.md
  */
 
+import { OpenwopError } from '../../types.js';
 import { AD_PLATFORMS, type AdPlatform, type ImportValidationIssue } from './types.js';
 
 /** A mapping from a CSV header → a unified field. */
@@ -90,8 +91,41 @@ export function parseCsv(text: string): { headers: string[]; rows: string[][] } 
   }
   if (field.length > 0 || row.length > 0) { row.push(field); out.push(row); }
   const nonEmpty = out.filter((r) => r.some((c) => c.trim().length > 0));
-  const headers = (nonEmpty.shift() ?? []).map((h) => h.trim());
-  return { headers, rows: nonEmpty };
+  return { headers: uniqueHeaders((nonEmpty.shift() ?? []).map((h) => h.trim())), rows: nonEmpty };
+}
+
+/** A column is chosen by its name, so a repeated name is numbered: `Cost`, `Cost (2)`.
+ *  The first keeps the plain name, which is the one detection reads. */
+function uniqueHeaders(headers: string[]): string[] {
+  const taken = new Set(headers);
+  const seen = new Set<string>();
+  return headers.map((h) => {
+    if (h === '' || !seen.has(h)) { seen.add(h); return h; }
+    let n = 2;
+    while (taken.has(`${h} (${n})`)) n += 1;
+    taken.add(`${h} (${n})`);
+    return `${h} (${n})`;
+  });
+}
+
+/** ADR-1304 D1 — a caller's column match, checked before it is used. A name the file does
+ *  not have would be read as an empty column, and an empty spend is saved as 0. */
+export function parseColumnMapping(raw: unknown, csv: string): ColumnMapping | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const refuse = (message: string, details: Record<string, unknown> = {}): never => {
+    throw new OpenwopError('validation_error', message, 400, { field: 'mapping', ...details });
+  };
+  if (typeof raw !== 'object' || Array.isArray(raw)) return refuse('`mapping` must be an object of field names and column names.');
+  const fields = ['platform', ...Object.keys(ALIASES)];
+  const headers = new Set(parseCsv(csv).headers.filter((h) => h !== ''));
+  const out: Record<string, string> = {};
+  for (const [key, column] of Object.entries(raw)) {
+    if (!fields.includes(key)) return refuse(`\`mapping\` can only name these fields: ${fields.join(', ')}.`);
+    if (typeof column !== 'string') return refuse(`\`mapping.${key}\` must be a column name.`, { key });
+    if (!headers.has(column)) return refuse(`The file has no column with the name given for \`mapping.${key}\`.`, { key });
+    out[key] = column;
+  }
+  return out;
 }
 
 /** Auto-detect a column mapping from the headers (case-insensitive aliases). */

@@ -71,7 +71,7 @@ const setGate = (status: 'on' | 'off'): Promise<void> => setToggle('cms-approval
 interface Res<T> { status: number; body: T }
 /** An error envelope's fields, merged into the page view most routes here return. */
 interface ErrBody { error?: string; message?: string; details?: { phase?: string; reason?: string } }
-type PageBody = cmsService.Page & ErrBody & { pendingApproval?: boolean; experimentId?: string; sharedSectionId?: string };
+type PageBody = cmsService.Page & ErrBody & { pendingApproval?: boolean; page?: cmsService.Page; experimentId?: string; sharedSectionId?: string };
 interface SeoBody { seo: { metaTitle?: string; canonicalUrl?: string } }
 interface Client {
   get: <T = PageBody>(p: string) => Promise<Res<T>>;
@@ -350,7 +350,7 @@ describe('CMSA-2c / CMSA-4 — the experiment-promote lane', () => {
     const promote = await c.post(u(orgId, `/pages/${pageId}/experiments/${experimentId}/promote`), { variantKey: 'B' });
     expect(promote.status, JSON.stringify(promote.body)).toBe(200);
     expect(promote.body.pendingApproval).toBe(true);
-    const row = await pendingFor(c, pageId);
+    const row = await pendingFor(c, promote.body.page!.pageId); // the winner waits as the live page's draft
     expect(row, 'a submit always queues — never conditionally on a re-read toggle').toBeTruthy();
     expect(typeof row?.pageVersion, 'and it is pinned, so the decision is version-checked').toBe('number');
   });

@@ -89,6 +89,9 @@ beforeAll(async () => {
   await setToggle('crm', 'on');
   const ws = await createWorkspace({ name: 'ADR 1024 collect', ownerSubject: OWNER });
   WS = ws.orgId ?? ws.tenantId;
+  // A session acts as the account id, so the owner needs a row under it like the others: without
+  // one every owner call lands in a made-up personal workspace that belongs to nobody.
+  await createMember({ orgId: WS, tenantId: WS, displayName: 'Owner', subject: userIdFor(WS, OWNER), roles: ['owner'] });
   await createMember({ orgId: WS, tenantId: WS, displayName: 'Editor', subject: userIdFor(WS, EDITOR), roles: ['editor'] });
   await createMember({ orgId: WS, tenantId: WS, displayName: 'Viewer', subject: userIdFor(WS, VIEWER), roles: ['viewer'] });
 }, 120_000);

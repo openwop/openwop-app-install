@@ -15,6 +15,10 @@ import { campaignIntelPredictionSeed } from './campaign-intel-prediction.js';
 import { funnelVisitSeed } from './funnel-visit.js';
 import { cmsSiteSeed } from './cms-site.js';
 import { priorityMatrixIdeaSeed, priorityMatrixSeed } from './priority-matrix.js';
+import { documentsSeed, goalsSeed, promptsSeed, proposalsSeed, strategySeed } from './docs-prompts-goals.js';
+import { biMetricSeed, marketplaceReviewSeed, mediaCollectionSeed, socialPostSeed } from './authored-content.js';
+import { assistantSeed } from './assistant.js';
+import { kbSeed, podcastShowSeed } from './shows-and-knowledge.js';
 
 export const PRIVACY_SEEDS: readonly PrivacySeed[] = [
   usersSeed,
@@ -38,6 +42,18 @@ export const PRIVACY_SEEDS: readonly PrivacySeed[] = [
   cmsSiteSeed,
   priorityMatrixSeed,
   priorityMatrixIdeaSeed,
+  documentsSeed,
+  promptsSeed,
+  goalsSeed,
+  proposalsSeed,
+  strategySeed,
+  socialPostSeed,
+  biMetricSeed,
+  marketplaceReviewSeed,
+  mediaCollectionSeed,
+  assistantSeed,
+  podcastShowSeed,
+  kbSeed,
 ];
 
 /** Seeds for host-global stores, run from a superadmin workspace (D1 step 7b). */

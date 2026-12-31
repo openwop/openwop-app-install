@@ -3,6 +3,7 @@
  * beside the page itself. Colours are saved to a brand (emails and pages agree), layout
  * to the site. Changes are a draft until Publish; Undo returns the look before.
  */
+import { useOrgEffectiveAccess } from '../../client/useEffectiveAccess.js';
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
@@ -22,7 +23,7 @@ import { listPages, type Page } from '../cms/cmsClient.js';
 import { releasesPath } from '../cms/releaseParts.js';
 import { SitePreview } from '../cms/SitePreview.js';
 import {
-  discardSiteLookDraft, getSiteLook, publishSiteLook, saveSiteLookDraft, SITE_FONT_NAMES, SITE_STYLE_CHOICES, SiteLookInReleaseError, SiteLookMovedError, undoSiteLook,
+  discardSiteLookDraft, getSiteLook, publishSiteLook, saveSiteLookDraft, SITE_FONT_NAMES, SITE_STYLE_CHOICES, SiteLookInReleaseError, SiteLookDraftMovedError, SiteLookMovedError, undoSiteLook,
   type SiteLook, type SiteLookView, type SiteStyleKey, type SiteTheme,
 } from './domainsClient.js';
 
@@ -48,13 +49,18 @@ function accentIsAdjusted(theme: SiteTheme): boolean {
   return Boolean(light['--clay-text']) && light['--clay-text'] !== light['--clay'];
 }
 
-export function SiteLookPanel({ orgId }: { orgId: string }): JSX.Element {
+/** `titled`: false where the page around it has the title already. */
+export function SiteLookPanel({ orgId, titled = true }: { orgId: string; titled?: boolean }): JSX.Element {
   const { t } = useTranslation('custom-domains');
+  // Hidden only on a known no; the server decides.
+  const rights = useOrgEffectiveAccess(orgId)?.scopes;
+  const mayWrite = rights?.includes('workspace:write') !== false;
+  const mayPublish = rights?.includes('host:content:publish') !== false;
   const [view, setView] = useState<SiteLookView | null>(null);
   const [look, setLook] = useState<SiteLook | null>(null);
   const [page, setPage] = useState<Page | null>(null);
   const [failed, setFailed] = useState(false);
-  const [moved, setMoved] = useState(false);
+  const [moved, setMoved] = useState<'lookMoved' | 'lookMovedWaiting' | 'lookDraftMoved' | null>(null);
   const [busy, setBusy] = useState(false);
   const [attempt, setAttempt] = useState(0);
   // App migration 28 keeps this off where a site was already up: styles are saved there,
@@ -89,8 +95,12 @@ export function SiteLookPanel({ orgId }: { orgId: string }): JSX.Element {
   if (!view || !look) return <SkeletonRows rows={3} columns={['40%', '60%']} />;
 
   const theme = look.theme ?? {};
-  const locked = view.mayDesign === false;
+  const locked = view.mayDesign === false || !mayWrite;
   const brand = view.brands.find((b) => b.id === look.brandId) ?? null;
+  // The draft is shown instead of the live styles. Where those changed after it was saved (a brand
+  // chosen elsewhere keeps the draft), say what is live: publishing is agreeing to replace it.
+  const behind = view.draft && view.draft.baseVersion !== view.version
+    ? t('lookBehind', { brand: view.brands.find((b) => b.id === view.live.brandId)?.name ?? t('lookBrandNone') }) : null;
   const setTheme = (patch: Partial<SiteTheme>): void => setLook({ ...look, theme: { ...theme, ...patch } });
   const colour = parseColorToRgb(theme.accentSeed ?? STOCK_ACCENT);
   const styleField = (k: SiteStyleKey): JSX.Element => (
@@ -111,14 +121,19 @@ export function SiteLookPanel({ orgId }: { orgId: string }): JSX.Element {
     setBusy(true);
     try {
       const next = await work();
-      setView(next); setLook(startOf(next)); setMoved(false);
+      setView(next); setLook(startOf(next)); setMoved(null);
       toast.success(done);
     } catch (e) {
-      if (e instanceof SiteLookMovedError) {
-        // Keep what is on screen, drop the stale draft: the next Publish starts from the
-        // look that is live now, and the person has been told.
-        setMoved(true);
-        await discardSiteLookDraft(orgId).then(setView, () => undefined);
+      if (e instanceof SiteLookMovedError || e instanceof SiteLookDraftMovedError) {
+        // Read again, change nothing: a draft waiting there may be somebody else's. This person's
+        // own unsaved choices stay on screen; anyone else is shown what waits now.
+        const keep = dirty && e instanceof SiteLookMovedError;
+        await getSiteLook(orgId).then((next) => {
+          // Saving again would replace a draft this person has not seen: say so.
+          const waiting = next.draft && next.draft.savedAt !== view.draft?.savedAt;
+          setView(next); setMoved(!keep ? 'lookDraftMoved' : waiting ? 'lookMovedWaiting' : 'lookMoved');
+          if (!keep) setLook(startOf(next));
+        }, () => { if (keep) toast.error(t('lookFailed')); else setFailed(true); });
       } else if (e instanceof SiteLookInReleaseError) {
         toast.error(t('lookInReleaseRefused'));
         await getSiteLook(orgId).then(setView, () => undefined);
@@ -126,8 +141,9 @@ export function SiteLookPanel({ orgId }: { orgId: string }): JSX.Element {
     } finally { setBusy(false); }
   };
   const publish = (): Promise<void> => run(async () => {
-    const saved = await saveSiteLookDraft(orgId, look, view.version);
-    return publishSiteLook(orgId, saved.version);
+    // A reviewer puts the waiting draft live as it is.
+    const saved = dirty || !view.draft ? await saveSiteLookDraft(orgId, look, view.version) : view;
+    return publishSiteLook(orgId, saved.version, saved.draft?.savedAt);
   }, plain ? t('lookSavedPlain') : t('lookPublished'));
   const undo = async (): Promise<void> => {
     if (dirty && !(await confirm({ title: t('lookUndoTitle'), body: t('lookUndoBody'), confirmLabel: t('lookUndo') }))) return;
@@ -135,17 +151,20 @@ export function SiteLookPanel({ orgId }: { orgId: string }): JSX.Element {
   };
 
   return (
-    <section id="site-styles" className="surface-card u-p-4 u-grid u-gap-3" aria-labelledby="site-styles-title">
-      <div>
-        <h2 id="site-styles-title" className="u-m-0">{t('lookTitle')}</h2>
-        <p className="muted u-m-0">{t('lookLede')}</p>
-      </div>
+    <section id="site-styles" className="surface-card u-p-4 u-grid u-gap-3" aria-label={t('lookTitle')}>
+      {titled ? (
+        <div>
+          <h2 className="u-m-0">{t('lookTitle')}</h2>
+          <p className="muted u-m-0">{t('lookLede')}</p>
+        </div>
+      ) : null}
       {plain ? <Notice variant="warning">{t('lookPlain')}</Notice> : null}
-      {locked ? <Notice variant="info">{t('lookDesignersOnly')}</Notice> : null}
+      {!mayWrite ? <Notice variant="info">{t('lookReadOnly')}</Notice> : locked ? <Notice variant="info">{t('lookDesignersOnly')}</Notice> : !mayPublish ? <Notice variant="info">{t('lookPublisherPublishes')}</Notice> : null}
       {view.release ? (
         <Notice variant="info" actions={<Link className="secondary btn-sm" to={releasesPath(orgId, view.release.releaseId)}>{t('lookOpenRelease')}</Link>}>{t('lookInRelease', { name: view.release.name })}</Notice>
       ) : null}
-      {moved ? <Notice variant="warning">{t('lookMoved')}</Notice> : null}
+      {behind ? <Notice variant="warning" announce={behind}>{behind}</Notice> : null}
+      {moved && !(behind && moved === 'lookDraftMoved') ? <Notice variant="warning" announce={t(moved)}>{t(moved)}</Notice> : null}
       <div className="site-look">
         <div className="u-grid u-gap-3">
           <Field label={t('lookBrand')} help={brand ? (brand.otherSites > 0 ? t('lookBrandShared', { name: brand.name, count: brand.otherSites }) : t('lookBrandHelp', { name: brand.name })) : t('lookBrandNew')}>
@@ -188,10 +207,10 @@ export function SiteLookPanel({ orgId }: { orgId: string }): JSX.Element {
         </div>
       </div>
       <div className="action-bar">
-        <Button variant="primary" disabled={busy || locked || Boolean(view.release) || (!dirty && !view.draft)} onClick={() => { void publish(); }}>{t('lookPublish')}</Button>
-        <Button variant="secondary" disabled={busy || locked || !dirty} onClick={() => { void run(() => saveSiteLookDraft(orgId, look, view.version), t('lookSaved')); }}>{t('lookSave')}</Button>
-        {view.draft ? <Button variant="quiet" disabled={busy || locked} onClick={() => { void run(() => discardSiteLookDraft(orgId), t('lookDiscarded')); }}>{t('lookDiscard')}</Button> : null}
-        {view.canUndo && !view.release ? <Button variant="quiet" disabled={busy || locked} onClick={() => { void undo(); }}>{t('lookUndo')}</Button> : null}
+        {mayPublish ? <Button variant="primary" disabled={busy || view.mayDesign === false || Boolean(view.release) || (!dirty && !view.draft)} onClick={() => { void publish(); }}>{t('lookPublish')}</Button> : null}
+        {!mayWrite ? null : <Button variant="secondary" disabled={busy || locked || !dirty} onClick={() => { void run(() => saveSiteLookDraft(orgId, look, view.version), t('lookSaved')); }}>{t('lookSave')}</Button>}
+        {view.draft && mayWrite ? <Button variant="quiet" disabled={busy || locked} onClick={() => { void run(() => discardSiteLookDraft(orgId, view.draft?.savedAt), t('lookDiscarded')); }}>{t('lookDiscard')}</Button> : null}
+        {view.canUndo && !view.release && mayPublish ? <Button variant="quiet" disabled={busy || view.mayDesign === false} onClick={() => { void undo(); }}>{t('lookUndo')}</Button> : null}
       </div>
     </section>
   );

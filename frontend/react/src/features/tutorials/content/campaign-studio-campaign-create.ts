@@ -53,7 +53,7 @@ export const campaignStudioCampaignCreate: TutorialData = {
               { label: 'Approved', desc: 'A person approved it.' },
               { label: 'Rejected', desc: 'A person sent it back. Run the channel again.' },
               { label: 'Stopped before approval', desc: 'The run failed or was cancelled. Run the channel again.' },
-              { label: 'Out of date', desc: 'The brief changed after this draft was made. If its run ended without approval, run the channel again; an approved draft has no regenerate button here.' },
+              { label: 'Out of date', desc: 'The core message changed after this draft was made. Run the channel again before launch. For an approved draft, the button appears once the brief has an approved core message, while the campaign is still a draft.' },
             ] },
           ],
         },
@@ -118,7 +118,7 @@ export const campaignStudioCampaignCreate: TutorialData = {
           title: 'Run a channel again',
           content: [
             { type: 'instructions', items: [
-              { text: 'On a channel that was rejected or stopped, press the button that says Run, the channel’s name, and again.' },
+              { text: 'On a channel that was rejected or stopped, or approved but out of date, press the button that says Run, the channel’s name, and again.' },
               { text: 'Optionally answer “How should the new draft differ?”.' },
               { text: 'Press “Start the run”.' },
             ] },

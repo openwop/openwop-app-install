@@ -31,8 +31,8 @@ const PACK = JSON.parse(readFileSync(join(REPO, 'packs', 'feature.cms.nodes', 'p
   version: string; description: string; nodes: { typeId: string; role: string }[];
 };
 const id = (n: string): string => `feature.cms.nodes.${n}`;
-const WRITERS_SERVED = ['update-section-draft', 'submit-page', 'create-draft-page', 'open-live-draft', 'add-section', 'set-page-seo', 'create-release', 'add-to-release', 'submit-release', 'store-translations', 'apply-page-edits', 'store-draft-pages']; // + ADR 0948 P1, ADR 1369 P1
-const WRITERS_HELD = ['translate-section', 'translate-page', 'suggest-page-edits', 'outline-pages', 'write-pages'];
+const WRITERS_SERVED = ['update-section-draft', 'submit-page', 'create-draft-page', 'open-live-draft', 'add-section', 'set-page-seo', 'create-release', 'add-to-release', 'submit-release', 'store-translations', 'apply-page-edits', 'store-draft-pages', 'store-simulated-visits']; // + ADR 0948 P1, ADR 1369 P1
+const WRITERS_HELD = ['translate-section', 'translate-page', 'suggest-page-edits', 'outline-pages', 'write-pages', 'simulate-visitors'];
 const READS = ['get-page', 'list-pages', 'get-draft-page', 'find-pages', 'get-release', 'list-components', 'run-page-checks'];
 
 describe('ADR 0668 D5 — CMS node replay classification', () => {

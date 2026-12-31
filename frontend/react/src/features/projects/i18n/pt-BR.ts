@@ -60,6 +60,7 @@ export const messages = {
   clientMessagesEmpty: 'Ainda não há mensagens. A mensagem de um cliente aguarda na sua caixa de aprovações até alguém aprovar.',
   clientMessagesListLabel: 'Mensagens com {{name}}',
   clientMessagesFromFirm: 'Sua equipe',
+  clientMessagesAbout: 'Sobre:',
   clientMessagesReplyLabel: 'Responder a {{name}}',
   clientMessagesReplySend: 'Enviar resposta',
   clientMessagesReplyFailed: 'Não foi possível enviar a resposta.',

@@ -14,7 +14,7 @@
  *      list without enforcing it fails here. Adding a host enforcement site = add
  *      its key AND its row below; a feature declares `enforcedPlanLimitSites` in
  *      its ratchetDeclarations.ts (campaign-ops `clients`, campaign-orchestration
- *      `activeCampaigns`, ADR-1346).
+ *      `activeCampaigns`, crm `contacts`, ADR-1346).
  *
  * Tracker TST-BUL-1. Sabotage-witnessed (w62): red when `publicPricingCatalog`
  * or `displayablePlanLimits` stops filtering, when the entitlements route drops
@@ -55,11 +55,11 @@ afterEach(() => { delete process.env.OPENWOP_BILLING_PLAN_LIMITS; });
 
 describe('ADR 0821 D6 — displayed limits ⊆ enforced limits', () => {
   it('/public/pricing drops an unenforced key and keeps every enforced one', () => {
-    process.env.OPENWOP_BILLING_PLAN_LIMITS = JSON.stringify({ pro: { workflowRuns: 1000, aiCreditsMonthly: 500, clients: 5, activeCampaigns: 9, seats: 10 } });
+    process.env.OPENWOP_BILLING_PLAN_LIMITS = JSON.stringify({ pro: { workflowRuns: 1000, aiCreditsMonthly: 500, clients: 5, activeCampaigns: 9, contacts: 500, seats: 10 } });
     const pro = publicPricingCatalog().find((t) => t.tier === 'pro')!;
-    // `clients` and `activeCampaigns` are declared by the features that enforce them
+    // `clients`, `activeCampaigns` and `contacts` are declared by the features that enforce them
     // (ADR-1346); each names its site in ENFORCEMENT_SITES below.
-    expect(pro.limits).toEqual({ workflowRuns: 1000, aiCreditsMonthly: 500, clients: 5, activeCampaigns: 9 });
+    expect(pro.limits).toEqual({ workflowRuns: 1000, aiCreditsMonthly: 500, clients: 5, activeCampaigns: 9, contacts: 500 });
     expect(pro.limits).not.toHaveProperty('seats');
   });
 

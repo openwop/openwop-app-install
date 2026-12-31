@@ -8,6 +8,8 @@
  * @see docs/adr/0385-commerce-connect-seller-marketplace.md
  */
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportCommerceConnectData } from './exportData.js';
 import { registerCommerceConnectRoutes } from './routes.js';
 import { registerCommerceListingGate } from './listingApproval.js';
 import { registerCommerceConnectExceptionSources } from './exceptionSources.js';
@@ -20,6 +22,7 @@ import { handleConnectEvent, getSeller, listPaidListings, getOrder, createChecko
 export const commerceConnectFeature: BackendFeature = {
   id: 'commerce-connect',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('commerce-connect', exportCommerceConnectData); // ADR 1227 P5
     registerCommerceConnectRoutes(deps);
     // ADR 0385 (chat-first-port F3) — register the listing-publish decision handler
     // on the core approvals hook (feature → core; the shared decision core dispatches

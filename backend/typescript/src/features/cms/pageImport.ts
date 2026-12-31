@@ -12,8 +12,9 @@ import { getContentLanguageSettings } from '../../host/contentLocales.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
 import { createLogger } from '../../observability/logger.js';
 import { OpenwopError } from '../../types.js';
-import { createAsset, deleteAsset, findAssetByContentHash, withOrgCapacity } from '../media/mediaService.js';
+import { createAsset, dropHeldAsset, findAssetByContentHash, shareHeldAsset, withOrgCapacity } from '../media/mediaService.js';
 import * as mediaStorage from '../media/mediaStorage.js';
+import { cleanContent } from './cmsText.js';
 import { CMS_FIELD_LIMITS as MAX, createPage, getPage, validateSection, validateSections, type Page, type Section } from './cmsService.js';
 import { IMPORT_SECTION_TYPES, mapBlocks } from './pageImportMap.js';
 import { IMPORT_PARSE_LIMITS, LeftOutTally, parseSourcePage, type LeftOut } from './pageImportParse.js';
@@ -75,7 +76,7 @@ export async function proposePageImport(actor: ImportActor, address: URL): Promi
   audit(actor, 'page-import.read', actor.orgId, { source: sourceAddress(address) });
   return {
     source: { url: sourceAddress(address) },
-    title: page.title.slice(0, MAX.title),
+    title: page.title,
     sections: mapped.sections.map((s) => s.section),
     pictures,
     leftOut: [...page.leftOut, ...unused.entries()],
@@ -99,12 +100,12 @@ function readSections(raw: unknown, baseLocale: string, tenantId: string): Secti
 function readPictures(raw: unknown): ChosenPicture[] {
   if (raw === undefined) return [];
   if (!Array.isArray(raw) || raw.length > IMPORT_PARSE_LIMITS.pictures) throw invalid('pictures', `Pick at most ${IMPORT_PARSE_LIMITS.pictures} pictures.`);
-  return raw.map((p: unknown) => {
+  return raw.map((p: unknown, i) => {
     const r = (p && typeof p === 'object' ? p : {}) as Record<string, unknown>;
     if (typeof r.url !== 'string') throw invalid('pictures', 'Each picture needs its address.');
     return {
       url: checkAddress(r.url),
-      alt: typeof r.alt === 'string' ? r.alt.trim().slice(0, MAX.alt) : '',
+      alt: cleanContent(typeof r.alt === 'string' ? r.alt : '', MAX.alt, `pictures[${i}].alt`),
       ...(typeof r.afterSection === 'string' ? { afterSection: r.afterSection } : {}),
     };
   });
@@ -124,22 +125,42 @@ function pictureName(url: URL): string {
   try { return decodeURIComponent(last) || url.hostname; } catch { return last || url.hostname; }
 }
 
-async function storePicture(actor: ImportActor, picture: ChosenPicture, source: string, file: { bytes: Buffer; contentType: string }): Promise<{ assetId: string; token: string; created: boolean }> {
+interface StoredPicture { assetId: string; token: string; contentHash: string }
+
+/** The library's picture with these bytes, or a new copy. A new copy is held until its page
+ *  is saved (`shareCopies`): the library does not show it and nothing else can use it, because it is
+ *  removed when the import ends without a page. `mine`: the copies this import made. */
+async function storePicture(actor: ImportActor, picture: ChosenPicture, source: string, file: { bytes: Buffer; contentType: string }, mine: StoredPicture[]): Promise<StoredPicture> {
   const { tenantId, orgId, userId } = actor;
   const contentHash = createHash('sha256').update(file.bytes).digest('hex');
+  const own = mine.find((c) => c.contentHash === contentHash);
+  if (own) return own;
   const existing = await findAssetByContentHash(tenantId, orgId, contentHash);
-  if (existing) return { assetId: existing.assetId, token: existing.serveToken, created: false };
+  if (existing) return { assetId: existing.assetId, token: existing.serveToken, contentHash };
   const asset = await withOrgCapacity(tenantId, orgId, file.bytes.length, async () => {
     const stored = await mediaStorage.put(tenantId, { contentBase64: file.bytes.toString('base64'), contentType: file.contentType, owner: { orgId } });
     return createAsset({
       tenantId, orgId, name: pictureName(picture.url), contentType: file.contentType,
       sizeBytes: stored.sizeBytes, storageRef: stored.storageRef, serveToken: stored.serveToken,
-      uploadedBy: userId, contentHash, bytes: file.bytes,
+      uploadedBy: userId, bytes: file.bytes, held: true,
       // `derivedFrom` names an asset, so the address goes in the rights note.
       lineage: { rightsNote: `Copied from ${sourceAddress(picture.url)} when ${source} was brought in; the importer confirmed the right to copy it.` },
     });
   });
-  return { assetId: asset.assetId, token: asset.serveToken, created: true };
+  const copy = { assetId: asset.assetId, token: asset.serveToken, contentHash };
+  mine.push(copy);
+  return copy;
+}
+
+/** The page is saved, so its copies stay: from now on the library shows them. */
+async function shareCopies({ tenantId, orgId }: ImportActor, copies: readonly StoredPicture[]): Promise<void> {
+  for (const { assetId, contentHash } of copies) {
+    try {
+      await shareHeldAsset(tenantId, orgId, assetId, contentHash);
+    } catch (e) { // the page is right; the library shows the picture when the hold passes
+      log.warn('page_import_share_failed', { assetId, error: e instanceof Error ? e.message : String(e) });
+    }
+  }
 }
 
 /**
@@ -151,10 +172,15 @@ function draftId({ orgId, userId }: ImportActor, address: URL, body: Record<stri
   return `page:import-${createHash('sha256').update(asked).digest('hex').slice(0, 32)}`;
 }
 
-/** Remove copies this call made and no page uses. */
+/** Remove the copies this call made. Nothing uses one while it is held; one whose hold has passed
+ *  is in the library, and stays. */
 async function dropCopies({ tenantId, orgId }: ImportActor, copies: readonly { assetId: string }[]): Promise<void> {
   for (const { assetId } of copies) {
-    await deleteAsset(tenantId, orgId, assetId).catch((e: unknown) => log.warn('page_import_cleanup_failed', { assetId, error: e instanceof Error ? e.message : String(e) }));
+    try {
+      await dropHeldAsset(tenantId, orgId, assetId);
+    } catch (e) {
+      log.warn('page_import_cleanup_failed', { assetId, error: e instanceof Error ? e.message : String(e) });
+    }
   }
 }
 
@@ -174,7 +200,7 @@ export async function acceptPageImport(actor: ImportActor, address: URL, body: R
   if (before) return { page: before, pictures: [], repeated: true };
 
   const source = sourceAddress(address);
-  const created: Array<{ assetId: string; token: string }> = [];
+  const created: StoredPicture[] = [];
   const results: PictureResult[] = [];
   const placed = new Map<string, Section[]>();
   try {
@@ -187,8 +213,7 @@ export async function acceptPageImport(actor: ImportActor, address: URL, body: R
         try {
           if (!file) continue;
           if (file.status === 'rejected') throw file.reason;
-          const stored = await storePicture(actor, picture, source, file.value);
-          if (stored.created) created.push(stored);
+          const stored = await storePicture(actor, picture, source, file.value, created);
           const section = validateSection({ type: 'image', data: { token: stored.token, ...(picture.alt ? { alt: picture.alt } : {}) } }, baseLocale, tenantId);
           const key = kept.some((s) => s.sectionId === picture.afterSection) ? picture.afterSection ?? '' : '';
           placed.set(key, [...(placed.get(key) ?? []), section]);
@@ -205,19 +230,18 @@ export async function acceptPageImport(actor: ImportActor, address: URL, body: R
     const page = await createPage({
       tenantId, orgId, pageId, title: body.title, ...(typeof body.slug === 'string' && body.slug.trim() ? { slug: body.slug } : {}),
       sections, createdBy: userId, baseLocale,
-      importedFrom,
+      importedFrom, ownPictures: created.map((c) => c.token),
     });
     if (page.importedFrom !== importedFrom) {
-      // The same request, sent twice at once, made the page first. Keep a copy that page
-      // uses: the other call may have found it by its bytes instead of making its own.
-      const used = new Set(page.sections.map((s) => s.data.token));
-      await dropCopies(actor, created.filter((c) => !used.has(c.token)));
+      // The same request, sent twice at once, made the page first, with its own copies.
+      await dropCopies(actor, created);
       return { page, pictures: [], repeated: true };
     }
+    await shareCopies(actor, created);
     audit(actor, 'page-import.accept', page.pageId, { pageId: page.pageId, source, rightsConfirmed: true, pictures: results.filter((r) => r.status === 'added').length });
     return { page, pictures: results };
   } catch (err) {
-    // No page, so nothing uses the copies this call made.
+    // This call made no page.
     await dropCopies(actor, created);
     throw err;
   }

@@ -36,7 +36,7 @@ export type StepReason =
   | 'newer_human_edit' | 'readback_mismatch' | 'ambiguous_write_then_changed'
   | 'wrong_client' | 'client_inactive' | 'asset_gone' | 'preview_only'
   | 'access_revoked' | 'destination_unavailable' | 'email_already_sent'
-  | 'not_authorized' | 'publish_blocked' | 'creative_blocked';
+  | 'not_authorized' | 'publish_blocked' | 'too_long' | 'too_many' | 'creative_blocked';
 
 export interface JobStep {
   assetId: string;
@@ -272,4 +272,13 @@ export async function eraseJobActors(tenantId: string, forms: ReadonlySet<string
     n += 1;
   }
   return n;
+}
+
+/** ADR 1227 P5 (PRV-7) — the jobs, through each store's tenant index with the tenant
+ *  re-checked on every row. Read only. */
+export async function exportJobRows(tenantId: string): Promise<{ jobs: Job[] }> {
+  if (!tenantId) return { jobs: [] };
+  return {
+    jobs: (await jobs.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId),
+  };
 }

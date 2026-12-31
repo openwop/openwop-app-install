@@ -372,16 +372,18 @@ export function registerUsersRoutes(deps: RouteDeps): void {
       // the profile FIRST, so relying on the seam's own throw would leave the
       // subject's profile deleted under a hold that was supposed to stop
       // everything. Asserted here, before anything mutates.
-      const { getRetentionHold } = await import('../../host/retentionHold.js');
+      const { getRetentionHold, HELD_CHARGE_TEXT, RetentionHoldError } = await import('../../host/retentionHold.js');
+      const { eraseSubject, refuseErasureUnderHold } = await import('../../host/subjectErasure.js');
+      const by = { actor: req.userId ?? 'unknown' };
+      const held = (e: InstanceType<typeof RetentionHoldError>): OpenwopError => new OpenwopError(
+        'legal_hold',
+        `This workspace is under legal hold (${e.reason}), so user data cannot be erased. Lift the hold, then retry.${e.charges ? ` ${HELD_CHARGE_TEXT[e.charges]}` : ''}`,
+        409,
+        { held: true, reason: e.reason, since: e.createdAt, ...(e.charges ? { charges: e.charges } : {}) },
+      );
       const hold = await getRetentionHold(tenantOf(req));
-      if (hold) {
-        throw new OpenwopError(
-          'legal_hold',
-          `This workspace is under legal hold (${hold.reason}), so user data cannot be erased. Lift the hold, then retry.`,
-          409,
-          { held: true, reason: hold.reason, since: hold.createdAt },
-        );
-      }
+      // ADR 1328 D7 — nothing is erased, but the person stops being charged.
+      if (hold) throw held(await refuseErasureUnderHold(tenantOf(req), req.params.id, hold, by));
       // ADR 0621 D2 — end the account's LIVE sessions BEFORE the erasure fan-out:
       // a cookie minted before this point fails on epoch even in the window
       // where the row still exists (and as `account_erased` once it is gone).
@@ -395,8 +397,8 @@ export function registerUsersRoutes(deps: RouteDeps): void {
       await bumpSessionEpoch(req.params.id, (row) => ({ ...row, status: 'disabled' }));
       const { removeProfileStrict } = await import('../profiles/profilesKnowledgeService.js');
       await removeProfileStrict(tenantOf(req), req.params.id);
-      const { eraseSubject } = await import('../../host/subjectErasure.js');
-      const erasure = await eraseSubject(tenantOf(req), req.params.id);
+      const erasure = await eraseSubject(tenantOf(req), req.params.id, by)
+        .catch((err: unknown) => { throw err instanceof RetentionHoldError ? held(err) : err; }); // a hold placed since the check above
       if (erasure.failed > 0) {
         throw new OpenwopError(
           'internal_error',

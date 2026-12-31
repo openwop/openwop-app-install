@@ -56,12 +56,12 @@ async function asJson<T>(res: Response, ctx: string): Promise<T> {
   return (await res.json()) as T;
 }
 
-export async function importCsv(orgId: string, csv: string, defaultPlatform?: AdPlatform, preset?: string): Promise<ImportResult> {
-  return asJson<ImportResult>(await fetch(`${base}/import`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ orgId, csv, ...(defaultPlatform ? { defaultPlatform } : {}), ...(preset ? { preset } : {}) }) })), 'importCsv');
+export async function importCsv(orgId: string, csv: string, defaultPlatform?: AdPlatform, preset?: string, mapping?: ImportResult['mapping']): Promise<ImportResult> {
+  return asJson<ImportResult>(await fetch(`${base}/import`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ orgId, csv, ...(defaultPlatform ? { defaultPlatform } : {}), ...(preset ? { preset } : {}), ...(mapping ? { mapping } : {}) }) })), 'importCsv');
 }
-/** INT-01 — the same import, checked and not saved. */
-export async function previewCsv(orgId: string, csv: string, defaultPlatform?: AdPlatform, preset?: string): Promise<ImportResult> {
-  return asJson<ImportResult>(await fetch(`${base}/import`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ orgId, csv, dryRun: true, ...(defaultPlatform ? { defaultPlatform } : {}), ...(preset ? { preset } : {}) }) })), 'previewCsv');
+/** INT-01 — the same import, checked and not saved. `mapping` (field → the file's header) replaces the detected match. */
+export async function previewCsv(orgId: string, csv: string, defaultPlatform?: AdPlatform, preset?: string, mapping?: ImportResult['mapping']): Promise<ImportResult> {
+  return asJson<ImportResult>(await fetch(`${base}/import`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify({ orgId, csv, dryRun: true, ...(defaultPlatform ? { defaultPlatform } : {}), ...(preset ? { preset } : {}), ...(mapping ? { mapping } : {}) }) })), 'previewCsv');
 }
 export type LiveSyncPlatform = 'meta' | 'google' | 'tiktok' | 'linkedin';
 export type SyncScope = 'dispatched' | 'account';

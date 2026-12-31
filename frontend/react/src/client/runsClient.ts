@@ -89,6 +89,20 @@ const sdkOptions = {
 /** Major 2 — the protocol client. */
 export const client = new OpenwopClient({ ...sdkOptions, major: 2 });
 
+/** The same client for one call whose answer is partly in a response header, which the SDK
+ *  does not return. `onResponse` must not read the body. */
+export function clientObserving(onResponse: (res: Response) => void): OpenwopClient {
+  return new OpenwopClient({
+    ...sdkOptions,
+    major: 2,
+    fetch: async (input, init) => {
+      const res = await sdkFetch(input, init);
+      onResponse(res);
+      return res;
+    },
+  });
+}
+
 export interface RunListItem {
   runId: string;
   workflowId: string;

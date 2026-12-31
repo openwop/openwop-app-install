@@ -133,6 +133,8 @@ export const messages = {
   chatWidgetHint: 'Widgets de chat incorporáveis',
   cmsLabel: 'CMS',
   cmsHint: 'Páginas e construtor de páginas',
+  websiteLabel: 'Site',
+  websiteHint: 'Páginas, lançamentos e componentes do seu site',
   cmsTranslateLabel: 'Traduções',
   cmsTranslateHint: 'Traduza o conteúdo de página concedido a você',
   commentsLabel: 'Comentários',

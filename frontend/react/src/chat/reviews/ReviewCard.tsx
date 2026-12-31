@@ -22,7 +22,8 @@ import { CheckIcon, XIcon, ClockIcon, ShieldIcon, BotIcon, UserIcon, AlertIcon, 
 import { formatDate } from '../../i18n/format.js';
 import { useTranslation } from 'react-i18next';
 import { gateActionLabel, gateRejectConfirm, useGateWordingNamespaces } from './gateWording.js';
-import { ReviewRequestError, type ReviewRequest, type ReviewAction } from './reviewClient.js';
+import { ReviewRequestError, type ReviewAbout, type ReviewDecisionBody, type ReviewRequest, type ReviewAction } from './reviewClient.js';
+import { ReviewAboutRow } from './ReviewAboutRow.js';
 import { AssetPreviewModal } from './AssetPreviewModal.js';
 import { GateEvidence } from './GateEvidence.js';
 import { ReviewHandoff } from './ReviewHandoff.js';
@@ -52,7 +53,7 @@ const INLINE_ANSWER_KINDS = new Set(['clarification', 'refinement', 'cancellatio
 interface Props {
   review: ReviewRequest;
   /** Decide the review. Resolves when the backend has dispatched the decision. */
-  onDecide: (action: string, body: { value?: unknown; note?: string; expectedDefinitionHash?: string; expectedContentHash?: string }) => Promise<void>;
+  onDecide: (action: string, body: ReviewDecisionBody) => Promise<void>;
   /** Open the artifact workbench for the pinned (artifactId, revisionId), when bound. */
   onOpenArtifact?: (artifactId: string, revisionId?: string) => void;
   /** Compact mode for the inline-in-chat placement (hides the note field). */
@@ -116,6 +117,8 @@ export function ReviewCard({ review, onDecide, onOpenArtifact, compact }: Props)
   const { t } = useTranslation('chat');
   useGateWordingNamespaces(review.gateWording); // ADR 1040 D7 F1 — lazy feature catalogs
   const [note, setNote] = useState('');
+  // ADR 1099 D13 — the item chosen here; undefined keeps the client's own.
+  const [aboutChoice, setAboutChoice] = useState<ReviewAbout | null | undefined>(undefined);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -163,6 +166,8 @@ export function ReviewCard({ review, onDecide, onOpenArtifact, compact }: Props)
   function failureMessage(err: unknown): string {
     const reason = err instanceof ReviewRequestError ? err.reason : undefined;
     if (reason === 'proposal_stale') return t('composedStaleError');
+    if (reason === 'about_not_shared') return t('reviewAboutNotShared');
+    if (reason === 'about_not_found') return t('reviewAboutNotFound');
     if (reason === 'proposal_expired') return t('composedExpiredNotice');
     // ADR 0862 — the namespace is loaded by the AssistantActionFields this card renders.
     if (reason === 'action_changed') return t('assistantAction:actionChanged');
@@ -198,6 +203,7 @@ export function ReviewCard({ review, onDecide, onOpenArtifact, compact }: Props)
       await onDecide(action.action, {
         ...(value !== undefined ? { value } : {}),
         ...(note.trim() ? { note: note.trim() } : {}),
+        ...(action.action === 'approve' && aboutChoice !== undefined ? { about: aboutChoice && { kind: aboutChoice.kind, id: aboutChoice.id } } : {}),
         ...(action.action === 'approve' && liveHash ? { expectedDefinitionHash: liveHash } : {}),
         // ADR 0862 D1 — an assistant action approve echoes the hash of the fields shown.
         ...(action.action === 'approve' && review.assistantAction ? { expectedContentHash: review.assistantAction.contentHash } : {}),
@@ -351,6 +357,7 @@ export function ReviewCard({ review, onDecide, onOpenArtifact, compact }: Props)
             <dd>{review.collabProposal.deciderLabel}</dd>
           </div>
         ) : null}
+        <ReviewAboutRow review={review} choice={aboutChoice} onChoose={setAboutChoice} editable={!resolved && mayDecide} />
         {review.collabProposal ? (
           <div className="review-card__meta-row">
             <dt><FileTextIcon size={14} /> {t('reviewPartOf')}</dt>

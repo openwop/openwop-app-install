@@ -78,7 +78,9 @@ export function projectInviteUrl(token: string): string {
 export interface ClientThread {
   collaboratorId: string;
   label: string;
-  entries: Array<{ entryId: string; author: { kind: 'collaborator'; label: string } | { kind: 'member'; userId: string }; text: string; createdAt: string }>;
+  entries: Array<{ entryId: string; author: { kind: 'collaborator'; label: string } | { kind: 'member'; userId: string }; text: string; createdAt: string;
+    /** ADR 1099 D13 — the item it is about, named by the server for this member. */
+    about?: { kind: string; id: string; label: string; href?: string } }>;
 }
 const threadsUrl = (projectId: string): string => `${config.baseUrl}/host/openwop-app/projects/${encodeURIComponent(projectId)}/client-threads`;
 

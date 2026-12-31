@@ -173,6 +173,8 @@ export const messages = {
   reason_newer_human_edit: 'Someone edited this after it was prepared',
   reason_readback_mismatch: 'The page did not show the change after it was written',
   reason_publish_blocked: 'The page refused the change',
+  reason_too_long: 'The new text is longer than its field holds',
+  reason_too_many: 'The list would hold too many items',
   reason_creative_blocked: "An AI image in this change isn't cleared for publishing",
   reason_not_authorized: 'The agency person behind this approval can\'t edit this page',
   reason_preview_only: 'Preview: not written',

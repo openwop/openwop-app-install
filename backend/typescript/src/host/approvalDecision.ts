@@ -41,7 +41,7 @@ import {
   getAssistantActionApprovalHandler,
   getContentApprovalHandler,
   getEmailSendApprovalHandler, getFunnelPublishApprovalHandler,
-  getAnonSurfaceWriteApprovalHandler, getCollabProposalApprovalHandler,
+  getAnonSurfaceWriteApprovalHandler, getCollabProposalApprovalHandler, type CollabAboutChoice,
   getStrategyActivationApprovalHandler,
   getCampaignChangeSetApprovalHandler,
   getPlaybookRolloutApprovalHandler,
@@ -74,6 +74,8 @@ export interface ApprovalDecisionCtx {
   decider: DeciderIdentity | undefined;
   /** Optional reviewer note captured at decision time. */
   note?: string;
+  /** ADR 1099 D13 — the item a member linked a client's message to while approving. */
+  aboutChoice?: CollabAboutChoice;
   /** ADR 0198 — when the decider votes as a DELEGATE covering several
    *  principals, whose approval this vote consumes. Optional when they cover
    *  exactly one; rejected when they hold no active delegation from it. */
@@ -89,6 +91,11 @@ export interface ApprovalDecisionCtx {
    *  kind whose gate is an access read (the cms approval gate) reads the same answer
    *  the decider's own publish did. Re-checked downstream (`operatorPlanExempt`). */
   decidedByPlanExemption?: PlanExemptScope;
+  /** ADR 0787 D5 — the spellings the scheduler's "Run now" knows this person by
+   *  (`callerSpellingsIn`: in their own workspace also the older one that a schedule made
+   *  before their session was bound keeps). Read ONLY to tell whether
+   *  the approver is the person a held schedule acts as; it decides no authority. */
+  startedBySpellings?: string[];
   /** The sole-admin self-approval ADR (D1) — set by the decide routes from the request's
    *  auth Subject only (`isHumanSignInSubject(requestSubjectV2(req))`). */
   decidedByHumanSession?: boolean;
@@ -439,7 +446,7 @@ export type FeatureApprovalHandler = (
   tenantId: string,
   approvalId: string,
   outcome: 'approved' | 'rejected',
-  opts: { decider: DeciderIdentity | undefined; decidedByUserId?: string; note?: string; isSuperadmin?: boolean; expectedDefinitionHash?: string; expectedChangeSetHash?: string; expectedContentHash?: string; clientVoter?: { approverId: string; sentBy: string }; exemption?: PlanExemptScope },
+  opts: { decider: DeciderIdentity | undefined; decidedByUserId?: string; note?: string; isSuperadmin?: boolean; expectedDefinitionHash?: string; expectedChangeSetHash?: string; expectedContentHash?: string; clientVoter?: { approverId: string; sentBy: string }; aboutChoice?: CollabAboutChoice; exemption?: PlanExemptScope },
 ) => Promise<{ approval: PendingApproval; changed: boolean } | null>;
 
 /** One feature kind's decision recipe — everything the shared dispatcher needs to
@@ -454,7 +461,7 @@ export interface FeatureKindDispatch {
   /** Extra handler opts derived from the decision context —
    *  commerce-listing-publish threads `isSuperadmin`; composed-workflow
    *  threads `expectedDefinitionHash` (ADR 0473). */
-  handlerOpts?: (ctx: DispatchCtx) => { isSuperadmin?: boolean; expectedDefinitionHash?: string; expectedChangeSetHash?: string; expectedContentHash?: string; clientVoter?: { approverId: string; sentBy: string }; exemption?: PlanExemptScope };
+  handlerOpts?: (ctx: DispatchCtx) => { isSuperadmin?: boolean; expectedDefinitionHash?: string; expectedChangeSetHash?: string; expectedContentHash?: string; clientVoter?: { approverId: string; sentBy: string }; aboutChoice?: CollabAboutChoice; exemption?: PlanExemptScope };
   /** Extra result fields echoed to the caller (pageId / strategyId / the
    *  composed-workflow runId). Receives the DECIDED row (post-handler), so
    *  fields the handler attaches (`runId`) are visible. */
@@ -601,7 +608,8 @@ const KIND_DISPATCH = {
   'collab-proposal': {
     getHandler: getCollabProposalApprovalHandler,
     notComposedLabel: 'Project collaboration',
-    audit: (a, o) => ({ action: o === 'approved' ? 'collab.proposal.approved' : 'collab.proposal.rejected', resource: `${a.collabProposal?.resource.kind ?? 'resource'}:${a.collabProposal?.resource.id ?? a.approvalId}`, payload: { ...baseAuditPayload(a), orgId: a.orgId, grantId: a.collabProposal?.grantId, tool: a.collabProposal?.toolId } }),
+    audit: (a, o) => ({ action: o === 'approved' ? 'collab.proposal.approved' : 'collab.proposal.rejected', resource: `${a.collabProposal?.resource.kind ?? 'resource'}:${a.collabProposal?.resource.id ?? a.approvalId}`, payload: { ...baseAuditPayload(a), orgId: a.orgId, grantId: a.collabProposal?.grantId, tool: a.collabProposal?.toolId, ...(o === 'approved' && a.collabProposal?.aboutChosen !== undefined ? { aboutChosen: a.collabProposal.aboutChosen } : {}) } }),
+    handlerOpts: (ctx) => (ctx.aboutChoice ? { aboutChoice: ctx.aboutChoice } : {}),
   },
   // ADR 0473 — composed-workflow: the propose→review→approve-to-run gate. The
   // registered handler (host/workflowComposeTool.ts) EXECUTES on approve — CAS
@@ -927,6 +935,9 @@ async function finalizeClaim(
     const outcome = await fireJob(deps, job, {
       trigger: 'manual',
       ...(decidedBy ? { triggeredBy: decidedBy } : {}),
+      // Approving starts the run by hand, so the "Run now" rule applies to the approver.
+      // Being its owner gives something, so only the ids that may grant count (ADR 1355).
+      startedBy: ctx.startedBySpellings ?? ctx.decider?.grantIds ?? [],
       applyBudget: false,
       approvedProposalId: approval.approvalId,
     });

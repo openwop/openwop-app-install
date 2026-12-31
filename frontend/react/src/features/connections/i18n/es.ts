@@ -261,7 +261,7 @@ export const messages = {
   requireMfaLabel: 'Exigir autenticación de dos factores para este espacio de trabajo',
   requireMfaHint: 'Los miembros cuya sesión no haya verificado un segundo factor son rechazados hasta que se inscriban (Configuración → Seguridad) y vuelvan a iniciar sesión. Los miembros de SSO lo cumplen a través de su proveedor de identidad. Las claves de API (credenciales de máquina) están exentas — rótelas si eso importa para su espacio de trabajo.',
   spenderTitle: "Quién puede aprobar el gasto en anuncios",
-  spenderLabel: "Exigir un responsable de gasto para aprobar el gasto en anuncios",
+  spenderLabel: "Exigir también un aprobador de gasto en anuncios",
   spenderHint: "Activado, una aprobación de gasto en anuncios también necesita a alguien con el permiso de gasto («Aprobar gasto en anuncios» en un rol). Los administradores y propietarios lo tienen. Solo se puede activar cuando alguien lo tiene.",
   // ADR 0783 D1 — a connection as a workflow data source
   dataSourceAction: "Fuente de datos",

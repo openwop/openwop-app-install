@@ -45,6 +45,7 @@ import { tombstoneId } from '../src/features/consent/consentService.js';
 import { eraseSubject } from '../src/host/subjectErasure.js';
 import { assignContacts, createContact, getContact, updateContact } from '../src/features/crm/contactsService.js';
 import { listActivities } from '../src/features/crm/crmEntitiesService.js';
+import { eraseCrmTaskAssignees } from '../src/features/crm/erasure.js';
 import { bindLead, getLeadProfile, getLeadBindingId, getPendingLeadRoute, reserveLeadRoute, stampPendingGrade } from '../src/features/crm/leadIntel/leadStore.js';
 import { saveRoutingPolicy } from '../src/features/crm/leadIntel/routingPolicy.js';
 import { getRoutingDecision, LEAD_ROUTING_ACTOR, routeLead as runRouting } from '../src/features/crm/leadIntel/routing.js';
@@ -260,6 +261,28 @@ describe('ADR 0954 D5 — routing', () => {
     await routeLead({ tenantId: TENANT, orgId: orgA, contactId, routingEpoch: 1, runId: 'own-stop-again' });
     expect((await getContact(contactId))?.owner).toBeUndefined();
     expect(await entries()).toHaveLength(1);
+  });
+
+  it('an owner erased while the round gives them the contact does not stay on it', async () => {
+    const owner = (await upsertFromPrincipal({ tenantId: TENANT, principalId: 'oidc:erased-mid-round', source: 'oidc' })).userId;
+    await createMember({ tenantId: TENANT, orgId: TENANT, subject: owner, displayName: 'Leaving', roles: ['viewer'] });
+    await createMember({ tenantId: TENANT, orgId: orgA, subject: owner, displayName: 'Leaving', roles: ['editor'] });
+    await setPolicy(orgA, [{ ruleId: 'to-leaving', strategy: 'named', named: owner }]);
+    const contactId = await newLead(orgA, 'OwnerErased');
+    const storage = hostExtStorage(); const cas = storage.kvCompareAndSwap.bind(storage);
+    let erased = 0; let wrote = false;
+    const spy = vi.spyOn(storage, 'kvCompareAndSwap').mockImplementation(async (key, expected, next) => {
+      const setsOwner = key === `hostext:crm:contact:${contactId}` && JSON.parse(next).owner === owner;
+      // The whole CRM erasure runs after the round's check and before its write.
+      if (setsOwner && erased === 0) { erased += 1; await eraseCrmTaskAssignees(TENANT, owner); }
+      const applied = await cas(key, expected, next);
+      if (setsOwner && applied) wrote = true;
+      return applied;
+    });
+    try { await routeLead({ tenantId: TENANT, orgId: orgA, contactId, routingEpoch: 1, runId: 'erased-mid-round' }); } finally { spy.mockRestore(); }
+    expect({ erased, wrote }, 'the race happened').toEqual({ erased: 1, wrote: true });
+    expect((await getContact(contactId))?.owner).toBeUndefined();
+    expect((await listActivities(TENANT, orgA, { contactId })).filter((a) => a.createdBy === LEAD_ROUTING_ACTOR)).toHaveLength(0);
   });
 
   it('two concurrent leads cannot both consume one owner’s final capacity slot', async () => {

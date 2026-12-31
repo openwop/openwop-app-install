@@ -8,7 +8,6 @@ import { noteRequestStatus } from '../../client/entitlementRefresh.js';
 export interface Org { orgId: string; name: string }
 
 export type VitalRating = 'good' | 'needs-improvement' | 'poor';
-export interface PageVitals { path: string; device: string; visits: number; metrics: Record<'LCP' | 'INP' | 'CLS', { p75: number; rating: VitalRating } | null> }
 
 export interface AnalyticsSummary {
   total: number;
@@ -31,8 +30,6 @@ export interface AnalyticsSummary {
   answerEngines?: { engine: string; name: string; count: number }[];
   /** ADR 0018 CWV fold-in — real-user Core Web Vitals p75 per metric. */
   vitals?: { metric: string; p75: number; rating: 'good' | 'needs-improvement' | 'poor'; count: number }[];
-  /** ADR 1370 D4 — by page and device; a null metric has too few visits to report. */
-  pageVitals?: PageVitals[];
 }
 
 export interface AnalyticsEvent {
@@ -116,6 +113,41 @@ export async function getSummary(
     // ANL-16 — absent from an older backend, which is "unknown", never zero.
     ...(typeof body.excludedAutomated === 'number' ? { excludedAutomated: body.excludedAutomated } : {}),
   };
+}
+
+/** ADR 1377 item 7 — speed by page, for one kind of device. */
+export type SpeedMetric = 'LCP' | 'INP' | 'CLS';
+export type SpeedDevice = 'mobile' | 'tablet' | 'desktop';
+export interface PageSpeedRow {
+  path: string;
+  /** The page to open in the editor. Only for a slow address that is a page of the site. */
+  pageId?: string;
+  views: number;
+  /** Visits that measured something. */
+  measured: number;
+  /** `count` is always there; no `p75` means too few visits to say. `unmeasured`: enough
+   *  visits were measured, and too few of their browsers could tell this one. */
+  metrics: Record<SpeedMetric, { count: number; p75?: number; rating?: VitalRating; unmeasured?: true; /** Rated before `minVisits`: poor however the rest turn out. */ early?: true }>;
+  verdict: VitalRating | 'too_few' | 'unmeasured';
+}
+export interface PageSpeedReport { device: SpeedDevice; minVisits: number; limits: Record<SpeedMetric, number>; pages: PageSpeedRow[]; morePages: number }
+export async function getPageSpeed(orgId: string, device: SpeedDevice, days?: AnalyticsWindow): Promise<PageSpeedReport> {
+  const q = new URLSearchParams({ device, ...(days ? { days: String(days) } : {}) });
+  const res = await fetch(`${base(orgId)}/page-speed?${q.toString()}`, fetchOpts({ headers: authedHeaders() }));
+  return asJson<PageSpeedReport>(res, 'getPageSpeed');
+}
+
+/** ADR 1377 item 19 — people sent by AI tools and AI crawlers' reads, by page. */
+export interface AiVisitRow { path: string; source: string; visits: number }
+/** `path: null` is the pages past the ones a day can name. */
+export interface AiCrawlerRow { path: string | null; crawler: string; operator: string; purpose: 'training' | 'search' | 'answer'; hits: number; confirmed: number }
+export interface AiVisitsReport {
+  people: AiVisitRow[]; morePeople: number; peopleTotal: number;
+  crawlers: AiCrawlerRow[]; moreCrawlers: number; crawlerTotal: number; crawlerConfirmed: number;
+}
+export async function getAiVisits(orgId: string, days?: AnalyticsWindow): Promise<AiVisitsReport> {
+  const res = await fetch(`${base(orgId)}/ai-visits${windowQuery(days)}`, fetchOpts({ headers: authedHeaders() }));
+  return asJson<AiVisitsReport>(res, 'getAiVisits');
 }
 
 /** ANL-06 — the tracking check: the last arrival of each signal for this org. */

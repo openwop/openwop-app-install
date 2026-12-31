@@ -26,46 +26,13 @@ import { visitorAnalyticsAllowed } from '../consent/visitorConsent.js';
 import { createLogger } from '../../observability/logger.js';
 import { registerSubmissionSink } from '../forms/submissionSinks.js';
 import { getFunnel, publicFunnelStep, type Funnel, type FunnelStep } from './funnelsService.js';
-import { resolveStepExperiment } from './stepExperimentsEngine.js';
-import { deliverableSectionsForPage, getPage, resolveSharedRefs } from '../cms/cmsService.js';
-import { getMarketingEvent } from '../webinars/entities/marketingEvent.js';
+import { formIdsOnStep } from './stepForms.js';
 
 const log = createLogger('funnels.formsSink');
 
-/** True when `formId` appears anywhere in `value` as a `formId` field. */
-function mentionsForm(value: unknown, formId: string, depth = 0): boolean {
-  if (depth > 8 || !value || typeof value !== 'object') return false;
-  if (Array.isArray(value)) return value.some((v) => mentionsForm(v, formId, depth + 1));
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (k === 'formId' && v === formId) return true;
-    if (mentionsForm(v, formId, depth + 1)) return true;
-  }
-  return false;
-}
-
-/**
- * ADR 1023 D6 — does this step serve `formId`? Its bound form (an application step's
- * form, a webinar's registration form) or a form in what DELIVERY serves for any of
- * the step's pages: the holdout and every step-experiment variant page (an
- * unconsented submitter has no assigned variant to check), each with its running CMS
- * page experiment's sections and its shared-section refs resolved — a form kept in a
- * shared section has an empty `data` on the page itself (architect round 1, B3).
- */
+/** ADR 1023 D6 — does this step serve `formId`? (`stepForms.ts` says how.) */
 async function formServedOnStep(tenantId: string, orgId: string, funnel: Funnel, step: FunnelStep, formId: string): Promise<boolean> {
-  if (step.application?.formId === formId) return true;
-  if (step.webinar) {
-    const ev = await getMarketingEvent(tenantId, orgId, step.webinar.marketingEventId);
-    if (ev?.formId === formId) return true;
-  }
-  const exp = await resolveStepExperiment(tenantId, orgId, funnel.funnelId, step.stepId, step.experiment);
-  const pageIds = new Set([step.pageId, ...(exp?.variants ?? []).map((v) => v.pageId).filter((id): id is string => typeof id === 'string')]);
-  for (const pageId of pageIds) {
-    const page = await getPage(tenantId, orgId, pageId);
-    if (!page) continue;
-    const delivered = await resolveSharedRefs({ ...page, sections: await deliverableSectionsForPage(page) });
-    if (mentionsForm(delivered.sections, formId)) return true;
-  }
-  return false;
+  return (await formIdsOnStep(tenantId, orgId, funnel.funnelId, step)).has(formId);
 }
 
 /** Register the `funnel-attribution` sink. Called once from funnels' boot path. */

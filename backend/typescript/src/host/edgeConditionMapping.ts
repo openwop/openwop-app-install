@@ -58,6 +58,9 @@ const WIRE_OP: Partial<Record<NonNullable<WireEdgeCondition['type']>, HostOp>> =
   falsy: 'falsy',
 };
 
+/** The condition types an author may write (one list, for validators and tool text). */
+export const EDGE_CONDITION_TYPES = Object.keys(WIRE_OP);
+
 /** The host ops `evaluateCondition` understands (scheduler.ts). */
 const HOST_OPS: ReadonlySet<HostOp> = new Set<HostOp>([
   'eq',

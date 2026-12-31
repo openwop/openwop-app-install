@@ -20,7 +20,7 @@ export const messages = {
   notEnabledTitle: 'La découverte n’est pas activée',
   notEnabledBody: 'Demandez à un administrateur d’activer la fonctionnalité Découverte dans Admin → Interrupteurs de fonctionnalités.',
   noCollectionsTitle: 'Aucune collection pour l’instant',
-  noCollectionsBody: 'Ajoutez une collection ci-dessus : une dynamique se remplit par catégorie, une manuelle est constituée à la main.',
+  noCollectionsBody: 'Ajoutez une collection : une dynamique se remplit par catégorie, une manuelle est constituée à la main.',
 
   captionCollections: 'Collections',
   captionRules: 'Règles de merchandising',

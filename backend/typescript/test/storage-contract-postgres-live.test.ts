@@ -24,6 +24,7 @@ import { openPostgresStorage } from '../src/storage/postgres/index.js';
 import { applyMigrations, MIGRATIONS } from '../src/storage/postgres/schema.js';
 import type { Storage } from '../src/storage/storage.js';
 import { registerStorageContractCases } from './support/storageContractCases.js';
+import { HOSTEXT_NOCOPY_INDEX, hostExtIndexName, postgresHostExtIndexRead } from '../src/storage/hostExtIndexDdl.js';
 
 const dsn = process.env.OPENWOP_PG_TEST_DSN;
 let storage: Storage | null = null;
@@ -102,5 +103,46 @@ describe.skipIf(!dsn)('MSG-2: mig 67 validates the routing-rule check only when 
       expect(await state(c)).toBe('not-valid');
       await expect(insertRule(c, 'r-bad-2', null)).rejects.toThrow(/messaging_routing_rules_target/);
     } finally { await c.end(); }
+  });
+});
+
+// ADR 1220 P8c — the live plan check. Each leg of the Postgres indexed read must
+// search its own index: the first leg the declared `hek_i_` index, the second the
+// shared no-copy index the reconciler builds. Sequential scans are switched off so
+// a small table cannot hide a leg that no index serves.
+describe.skipIf(!dsn)('ADR 1220 P8c: each leg of the indexed read searches its index (real Postgres)', () => {
+  it('replaces a stale no-copy index, keeps a current one, and the plans name both indexes', async () => {
+    const s = storage!;
+    const ns = `c-p8c${Date.now().toString(36)}`;
+    const spec = { ns, name: 'by_status', fields: ['status'], hostGlobal: false };
+    for (let i = 0; i < 40; i++) {
+      const status = i % 2 ? 'open' : 'won';
+      // Every fourth row has no copy: jsonb refuses a \u0000 escape.
+      const v = i % 4 === 0 ? `{"status":"${status}","tenantId":"t1","note":"\\u0000"}` : JSON.stringify({ status, tenantId: 't1' });
+      await s.kvSet(`hostext:${ns}:r${String(i).padStart(2, '0')}`, v, { ns, tenantId: 't1' });
+    }
+    await s.buildHostExtIndex!(spec);
+    const c = new Client({ connectionString: dsn });
+    await c.connect();
+    try {
+      // Start from a stale build (a definition this release does not use), so the
+      // check does not depend on what an earlier run left in this database:
+      // ensure must replace it, then keep it.
+      await c.query(`DROP INDEX IF EXISTS ${HOSTEXT_NOCOPY_INDEX}`);
+      await c.query(`CREATE INDEX ${HOSTEXT_NOCOPY_INDEX} ON host_ext_kv (ns, tenant_id, k text_pattern_ops) WHERE v_json IS NOT NULL`);
+      expect(await s.ensureHostExtNoCopyIndex!()).toBe('rebuilt');
+      expect(await s.ensureHostExtNoCopyIndex!()).toBe('ready');
+      await c.query('ANALYZE host_ext_kv');
+      await c.query('SET enable_seqscan = off');
+      const plan = async (part: { where: string; params: unknown[] }): Promise<string> =>
+        (await c.query(`EXPLAIN SELECT k, v, version FROM host_ext_kv WHERE ${part.where} ORDER BY k USING ~<~ LIMIT $${part.params.length}`, part.params))
+          .rows.map((r: Record<string, string>) => r['QUERY PLAN']).join('\n');
+      const read = postgresHostExtIndexRead(spec, { tenantId: 't1', equals: ['open'], limit: 5 });
+      expect(await plan(read.indexed)).toContain(hostExtIndexName(spec));
+      expect(await plan(read.noCopy('', null, 500))).toContain(HOSTEXT_NOCOPY_INDEX);
+    } finally {
+      await c.end();
+      await s.dropHostExtIndex!(hostExtIndexName(spec));
+    }
   });
 });

@@ -35,12 +35,12 @@ const j = async <T>(res: Response): Promise<T> => (await res.json()) as T;
 /** A signed-in but NON-superadmin caller (personal tenant), via the test seam.
  *  Captures the `__session` cookie specifically (the session identity), matching
  *  the working route-test harnesses (e.g. test/priority-matrix-route.test.ts). */
-async function normalClient(tenantId?: string): Promise<(method: string, path: string, body?: unknown) => Promise<Response>> {
+async function normalClient(tenantId?: string): Promise<(method: string, path: string, body?: unknown, headers?: Record<string, string>) => Promise<Response>> {
   let cookie = '';
-  const call = async (method: string, path: string, body?: unknown): Promise<Response> => {
+  const call = async (method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Response> => {
     const res = await fetch(`${BASE}${path}`, {
       method,
-      headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
+      headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}), ...headers },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
     for (const ck of getSetCookies(res.headers) as string[]) {
@@ -118,6 +118,39 @@ describe('menu-config — user layer (caller-scoped)', () => {
   });
 });
 
+// Sabotage: the tag is the workspace layer's version alone; `tenantVersionOf` keeps the `W/`.
+describe('menu-config — the tag of an answer covers every layer in it', () => {
+  // A browser's reload. `fetch` would add `no-cache` by itself, and then nothing is ever a 304.
+  const again = (tag: string) => ({ 'if-none-match': tag, 'cache-control': 'max-age=0' });
+  const own = (...paths: string[]) => ({ config: { items: Object.fromEntries(paths.map((p) => [p, { hidden: true }])), headers: [] } });
+
+  it('a person sees their own change on the next load, and nobody else\'s', async () => {
+    const shared = `mc-tag-${Date.now()}-${n++}`;
+    const alice = await normalClient(shared); const bob = await normalClient(shared);
+    const before = (await alice('GET', BASE_PATH)).headers.get('etag')!;
+    const bobs = (await bob('GET', BASE_PATH)).headers.get('etag')!;
+    expect((await alice('GET', BASE_PATH, undefined, again(before))).status).toBe(304);
+
+    expect((await alice('PUT', `${BASE_PATH}/me`, own('/cms'))).status).toBe(200);
+    const next = await alice('GET', BASE_PATH, undefined, again(before));
+    expect(next.status).toBe(200);
+    expect((await j<{ user: unknown }>(next)).user).toEqual(own('/cms').config);
+
+    const after = next.headers.get('etag')!;
+    expect((await bob('GET', BASE_PATH, undefined, again(bobs))).status).toBe(304);
+    const asked = await bob('GET', BASE_PATH, undefined, again(after)); // the same browser, another person
+    expect([asked.status, (await j<{ user: unknown }>(asked)).user]).toEqual([200, { items: {}, headers: [] }]);
+  });
+
+  it('the tag of a loaded menu, weakened or not, still guards the workspace default', async () => {
+    const save = (tag: string) => fetch(`${BASE}${BASE_PATH}/tenant`, { method: 'PUT', headers: { ...ADMIN, 'if-match': tag }, body: JSON.stringify(own('/widgets')) });
+    const tag = async () => (await admin('GET', BASE_PATH)).headers.get('etag')!.replace(/^W\//, '');
+    expect((await save(await tag())).status).toBe(200);
+    expect((await save(`W/${await tag()}`)).status).toBe(200);
+    expect((await save('"1999-01-01T00:00:00.000Z~0123456789abcdef"')).status).toBe(409);
+  });
+});
+
 describe('menu-config — validation (fail closed)', () => {
   /** A refused PUT is the validator's refusal (code + the field it names), not
    *  any 400. The caller-scoped `me` lane is used so the check is independent
@@ -151,6 +184,15 @@ describe('menu-config — validation (fail closed)', () => {
     expect((await call('PUT', `${BASE_PATH}/me`, { config: { items: { '/x': { tier: 'admin', bogus: 1 } }, headers: [] } })).status).toBe(200);
     const got = await j<{ user: { items: Record<string, unknown> } }>(await call('GET', BASE_PATH));
     expect(got.user.items['/x']).toEqual({ tier: 'admin' });
+  });
+
+  // ADR 1236 O3.2 — only the adopter's build may restrict or rename an entry.
+  it.each(['/tenant', '/me'])('%s drops superadminOnly and the word fields', async (layer) => {
+    const ov = { group: 'Platform', superadminOnly: true, label: 'Renamed', labelKey: 'nav.x', hint: 'h', hintKey: 'nav.y' };
+    const call = layer === '/me' ? await normalClient() : admin;
+    expect((await call('PUT', `${BASE_PATH}${layer}`, { config: { items: { '/y': ov }, headers: [] } })).status).toBe(200);
+    const got = await j<Record<'tenant' | 'user', { items: Record<string, unknown> }>>(await call('GET', BASE_PATH));
+    expect(got[layer === '/tenant' ? 'tenant' : 'user'].items['/y']).toEqual({ group: 'Platform' });
   });
 
   it('CHN-6: a stale If-Match on the tenant PUT is 409; the current ETag succeeds', async () => {

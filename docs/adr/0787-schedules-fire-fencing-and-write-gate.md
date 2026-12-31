@@ -248,6 +248,11 @@ in `setJobEnabled` / `updateJob` (a `JobErasedError`), so every lane inherits it
 > unchanged: they run no agent, so they record no stamp. `fireJob` treats them like any
 > other job without one (next paragraph).
 >
+> **CORRECTED 2026-12-25: the project door names the person too.** Whoever picks a new
+> workflow on a project's schedule becomes its actor, as on the scheduler door, and a job a
+> feature configured is refused there with the same 409. A change that still names nobody
+> keeps the stored actor, clears the stamp, and marks the job as not that person's own (D5).
+>
 > A job saved before this has no stamp, so `fireJob` works it out (`jobPersonalTenant`):
 > the job lives in a `user:` workspace, and every person it names (actor and owner, in
 > either spelling) is that workspace's one canonical account, read by key. It stays empty
@@ -321,6 +326,89 @@ filter, `inputs`, `configurable`, `ownerScope`, and the ADR 0599 feature gate.
   a colleague's credentialed workflow without limit. It is skipped only when the
   clicker IS the actor (a human spending their own credentials by hand), and for a job
   with no actor.
+
+  > **CORRECTED 2026-12-23: the actor is not always the owner.** Because the clicker
+  > is attributed and not made the actor, a colleague's "Run now" could use what is
+  > private to the person the job acts as. `fireJob` now records on the run when its
+  > starter is not that person (`host/runOwnerActor.ts`), and such a run cannot open
+  > their private canvases. A held slot started by an approval follows the same rule
+  > for the approver. Forks, redrives, child runs, and runs or schedules made from
+  > inside such a run keep the mark. Connections, shared items and agents are
+  > unchanged, and a scheduled fire still counts as its person's own. A fork by
+  > somebody else, or a schedule somebody else takes over, acts as that person and
+  > drops the mark. A person who changes the workflow of their own marked schedule also
+  > drops it, but not while the schedule has stored inputs, which somebody else may have
+  > chosen: the schedule route refuses that change, and the store would keep the mark.
+  >
+  > **CORRECTED 2026-12-25.** A new workflow chosen without naming a person marks the job
+  > (`updateJob`, so every door has it), and its scheduled runs then do not count as that
+  > person's own. A redrive by somebody else drops the mark, as a fork does. The app
+  > builder's workflow steps open one person's own design only in a run that acts for that
+  > person itself, as `ctx.canvas` does; in a nested run or a run from a board card the
+  > design reads as missing.
+  >
+  > A **conversation turn** runs from the HTTP route while its run waits at a gate, so
+  > it is judged per message: the agent counts as the owner only when the person who
+  > posted IS the run's actor (`toolAuthorityHolds`, ADR 0834 D3), the run is not
+  > marked, and the message did not come in through a channel from outside. The
+  > background reply, and runs or schedules the turn makes, keep that answer. In the
+  > caller's own personal workspace an older spelling of the same person counts too. In a
+  > shared workspace it does not (`callerSpellingsIn`): it names no provider, so it may be
+  > somebody else's. The same holds for "Run now" and for approving a held slot. Two
+  > providers' people who both still act under one raw spelling cannot be told apart, here
+  > or in ADR 0834 D3.
+  >
+  > An approved tool call runs with the next message, so it is judged by who posts that
+  > one. When the owner check refuses it, the one-call approval goes back to the owner, but
+  > only for a read or for a tool that states its owner check comes before anything it
+  > changes (`ownerCheckFirst`). Any other refusal uses the approval up. So an open card
+  > can tell the person who posted that a private item exists under that id.
+  >
+  > Whoever **closes the gate** picks the value the next steps read. A close by anybody
+  > but the owner, or through the gate's own link, therefore marks the run before it
+  > resumes. A dispatched child hands its value to its parent, so every run up the parent
+  > chain is marked as well. The walk is bounded and stops at a fork (its parent is the run
+  > it was copied from), at another tenant's run and at a loop. A child run has no actor,
+  > so its closer is compared with the member who caused it. So is the person who forks
+  > one: the fork acts as them, and keeps the mark when they are that member. A child
+  > dispatched later takes the parent's mark as it stands once the parent's values are read.
+  > A close that is refused marks nothing: the mark comes after the checks of who may
+  > answer. A close that loses to another one at the same moment may still leave it.
+  >
+  > An execution can still be in progress when the mark is written: the resume waits up to
+  > 30 seconds for it (`RESUME_CLAIM_WAIT_MS`), and after that the two overlap. So every step
+  > reads the mark from the run's row when it starts, after its own inputs are resolved
+  > (`startedByOtherAtStep`, one key by primary key). A mark the execution already holds is
+  > kept. A read that fails is tried twice more. After that the step does not start: its body
+  > never runs, and the node fails with `service_unavailable`, which its own `retry` policy
+  > may try again. A step whose body will not run (a served replay, a refused pack) does not
+  > ask. A step that recovery runs again does. If that read keeps failing, the step is not
+  > tried again, whatever its `retry` policy says: only the attempt recovery starts is served
+  > what the cut-off one recorded, so the next would run live and could repeat an effect.
+  >
+  > An earlier draft let such a step run with a third answer, "unknown", and refused only the
+  > runs and schedules it tried to create. Rejected in review: a board's subscription retried
+  > the refused start inside the same step and was then dead-lettered for good, and every
+  > reader of the mark would have had to handle the third answer. Inside a step the answer is
+  > now always yes or no.
+  >
+  > Known limit: a step already running when the mark is written keeps the answer it started
+  > with, even if it reads a workflow variable the resumed execution set meanwhile.
+  >
+  > The mark is one key of the run's metadata. A chat turn's tool-scope and firewall
+  > stamps, and pause and resume, used to rewrite the whole metadata from an earlier copy
+  > and could erase it. They now write only their own keys (`mergeRunMetadata`).
+  >
+  > The refusal reads exactly like a missing canvas, and adds when a private one would
+  > open: the person reading it is not the owner. Only a run the owner caused, with nobody
+  > else behind it, is told that the canvas is private.
+  >
+  > Known limit, by decision: an approval, and an answer to any other waiting step, do
+  > not mark the run. Marking there would stop a colleague from reviewing a private draft,
+  > and answering does not show the colleague the run's results.
+  >
+  > Known limit until #7388: that holds even when a colleague has edited the workflow
+  > or the agent since its person chose it.
 - **Run now NEVER advances `nextFireAt`** (/architect H3). Today `markJobFired` advances
   it, so Run now silently eats the next scheduled slot. The bookkeeping is now:
   - `lastFiredTick` via the deterministic tick seam (kept);
@@ -358,6 +446,25 @@ filter, `inputs`, `configurable`, `ownerScope`, and the ADR 0599 feature gate.
   - A year costs a few thousand evaluations instead of 525k.
   - The witnesses are UTC, Troll, Lord_Howe, Kolkata, Kathmandu and Chatham, each
     compared minute by minute against the brute-force scan across a DST year.
+  > **CORRECTED 2026-12-23 — equal to the scan was not the same as right.** A fixed time the
+  > clocks skip was lost for that day (`0 2 * * 0` in New York, 14 March 2027), and one they
+  > repeat fired twice (`0 1 1 * *`, 1 November 2026: 05:00Z and 06:00Z). When the hour and
+  > the minute are plain numbers or lists of them, the search now walks local days and takes
+  > each time's single instant from `localClock.ts` `zonedDayToInstants`, the rule of ADR 1257 P2
+  > (the zone is read per day, not per listed time, so a list of every minute costs the same as
+  > one time; an expression over 400 characters is refused at write): a
+  > skipped time moves forward by the gap, a repeated one fires the first time only. A
+  > wildcard, step or **range** in either field is a rhythm and is unchanged, so `0 * * * *`
+  > and `0 0-23 * * *` still run every real hour. The oracle in the cadence test has the same
+  > rule, written independently.
+  >
+  > **What the claim does and does not cover.** The claim key and the fence are per slot, so
+  > one slot fires once across the deploy. The two halves of a repeated hour are two slots. A
+  > job the old code fired at 05:00Z has 06:00Z stored, and the new code would still fire it,
+  > if the deploy lands inside a repeated hour (or an old revision is still ticking in one).
+  > By the zone data of Node 22.24, the first repeated hour after 2026-12-23 is on 3 April
+  > 2027 (New Zealand); do not deploy this change inside such an hour. A stored next fire that already
+  > skipped a spring day is not recomputed: it is right from its next fire on.
 - **The horizon, honoured.** There is one constant pair in `schedulingService.ts`:
   `MAX_FUTURE_HORIZON_MS` (366 days) and `MAX_FUTURE_HORIZON_ISO = 'P366D'`. These all
   derive from it (/architect H6):
@@ -591,6 +698,12 @@ do. Event bindings and every other start had the same gap.
    *Corrected 2026-12-27:* the run's keys count as well as its people. A run acts as its first
    key, so the issuer of a second one (a key that starts a workflow another key wrote) was
    not named, and could approve what their own key had asked for.
+
+9. **A run can have the limits and the "not the owner's own" mark (D5) at once** (added
+   2026-12-27). Neither replaces the other: steps, child runs, forks and turns obey both.
+   Such a run acts as the key, so "did its person do this?" is asked about the first person
+   behind it (`runPerson`). Without that, a person who closed their own gate, or forked a
+   run a colleague had started, would have been taken for somebody else.
 
 **Rules worth knowing.**
 

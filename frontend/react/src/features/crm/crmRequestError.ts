@@ -15,9 +15,15 @@
  */
 export class CrmRequestError extends Error {
   readonly status: number;
-  constructor(message: string, status: number) {
+  /** The server's `details`, where a reason such as a plan limit is (`client/planLimit`). */
+  readonly details: Record<string, unknown> | undefined;
+  /** `details.reason`, where one status covers a case with its own advice. */
+  readonly reason?: string;
+  constructor(message: string, status: number, details?: Record<string, unknown>) {
     super(message);
     this.name = 'CrmRequestError';
     this.status = status;
+    this.details = details;
+    if (typeof details?.reason === 'string') this.reason = details.reason;
   }
 }

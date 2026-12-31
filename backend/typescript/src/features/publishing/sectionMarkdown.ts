@@ -54,7 +54,7 @@ function hubMarkdown(v: unknown, baseUrl: string): string {
 
 /** ADR 1038 D8 — a flow's steps as a numbered list: label, status, text. */
 function flowStepsMarkdown(nodes: Record<string, unknown>[]): string {
-  return nodes.slice(0, 6).filter((n) => str(n.label))
+  return nodes.filter((n) => str(n.label)).slice(0, 6)
     .map((n, i) => `${i + 1}. **${str(n.label)}**${str(n.status) ? ` (${str(n.status)})` : ''}${str(n.text) ? ` — ${str(n.text)}` : ''}`)
     .join('\n');
 }

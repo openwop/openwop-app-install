@@ -98,12 +98,16 @@ import {
 import {
   buildReverseIndex, compareDelete, ref2bReadiness, REF2B_BEHAVIOUR_CHANGE, REF2B_EDGE_COVERED, REF2B_SEAM_COLLECTIONS, type InboundReference,
 } from '../src/host/deleteEngine.js';
-import { createOrg, deleteOrg } from '../src/host/accessControlService.js';
+import { createOrg, deleteOrg, getOrg } from '../src/host/accessControlService.js';
 import { saveDesignPolicy } from '../src/host/designPolicy.js';
 import { saveSiteLookDraft } from '../src/host/siteBrand.js';
 import { bumpSiteContent } from '../src/host/siteState.js';
 import { components, componentVersions } from '../src/features/cms/componentStore.js';
 import { proposals } from '../src/features/cms/proposalStore.js';
+import { getToggleDefault } from '../src/host/featureToggles/registry.js';
+import { saveConfig } from '../src/host/featureToggles/service.js';
+import { AI_CRAWLERS, flushAiCrawlerHits, noteAiCrawlerHit } from '../src/host/traffic/aiCrawlers.js';
+import { keepSimulatedVisit } from '../src/features/cms/simulatedVisitStore.js';
 import { frozenItems, releases, releaseTimers } from '../src/features/cms/releaseStore.js';
 import { configureKmsClient, createLocalAesKmsClient } from '../src/byok/kmsEncryption.js';
 import { createContact, deleteContact, getContactKeyClaim } from '../src/features/crm/contactsService.js';
@@ -372,6 +376,17 @@ const SEAMS: Record<string, Seam> = {
       'cms:release.orgId': async (c) => { await releases.put({ releaseId: `rel-${c.tenant}`, ...siteRow(c), name: 'R', version: 1, state: 'live', items: [] }); },
       'cms:releaseitem.orgId': async (c) => { await frozenItems.put({ itemId: `rel-${c.tenant}/p`, releaseId: `rel-${c.tenant}`, tenantId: c.tenant, orgId: c.id, kind: 'page', pageId: 'p', baseVersion: 1, content: { title: 'P', sections: [] }, by: USER, at: iso() }); },
       'cms:releasetimer.orgId': async (c) => { await releaseTimers.put({ releaseId: `rel-${c.tenant}`, tenantId: c.tenant, orgId: c.id, at: iso() }); },
+      'cms:simulated-visit.orgId': async (c) => { await keepSimulatedVisit({ visitId: `sim-${c.tenant}`, tenantId: c.tenant, orgId: c.id, pageId: 'p', version: 1, task: 'T', tries: [] }); },
+      'traffic:ai-crawler-daily.orgId': async (c) => {
+        await saveConfig({ ...getToggleDefault('analytics')!, status: 'on' }, 'test');
+        noteAiCrawlerHit({ tenantId: c.tenant, orgId: c.id, crawler: AI_CRAWLERS[0]!, path: '/', ip: '10.0.0.1' });
+        await flushAiCrawlerHits({ load: false });
+        if ((await getOrg(c.id))?.tenantId === c.tenant) return;
+        // Raw for the decoy only: the writer refuses an organisation of another tenant.
+        const id = `${c.tenant}::${c.id}::2026-01-01`;
+        await mark(c.storage, 'traffic:ai-crawler-daily', c.tenant, id);
+        await put(c.storage, 'traffic:ai-crawler-daily', id, { id, tenantId: c.tenant, orgId: c.id, day: '2026-01-01', counts: [{ crawler: AI_CRAWLERS[0]!.id, path: '/', hits: 1, confirmed: 0 }], updatedAt: iso() });
+      },
       'cms:proposal.orgId': async (c) => { await proposals.put({ proposalId: `prop-${c.tenant}`, tenantId: c.tenant, orgId: c.id, pageId: 'p', userId: USER, summary: 'S', items: [], createdAt: iso(), expiresAt: iso() }); },
       'site:state.orgId': async (c) => { await bumpSiteContent(c.tenant, c.id, 'page'); },
       'site:brand.orgId': async (c) => {
@@ -430,6 +445,16 @@ const SEAMS: Record<string, Seam> = {
       },
       'campaign-connectors:perf.campaignId': async (c) => {
         await persistRecords(c.tenant, c.org, [{ platform: 'google', campaignName: 'ref2b', adSet: 'a', date: '2026-01-01', spend: 1, impressions: 1, clicks: 1, conversions: null, revenue: null, ctr: 0, cpc: 0, cvr: 0, cpa: 0, roas: 0 }], 'csv', c.id);
+      },
+      // ADR-1307 D1 — a comment on the campaign itself, and one on a channel of it, which
+      // stores `<campaignId>#<channel>`. Raw: `createComment` needs the campaign toggle,
+      // which this suite leaves off.
+      'comments:thread.resourceId': async (c) => {
+        for (const [resourceType, resourceId] of [['campaign-orchestration.campaign', c.id], ['campaign-orchestration.channel', `${c.id}#email`]] as const) {
+          const id = `cmt:ref2b-${resourceType}-${c.tenant}`;
+          await mark(c.storage, 'comments:thread', c.tenant, id);
+          await put(c.storage, 'comments:thread', id, { commentId: id, tenantId: c.tenant, orgId: c.org, resourceType, resourceId, body: 'note', authorId: USER, status: 'open', createdAt: iso(), updatedAt: iso() });
+        }
       },
       // Raw: the memo's writer is private to the pacing check.
       'campaign-intel:pacing.campaignId': async (c) => { await put(c.storage, 'campaign-intel:pacing', `${c.tenant}::${c.id}`, { key: `${c.tenant}::${c.id}`, tenantId: c.tenant, campaignId: c.id, band: 'warning', at: iso() }); },
@@ -878,7 +903,7 @@ const DECOYS: Record<string, Record<string, DecoyVerdict>> = {
     'chat:message-reactions.conversationId', 'chat:read-state.conversationId', 'chat:tool-summary-conv.conversationId', 'chat:tool-summary.conversationId',
     'conversation-tools:approval.conversationId', 'intent-ledger:ledgers.conversationId',
   ]),
-  'access-orgs': { 'access-custom-roles.orgId': 'deleted', 'access-groups.orgId': 'deleted', 'access-members.orgId': 'deleted', 'access-teams.orgId': 'deleted', ...survived(['access-deactivated-members.orgId', 'cms:component.orgId', 'cms:componentversion.orgId', 'cms:proposal.orgId', 'cms:release.orgId', 'cms:releaseitem.orgId', 'cms:releasetimer.orgId', 'site:brand.orgId']) },
+  'access-orgs': { 'access-custom-roles.orgId': 'deleted', 'access-groups.orgId': 'deleted', 'access-members.orgId': 'deleted', 'access-teams.orgId': 'deleted', ...survived(['access-deactivated-members.orgId', 'cms:component.orgId', 'cms:componentversion.orgId', 'cms:proposal.orgId', 'cms:release.orgId', 'cms:releaseitem.orgId', 'cms:releasetimer.orgId', 'cms:simulated-visit.orgId', 'site:brand.orgId', 'traffic:ai-crawler-daily.orgId']) },
   wfreg: survived(['workflow:budget.workflowId', 'workflow:debug-pin.workflowId', 'workflow:eval-online.workflowId', 'workflow:eval-result.workflowId', 'workflow:eval-set.workflowId', 'workflow:spend-day.workflowId']),
   'campaign-orchestration:campaign': survived([
     'autonomy:binding.campaignId', 'autonomy:veto.campaignId', 'campaign-connectors:perf.campaignId', 'campaign-intel:pacing.campaignId', 'campaign-intel:prediction.campaignId',

@@ -19,7 +19,7 @@
  * w74g4-r2-we-*) the https arm, the denied-host arm, or the 169.254 / 100.64 ranges are
  * dropped.
  */
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 
 vi.mock('undici', async (importOriginal) => {
   const actual = await importOriginal<typeof import('undici')>();
@@ -27,7 +27,7 @@ vi.mock('undici', async (importOriginal) => {
 });
 
 import { fetch as undiciFetch } from 'undici';
-import { isDeniedWebhookHost, guardedEgressFetch, WebhookEgressDeniedError } from '../webhookEgressGuard.js';
+import { isDeniedWebhookHost, guardedEgressFetch, strictEgressFetch, WebhookEgressDeniedError } from '../webhookEgressGuard.js';
 
 const fetchSpy = vi.mocked(undiciFetch);
 
@@ -85,5 +85,23 @@ describe('guardedEgressFetch (precheck refuses before any socket)', () => {
     expect(await res.text()).toBe('unexpected');
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(fetchSpy.mock.calls[0]?.[0]).toBe('https://example.invalid/x');
+  });
+});
+
+describe('strictEgressFetch (no operator setting opens it)', () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
+  it('refuses a private host and plain http with the private-network setting on; the plain guard lets both through', async () => {
+    vi.stubEnv('OPENWOP_WEBHOOK_ALLOW_PRIVATE', 'true');
+    await guardedEgressFetch('http://127.0.0.1/x');
+    expect(fetchSpy, 'control: the setting opens guardedEgressFetch').toHaveBeenCalledTimes(1);
+    await expect(strictEgressFetch('https://127.0.0.1/x')).rejects.toBeInstanceOf(WebhookEgressDeniedError);
+    await expect(strictEgressFetch('http://127.0.0.1/x', {}, { plainHttp: true })).rejects.toBeInstanceOf(WebhookEgressDeniedError);
+    await expect(strictEgressFetch('http://example.invalid/x')).rejects.toThrow('strictEgressFetch: endpoint must be https');
+    await expect(strictEgressFetch('ftp://example.invalid/x', {}, { plainHttp: true })).rejects.toThrow('strictEgressFetch: endpoint must be https');
+    await expect(strictEgressFetch('not a url')).rejects.toThrow('strictEgressFetch: invalid URL');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    await strictEgressFetch('http://example.invalid/x', {}, { plainHttp: true });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy.mock.calls[1]?.[1]?.redirect).toBe('error');
   });
 });

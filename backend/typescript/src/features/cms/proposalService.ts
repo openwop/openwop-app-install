@@ -10,6 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
 import { fieldAt, getField, setField, type SectionField } from './cmsSectionFields.js';
 import { getContentLanguageSettings, getPage, MAX_PAGE_SECTIONS, SECTION_TYPES, validateSection, type Page, type Section, type SectionType } from './cmsService.js';
+import { keeping } from './cmsText.js';
 import { getProposal, keepProposal, openProposals, PROPOSAL_DAYS, proposals, type PageProposal, type ProposalChange, type ProposalItem } from './proposalStore.js';
 
 export const MAX_CHANGES = 40;
@@ -102,7 +103,7 @@ export function readProposal(page: Page, input: ProposeInput, baseLocale: string
     const data = setField(s.data, path, to);
     if (!data) throw bad(`${field}: there is nothing at \`${path}\`. To change how many entries a list has, change the whole list.`, { field, reason: 'no_such_place' });
     let kept: unknown;
-    try { kept = getField(validateSection({ ...s, data }, baseLocale, page.tenantId).data, path); } catch (err) {
+    try { kept = getField(keeping(() => validateSection(s, ''), () => validateSection({ ...s, data }, baseLocale, page.tenantId)).data, path); } catch (err) {
       if (err instanceof OpenwopError) throw bad(`${field}: ${err.message}`, { field, reason: 'refused' });
       throw err;
     }

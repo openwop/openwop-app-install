@@ -8,7 +8,10 @@
  * or the Page tab. The labels are i18n keys the dialog resolves.
  */
 import { checkContentA11y } from '../../a11y/contentA11y.js';
-import { cmsPageToA11yModel, splitA11yRef } from './cmsA11y.js';
+import { cmsPageToA11yModel, picturesOf, splitA11yRef, undescribedPictures, withoutWords } from './cmsA11y.js';
+import { heldTexts, isOverLong } from './cmsSectionFields.js';
+import { PAGE_TITLE_MAX } from './TextLimits.js';
+import { servedOverlayTags } from './resolvePreviewLocale.js';
 import type { Page, Section } from './cmsClient.js';
 import type { PageSeo } from '../publishing/publishingClient.js';
 import type { FormSectionState } from './useFormSectionStates.js';
@@ -23,6 +26,10 @@ export interface PublishCheck {
   /** Where to fix it. */
   sectionId?: string;
   fixOn?: 'section' | 'page';
+  /** The stored language it is in, when that is not the base text. */
+  locale?: string;
+  /** The shared section it is written in, which is where it is fixed. */
+  sharedSectionId?: string;
 }
 
 /** A `[TODO …]` marker left in content, the seed's convention for "the author
@@ -74,6 +81,22 @@ export function sitePageSlugOf(href: string): string | null {
   try { return decodeURIComponent(m[1]!); } catch { return null; }
 }
 
+/** What the host answers at every site. LOCKSTEP with `isReserved` in the backend's `redirectService.ts`. */
+const HOST_ANSWERS = new Set(['/blog', '/robots.txt', '/sitemap.xml', '/llms.txt', '/host', '/v1', '/.well-known', '/assets', '/pod']);
+/** An address of one part, `/contact`, that nothing on this site answers: pages are under `/p/`. Null for
+ *  every other link, and for what the host, another language of the site or a redirect answers.
+ *  LOCKSTEP with the same in the backend's `pageChecks.ts`. */
+function emptyAddressOf(href: string, redirectsFrom: readonly string[], locales: readonly string[], pricing: boolean): string | null {
+  const m = /^\/([^/?#]+)\/?(?:[?#].*)?$/.exec(href);
+  if (!m) return null;
+  let part: string;
+  try { part = decodeURIComponent(m[1]!); } catch { return null; }
+  const at = `/${part}`.toLowerCase();
+  const answered = HOST_ANSWERS.has(at) || (at === '/pricing' && pricing) || locales.some((l) => at === `/${l.toLowerCase()}`)
+    || redirectsFrom.some((from) => { try { return decodeURIComponent(from).toLowerCase() === at; } catch { return false; } });
+  return answered ? null : `/${part}`;
+}
+
 /** `resolvedSections` — the page's sections with shared-section references
  *  replaced by their content (`resolveSharedRefs`). The accessibility check reads
  *  them, because a reference carries `data: {}` and its pictures would otherwise
@@ -85,19 +108,52 @@ export function sitePageSlugOf(href: string): string | null {
  *  per section, whether the form it points at is published
  *  (`useFormSectionStates`). Absent ⇒ still loading: nothing is said. `sitePages`
  *  (PAG-12) — this workspace's pages (slug, status, title), to see where a button's
- *  `/p/<slug>` link leads. Absent ⇒ the list is not loaded: nothing is said. */
-export function publishChecks(page: Page, seo: PageSeo | null, opts: { baseLocale: string; locales: readonly string[]; resolvedSections?: readonly Section[]; sharedUnread?: boolean; measured?: boolean; formStates?: ReadonlyMap<string, FormSectionState>; sitePages?: ReadonlyArray<Pick<Page, 'slug' | 'status' | 'title'>> }): PublishCheck[] {
+ *  `/p/<slug>` link leads. Absent ⇒ the list is not loaded: nothing is said.
+ *  `livePictures` — the undescribed pictures that readers of this page see already. Such a
+ *  picture is a suggestion; any other one stops the page. Absent ⇒ not known yet, and then
+ *  it is a suggestion and the server decides; so is a note in a translation, which could go
+ *  live before the gate read translations. A stored language that no reader is served is not read (`servedOverlayTags`). */
+export function publishChecks(page: Page, seo: PageSeo | null, opts: { baseLocale: string; locales: readonly string[]; resolvedSections?: readonly Section[]; sharedUnread?: boolean; measured?: boolean; livePictures?: ReadonlySet<string>; formStates?: ReadonlyMap<string, FormSectionState>; sitePages?: ReadonlyArray<Pick<Page, 'slug' | 'status' | 'title'>>; /** Old addresses whose redirect works. Absent ⇒ not loaded: `/contact` and the like are not judged. */ redirectsFrom?: readonly string[] }): PublishCheck[] {
   const out: PublishCheck[] = [];
 
   // ── Blockers ──
   if (!page.title.trim()) out.push({ id: 'title', level: 'block', key: 'checkNoTitle', fixOn: 'page' });
-  const todoSections = page.sections.filter((s) => strings(s.data).some((x) => TODO.test(x)));
-  for (const s of todoSections) out.push({ id: `todo:${s.sectionId}`, level: 'block', key: 'checkTodo', sectionId: s.sectionId, fixOn: 'section' });
-  if (todoSections.length === 0) out.push({ id: 'todo', level: 'ok', key: 'checkTodoOk' });
+  // What readers get: shared sections in place, in every stored language that is served. The server's twin is
+  // `publishBlockers` in `cmsService.ts`.
+  const withheld = Object.entries(page.localePublishState ?? {}).filter(([, v]) => v === 'draft').map(([l]) => l);
+  let notes = 0;
+  for (const s of opts.resolvedSections ?? page.sections) {
+    const shared = page.sections.find((own) => own.sectionId === s.sectionId)?.ref?.sharedSectionId;
+    // A component's design holds no words readers see: its samples are for whoever arranges it.
+    const { design: _design, ...data } = s.data ?? {};
+    const served = servedOverlayTags(s.localizations, opts.locales, withheld, opts.baseLocale);
+    for (const [locale, words] of [[undefined, s.type === 'component' ? data : s.data] as const, ...Object.entries(s.localizations ?? {}).filter(([l]) => served.has(l))]) {
+      if (!strings(words).some((x) => TODO.test(x))) continue;
+      notes += 1;
+      out.push({
+        id: `todo:${s.sectionId}${locale ? `:${locale}` : ''}`, level: locale && !opts.livePictures ? 'warn' : 'block', key: 'checkTodo', sectionId: s.sectionId, fixOn: 'section',
+        ...(locale ? { locale } : {}), ...(shared ? { sharedSectionId: shared } : {}),
+      });
+    }
+    if (opts.livePictures && picturesOf(s).some((p) => withoutWords(p) && !opts.livePictures!.has(p.token))) {
+      notes += 1;
+      out.push({ id: `words:${s.sectionId}`, level: 'block', key: 'checkPictureWords', sectionId: s.sectionId, fixOn: 'section', ...(shared ? { sharedSectionId: shared } : {}) });
+    }
+  }
+  if (notes === 0) out.push({ id: 'todo', level: 'ok', key: 'checkTodoOk' });
 
   // ── Suggestions ──
   const empty = page.sections.filter(isEmptySection);
   for (const s of empty) out.push({ id: `empty:${s.sectionId}`, level: 'warn', key: 'checkEmptySection', sectionId: s.sectionId, fixOn: 'section' });
+  // ADR 1377 item 27 — kept whole, or left out for want of room, when nobody was there to ask.
+  if (page.title.trim().length > PAGE_TITLE_MAX) out.push({ id: 'long:title', level: 'warn', key: 'checkLongTitle', values: { limit: PAGE_TITLE_MAX }, fixOn: 'page' });
+  for (const s of opts.resolvedSections ?? page.sections) {
+    const count = [s.data, ...Object.values(s.localizations ?? {})].flatMap((d) => heldTexts(s.type, d)).filter(isOverLong).length;
+    if (count > 0) out.push({ id: `long:${s.sectionId}`, level: 'warn', key: 'checkLongText', values: { count }, sectionId: s.sectionId, fixOn: 'section' });
+  }
+  for (const x of page.leftOut ?? []) {
+    out.push({ id: `leftout:${x.sectionId ?? 'page'}:${x.field}`, level: 'warn', key: x.sectionId ? 'checkLeftOut' : 'checkSectionsLeftOut', values: { count: x.count - x.max, limit: x.max }, ...(x.sectionId ? { sectionId: x.sectionId, fixOn: 'section' as const } : {}) });
+  }
   if (page.sections.length === 0) out.push({ id: 'nosections', level: 'warn', key: 'checkNoSections' });
 
   // PAG-12 — buttons that lead nowhere. Read from the resolved sections, so a shared
@@ -131,6 +187,13 @@ export function publishChecks(page: Page, seo: PageSeo | null, opts: { baseLocal
         const target = bySlug.get(slug);
         if (!target) out.push({ id: `link:${s.sectionId}:${slug}`, level: 'warn', key: 'checkLinkNoPage', values: { target: slug }, ...where });
         else if (target.status !== 'published') out.push({ id: `link:${s.sectionId}:${slug}`, level: 'warn', key: 'checkLinkUnpublished', values: { target: target.title.trim() || slug }, ...where });
+      }
+      const { redirectsFrom } = opts;
+      if (!redirectsFrom) continue;
+      const others = opts.locales.filter((l) => l !== opts.baseLocale);
+      const pricing = bySlug.get('pricing')?.status === 'published' || page.slug === 'pricing';
+      for (const target of new Set(buttonLinks(s).map((href) => emptyAddressOf(href, redirectsFrom, others, pricing)))) {
+        if (target !== null) out.push({ id: `link:${s.sectionId}:${target}`, level: 'warn', key: 'checkLinkNoAddress', values: { target }, ...where });
       }
     }
   }
@@ -172,7 +235,9 @@ export function publishChecks(page: Page, seo: PageSeo | null, opts: { baseLocal
     }
   }
 
-  const a11y = checkContentA11y(cmsPageToA11yModel(opts.resolvedSections ?? page.sections));
+  // A picture that keeps the page from going live is said by itself.
+  const blocked = new Set(opts.livePictures ? [...undescribedPictures(opts.resolvedSections ?? page.sections)].filter((t) => !opts.livePictures!.has(t)) : []);
+  const a11y = checkContentA11y(cmsPageToA11yModel(opts.resolvedSections ?? page.sections, blocked));
   // ADR 1100 D3 — a shared section whose content could not be read was not
   // checked, so "passed" would be a claim about pictures nobody looked at.
   if (a11y.length === 0 && opts.sharedUnread) out.push({ id: 'a11y', level: 'warn', key: 'checkA11yIncomplete' });

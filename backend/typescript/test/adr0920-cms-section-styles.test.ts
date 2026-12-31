@@ -131,58 +131,83 @@ describe('ADR 0920 — closed enums drop unknown values (never throw)', () => {
 });
 
 describe('ADR 0920 — caps', () => {
+  /** One item too many: the save is refused and says which list, how many and how many fit. */
+  const refused = (section: unknown, field: string, count: number, max: number): void => {
+    expect(() => validateSection(section)).toThrow(expect.objectContaining({ code: 'validation_error', details: { field, reason: 'too_many', count, max } }));
+  };
   it('plan strings ≤ 80, lines[].text ≤ 160, lines ≤ 3, chips ≤ 5, empty chips filtered', () => {
+    const lines = [1, 2, 3].map(() => ({ label: 'l'.repeat(80), text: 'x'.repeat(160) }));
     const plan = data('hero', {
       heading: 'H',
       plan: {
-        title: 't '.repeat(100),
-        lines: [1, 2, 3, 4].map(() => ({ label: 'l '.repeat(100), text: 'x '.repeat(200) })),
-        chips: ['a', '', 'b', 'c', 'd', 'e', 'f'],
+        title: 't'.repeat(80),
+        lines,
+        chips: ['a', '', 'b', 'c', 'd'],
       },
     }).plan as { title: string; lines: { label: string; text: string }[]; chips: string[] };
     expect(plan.title).toHaveLength(80);
+    expect(plan.lines).toEqual(lines);
     expect(plan.lines).toHaveLength(3);
     expect(plan.lines[0]!.label).toHaveLength(80);
     expect(plan.lines[0]!.text).toHaveLength(160);
-    expect(plan.chips).toEqual(['a', 'b', 'c', 'd']); // sliced to 5, then the empty one filtered
+    expect(plan.chips).toEqual(['a', 'b', 'c', 'd']); // the empty one filtered
+    // ADR 1377 item 27: past a limit the save is refused, so no word is cut and no item is dropped.
+    refused({ type: 'hero', data: { heading: 'H', plan: { title: 'T', lines: [...lines, lines[0]] } } }, 'plan/lines', 4, 3);
+    refused({ type: 'hero', data: { heading: 'H', plan: { title: 'T', chips: ['a', 'b', 'c', 'd', 'e', 'f'] } } }, 'plan/chips', 6, 5);
+    for (const over of [{ title: 't'.repeat(81) }, { lines: [{ label: 'l'.repeat(81) }] }, { lines: [{ text: 'x'.repeat(161) }] }]) {
+      expect(() => data('hero', { heading: 'H', plan: { title: 'T', ...over } })).toThrow(/holds at most/);
+    }
   });
 
   it('hero note ≤ 200; section note ≤ 280; badge ≤ 40; item eyebrow ≤ 80; items ≤ 8, label ≤ 120, meta ≤ 80 (ADR 1032 widened it for the inset card detail line)', () => {
-    expect((data('hero', { heading: 'H', note: 'n '.repeat(250) }).note as string)).toHaveLength(200);
+    expect(() => data('hero', { heading: 'H', note: 'n'.repeat(201) })).toThrow(/at most 200/);
+    for (const over of [{ badge: 'b'.repeat(41) }, { eyebrow: 'e'.repeat(81) }, { items: [{ label: 'l'.repeat(121) }] }, { items: [{ label: 'l', meta: 'm'.repeat(81) }] }]) {
+      expect(() => data('columns', { layout: 'list', columns: [{ text: 't', ...over }] })).toThrow(/holds at most/);
+    }
+    expect(() => data('columns', { note: 'n'.repeat(281), columns: [{ text: 't' }] })).toThrow(/at most 280/);
+    const items = Array.from({ length: 8 }, () => ({ label: 'l'.repeat(120), meta: 'm'.repeat(80) }));
+    refused({ type: 'columns', data: { layout: 'list', columns: [{ text: 't', items: [...items, items[0]] }] } }, 'columns/0/items', 9, 8);
     const cols = data('columns', {
       layout: 'list',
-      note: 'n '.repeat(250),
+      note: 'n'.repeat(280),
       columns: [{
         text: 't',
-        badge: 'b '.repeat(50),
-        eyebrow: 'e '.repeat(50),
-        items: Array.from({ length: 12 }, () => ({ label: 'l '.repeat(150), meta: 'm '.repeat(50) })),
+        badge: 'b'.repeat(40),
+        eyebrow: 'e'.repeat(80),
+        items,
       }],
     });
     expect(cols.note as string).toHaveLength(280);
     const c = (cols.columns as Record<string, unknown>[])[0] as { badge: string; eyebrow: string; items: { label: string; meta: string }[] };
     expect(c.badge).toHaveLength(40);
     expect(c.eyebrow).toHaveLength(80);
+    expect(c.items).toEqual(items);
     expect(c.items).toHaveLength(8);
     expect(c.items[0]!.label).toHaveLength(120);
     expect(c.items[0]!.meta).toHaveLength(80);
   });
 
   it('chat: messages ≤ 6 with text ≤ 400; every other chat string (incl. proposal) ≤ 120', () => {
+    const messages = Array.from({ length: 6 }, () => ({ from: 'guide', text: 'm'.repeat(400) }));
+    refused({ type: 'richText', data: { text: 'x', chat: { title: 'T', messages: [...messages, messages[0]] } } }, 'chat/messages', 7, 6);
     const chat = data('richText', {
       text: 'x',
       chat: {
-        title: 't '.repeat(150),
-        messages: Array.from({ length: 9 }, () => ({ from: 'guide', text: 'm '.repeat(450) })),
-        proposal: { label: 'l '.repeat(150), text: 'p '.repeat(150), accept: 'a '.repeat(150), decline: 'd '.repeat(150) },
-        placeholder: 'p '.repeat(150),
+        title: 't'.repeat(120),
+        messages,
+        proposal: { label: 'l'.repeat(120), text: 'p'.repeat(120), accept: 'a'.repeat(120), decline: 'd'.repeat(120) },
+        placeholder: 'p'.repeat(120),
       },
     }).chat as { title: string; messages: { text: string }[]; proposal: Record<string, string>; placeholder: string };
     expect(chat.title).toHaveLength(120);
+    expect(chat.messages).toEqual(messages);
     expect(chat.messages).toHaveLength(6);
     expect(chat.messages[0]!.text).toHaveLength(400);
     for (const v of Object.values(chat.proposal)) expect(v).toHaveLength(120);
     expect(chat.placeholder).toHaveLength(120);
+    for (const over of [{ title: 't'.repeat(121) }, { messages: [{ from: 'guide', text: 'm'.repeat(401) }] }, { placeholder: 'p'.repeat(121) }]) {
+      expect(() => data('richText', { text: 'x', chat: { title: 'T', messages: [{ from: 'guide', text: 'm' }], ...over } })).toThrow(/holds at most/);
+    }
   });
 });
 

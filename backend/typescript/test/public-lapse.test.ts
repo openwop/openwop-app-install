@@ -185,6 +185,7 @@ const HOST_LAPSE_LANES = [
   'features/campaign-connectors/routes.ts', // pixels + conversions relay
   'features/campaign-connectors/leadConversion.ts', // ADR 1289 D8 — a form lead queues no conversion for a lapsed owner
   'features/chat-widget/publicGateway.ts',  // public widget gateway (§8.2)
+  'features/cms/siteServing.ts',            // ADR 1377 — which addresses serve a site: a custom domain of a lapsed owner does not
   'features/commerce/routes.ts',            // storefront, product, checkout, one-click, quote accept
   'features/commerce/ucp/routes.ts',        // UCP merchant lane
   'features/dealers/routes.ts',             // partner portal

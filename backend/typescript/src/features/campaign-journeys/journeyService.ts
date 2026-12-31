@@ -228,9 +228,9 @@ export async function listEnrollments(tenantId: string, journeyId?: string, orgI
  *
  * - A client of this workspace (a `ClientAccount`) ⇒ that client.
  * - The workspace root org (the agency's own house account, ADR 0921 D1) ⇒ `''`.
- * - A workspace with NO client ⇒ `''` whatever org is named. Before ADR 0955, chains passed
- *   `orgId` to say where follow-up work lands (`re-engage-contact`), not whose client this
- *   is; those workspaces keep the exact ADR 0222 keys.
+ * - A workspace with NO client ⇒ `''` whatever org is named: there `orgId` only says where
+ *   follow-up work lands (`re-engage-contact`), so those workspaces keep the exact ADR 0222
+ *   keys. In a workspace with clients the same parameter names the client.
  * - Otherwise: an org that is not a client is 404, and naming none is `client_required`
  *   (once an agency has clients, every journey act names one).
  */
@@ -240,7 +240,7 @@ export async function resolveEnrollmentOrg(tenantId: string, orgId: string | und
   if (o && isWorkspaceRootPair(o, tenantId)) return '';
   if ((await listClients(tenantId)).length === 0) return '';
   if (o) throw new OpenwopError('not_found', 'Client not found.', 404, { orgId: o });
-  throw new OpenwopError('validation_error', 'This workspace has clients: name the client (`orgId`) the journey is for.', 400, { field: 'orgId', reason: 'client_required' });
+  throw new OpenwopError('validation_error', 'This workspace has clients. Put the client this journey is for in `orgId` when you make the copy. If you already did, this copy is from an older version: make it again from the template.', 400, { field: 'orgId', reason: 'client_required' });
 }
 
 /**
@@ -425,3 +425,10 @@ export async function removeMergeCopiedEnrollments(tenantId: string, sourceId: s
   return removed;
 }
 
+/** ADR 1227 P5 (PRV-7) — the workspace's journey enrollments, every key form
+ *  (ungrouped, org-scoped and exclusivity-group). Keys begin with `${tenantId}::`
+ *  and each row's tenant is re-checked. Read only. */
+export async function exportJourneyEnrollments(tenantId: string): Promise<JourneyEnrollment[]> {
+  if (!tenantId) return [];
+  return (await enrollments.listByPrefix(`${tenantId}::`)).filter((e) => e.tenantId === tenantId);
+}

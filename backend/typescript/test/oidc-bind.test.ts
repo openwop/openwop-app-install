@@ -30,7 +30,7 @@
 
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createSign, generateKeyPairSync, createHash, type KeyObject } from 'node:crypto';
 import express from 'express';
 import { createApp } from '../src/index.js';
@@ -52,7 +52,7 @@ import { createDelegation } from '../src/host/approvalDelegations.js';
 import { signVoterBinding } from '../src/host/interruptVoterBinding.js';
 import { registerWorkflow as registerHostWorkflow } from '../src/host/workflowsRegistry.js';
 import { executeRun } from '../src/executor/executor.js';
-import { persistStatement, getStatementRaw, type CommissionStatement } from '../src/features/sales-commissions/entities/statement.js';
+import { approveStatement, persistStatement, getStatementRaw, type CommissionStatement } from '../src/features/sales-commissions/entities/statement.js';
 import { submitStatementForReview } from '../src/features/sales-commissions/pin.js';
 import { toWireRunId } from '../src/host/v2Ids.js';
 import type { HostAdapterSuite } from '../src/host/index.js';
@@ -421,7 +421,7 @@ describe('ADR 1355 - one identity for approval decisions', () => {
   type Client = ReturnType<typeof client>;
 
   beforeAll(async () => {
-    for (const id of ['environments', 'cms-approval-gate']) {
+    for (const id of ['environments', 'cms-approval-gate', 'sales-commissions']) {
       const def = getToggleDefault(id);
       expect(def, `toggle ${id}`).toBeTruthy();
       if (def) await saveConfig({ ...def, status: 'on' }, 'test');
@@ -633,6 +633,59 @@ describe('ADR 1355 - one identity for approval decisions', () => {
     const other = await claim(await keyOf(b.c, scopes), approvalId);
     expect(other.status, JSON.stringify(other.body)).toBe(200);
     expect((await getStatementRaw(ws, ws, statement.statementId))?.status).toBe('approved');
+  });
+
+  /** A statement that pays `a` under the id they had before they bound. */
+  async function owedTo(ws: string, a: { raw: string }, status: 'draft' | 'approved'): Promise<CommissionStatement> {
+    const planId = `plan-adr1355-pay-${n++}`;
+    const at = new Date().toISOString();
+    const statement: CommissionStatement = {
+      statementId: `${planId}:${a.raw}:2026-01`, tenantId: ws, orgId: ws, subjectId: a.raw, period: '2026-01', planId, currency: 'USD',
+      lines: [{ dealId: `deal-${planId}`, dealAmount: 100, rate: 5, commission: 5, dealAmountMinor: 10000, commissionMinor: 500 }],
+      total: 5, totalMinor: 500, status, ...(status === 'approved' ? { approvedBy: 'user:someone-else', approvedAt: at } : {}), computedAt: at, updatedAt: at,
+    };
+    await persistStatement(statement);
+    return statement;
+  }
+  const pay = (c: Client, s: CommissionStatement): Promise<Res> => c.post(`${H}/commissions/orgs/${enc(s.orgId)}/statements/${enc(s.statementId)}/pay`);
+
+  it('marking a commission statement paid: the person being paid is refused under an earlier id of theirs', async () => {
+    const { ws, a, b } = await workspace('pay');
+    await bind(a.c, a.userId);
+    await enter(a.c, ws);
+    const statement = await owedTo(ws, a, 'approved');
+
+    const own = await pay(a.c, statement);
+    expect(own.status, JSON.stringify(own.body)).toBe(403);
+    expect(own.body, 'refused as the payee, not for a missing scope').toMatchObject({ message: 'You cannot mark your own commission statement paid.' });
+    expect((await getStatementRaw(ws, ws, statement.statementId))?.status).toBe('approved');
+    const other = await pay(b.c, statement);
+    expect(other.status, JSON.stringify(other.body)).toBe(200);
+    expect(await getStatementRaw(ws, ws, statement.statementId)).toMatchObject({ status: 'paid', paidBy: b.userId });
+  });
+
+  it('marking a commission statement paid: an approval that lands during the request does not skip the payee check', async () => {
+    const { ws, a, b } = await workspace('pay-race');
+    await bind(a.c, a.userId);
+    await enter(a.c, ws);
+    const statement = await owedTo(ws, a, 'draft');
+    // The first read of the row sees the draft; the approval lands right after it.
+    const realGet = DurableCollection.prototype.get;
+    let armed = true;
+    const spy = vi.spyOn(DurableCollection.prototype, 'get').mockImplementation(async function (this: DurableCollection<unknown>, id: string) {
+      const row = await realGet.call(this, id);
+      if (armed && id === statement.statementId) {
+        armed = false;
+        await approveStatement(ws, ws, statement.statementId, b.userId);
+      }
+      return row;
+    });
+    let own: Res;
+    try { own = await pay(a.c, statement); } finally { spy.mockRestore(); }
+    expect(armed, 'premise: the approval landed during the request').toBe(false);
+    expect(own.status, JSON.stringify(own.body)).toBe(409);
+    expect((await getStatementRaw(ws, ws, statement.statementId))?.status, 'approved, and not paid by the payee').toBe('approved');
+    expect((await pay(a.c, statement)).status).toBe(403);
   });
 
   it('a one-approval gate: covering only the person who started the run is refused; covering someone else is not', async () => {

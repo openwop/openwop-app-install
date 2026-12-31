@@ -15,7 +15,7 @@
  * lookup, `setNoWritableOrg(...)` or the writable-org filter each reds its case.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, cleanup, waitFor, act, fireEvent } from '@testing-library/react';
+import { render, screen, cleanup, waitFor, act, fireEvent, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import type { CriteriaSet, PresetId, PriorityList } from '../priorityMatrixClient.js';
 
@@ -33,6 +33,7 @@ const listOrgs = vi.fn();
 const listProjects = vi.fn();
 const listPresets = vi.fn();
 const listLists = vi.fn();
+const addPeer = vi.fn();
 
 vi.mock('../priorityMatrixClient.js', async (orig) => ({
   ...(await orig<Record<string, unknown>>()),
@@ -48,6 +49,7 @@ vi.mock('../priorityMatrixClient.js', async (orig) => ({
   listPortfolio: vi.fn(async () => ({ items: [], lists: [], normalize: 'none' })),
   listFederatedPortfolio: vi.fn(async () => ({ items: [], peers: [] })),
   listPeers: vi.fn(async () => []),
+  addPeer: (...a: unknown[]) => addPeer(...a),
 }));
 vi.mock('../../../ui/toast.js', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 const getEffectiveAccess = vi.fn();
@@ -160,5 +162,35 @@ describe('PM4UX-1 (ADR 0842 D9): a list is offered only where it can be created'
       const ws = screen.getByLabelText(/workspace/i) as HTMLSelectElement;
       expect(Array.from(ws.options).map((o) => o.textContent)).toEqual(['Acme']);
     });
+  });
+});
+
+describe('issue 5921: a federated peer is added from a dialog', () => {
+  const open = async (): Promise<HTMLElement> => {
+    render(<MemoryRouter><PriorityMatrixPage /></MemoryRouter>);
+    fireEvent.click(await screen.findByRole('button', { name: 'Add peer', hidden: true }));
+    return screen.findByRole('dialog', { name: 'Add peer' });
+  };
+  it('keeps a refusal and the typed fields in the dialog, then closes on success', async () => {
+    getEffectiveAccess.mockResolvedValue({ roles: [], scopes: ['workspace:write'], basis: 'member', superadmin: true });
+    addPeer.mockReset().mockRejectedValueOnce(new Error('That address is not allowed.')).mockResolvedValueOnce({});
+    const dialog = await open();
+    const [name, url] = within(dialog).getAllByRole('textbox') as HTMLInputElement[];
+    const submit = within(dialog).getByRole('button', { name: 'Add peer' }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+    fireEvent.change(name!, { target: { value: ' Partner ' } });
+    fireEvent.change(url!, { target: { value: 'https://partner.example' } });
+    fireEvent.click(submit);
+    expect((await within(dialog).findAllByText('That address is not allowed.')).length).toBeGreaterThan(0);
+    expect(url!.value).toBe('https://partner.example');
+    fireEvent.click(submit);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(addPeer.mock.calls).toEqual([['Partner', 'https://partner.example'], ['Partner', 'https://partner.example']]);
+  });
+  it('is not offered to anyone but a superadmin', async () => {
+    render(<MemoryRouter><PriorityMatrixPage /></MemoryRouter>);
+    await screen.findByRole('button', { name: /new list/i });
+    await act(async () => {});
+    expect(screen.queryByRole('button', { name: 'Add peer', hidden: true })).toBeNull();
   });
 });

@@ -26,7 +26,7 @@ import { createLogger } from '../../../observability/logger.js';
 import { isErasureTombstoned, tombstoneId, tombstoneKeyForms } from '../../consent/consentService.js';
 import { declarePiiFields } from '../../../host/dataClassification.js';
 import { subjectKeyForms } from '../../../host/subjectErasureRedaction.js';
-import { getContact, setContactOwnerIfNone } from '../contactsService.js';
+import { clearContactOwner, getContact, setContactOwnerIfNone } from '../contactsService.js';
 import { createActivity, makeLinkValidators } from '../crmEntitiesService.js';
 import type { CrmEmitOptions } from '../emit.js';
 import { leadUrl } from './leadUrl.js';
@@ -326,6 +326,8 @@ async function adoptContactOwner(decision: RoutingDecision, origin?: CrmEmitOpti
     }
     const emit = { actor: LEAD_ROUTING_ACTOR, ...(origin ? { origin } : {}) };
     if (!(await setContactOwnerIfNone({ tenantId, orgId, contactId, owner: chosen, round: activityId }, emit))) return;
+    // Erased between the check above and the write: the eraser may have passed this contact.
+    if (await isErasureTombstoned(tenantId, chosen)) { await clearContactOwner(tenantId, (id) => id === chosen, contactId); return; }
     // Names nobody: the owner is on the contact, and this row outlives them there.
     await createActivity({
       tenantId, orgId, contactId, activityId, kind: 'note', createdBy: LEAD_ROUTING_ACTOR, skipCapCheck: true,

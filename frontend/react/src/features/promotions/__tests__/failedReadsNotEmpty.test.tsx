@@ -64,9 +64,8 @@ const PROMO: Promotion = {
   createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z',
 };
 
-let container: HTMLElement;
 const mount = async (): Promise<void> => {
-  container = render(<PromotionsPage />).container;
+  render(<PromotionsPage />);
   await act(async () => {});
 };
 
@@ -80,9 +79,12 @@ const attemptCreatePromotion = async (): Promise<void> => {
   // `query`, not `get`: in the org-state branches the form is not merely
   // disabled, it is GONE — `OrgSelectionState` wraps it now — and a hard `get`
   // would fail the test for the reason the fix exists.
+  // The form opens from a button (issue 5921), which is gone in those branches too.
+  const open = screen.queryAllByRole('button', { name: 'Add promotion' })[0];
+  if (open) fireEvent.click(open);
   const name = screen.queryByLabelText(/Promotion name/);
   if (name) fireEvent.change(name, { target: { value: 'Summer sale' } });
-  const form = container.querySelector('form');
+  const form = name?.closest('form');
   if (form) await act(async () => { fireEvent.submit(form); });
 };
 
@@ -152,10 +154,10 @@ describe('a failed store read is not an empty store list', () => {
     expect(document.body.textContent).toContain('Could not load your organizations');
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Try again' })); });
     expect(listOrgs).toHaveBeenCalledTimes(2);
-    // Recovered: the failure card is gone, the create form and the store's
+    // Recovered: the failure card is gone, the create button and the store's
     // promotions are back — read as values once the retry's act has drained.
     expect(document.body.textContent).not.toContain('Could not load your organizations');
-    expect(screen.queryAllByLabelText(/Promotion name/)).toHaveLength(1);
+    expect(screen.queryAllByRole('button', { name: 'Add promotion' })).toHaveLength(1);
     expect(screen.queryAllByText('Spring sale')).toHaveLength(1);
     expect(listPromotions).toHaveBeenCalledWith('o1');
   });
@@ -167,7 +169,7 @@ describe('a failed promotions read does not instruct beside its own error', () =
     await mount();
     expect(document.body.textContent).toContain('Could not load promotions');
     expect(document.body.textContent).not.toContain('No promotions yet');
-    expect(document.body.textContent).not.toContain('Add a promotion above');
+    expect(document.body.textContent).not.toContain('Add a promotion:');
   });
 
   it('a store that genuinely has none still gets the instruction', async () => {

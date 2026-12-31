@@ -273,3 +273,22 @@ for the shared Menu is a recorded enhancement, not done here.
    `__showcase__` demo generator writing already-terminal rows — it does NOT
    derive from the executor rollup as §1 previously implied; the
    never-overwrite rule is what keeps the two writers consistent.
+
+## Correction note — the diagnose tool follows the run-payload rule (2026-12-23)
+
+`runs.diagnose` returned the failed step's event and the outputs of the steps before it to
+any member who could name the run. It now asks the rule the run page asks (issue #4543,
+`host/runPayloadAccess.ts`), for the person the turn acts for. The run's owner and the
+workspace's admins read what they read before. Another member gets the failing step, the
+error's code and message, and the run link, plus `payloadWithheld: true` so the model does
+not take the missing outputs for "the steps produced nothing". The builder link is left out
+there, because the prefill it opens is refused by the same rule.
+
+A run for a client, or in a private project, that the person may not open answers "No such
+run", like the run page's 404 (ADR 1121 / 1133, `runUserReader`). The builder pairing drops
+such a run as its last run, for the same reason.
+
+`GET /runs/{id}:diff` compares events and snapshots with the payload on both sides or on
+neither. When it leaves it out, it sets `X-Run-Results-Withheld: true`: the v2 body is
+closed, and an empty diff would read as "the results are identical". The header follows
+access alone, so it does not say whether the withheld results differ.

@@ -92,6 +92,38 @@ describe('EXP-20 — experiment list search and filter', () => {
     expect(screen.getByRole('form', { name: 'New experiment' })).toBeTruthy();
   });
 
+  // EXP-20 / ADR 0949 D14 — losses and unclear results are found as easily as wins.
+  it('5. the result filter finds a lost test, says how it lost, and counts every row somewhere', async () => {
+    const out = (kind: NonNullable<EC.Experiment['outcome']>['kind'], over: Partial<NonNullable<EC.Experiment['outcome']>> = {}): Pick<EC.Experiment, 'outcome'> =>
+      ({ outcome: { kind, arm: 'b', planIntact: true, at: '2026-10-20T00:00:00.000Z', final: true, ...over } });
+    api.listExperiments.mockResolvedValue([
+      ROWS[0]!,
+      { ...ROWS[1]!, ...out('lost', { delta: -0.021, final: false }) },
+      { ...ROWS[2]!, status: 'rolled_back', ...out('won', { delta: 0.034 }) },
+      { ...ROWS[3]!, ...out('lost', { metric: 'refunded', planIntact: false }) },
+      { ...ROWS[4]!, outcomeHidden: true },
+    ]);
+    render(<MemoryRouter><ExperimentsPage /></MemoryRouter>);
+    await screen.findByRole('link', { name: 'Hero headline' });
+    for (const name of ['Any result (5)', 'Won (1)', 'Lost (2)', 'No clear difference (0)', 'Invalid (0)', 'Not enough data (0)', 'No result recorded (2)']) expect(screen.getByRole('option', { name }), name).toBeTruthy();
+    expect(screen.getByText('Needs Analytics')).toBeTruthy();
+    expect(screen.getByText('Won the test, then rolled back')).toBeTruthy();
+    fireEvent.change(screen.getByRole('combobox', { name: 'Result' }), { target: { value: 'lost' } });
+    await waitFor(() => expect(names()).toEqual(['Pricing table', 'Footer links']));
+    expect(screen.getByText('b: -2.1 points against the original')).toBeTruthy();
+    expect(screen.getByText('Late conversions can still change this')).toBeTruthy();
+    expect(screen.getByText('Limit broken: refunded')).toBeTruthy();
+    expect(screen.getByText('The plan was changed after it was locked')).toBeTruthy();
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search experiments' }), { target: { value: 'zebra' } });
+    fireEvent.click(await screen.findByRole('button', { name: 'Clear search and filter' }));
+    await waitFor(() => expect(names()).toHaveLength(5));
+  });
+
+  it('6. search also reads the change that was tested', () => {
+    const rows = [{ ...ROWS[0]!, rationale: { evidence: 'Heatmap', change: 'Move the testimonials up', audience: 'New visitors' } }, ROWS[1]!];
+    expect(filterExperiments(rows, 'testimonials', 'all').map((e) => e.experimentId)).toEqual(['e1']);
+  });
+
   it('the rule: every word must match; groups map to statuses', () => {
     const ids = (q: string, g: Parameters<typeof filterExperiments>[2]): string[] => filterExperiments(ROWS, q, g).map((e) => e.experimentId);
     expect(ids('', 'all')).toEqual(['e1', 'e2', 'e3', 'e4', 'e5']);

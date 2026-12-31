@@ -7,7 +7,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { t } from 'i18next';
-const h = vi.hoisted(() => ({ listPlaybooks: vi.fn(), listVersions: vi.fn(), listInstallations: vi.fn(), listRollouts: vi.fn(), planRollout: vi.fn(), requestRollout: vi.fn(), applyRing: vi.fn(), listClients: vi.fn() }));
+import { loadLocaleNamespace } from '../../../i18n/resources.js';
+const h = vi.hoisted(() => ({ listPlaybooks: vi.fn(), listVersions: vi.fn(), listInstallations: vi.fn(), listRollouts: vi.fn(), planRollout: vi.fn(), requestRollout: vi.fn(), applyRing: vi.fn(), applyTarget: vi.fn(), listClients: vi.fn() }));
 vi.mock('../playbooksClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), ...h }));
 vi.mock('../../campaign-ops/campaignOpsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), listClients: h.listClients }));
 import { PlaybooksPage } from '../PlaybooksPage.js';
@@ -66,6 +67,25 @@ describe('PlaybooksPage recovery', () => {
     const [url, init] = fetchMock.mock.calls[0]!;
     expect(url).toBe(`${config.baseUrl}/host/openwop-app/campaign-playbooks/rollouts/rollout/targets/client-a/apply`);
     expect(init).toMatchObject({ method: 'POST', body: '{}' });
+  });
+
+  // ADR 1377. Sabotage: return nothing from `applyTarget`; show "upgraded" alone.
+  it('what the content kept over a limit is handed on, and said beside "upgraded" in words of ours', async () => {
+    const api = await vi.importActual<typeof import('../playbooksClient.js')>('../playbooksClient.js');
+    const kept = [{ reason: 'too_long', field: 'alt', size: 230, max: 200 }];
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async () => new Response(JSON.stringify({ content: { failed: [], applied: [{ slot: 'landing', kept }, { slot: 'b' }] } }), { status: 200, headers: { 'content-type': 'application/json' } })));
+    h.applyTarget.mockImplementation(api.applyTarget);
+    h.listRollouts.mockResolvedValue([ROLLOUT]);
+    render(<PlaybooksPage />);
+    fireEvent.click(await screen.findByRole('button', { name: copy('apply') }));
+    expect(await screen.findByText(`${copy('applied')} ${copy('keptLongText', { slot: 'landing', size: 230, max: 200 })}`)).toBeTruthy();
+    for (const lng of ['es', 'fr', 'pt-BR']) {
+      const theirs = await loadLocaleNamespace(lng, 'campaign-playbooks');
+      for (const key of ['keptLongText', 'keptPartOfList']) {
+        expect(theirs?.[key], `${lng} ${key}`).toBeTruthy();
+        expect(theirs?.[key], `${lng} ${key}`).not.toBe(copy(key));
+      }
+    }
   });
 
   it('a workspace with Playbooks switched off is told so, not shown a failed read with Retry', async () => {

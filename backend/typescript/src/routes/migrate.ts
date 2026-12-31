@@ -50,6 +50,7 @@ import {
 } from '../byok/secretResolver.js';
 import { isKmsConfigured } from '../byok/kmsEncryption.js';
 import { personalTenantOf } from '../host/requestSubject.js';
+import { TENANT_MOVE_ACTION } from '../host/movedVisitor.js';
 import { dedupePersonasBeforeAdopt } from '../host/adoptDedup.js';
 import { purgeTenantAnalyticsFiles } from '../host/analytics/analyticsExporter.js';
 
@@ -173,7 +174,7 @@ export function registerMigrateRoute(app: Express, deps: { storage: Storage }): 
       await deps.storage.appendAudit({
         timestamp: new Date().toISOString(),
         principalId: req.principal?.principalId,
-        action: 'tenant.migrate',
+        action: TENANT_MOVE_ACTION,
         resource: userTenantId,
         outcome: 'success',
         payload: { from: anonTenantId, to: userTenantId, runs, workflows, notifications, pushSubscriptions, hostExt, hostExtKeysRekeyed, hostExtKeysDeduped, secrets, secretsFailed, secretsSkipped, secretsDropped, analyticsFilesPurged },

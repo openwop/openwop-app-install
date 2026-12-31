@@ -28,6 +28,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
+import { __resetAiCrawlersForTests, AI_CRAWLERS, flushAiCrawlerHits } from '../src/host/traffic/aiCrawlers.js';
 import { addDomain, verifyDomain, invalidateHostCache, __resetCustomDomains } from '../src/host/customDomains.js';
 
 let BASE: string; let PORT = 0; let server: http.Server; let n = 0;
@@ -61,7 +62,7 @@ function client() {
     for (const c of getSetCookies(res.headers)) { const m = /(__session=[^;]+)/.exec(c); if (m) cookie = m[1]!; }
     return { status: res.status, body: (await res.json().catch(() => ({}))) as T };
   };
-  return { post: <T>(p: string, b?: unknown) => call<T>('POST', p, b) };
+  return { post: <T>(p: string, b?: unknown) => call<T>('POST', p, b), get: <T>(p: string) => call<T>('GET', p) };
 }
 
 /** Raw GET with arbitrary Host / User-Agent headers, returning raw text. */
@@ -83,8 +84,7 @@ const HEADING = 'Prerender Test Heading';
 const SUBTEXT = 'A rich paragraph for crawlers.';
 
 /** An org with one PUBLISHED page (slug returned) + one DRAFT page. */
-async function siteOrg(): Promise<{ orgId: string; slug: string; draftSlug: string }> {
-  const owner = client();
+async function siteOrg(owner = client()): Promise<{ orgId: string; slug: string; draftSlug: string }> {
   await owner.post('/host/openwop-app/test/login', { email: `pre-${Date.now()}-${n++}@acme.test` });
   const org = await owner.post<OrgBody>('/host/openwop-app/orgs', { name: 'Prerender Co' });
   const orgId = org.body.orgId;
@@ -237,6 +237,40 @@ describe('ADR 0384 — platform-origin document paths', () => {
     expect(res.status).toBe(404);
     expect(res.body).not.toContain(HEADING);
     expect(String(res.headers.vary)).toContain('User-Agent');
+  });
+});
+
+// ADR 1377 item 19. Sabotage: drop the count from either branch of the door; count the shell.
+describe('ADR 1377 — AI crawlers are counted on the app\'s own address too', () => {
+  it('every named crawler gets the page and is counted; a missing page, the app shell and a person are not', async () => {
+    __resetAiCrawlersForTests(async () => { throw new Error('down'); });
+    process.env.OPENWOP_SPA_SHELL_FILE = resolve(__dirname, '../package.json'); // any readable file: this is not a page
+    try {
+      const owner = client();
+      const { orgId, slug, draftSlug } = await siteOrg(owner);
+      const post = await owner.post<PageBody>(cms(orgId, '/pages'), { title: 'First post', kind: 'post', sections: [{ type: 'richText', data: { heading: 'Hello', text: 'Words.' } }] });
+      expect((await owner.post(cms(orgId, `/pages/${post.body.pageId}/publish`))).status).toBe(200);
+      process.env.OPENWOP_PUBLIC_SITE_ORG_ID = orgId;
+      const path = `/p/${encodeURIComponent(slug)}`;
+      for (const c of AI_CRAWLERS) {
+        const res = await rawGet(`${path}?token=secret`, { 'user-agent': `Mozilla/5.0 (compatible; ${c.name}/1.0)` });
+        expect(res.body, c.name).toContain(`<h1>${HEADING}</h1>`);
+      }
+      const GPT = { 'user-agent': 'GPTBot/1.0' };
+      expect((await rawGet('/blog', GPT)).body).toContain('First post');
+      expect((await rawGet(`/blog/${encodeURIComponent(post.body.slug)}`, GPT)).status).toBe(200);
+      expect((await rawGet(`/p/${encodeURIComponent(draftSlug)}`, GPT)).status).toBe(404);
+      await rawGet(`/blog/${encodeURIComponent(slug)}`, GPT); // not a post: the shell
+      await rawGet('/pricing', GPT); // no such page: the shell
+      await rawGet(path, { 'user-agent': 'Mozilla/5.0 (Macintosh) Safari/605.1' });
+      await rawGet(path, { 'user-agent': 'Googlebot/2.1' });
+      await flushAiCrawlerHits();
+      const { body } = await owner.get<{ crawlers: Array<{ path: string; crawler: string; hits: number; confirmed: number }>; crawlerTotal: number }>(`/host/openwop-app/analytics/orgs/${encodeURIComponent(orgId)}/ai-visits?days=7`);
+      expect(body.crawlers.filter((c) => c.path === path).map((c) => c.crawler).sort()).toEqual(AI_CRAWLERS.map((c) => c.name).sort());
+      expect(body.crawlers.filter((c) => c.path !== path).map((c) => [c.path, c.crawler, c.hits]).sort()).toEqual([['/blog', 'GPTBot', 1], [`/blog/${post.body.slug}`, 'GPTBot', 1]]);
+      expect(body.crawlers.every((c) => c.confirmed === 0)).toBe(true);
+      expect(body.crawlerTotal).toBe(AI_CRAWLERS.length + 2);
+    } finally { __resetAiCrawlersForTests(); }
   });
 });
 

@@ -20,7 +20,8 @@
 _DTL_HELD=""
 
 _dtl_start() { ps -o lstart= -p "$1" 2>/dev/null | tr -s ' ' | sed 's/^ //;s/ $//'; }
-_dtl_mtime() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || date +%s; }
+# GNU stat first: on Linux `stat -f` is a file-SYSTEM query that succeeds with the wrong value.
+_dtl_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || date +%s; }
 _dtl_ancestor() { # is <pid> this shell or one of its ancestors?
   local want=$1 p=$$ i=0
   while [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null && [ "$i" -lt 64 ]; do

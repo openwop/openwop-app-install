@@ -47,6 +47,7 @@ import { holdProposals, type HeldProposals } from './collabProposals.js';
 import { appendTurnExchange, turnContext } from './collaboratorTurnMemory.js';
 import { attachmentsForTurn, viewOf, type CollabAttachment } from './collabAttachments.js';
 import type { ClientToolScope } from './clientProjectTools.js';
+import { parseMessageAbout, resolveMessageAbout } from './messageAbout.js';
 import { createLogger } from '../observability/logger.js';
 
 const log = createLogger('host.collaboratorTurn');
@@ -152,11 +153,17 @@ export interface CollaboratorTurnInput {
   message: unknown;
   /** ADR 1197 P2 — ids of files this grant attached (`collabAttachments.ts`), at most 3. */
   attachmentIds?: unknown;
+  /** ADR 1099 D13 — `{ kind, id }` of the item the person started from. */
+  about?: unknown;
   /** Test seam: one tool round. Default: the firm's credential by the outsider rule. */
   callAIWithTools?: (r: AiToolCallRequest) => Promise<AiToolCallResult>;
 }
 
-export interface CollaboratorTurnResult { runId: string; reply: string; failed: boolean }
+export interface CollaboratorTurnResult {
+  runId: string; reply: string; failed: boolean;
+  /** A message this turn sent for review carries the turn's `about` link. */
+  aboutSent: boolean;
+}
 
 /** Test seam: the model round a route-level test drives the turn with. Honoured only
  *  under vitest, so a production process can never skip the firm's-credential rule. */
@@ -200,9 +207,15 @@ export async function runCollaboratorTurn(rawInput: CollaboratorTurnInput): Prom
 
   // ADR 1197 P2 — only this grant's held files; any other id is a 404.
   const attached = await attachmentsForTurn(use, input.attachmentIds);
+  // D13 — only a link this grant can see goes on; any other is dropped, unsaid.
+  // The model reads what the item is called; the remembered line keeps the person's
+  // own words only. The agent's reply is remembered too and may repeat the label.
+  const asked = parseMessageAbout(input.about);
+  const about = asked ? await resolveMessageAbout({ as: 'collaborator', scope: scopeOf(use) }, asked) : null;
+  let aboutSent = false;
   const said = withAttachmentNames(message, attached);
   // ADR 1197 D6 — a tool sees this turn: the words and the files, never the bytes.
-  const turnOf = (live: GrantUse): ClientToolScope => ({ ...scopeOf(live), turn: { text: message, attachments: attached.map(viewOf) } });
+  const turnOf = (live: GrantUse): ClientToolScope => ({ ...scopeOf(live), turn: { text: message, attachments: attached.map(viewOf), ...(about ? { about: { kind: about.kind, id: about.id } } : {}) } });
 
   // Caps last, so a turn refused for any other reason spends nothing.
   const day = new Date().toISOString().slice(0, 10);
@@ -247,7 +260,7 @@ export async function runCollaboratorTurn(rawInput: CollaboratorTurnInput): Prom
     messages: [
       // P3d — the host-kept history of THIS grant's conversation, fenced again.
       ...(await turnContext(use.grant.grantId)),
-      { role: 'user', content: fenceUntrustedBlock(said, 'an outside collaborator on this project') },
+      { role: 'user', content: fenceUntrustedBlock(about ? `About: ${about.label}\n\n${said}` : said, 'an outside collaborator on this project') },
     ],
     callAIWithTools,
     maxRounds: MAX_ROUNDS,
@@ -276,6 +289,7 @@ export async function runCollaboratorTurn(rawInput: CollaboratorTurnInput): Prom
             await audit(runId, tool.id, false, 'propose-capped');
             return toolError('proposals_capped', 'This person has sent as many proposals as they can today. Tell them the firm will review what they sent, and they can send more tomorrow.');
           }
+          if (held.linked > 0) aboutSent = true;
           return { content: JSON.stringify({ status: 'pending_review', held: held.held, alreadySent: held.duplicates, message: 'These were sent to the firm for review and are NOT recorded yet. Tell the person the firm will review them.' }) };
         }
         const result = await tool.run(turnOf(live), withoutScopeKeys(call.input ?? {}));
@@ -306,7 +320,7 @@ export async function runCollaboratorTurn(rawInput: CollaboratorTurnInput): Prom
   if (!turn.failed && reply) {
     await appendTurnExchange({ grantId: use.grant.grantId, tenantId: use.tenantId, orgId: use.orgId, collaboratorId: use.collaborator.collaboratorId, collaboratorText: said, agentText: reply });
   }
-  return { runId: turn.runId, reply, failed: turn.failed };
+  return { runId: turn.runId, reply, failed: turn.failed, aboutSent };
 }
 
 /** The collaborator's words with the files they attached named after them. The

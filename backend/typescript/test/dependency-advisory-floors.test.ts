@@ -26,6 +26,8 @@ interface Floor {
   lockfile: string;
   pkg: string;
   min: string;
+  /** Copies below this version are outside the advisory's range and are not checked. */
+  from?: string;
 }
 
 const FLOORS: Floor[] = [
@@ -33,6 +35,14 @@ const FLOORS: Floor[] = [
   { advisory: 'GHSA-w3gc-668g-rf8f', lockfile: 'frontend/react/package-lock.json', pkg: 'cross-spawn', min: '7.1.1' },
   // fast-xml-parser: GHSA-7cfw-w2rf-f3jc (medium, runtime via @aws-sdk/xml-builder).
   { advisory: 'GHSA-7cfw-w2rf-f3jc', lockfile: 'backend/typescript/package-lock.json', pkg: 'fast-xml-parser', min: '5.12.1' },
+  // ws: GHSA-rx28-c24h-x234 and GHSA-w7p6-25gg-jppr (high; the backend's collab and terminal sockets).
+  // The frontend also holds a 6.x copy under y-websocket, patched in 6.2.8.
+  { advisory: 'GHSA-rx28-c24h-x234', lockfile: 'backend/typescript/package-lock.json', pkg: 'ws', min: '8.23.2' },
+  { advisory: 'GHSA-rx28-c24h-x234', lockfile: 'frontend/react/package-lock.json', pkg: 'ws', from: '8.0.0', min: '8.23.2' },
+  { advisory: 'GHSA-rx28-c24h-x234', lockfile: 'frontend/react/package-lock.json', pkg: 'ws', min: '6.2.8' },
+  // js-yaml: GHSA-2xrw-5p2q-h55j (high; lint and desktop build tools).
+  { advisory: 'GHSA-2xrw-5p2q-h55j', lockfile: 'frontend/react/package-lock.json', pkg: 'js-yaml', min: '4.3.3' },
+  { advisory: 'GHSA-2xrw-5p2q-h55j', lockfile: 'clients/desktop/package-lock.json', pkg: 'js-yaml', min: '4.3.3' },
 ];
 
 function cmp(a: string, b: string): number {
@@ -53,7 +63,8 @@ describe('dependency advisory floors', () => {
       };
       const copies = Object.entries(lock.packages)
         .filter(([path]) => path === `node_modules/${f.pkg}` || path.endsWith(`/node_modules/${f.pkg}`))
-        .map(([path, v]) => ({ path, version: v.version ?? '' }));
+        .map(([path, v]) => ({ path, version: v.version ?? '' }))
+        .filter((c) => f.from === undefined || cmp(c.version, f.from) >= 0);
       expect(copies.length, `${f.pkg} is no longer in ${f.lockfile}; remove its row`).toBeGreaterThan(0);
       const low = copies.filter((c) => cmp(c.version, f.min) < 0);
       expect(low).toEqual([]);

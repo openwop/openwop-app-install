@@ -116,6 +116,26 @@ export async function getAttributionModels(orgId: string, model?: AttributionMod
   const q = model ? `?model=${encodeURIComponent(model)}` : '';
   return asJson<AttributionModelReport>(await fetch(`${base}/orgs/${encodeURIComponent(orgId)}/attribution/models${q}`, fetchOpts({ headers: authedHeaders() })), 'attributionModels');
 }
+/** ADR 1296 (CRM-13) — deals credited to the campaigns that brought their contact. */
+export type DealLossReason = 'price' | 'timing' | 'competitor' | 'no_budget' | 'no_response' | 'not_a_fit' | 'other';
+/** `amounts` empty with `withoutAmount > 0` is "not reported", never 0. */
+export interface DealCredit { deals: number; amounts: Array<{ currency: string; minor: number }>; withoutAmount: number }
+export interface CampaignDealRow {
+  campaignId: string | null; name: string | null;
+  won: DealCredit; open: DealCredit;
+  lost: DealCredit & { reasons: Array<{ reason: DealLossReason | null; deals: number }> };
+}
+export interface CampaignRevenueReport {
+  model: AttributionModel;
+  lookbackDays: number;
+  deals:
+    | { status: 'ok'; rows: CampaignDealRow[]; unmapped: CampaignDealRow; coverage: { deals: number; credited: number; noContact: number; noTouch: number; fromOrders: number } }
+    | { status: 'unavailable'; reason: 'feature_off' | 'no_viewer' };
+  computedAt: string;
+}
+export async function getCampaignRevenue(orgId: string): Promise<CampaignRevenueReport> {
+  return asJson<CampaignRevenueReport>(await fetch(`${base}/orgs/${encodeURIComponent(orgId)}/revenue`, fetchOpts({ headers: authedHeaders() })), 'campaignRevenue');
+}
 /** ADR 1343 D3/D4 (ANL-12) — customer cohorts and observed lifetime value. Money is
  *  in minor units per currency, never converted; an average is `null` below
  *  `minCustomersForAverage`. */

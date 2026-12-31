@@ -18,6 +18,14 @@
  * It is deliberately a low-emphasis inline affordance rather than a toast,
  * banner or modal: it must be ignorable at a glance by someone who knows the
  * screen, and findable by someone who does not.
+ *
+ * ADR 1378 D2 — placement beyond a route prefix. A place can also be a route
+ * pattern with params, a tab (a query match), a section a page opens by its
+ * fragment (`hash`) and one PHASE of a tutorial, and a page can have more than one: the most specific match is offered, the rest
+ * sit behind a closed "More for this page". `placement.ts` holds the matching.
+ * With an adopter's declaration (`adopterTutorials.ts`) the places come from it
+ * alone, and the hint links into the adopter's reader; the adopter's tutorial
+ * text is never loaded here.
  */
 import { Button } from '../../ui/Button.js';
 import { useTutorialHintClearance } from '../../ui/useTutorialHintClearance.js';
@@ -25,60 +33,20 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { TUTORIALS } from './registry.js';
+import { ADOPTER_TUTORIALS_CONFIG, tutorialPaths } from './adopterTutorials.js';
+import { entriesFromDeclared, entriesFromTutorials, entryFinished, isTutorialsAddress, matchEntries, tutorialHref, type HintEntry } from './placement.js';
 import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
 import { fetchTutorialProgress } from './tutorialsClient.js';
 
 const DISMISS_KEY = 'openwop-app.tutorials.hintsDismissed';
+/** The most entries listed under "More for this page"; the hint stays one small corner card. */
+const MORE_MAX = 4;
 
 function readDismissed(): string[] {
   try {
     const raw = localStorage.getItem(DISMISS_KEY);
     return raw ? (JSON.parse(raw) as string[]) : [];
   } catch { return []; }
-}
-
-/**
- * How closely a tutorial's surfaces match where the learner is; 0 for no match.
- *
- * A surface is a route, optionally narrowed:
- *  - `/funnels` matches that page and its children (`/funnels/abc`). Deliberately
- *    NOT a prefix match on raw strings: that would make `/commerce` claim
- *    `/commerce-connect`, a different feature entirely.
- *  - `*` stands for exactly one path segment. Put it where the campaign id goes in
- *    `/campaign-studio/campaigns/<id>/review` to name that step of any campaign.
- *  - `?key=value` narrows to a tab the page keeps in the URL:
- *    `/campaign-brief?tab=personas`. Every pair must be present.
- *
- * The score orders matches so the hint offers the tutorial for the page, step or
- * tab the learner is on, not the first one whose prefix happens to match: more
- * path segments beat fewer, a named segment beats `*`, and a matching `?key=value`
- * beats the same path without one.
- */
-function surfaceScore(surface: string, pathname: string, search: string): number {
-  const [path = '', query = ''] = surface.split('?');
-  const want = path.split('/').filter(Boolean);
-  const have = pathname.split('/').filter(Boolean);
-  if (want.length === 0 || want.length > have.length) return 0;
-  let score = 0;
-  for (let i = 0; i < want.length; i++) {
-    if (want[i] === '*') score += 9;
-    else if (want[i] === have[i]) score += 10;
-    else return 0;
-  }
-  if (query) {
-    const params = new URLSearchParams(search);
-    for (const [key, value] of new URLSearchParams(query)) {
-      if (params.get(key) !== value) return 0;
-      score += 5;
-    }
-  }
-  return score;
-}
-
-function matchScore(surfaces: readonly string[] | undefined, pathname: string, search: string): number {
-  let best = 0;
-  for (const s of surfaces ?? []) best = Math.max(best, surfaceScore(s, pathname, search));
-  return best;
 }
 
 export function TutorialHint(): JSX.Element | null {
@@ -92,10 +60,10 @@ export function TutorialHint(): JSX.Element | null {
 
 function TutorialHintEnabled(): JSX.Element | null {
   const { t } = useTranslation('tutorials');
-  const { pathname, search } = useLocation();
+  const { pathname, search, hash } = useLocation();
   const [dismissed, setDismissed] = useState<string[]>(readDismissed);
   /**
-   * ADR 0488 D7 — tutorials this learner has already FINISHED.
+   * ADR 0488 D7 — what this learner has already FINISHED, by tutorial.
    *
    * Found by the whole-program grade pass: D7 shipped without consulting D4's
    * progress, so the hint kept offering "Teach me this" on a screen whose
@@ -106,53 +74,62 @@ function TutorialHintEnabled(): JSX.Element | null {
    * is the safe direction (an unhelpful offer beats hiding a tutorial someone
    * needs). Anonymous readers have no server progress and keep seeing it.
    */
-  const [completed, setCompleted] = useState<Set<string>>(new Set());
+  const [done, setDone] = useState<ReadonlyMap<string, readonly string[]>>(new Map());
   useEffect(() => {
     let cancelled = false;
     void fetchTutorialProgress().then((res) => {
       if (cancelled || !res.ok || !res.persisted) return;
-      const done = new Set<string>();
-      for (const row of res.rows) {
-        const tut = TUTORIALS.find((t) => t.id === row.tutorialId);
-        if (!tut) continue;
-        const total = tut.phases.reduce((n, ph) => n + ph.steps.length, 0);
-        if (total > 0 && row.completedStepIds.length >= total) done.add(row.tutorialId);
-      }
-      setCompleted(done);
+      setDone(new Map(res.rows.map((row) => [row.tutorialId, row.completedStepIds])));
     });
     return () => { cancelled = true; };
   }, []);
 
-  const match = useMemo(() => {
-    if (pathname === '/tutorials' || pathname.startsWith('/tutorials/')) return null;
-    // The most specific match wins; registry order breaks a tie, so on a page
-    // with several tutorials the next one is offered once one is done or dismissed.
-    let best: (typeof TUTORIALS)[number] | null = null;
-    let bestScore = 0;
-    for (const tut of TUTORIALS) {
-      if (dismissed.includes(tut.id) || completed.has(tut.id)) continue;
-      const score = matchScore(tut.surfaces, pathname, search);
-      if (score > bestScore) { best = tut; bestScore = score; }
-    }
-    return best;
-  }, [pathname, search, dismissed, completed]);
+  const config = ADOPTER_TUTORIALS_CONFIG;
+  const offer = useMemo((): { primary: HintEntry; more: HintEntry[]; reader: string } | null => {
+    const paths = tutorialPaths(config);
+    if (isTutorialsAddress(pathname, paths.own)) return null;
+    // Built per look-up, not once: the stock registry is a plain array.
+    const entries = config ? entriesFromDeclared(config.surfaces ?? []) : entriesFromTutorials(TUTORIALS);
+    const open = matchEntries(entries, pathname, search, hash)
+      .filter((e) => !dismissed.includes(e.dismissKey) && !entryFinished(e, done.get(e.tutorialId)));
+    const primary = open[0];
+    if (!primary) return null;
+    // A `surfaces` string is never listed as "more": two stock tutorials on one
+    // route keep the D7 behaviour (the next is offered once the first is dismissed).
+    return { primary, more: open.slice(1).filter((e) => !e.legacy).slice(0, MORE_MAX), reader: paths.reader };
+  }, [config, pathname, search, hash, dismissed, done]);
 
   const hintRef = useRef<HTMLElement>(null);
-  useTutorialHintClearance(hintRef, match !== null);
+  useTutorialHintClearance(hintRef, offer !== null);
 
-  if (!match) return null;
+  if (!offer) return null;
+  const { primary, more, reader } = offer;
 
+  /** Dismisses what is shown: the primary and anything listed under "more", each by its own key. */
   const dismiss = (): void => {
-    const next = [...dismissed, match.id];
+    const next = [...new Set([...dismissed, primary.dismissKey, ...more.map((e) => e.dismissKey)])];
     setDismissed(next);
     try { localStorage.setItem(DISMISS_KEY, JSON.stringify(next)); } catch { /* private mode */ }
   };
 
   return (
-    <aside ref={hintRef} className="tutorial-hint" role="complementary" aria-label={t('hintRegionLabel')}>
-      <span className="tutorial-hint__text">{t('hintLede', { title: match.title })}</span>
-      <Link className="btn-link" to={`/tutorials/${encodeURIComponent(match.id)}`}>{t('hintCta')}</Link>
+    <aside ref={hintRef} className={more.length > 0 ? 'tutorial-hint tutorial-hint--more' : 'tutorial-hint'} role="complementary" aria-label={t('hintRegionLabel')}>
+      <span className="tutorial-hint__text">{t('hintLede', { title: primary.title })}</span>
+      <Link className="btn-link" to={tutorialHref(reader, primary.tutorialId, primary.phase)}>{t('hintCta')}</Link>
       <Button variant="quiet" size="sm" onClick={dismiss}>{t('hintDismiss')}</Button>
+      {more.length > 0 ? (
+        // Closed until asked: the hint never opens anything by itself.
+        <details className="tutorial-hint__more">
+          <summary>{t('hintMore')}</summary>
+          <ul className="tutorial-hint__more-list">
+            {more.map((e) => (
+              <li key={e.dismissKey}>
+                <Link className="btn-link" to={tutorialHref(reader, e.tutorialId, e.phase)}>{e.title}</Link>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
     </aside>
   );
 }

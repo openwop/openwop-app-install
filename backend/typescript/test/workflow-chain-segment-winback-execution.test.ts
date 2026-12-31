@@ -21,6 +21,11 @@
  * at its sign-off gate, which a wait-all parent would (correctly) await forever;
  * the child's own end-to-end path is proven separately by
  * `workflow-chain-campaign-journeys-execution.test.ts`.
+ *
+ * In a workspace with clients (ADR 0955 D1) both chains carry the client their copy was
+ * made for into their FIRST step, with empty run inputs, as an event or schedule start has.
+ * Sabotage: dropping `orgId` from re-engage-contact's `enroll` or segment-winback's
+ * `segment` inputs reds that chain's client case (`client_required` before anything ran).
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -31,6 +36,8 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { getChain, expandChain } from '../src/host/workflowChainPackLoader.js';
 import { registerWorkflow } from '../src/host/workflowsRegistry.js';
+import { createClient } from '../src/features/campaign-ops/clientService.js';
+import { listEnrollments } from '../src/features/campaign-journeys/journeyService.js';
 import type { WorkflowDefinition } from '../src/executor/types.js';
 
 let BASE: string;
@@ -71,13 +78,14 @@ function client(): Client {
 }
 
 let n = 0;
-async function ownerOrg(): Promise<{ owner: Client; orgId: string }> {
+async function ownerOrg(): Promise<{ owner: Client; orgId: string; tenantId: string }> {
   const owner = client();
-  const r = await owner.post('/host/openwop-app/test/login', { email: `swb-${Date.now()}-${n++}@acme.test`, tenantId: `org:swb-${Date.now()}-${n++}` });
+  const tenantId = `org:swb-${Date.now()}-${n++}`;
+  const r = await owner.post('/host/openwop-app/test/login', { email: `swb-${Date.now()}-${n++}@acme.test`, tenantId });
   expect(r.status, JSON.stringify(r.body)).toBe(201);
   const org = await owner.post('/host/openwop-app/orgs', { name: 'Acme' });
   expect(org.status, JSON.stringify(org.body)).toBe(201);
-  return { owner, orgId: (org.body as { orgId: string }).orgId };
+  return { owner, orgId: (org.body as { orgId: string }).orgId, tenantId };
 }
 
 interface RunSnapshot { status: string; error?: { code: string; message: string } }
@@ -200,5 +208,83 @@ describe('campaign-journeys.segment-winback — live fan-out over a real segment
       childContactIds.add(out.contactId as string);
     }
     expect(childContactIds).toEqual(new Set(contactIds)); // one child per member, distinct contactIds
+  });
+});
+
+describe('both chains in a workspace with clients (ADR 0955 D1)', () => {
+  const PICK = 'Put the client this journey is for in `orgId` when you make the copy. If you already did, this copy is from an older version: make it again from the template.';
+
+  /** An agency: `orgId` and `otherOrgId` are both clients. */
+  async function agency(): Promise<{ owner: Client; tenantId: string; orgId: string; otherOrgId: string }> {
+    const { owner, orgId, tenantId } = await ownerOrg();
+    const other = await owner.post('/host/openwop-app/orgs', { name: 'Other' });
+    expect(other.status, JSON.stringify(other.body)).toBe(201);
+    const otherOrgId = (other.body as { orgId: string }).orgId;
+    await createClient({ tenantId, orgId, name: 'Client A', createdBy: 'test' });
+    await createClient({ tenantId, orgId: otherOrgId, name: 'Client B', createdBy: 'test' });
+    return { owner, tenantId, orgId, otherOrgId };
+  }
+  async function contact(owner: Client, name: string, orgId?: string): Promise<string> {
+    const c = await owner.post('/host/openwop-app/crm/contacts', { name, email: `${name}@acme.test`, ...(orgId ? { orgId } : {}) });
+    expect(c.status, JSON.stringify(c.body)).toBe(201);
+    return (c.body as { contactId: string }).contactId;
+  }
+  /** A copy made with `params`, started with NO run inputs. */
+  async function runCopy(owner: Client, chainId: string, params: Record<string, unknown>): Promise<{ snap: RunSnapshot; events: BundleEvent[] }> {
+    const made = await owner.post('/host/openwop-app/workflows/from-chain', { chainId, params });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    const started = await owner.post('/runs', { workflowId: (made.body as { workflowId: string }).workflowId, inputs: {} });
+    expect(started.status, JSON.stringify(started.body)).toBe(201);
+    const runId = (started.body as { runId: string }).runId;
+    const snap = await pollRun(owner, runId);
+    return { snap, events: await bundleEvents(owner, runId) };
+  }
+  /** The run ended at `node`, with the message that says what to do. */
+  function expectRefusedAt(node: string, r: { snap: RunSnapshot; events: BundleEvent[] }): void {
+    expect(r.snap.status, JSON.stringify(r.snap)).toBe('failed');
+    const failed = r.events.filter((e) => e.type === 'node.failed');
+    expect(failed.map((e) => e.nodeId?.endsWith(`_${node}`)), JSON.stringify(failed)).toEqual([true]);
+    expect(JSON.stringify(failed)).toContain(PICK);
+  }
+
+  it('re-engage-contact made for a client enrolls the contact under that client and waits for sign-off', async () => {
+    const { owner, tenantId, orgId } = await agency();
+    const contactId = await contact(owner, 'quiet-client', orgId);
+    const r = await runCopy(owner, 'campaign-journeys.re-engage-contact', { contactId, orgId, senderEmail: 'news@acme.test' });
+    expect(r.snap.status.startsWith('waiting'), JSON.stringify(r)).toBe(true);
+    expect(await listEnrollments(tenantId, 're-engage')).toEqual([expect.objectContaining({ orgId, contactId })]);
+  });
+
+  it('re-engage-contact made for no client is refused at enrollment and enrolls nobody', async () => {
+    const { owner, tenantId, orgId } = await agency();
+    // Assigned to a client, and assigned to nobody: neither may read as "cannot receive it".
+    for (const contactId of [await contact(owner, 'quiet-none', orgId), await contact(owner, 'quiet-unassigned')]) {
+      expectRefusedAt('enroll', await runCopy(owner, 'campaign-journeys.re-engage-contact', { contactId, senderEmail: 'news@acme.test' }));
+    }
+    expect(await listEnrollments(tenantId, 're-engage')).toEqual([]);
+  });
+
+  it('segment-winback made for a client starts one child, for that client\'s contact only; made for no client it starts none', async () => {
+    const { owner, orgId, otherOrgId } = await agency();
+    const mine = await contact(owner, 'seg-mine', orgId);
+    await contact(owner, 'seg-other', otherOrgId);
+    await contact(owner, 'seg-unassigned');
+    const seg = await owner.post('/host/openwop-app/crm/segments', { name: 'Everyone', filters: [] });
+    expect(seg.status, JSON.stringify(seg.body)).toBe(201);
+    const segmentId = (seg.body as { segmentId: string }).segmentId;
+    const childWorkflowId = `wf.stub-reengage-client-${Date.now()}`;
+    registerWorkflow({ workflowId: childWorkflowId, metadata: { name: 'Stub Re-engage' }, variables: [], nodes: [{ nodeId: 'echo', typeId: 'core.noop', config: {} }], edges: [] });
+    const params = { childWorkflowId, segmentId, senderEmail: 'news@acme.test' };
+
+    const bound = await runCopy(owner, 'campaign-journeys.segment-winback', { ...params, orgId });
+    expect(bound.snap.status, JSON.stringify(bound)).toBe('completed');
+    const children = bound.events.filter((e) => e.type === 'node.dispatched');
+    expect(children, JSON.stringify(children)).toHaveLength(1);
+    const echo = (await bundleEvents(owner, children[0]!.payload!.childRunId as string)).find((e) => e.type === 'node.completed' && e.nodeId?.endsWith('echo'));
+    expect(echo?.payload?.outputs).toMatchObject({ contactId: mine, orgId });
+
+    const unbound = await runCopy(owner, 'campaign-journeys.segment-winback', params);
+    expectRefusedAt('segment', unbound);
+    expect(unbound.events.filter((e) => e.type === 'node.dispatched')).toEqual([]);
   });
 });

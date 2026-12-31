@@ -1,7 +1,7 @@
 /**
  * Redirect routes (ADR-1315 P1), org-scoped under the CMS base like their siblings:
  *   list                    → workspace:read
- *   create, change, delete  → host:members:manage (they decide where visitors land)
+ *   create, change, delete, load a file → host:members:manage (they decide where visitors land)
  * Every id is checked against the authorized tenant and org in the service.
  */
 import type { Request } from 'express';
@@ -10,6 +10,8 @@ import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { planExemptScopeOfRequest } from '../../host/operatorPlanExemption.js';
 import { requireCmsScope } from './cmsScope.js';
 import { liveEditGateActive } from './contentApproval.js';
+import { importRedirects } from './redirectImport.js';
+import { siteServing } from './siteServing.js';
 import { createRedirect, deleteRedirect, listRedirects, updateRedirect } from './redirectService.js';
 
 /** An unknown field is refused, so a typo never reads as a saved change. */
@@ -32,7 +34,8 @@ export function registerRedirectRoutes(deps: RouteDeps): void {
   app.get(BASE, async (req, res, next) => {
     try {
       const { orgId, tenantId } = await requireCmsScope(req, 'workspace:read');
-      res.json({ redirects: await listRedirects(tenantId, orgId) });
+      const [redirects, site] = await Promise.all([listRedirects(tenantId, orgId), siteServing(tenantId, orgId)]);
+      res.json({ redirects, site });
     } catch (err) { next(err); }
   });
 
@@ -44,6 +47,16 @@ export function registerRedirectRoutes(deps: RouteDeps): void {
       res.status(201).json(await createRedirect({
         tenantId, orgId, createdBy: user.userId, approvalGateOn, fromPath: body.fromPath, target: body.target, status: body.status,
       }));
+    } catch (err) { next(err); }
+  });
+
+  // Without `plan` this only says what the file would do; with the `plan` it answered, it does it.
+  app.post(`${BASE}/import`, async (req, res, next) => {
+    try {
+      const { user, orgId, tenantId } = await requireCmsScope(req, 'host:members:manage');
+      const body = bodyOf(req, ['csv', 'plan']);
+      const approvalGateOn = await liveEditGateActive(tenantId, orgId, planExemptScopeOfRequest(req, tenantId));
+      res.json(await importRedirects({ tenantId, orgId, actor: user.userId, approvalGateOn, csv: body.csv, ...(body.plan !== undefined ? { plan: body.plan } : {}) }));
     } catch (err) { next(err); }
   });
 

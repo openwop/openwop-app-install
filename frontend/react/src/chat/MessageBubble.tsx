@@ -476,7 +476,7 @@ function MessageBubbleInner({ message, onRegenerate, onFeedback, onBranchFrom, b
         {hasContent(message.content)
           ? <MessageRenderer content={message.content} markdown={!isUser} rendering={isUser ? undefined : message.meta?.rendering} />
           : message.isStreaming && !message.thoughts
-            ? <ThinkingIndicator durationVar={cadence} />
+            ? <ThinkingIndicator durationVar={cadence} waitUntil={message.meta?.providerWaitUntil} />
             // A failed turn renders ONLY its ErrorCard (below): the card's title
             // already says the reply did not arrive, so a second line pointing at
             // it ("see error below") was a box saying look at the next box.

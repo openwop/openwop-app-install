@@ -21,8 +21,8 @@ import { OpenwopError } from '../../types.js';
 import { requireOrgCreate } from '../../routes/accessControl.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { assertOrgScope, isMembershipRootedWorkspace, resolveEffectiveAccess, type Scope } from '../../host/accessControlService.js';
-import { isDurableCaller, isOwnPersonalWorkspace } from '../../host/requestSubject.js';
-import { publicBaseUrl, requireByokManage, requireFeatureEnabled, requireOrgScope, tenantOf } from '../featureRoute.js';
+import { isDurableCaller, isPersonalTenantId } from '../../host/requestSubject.js';
+import { isOrgScopeRefusal, publicBaseUrl, requireByokManage, requireFeatureEnabled, requireOrgScope, tenantOf } from '../featureRoute.js';
 import { clientIp } from '../../host/clientIp.js';
 import { suspendCollaboratorsForOrg } from '../../host/externalCollaborators.js';
 import { resolveCallerUser } from '../users/usersGuards.js';
@@ -70,17 +70,40 @@ async function callerUserId(req: Request): Promise<string> {
   return (await resolveCallerUser(req)).userId;
 }
 
-/** `host:members:manage` on the workspace ROOT row, exactly. */
-export async function isAgencyAdmin(req: Request): Promise<boolean> {
-  const tenantId = tenantOf(req);
-  // An anon sandbox owns its personal tenant too, but it is not an agency admin.
-  if (isOwnPersonalWorkspace(req)) return isDurableCaller(req);
+/** Who the client predicate judges, as plain facts, so a read with no request (ADR-1302)
+ *  asks the same question the routes do. */
+export interface ClientReader { userId?: string; personalTenant?: string; durable: boolean }
+
+async function clientReaderOf(req: Request): Promise<ClientReader> {
+  const personalTenant = personalTenantOf(req);
+  const userId = await callerUserId(req).catch(() => undefined);
+  return { ...(userId ? { userId } : {}), ...(personalTenant ? { personalTenant } : {}), durable: isDurableCaller(req) };
+}
+
+/** What an access read that FAILED (not one that refused) means: `refuse` reads as "no", as
+ *  every client route answers; `throw` is for a read that must not show "no rows" instead. */
+export type OnAccessFault = 'refuse' | 'throw';
+
+async function holdsScope(tenantId: string, userId: string, orgId: string, scope: Scope, onFault: OnAccessFault): Promise<boolean> {
   try {
-    await assertOrgScope(tenantId, await callerUserId(req), tenantId, 'host:members:manage');
+    await assertOrgScope(tenantId, userId, orgId, scope);
     return true;
-  } catch {
+  } catch (err) {
+    if (onFault === 'throw' && !isOrgScopeRefusal(err)) throw err;
     return false;
   }
+}
+
+async function isAgencyAdminReader(tenantId: string, reader: ClientReader, onFault: OnAccessFault): Promise<boolean> {
+  // An anon sandbox owns its personal tenant too, but it is not an agency admin.
+  if (isPersonalTenantId(reader.personalTenant) && reader.personalTenant === tenantId) return reader.durable;
+  if (!reader.userId) return false;
+  return holdsScope(tenantId, reader.userId, tenantId, 'host:members:manage', onFault);
+}
+
+/** `host:members:manage` on the workspace ROOT row, exactly. */
+export async function isAgencyAdmin(req: Request): Promise<boolean> {
+  return isAgencyAdminReader(tenantOf(req), await clientReaderOf(req), 'refuse');
 }
 
 async function requireAgencyAdmin(req: Request): Promise<void> {
@@ -109,18 +132,16 @@ async function requireClientCreator(req: Request): Promise<void> {
  * refuse. Returns a checker so a read over many clients asks "agency admin?" once.
  */
 export async function clientScopeChecker(req: Request): Promise<(orgId: string, scope: Scope) => Promise<boolean>> {
-  const admin = await isAgencyAdmin(req);
-  let subject: string | null | undefined;
+  return clientReaderScopeChecker(tenantOf(req), await clientReaderOf(req), 'refuse');
+}
+
+/** `clientScopeChecker` for a person already resolved. */
+export async function clientReaderScopeChecker(tenantId: string, reader: ClientReader, onFault: OnAccessFault): Promise<(orgId: string, scope: Scope) => Promise<boolean>> {
+  const admin = await isAgencyAdminReader(tenantId, reader, onFault);
   return async (orgId, scope) => {
     if (admin) return true;
-    try {
-      if (subject === undefined) subject = await callerUserId(req).catch(() => null);
-      if (!subject) return false;
-      await assertOrgScope(tenantOf(req), subject, orgId, scope);
-      return true;
-    } catch {
-      return false;
-    }
+    if (!reader.userId) return false;
+    return holdsScope(tenantId, reader.userId, orgId, scope, onFault);
   };
 }
 

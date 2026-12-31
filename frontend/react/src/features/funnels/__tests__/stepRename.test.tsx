@@ -257,3 +257,77 @@ describe('the funnel flow editor', () => {
     expect(addRule[2]).toHaveProperty('disabled', false);
   });
 });
+
+// ADR-1326 D1 (Campaign Studio FUN-04) — a rule by answer and device, and the fallback.
+describe('rules by answer and device', () => {
+  const ASKED: Funnel = {
+    ...FUNNEL,
+    steps: [
+      { stepId: 's1', kind: 'optin', pageId: 'p1', name: 'Quiz', routing: [{ goto: 's3' }] },
+      { stepId: 's2', kind: 'checkout', pageId: 'p1' },
+      { stepId: 's3', kind: 'upsell', pageId: 'p1' },
+    ],
+    answerFields: { s1: [{ key: 'size', label: 'Team size', type: 'select', options: ['Small', 'Large'] }, { key: 'why', label: 'Why now', type: 'text' }], s2: [], s3: [] },
+  };
+  const open = async (funnel: Funnel = ASKED): Promise<void> => { api.getFunnel.mockResolvedValue(funnel); view(); await editorReady(); };
+  const pick = (name: string, value: string): void => { fireEvent.change(screen.getByRole('combobox', { name }), { target: { value } }); };
+  const save = (): void => { fireEvent.click(screen.getByRole('button', { name: /save steps/i })); };
+
+  it('builds a rule from the step\'s own questions, adds a device, and sends both', async () => {
+    await open();
+    pick('Rule 1 condition', 'answers');
+    expect([...(screen.getByRole('combobox', { name: 'Answer 1: question' }) as HTMLSelectElement).options].map((o) => o.text)).toEqual(['Team size', 'Why now']);
+    pick('Answer 1: value', 'Large');
+    pick('Rule 1 condition: also require', 'device');
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Tablet' }));
+    expect((screen.getByRole('combobox', { name: 'Rule 1 condition' }) as HTMLSelectElement).value).toBe('several');
+    save();
+    await waitFor(() => expect(api.updateFunnel).toHaveBeenCalledTimes(1));
+    expect(sentSteps()[0]!.routing).toEqual([{ when: { answers: [{ type: 'equals', left: 'fields.size', right: 'Large' }], device: ['mobile', 'tablet'] }, goto: 's3' }]);
+  });
+
+  it('shows every part of a rule someone else wrote, and removing one keeps the rest', async () => {
+    const when = { outcome: 'accepted' as const, utm: { key: 'source', value: 'news' }, device: ['desktop' as const] };
+    await open({ ...ASKED, steps: [{ ...ASKED.steps[0]!, routing: [{ when, goto: 's3' }] }, ...ASKED.steps.slice(1)] });
+    expect((screen.getByRole('checkbox', { name: 'Computer' }) as HTMLInputElement).checked).toBe(true);
+    expect(screen.getByRole('checkbox', { name: 'Computer' }), 'the last device cannot be cleared').toHaveProperty('disabled', true);
+    expect((screen.getByRole('textbox', { name: 'Link tag' }) as HTMLInputElement).value).toBe('source');
+    fireEvent.click(screen.getByRole('button', { name: 'Remove condition: If UTM matches' }));
+    save();
+    await waitFor(() => expect(api.updateFunnel).toHaveBeenCalledTimes(1));
+    expect(sentSteps()[0]!.routing).toEqual([{ when: { outcome: 'accepted', device: ['desktop'] }, goto: 's3' }]);
+  });
+
+  it('an answer with no value is named and not saved; a step with no form offers no answer rule', async () => {
+    await open();
+    pick('Rule 1 condition', 'answers');
+    pick('Answer 1: question', 'why');
+    expect(screen.getByText('Choose a value this question can have.')).toBeTruthy();
+    save();
+    expect(api.updateFunnel).not.toHaveBeenCalled();
+    cleanup();
+    await open({ ...ASKED, answerFields: { s1: [], s2: [], s3: [] } });
+    const answer = [...(screen.getByRole('combobox', { name: 'Rule 1 condition' }) as HTMLSelectElement).options].find((o) => o.value === 'answers');
+    expect([answer?.disabled, answer?.text]).toEqual([true, 'If they answered (save a page with a form first)']);
+  });
+
+  it('offers a fallback for a later step, never for a checkout, and clearing it sends null', async () => {
+    await open({ ...ASKED, steps: [ASKED.steps[0]!, ASKED.steps[1]!, { ...ASKED.steps[2]!, whenUnavailable: 's1' }] });
+    const fallbacks = screen.getAllByRole('combobox', { name: 'While this page is not published, send visitors to' }) as HTMLSelectElement[];
+    expect(fallbacks, 'not the first step, not the checkout').toHaveLength(1);
+    expect([fallbacks[0]!.value, fallbacks[0]!.options[0]!.text]).toEqual(['s1', 'Nowhere: this step is never skipped']);
+    fireEvent.click(screen.getByRole('button', { name: 'Flow' }));
+    await screen.findByRole('group', { name: /funnel flow/i });
+    expect(screen.getByText('if not published')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'List' }));
+    fireEvent.change(screen.getByRole('combobox', { name: 'While this page is not published, send visitors to' }), { target: { value: '' } });
+    save();
+    await waitFor(() => expect(api.updateFunnel).toHaveBeenCalledTimes(1));
+    expect(sentSteps()[2]).toEqual({ stepId: 's3', kind: 'upsell', pageId: 'p1', whenUnavailable: null });
+    cleanup();
+    // The server refuses a new one on the first step: one it already has is kept or cleared.
+    await open({ ...ASKED, steps: [{ ...ASKED.steps[0]!, whenUnavailable: 's3' }, ASKED.steps[1]!, { ...ASKED.steps[2]!, whenUnavailable: 's1' }] });
+    const [first, later] = screen.getAllByRole('combobox', { name: 'While this page is not published, send visitors to' }) as HTMLSelectElement[];
+    expect([[...first!.options].map((o) => o.value), [...later!.options].map((o) => o.value)]).toEqual([['', 's3'], ['', 's1', 's2']]);
+  });
+});

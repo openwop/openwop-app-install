@@ -385,6 +385,12 @@ export async function listPlans(tenantId: string, orgId: string): Promise<Produc
     .sort((a, b) => b.generatedAt.localeCompare(a.generatedAt));
 }
 
+/** ADR-1302 — every plan of a tenant, newest first (the campaign calendar). The caller
+ *  filters by client access. */
+export async function listTenantPlans(tenantId: string): Promise<ProductionPlan[]> {
+  return (await plans.listForTenantIndexed(tenantId)).sort((a, b) => b.generatedAt.localeCompare(a.generatedAt));
+}
+
 export async function getPlan(tenantId: string, orgId: string, planId: string): Promise<ProductionPlan | null> {
   const p = await plans.get(planId);
   return p && p.tenantId === tenantId && p.orgId === orgId ? p : null;
@@ -850,3 +856,14 @@ export async function exportProductionSubject(tenantId: string, subjectKey: stri
 }
 const rowsIds = (rows: readonly Record<string, unknown>[]): string[] => rows.map((r) => String(r.vendorId));
 registerSubjectExporter(exportProductionSubject, { mirrors: ['eraseProductionSubject'] });
+
+/** ADR 1227 P5 (PRV-7) — the production business export: the workspace's vendors
+ *  and production plans, read through each store's tenant index with the tenant
+ *  re-checked on every row. Read only. */
+export async function exportProductionData(tenantId: string): Promise<{ vendors: Vendor[]; plans: ProductionPlan[] }> {
+  if (!tenantId) return { vendors: [], plans: [] };
+  return {
+    vendors: (await vendors.listForTenantIndexed(tenantId)).filter((v) => v.tenantId === tenantId),
+    plans: (await plans.listForTenantIndexed(tenantId)).filter((p) => p.tenantId === tenantId),
+  };
+}

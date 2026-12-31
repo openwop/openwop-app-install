@@ -115,13 +115,13 @@ export const messages = {
   // RoleCatalogPanel
   roleCatalogHeading: 'Role catalog',
   roleCatalogIntro:
-    'Built-in roles and the scopes they grant. Bare scopes are OpenWOP protocol scopes; host: scopes manage this org/team/member surface.',
+    'Built-in roles and the scopes they grant. Bare scopes are OpenWOP protocol scopes. Most host: scopes manage the workspace, and only admins and owners have them. A few, such as commenting, publishing pages and approving ad spend, can also go to a custom role.',
 
   // CustomRolesPanel
   customRolesHeading: 'Custom roles',
   customRolesHeadingSuffix: '· define your own',
   customRolesIntro:
-    'Bundle any scopes into a named role, then assign it to members and groups exactly like a built-in role.',
+    'Bundle the scopes below into a named role, then assign it to members and groups like a built-in role. Scopes that manage the workspace, such as people, roles, keys and billing, stay with admins and owners, so they are not listed.',
   newRolePlaceholder: 'New role name',
   newRoleAriaLabel: 'New custom role name',
   createRole: 'Create role',
@@ -130,13 +130,16 @@ export const messages = {
   roleStarterPublisher: "Publisher",
   roleStarterReviewer: "Reviewer",
   roleStarterDesigner: "Designer",
-  roleStarterSpender: "Spender",
+  roleStarterSpender: "Ad spend approver",
   scopeContentPublish: "Publish pages: publish, schedule, take down, roll back and approve pages",
   scopeContentDesign: "Change how pages and sites look",
   scopeAdsSpend: "Approve ad spend",
   scopeCommentsWrite: "Comment and annotate",
   noCustomRolesYet: 'No custom roles yet.',
   deleteRoleAriaLabel: 'Delete role {{name}}',
+  editRoleAriaLabel: 'Edit role {{name}}',
+  roleNameAriaLabel: 'Role name',
+  editingRoleNote: 'Editing {{name}}. Changes apply to everyone who has this role, directly or through a group.',
   noScopes: 'no scopes',
 
   // Built-in role display labels (codes are persisted wire data; these are UI copy)

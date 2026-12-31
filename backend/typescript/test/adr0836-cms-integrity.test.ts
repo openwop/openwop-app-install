@@ -648,7 +648,7 @@ describe('ADR 1368 — suggested changes to an open page', () => {
       [{ sectionId: o.heroId, path: 'nonsense', expected: '', value: 'X' }, 'unknown_field'],
       [{ sectionId: 'sec:gone', path: 'heading', expected: '', value: 'X' }, 'section_not_found'],
       [{ sectionId: o.faqId, path: 'items/7/a', expected: '', value: 'X' }, 'no_such_place'],
-      [{ sectionId: o.heroId, path: 'heading', expected: 'Old headline', value: 'x'.repeat(5000) }, 'not_kept'],
+      [{ sectionId: o.heroId, path: 'heading', expected: 'Old headline', value: 'x'.repeat(5000) }, 'refused'],
       [{ sectionId: o.heroId, path: 'heading', expected: 'Old headline', value: 'Old headline' }, 'no_change'],
     ];
     for (const [change, reason] of bad) {

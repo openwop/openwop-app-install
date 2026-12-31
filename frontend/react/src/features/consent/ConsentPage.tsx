@@ -24,7 +24,7 @@ import { DownloadIcon, GlobeIcon, LockIcon, SaveIcon, ShieldIcon, TrashIcon, Unl
 import {
   ConsentApiError, READMIT_ATTESTATION_MIN_CHARS,
   type RegionLookup,
-  deleteSubject, exportSubjectData, getAccess, getPolicy, getSubject, listOrgs, listRecords, readmitSubject, setPolicy,
+  deleteSubject, exportSubjectData, getAccess, getPolicy, getSubject, heldChargeKey, listOrgs, listRecords, readmitSubject, setPolicy, stopSubjectCharges,
   type ConsentChange, type ConsentPolicy, type ConsentRecord, type DefaultMode, type LegalHold, type Org, type SubjectErasureResult,
 } from './consentClient.js';
 import { ReadmitSubjectDialog } from './ReadmitSubjectDialog.js';
@@ -262,7 +262,7 @@ export function ConsentPage(): JSX.Element {
   // when THAT read failed the hold Notice never appeared, so the only trace of
   // the refusal was six seconds of toast. Org-scoped like the receipt; cleared
   // only by a later erasure outcome for the same org.
-  const [heldRefusal, setHeldRefusal] = useState<{ orgId: string; subjectKey: string } | null>(null);
+  const [heldRefusal, setHeldRefusal] = useState<{ orgId: string; subjectKey: string; chargeKey: ReturnType<typeof heldChargeKey>; stopOnly: boolean } | null>(null);
   // ADR 0657 D7 — re-admit. `readmit` is the open dialog (the subject it is
   // for); the outcome persists on the page like the receipt does, because a
   // re-admit is a governance decision the operator may have to show later.
@@ -391,9 +391,6 @@ export function ConsentPage(): JSX.Element {
   const doErase = useCallback(async (override?: string) => {
     const key = (override ?? lookupKey).trim();
     if (!orgId || !key) return;
-    // CONS-4 — never open the confirm for an action the server will refuse.
-    // The exit is stated in the Notice above the panel, not left to be guessed.
-    if (legalHold) { toast.error(t('legalHoldEraseDisabled')); return; }
     // CONS-G2 — the confirm named the key and nothing else. This deletes the
     // consent record AND fans out to every registered feature eraser across
     // every LINKED identity key (a CDP session key and a CRM contact id for the
@@ -404,7 +401,14 @@ export function ConsentPage(): JSX.Element {
     // CONS-UX-32 — the subject key is TYPED to arm the button: the blast radius
     // of this action is every feature store, across every linked identity key,
     // and it cannot be undone (SET-R2-1's threshold for type-to-confirm).
-    if (!(await confirm({ title: t('eraseConfirm', { subjectKey: key }), body: t('eraseConfirmBody'), danger: true, typeToConfirm: key }))) return;
+    // ADR 1328 D7 — under a legal hold the button only stops the person's charges. What
+    // the confirm promises and what is sent are decided HERE, together: if the hold is
+    // lifted while the dialog is open, the request must still not be an erasure.
+    const stopOnly = legalHold !== null;
+    if (!(await confirm({
+      title: stopOnly ? t('heldStopConfirm', { subjectKey: key }) : t('eraseConfirm', { subjectKey: key }),
+      body: stopOnly ? t('heldStopConfirmBody') : t('eraseConfirmBody'), danger: true, typeToConfirm: key,
+    }))) return;
     // CONS-UX-29 — deliberately NOT `setReceipt(null)` here. The previous
     // receipt stays mounted (busy) until the new one replaces it, so a retry
     // does not blank the evidence mid-flight, and the Retry control the
@@ -412,6 +416,12 @@ export function ConsentPage(): JSX.Element {
     refocusRetry.current = typeof document !== 'undefined' && document.activeElement === retryRef.current;
     setErasing(true);
     try {
+      if (stopOnly) {
+        // An answer this build does not know claims nothing was stopped.
+        setHeldRefusal({ orgId, subjectKey: key, chargeKey: heldChargeKey(await stopSubjectCharges(orgId, key)) ?? 'heldChargesFailed', stopOnly });
+        load(orgId);
+        return;
+      }
       const result = await deleteSubject(orgId, key);
       setLookup(null);
       setHeldRefusal(null);
@@ -451,9 +461,10 @@ export function ConsentPage(): JSX.Element {
       // CONS-UX-33 — a hold refusal persists on the page (announced by the
       // Notice itself, assertively — a failed action). No toast: same live
       // region, and the Notice outlives it.
-      if (held) setHeldRefusal({ orgId, subjectKey: key });
+      if (held) setHeldRefusal({ orgId, subjectKey: key, chargeKey: heldChargeKey(e.details), stopOnly: false });
+      else if (stopOnly && e instanceof ConsentApiError && e.details.reason === 'no_legal_hold') { setHeldRefusal(null); toast.error(t('heldStopNoHold')); }
       else if (!refusedAsMember(e)) toast.error(msg || t('eraseFailed'));
-      // Re-read so the Notice appears and the control locks for the next click.
+      // Re-read so the Notice appears and the control changes for the next click.
       load(orgId);
     }
     finally { setErasing(false); }
@@ -727,22 +738,25 @@ export function ConsentPage(): JSX.Element {
                 <Button
                   type="button"
                   variant="danger"
-                  disabled={!lookupKey.trim() || legalHold != null}
+                  disabled={!lookupKey.trim()}
                   className={erasing ? 'is-disabled' : undefined}
                   aria-disabled={erasing || undefined}
                   aria-busy={erasing || undefined}
-                  title={legalHold ? t('legalHoldEraseDisabled') : undefined}
                   onClick={() => void doErase()}
-                ><TrashIcon /> {t('erase')}</Button>
+                >{legalHold ? t('heldStop') : <><TrashIcon /> {t('erase')}</>}</Button>
               </div>
             </form>
             )}
             {/* CONS-UX-33 — the refused state outlives the request and the
                 policy re-read that follows it. */}
             {heldRefusal && heldRefusal.orgId === orgId ? (
-              <Notice variant="error" announce={t('eraseFailedHeld')}>
-                <strong>{t('eraseRefusedHeldTitle')}</strong>{' '}
-                {t('eraseRefusedHeldBody', { subjectKey: heldRefusal.subjectKey })}
+              <Notice
+                variant={heldRefusal.stopOnly && (heldRefusal.chargeKey === 'heldChargesStopped' || heldRefusal.chargeKey === 'heldChargesNone') ? 'warning' : 'error'}
+                announce={[t(heldRefusal.stopOnly ? 'heldStopDoneTitle' : 'eraseFailedHeld'), heldRefusal.chargeKey ? t(heldRefusal.chargeKey) : ''].join(' ').trim()}
+              >
+                <strong>{t(heldRefusal.stopOnly ? 'heldStopDoneTitle' : 'eraseRefusedHeldTitle')}</strong>{' '}
+                {t(heldRefusal.stopOnly ? 'heldStopDoneBody' : 'eraseRefusedHeldBody', { subjectKey: heldRefusal.subjectKey })}
+                {heldRefusal.chargeKey ? <>{' '}{t(heldRefusal.chargeKey)}</> : null}
               </Notice>
             ) : null}
             {/* CONS-UX-30 — the receipt ANNOUNCES (politely; a success or a

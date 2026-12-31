@@ -39,6 +39,8 @@ import { mintPresentRemoteToken, presentOutlineFor } from '../host/presentRemote
 import { canvasReadAllowed, canvasWriteAllowed, createCanvasForTenant, getCanvasForTenant, updateCanvasForTenant, deleteCanvasForTenant, listCanvasVersions, getCanvasVersion, restoreCanvasVersion, type CanvasRecordView } from '../host/canvasSurface.js';
 import { seedCanvasFromArtifact } from '../host/canvasFromArtifact.js';
 import { getRunArtifact } from '../host/runArtifactStore.js';
+import { mayReadGatePreview } from '../host/interruptAuthority.js';
+import { interruptReadCtx } from '../routes/interrupts.js';
 import { loadReadableRun } from '../host/runAccess.js';
 import { registerCollabCanvasType } from '../host/collab/collabRegistry.js';
 import { registerCanvasTypeOwner } from '../host/canvasTypeOwnership.js';
@@ -313,8 +315,11 @@ export function registerCanvasEditorRoutes(deps: RouteDeps, cfg: CanvasEditorRou
       const { user, orgId, tenantId } = await authz(req, 'workspace:write');
       const body = (req.body ?? {}) as Record<string, unknown>;
       const artifactKey = requireString(body.artifactKey, 'artifactKey');
+      const artifact = await getRunArtifact(artifactKey);
+      // #4543 — a draft waiting at a gate opens for whoever may read that gate.
+      if (artifact?.role === 'gate-preview' && artifact.tenantId === tenantId
+        && !(await mayReadGatePreview(deps.storage, artifact, () => interruptReadCtx(req, tenantId)))) throw notFound(artifactKey);
       if (cfg.defaultOwnerToCaller) {
-        const artifact = await getRunArtifact(artifactKey);
         if (!artifact || artifact.tenantId !== tenantId) throw notFound(artifactKey);
         await loadReadableRun(req, deps.storage, artifact.runId, { streamToken: false });
       }

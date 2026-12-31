@@ -97,5 +97,5 @@ describe('work that outlives a request, or starts at boot, carries its tenant', 
     expect(second.healed).toBe(true);
     expect(seen.map((s) => s.method)).toEqual(expect.arrayContaining(['deleteRun', 'appendEventsBatch', 'insertRun']));
     expect(seen.filter((s) => s.tenantId !== SHOWCASE_TENANT)).toEqual([]);
-  });
+  }, 60_000); // seeds the showcase twice: past the default 15 s in two full gates on the CI VM
 });

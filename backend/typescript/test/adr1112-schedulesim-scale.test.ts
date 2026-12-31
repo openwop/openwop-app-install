@@ -209,7 +209,8 @@ describe('ADR 1112 P2 — the D5 size measurement', () => {
     expect(() => validateSections([sim('s1'), sim('s2'), sim('s3')], '')).not.toThrow();
   });
   it('keeps at most 1,500 decisions', () => {
-    expect((v(big(1_600)).data.decisions as Raw[]).length).toBe(1_500);
+    expect((v(big(1_500)).data.decisions as Raw[]).length).toBe(1_500);
+    expect(() => v(big(1_501))).toThrow(/`decisions` has 1501 items and holds at most 1500/);
   });
 });
 

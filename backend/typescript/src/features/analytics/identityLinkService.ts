@@ -268,3 +268,10 @@ export async function sessionsForContact(
 }
 
 export async function __resetIdentityLinks(): Promise<void> { await links.__clear(); invalidateLinksSnapshot(); }
+
+/** ADR 1227 P5 (PRV-7) — one export page of the links from anonymous sessions to CRM
+ *  contacts. Keys begin with `${tenantId}::`; the tenant is re-checked. Read only. */
+export async function exportIdentityLinksPage(tenantId: string, after: string | undefined, limit: number): Promise<{ items: IdentityLink[]; lastId?: string }> {
+  const got = await links.listByPrefixPage(`${tenantId}::`, { limit, ...(after !== undefined ? { afterId: after } : {}) });
+  return { items: got.items.filter((l) => l.tenantId === tenantId), ...(got.lastId ? { lastId: got.lastId } : {}) };
+}

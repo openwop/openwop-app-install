@@ -23,18 +23,25 @@
  */
 import { OpenwopError } from '../types.js';
 import {
-  createCollabProposalApproval, eraseApprovalSubject, getApproval, redactRejectedCollabProposal, registerCollabProposalApprovalHandler, reopenApproval, resolveApproval,
+  createCollabProposalApproval, eraseApprovalSubject, getApproval, recordCollabAboutChoice, redactRejectedCollabProposal, type CollabAboutChoice, registerCollabProposalApprovalHandler, reopenApproval, resolveApproval,
   type PendingApproval,
 } from './approvalService.js';
 import { resolveEffectiveAccess } from './accessControlService.js';
 import { getGrant, registerCollaboratorEraseHook, type GrantUse } from './externalCollaborators.js';
 import { checkProposals, clientProjectTool, type ClientProposeTool, type ClientToolScope } from './clientProjectTools.js';
+import { aboutKindChoosable, listAboutOptions, resolveMessageAbout, type AboutOption, type AboutReader } from './messageAbout.js';
+import { levelSatisfies, resolveSubjectAccess } from './subjectAccess.js';
+import type { Subject } from './subject.js';
 import { createLogger } from '../observability/logger.js';
 
 const log = createLogger('host.collabProposals');
 const DECIDE_SCOPE = 'workspace:write';
 
-export interface HeldProposals { held: number; duplicates: number; groupKeys: string[] }
+export interface HeldProposals {
+  held: number; duplicates: number; groupKeys: string[];
+  /** How many carry the turn's `about` link (ADR 1099 D13), sent before or now. */
+  linked: number;
+}
 
 /** Run a propose tool and hold what it returns. Writes nothing but the approvals.
  *  No `runId`: a section's button made the proposal, not a turn (ADR 1099 D12). */
@@ -42,6 +49,7 @@ export async function holdProposals(use: GrantUse, tool: ClientProposeTool, scop
   const proposals = checkProposals(tool.id, await tool.run(scope, input));
   let held = 0;
   let duplicates = 0;
+  let linked = 0;
   for (const p of proposals) {
     const r = await createCollabProposalApproval({
       tenantId: use.tenantId,
@@ -56,13 +64,15 @@ export async function holdProposals(use: GrantUse, tool: ClientProposeTool, scop
         summary: p.summary,
         payload: p.payload,
         ...(runId ? { runId } : {}),
+        ...(p.linkAbout && scope.turn?.about ? { about: scope.turn.about } : {}),
         ...(scope.audience ? { audience: scope.audience } : {}),
         ...(use.collaborator.displayName ? { collaboratorLabel: use.collaborator.displayName.slice(0, 120) } : {}),
       },
     });
     if (r.created) held += 1; else duplicates += 1;
+    if (r.approval.collabProposal?.about) linked += 1;
   }
-  return { held, duplicates, groupKeys: [...new Set(proposals.map((p) => p.groupKey))] };
+  return { held, duplicates, linked, groupKeys: [...new Set(proposals.map((p) => p.groupKey))] };
 }
 
 function scopeFromApproval(a: PendingApproval): ClientToolScope | null {
@@ -76,11 +86,46 @@ function scopeFromApproval(a: PendingApproval): ClientToolScope | null {
   };
 }
 
+/** The member as a reader of this proposal's items, or null when they may not read its
+ *  project (ADR 1118: wider than who may decide) or no person is behind the call. */
+async function memberReader(a: PendingApproval, subjectRef: string | undefined, userId: string | undefined): Promise<(AboutReader & { as: 'member' }) | null> {
+  const p = a.collabProposal;
+  if (!p || !a.orgId || !userId) return null;
+  const level = await resolveSubjectAccess(a.tenantId, { kind: p.resource.kind, id: p.resource.id } as Subject, subjectRef);
+  if (level === null || !levelSatisfies(level, 'read')) return null;
+  return { as: 'member', userId, tenantId: a.tenantId, orgId: a.orgId, resourceKind: p.resource.kind, resourceId: p.resource.id };
+}
+
+/** ADR 1099 D13 — the items a member may link a waiting message to. The caller has
+ *  already checked that they may see the approval. */
+export async function collabAboutOptions(tenantId: string, approvalId: string, who: { subjectRef: string | undefined; userId: string | undefined }, query?: string): Promise<{ options: AboutOption[]; more: boolean }> {
+  const none = { options: [], more: false };
+  const a = await getApproval(approvalId);
+  if (!a || a.tenantId !== tenantId || a.kind !== 'collab-proposal' || a.status !== 'pending') return none;
+  const tool = clientProjectTool(a.collabProposal?.toolId ?? '');
+  if (tool?.effect !== 'propose' || !tool.takesAbout) return none;
+  const reader = await memberReader(a, who.subjectRef, who.userId);
+  const author = scopeFromApproval(a);
+  return reader && author ? listAboutOptions(reader, author, query) : none;
+}
+
+/** Refuse a choice the member, or the person who wrote the message, may not see: the
+ *  client's own thread will show it. Runs before the row is consumed. */
+async function checkAboutChoice(a: PendingApproval, tool: ClientProposeTool, scope: ClientToolScope, decidedBy: string, choice: CollabAboutChoice): Promise<void> {
+  const refuse = (message: string, reason: string): never => { throw new OpenwopError('validation_error', message, 422, { approvalId: a.approvalId, field: 'about', reason }); };
+  if (!tool.takesAbout) refuse('This proposal cannot be linked to an item.', 'about_not_supported');
+  if (!choice.about) return;
+  if (!aboutKindChoosable(choice.about.kind)) refuse('Items of this kind cannot be chosen.', 'about_not_supported');
+  const reader = await memberReader(a, decidedBy, choice.userId);
+  if (!reader || !(await resolveMessageAbout(reader, choice.about))) refuse('That item was not found.', 'about_not_found');
+  if (!(await resolveMessageAbout({ as: 'collaborator', scope }, choice.about))) refuse('The person who sent this cannot see that item.', 'about_not_shared');
+}
+
 export async function decideCollabProposal(
   tenantId: string,
   approvalId: string,
   outcome: 'approved' | 'rejected',
-  opts: { decidedByUserId?: string; note?: string },
+  opts: { decidedByUserId?: string; note?: string; aboutChoice?: CollabAboutChoice },
 ): Promise<{ approval: PendingApproval; changed: boolean } | null> {
   const approval = await getApproval(approvalId);
   if (!approval || approval.tenantId !== tenantId || approval.kind !== 'collab-proposal' || !approval.collabProposal || !approval.orgId) return null;
@@ -94,10 +139,14 @@ export async function decideCollabProposal(
     throw new OpenwopError('forbidden_scope', `Missing required scope: ${DECIDE_SCOPE}`, 403, { requiredScope: DECIDE_SCOPE });
   }
 
+  // Decided already, as this read saw it. A failed apply can reopen the row before the
+  // CAS below, which would then succeed with none of these checks having run.
+  if (approval.status !== 'pending') return { approval, changed: false };
+
   const scope = scopeFromApproval(approval);
   const tool = clientProjectTool(p.toolId);
   // The tool may name who decides (both verbs). A fault refuses, like a no.
-  if (tool?.effect === 'propose' && tool.mayDecide && scope && approval.status === 'pending') {
+  if (tool?.effect === 'propose' && tool.mayDecide && scope) {
     const decide = tool.mayDecide;
     const allowed = await decide(scope, { userId: decidedBy }).catch(() => false);
     if (!allowed) {
@@ -105,7 +154,7 @@ export async function decideCollabProposal(
       throw new OpenwopError('forbidden', `Only ${who} can decide this proposal.`, 403, { approvalId, reason: 'collab_not_decider', ...(tool.deciderLabel ? { decider: tool.deciderLabel } : {}) });
     }
   }
-  if (outcome === 'approved' && approval.status === 'pending') {
+  if (outcome === 'approved') {
     // The collaborator's access must still hold: a revoked or expired grant's
     // proposals are not applied (a member can still reject them).
     const grant = await getGrant(tenantId, approval.orgId, p.grantId);
@@ -115,6 +164,7 @@ export async function decideCollabProposal(
     if (!tool || tool.effect !== 'propose' || !scope) {
       throw new OpenwopError('conflict', 'The tool that made this proposal is not available on this host.', 409, { approvalId, reason: 'collab_tool_unavailable' });
     }
+    if (opts.aboutChoice) await checkAboutChoice(approval, tool, scope, decidedBy, opts.aboutChoice);
   }
 
   const lock = await resolveApproval(approvalId, {
@@ -134,13 +184,26 @@ export async function decideCollabProposal(
   }
 
   try {
-    await (tool as ClientProposeTool).apply(scope as ClientToolScope, p.payload, { approvalId, decidedBy });
+    // D13 — asked again for the person who sent it: the item may be gone, or no
+    // longer theirs to see, since they wrote. The message still lands, unlinked.
+    // A member's own choice was checked above and stands in its place.
+    const about = opts.aboutChoice ? opts.aboutChoice.about ?? undefined : p.about && (await resolveMessageAbout({ as: 'collaborator', scope: scope as ClientToolScope }, p.about)) ? p.about : undefined;
+    await (tool as ClientProposeTool).apply(scope as ClientToolScope, p.payload, { approvalId, decidedBy, ...(about ? { about } : {}) });
   } catch (err) {
     log.warn('collab_proposal_apply_failed', { approvalId, tool: p.toolId, error: err instanceof Error ? err.message : String(err) });
     await reopenApproval(approvalId);
     // The adopter's own refusal (a 4xx it chose) reaches the member as it is.
     if (err instanceof OpenwopError && err.httpStatus >= 400 && err.httpStatus < 500) throw err;
     throw new OpenwopError('internal_error', 'The proposal could not be applied. It is still waiting for review.', 500, { approvalId });
+  }
+  if (opts.aboutChoice) {
+    const { about } = opts.aboutChoice;
+    const kept = await recordCollabAboutChoice(tenantId, approvalId, about).catch((err: unknown) => {
+      log.warn('collab_about_choice_record_failed', { approvalId, error: err instanceof Error ? err.message : String(err) });
+      return null;
+    });
+    // The audit reads this row: it names the choice even when the record failed.
+    return { approval: kept ?? { ...lock.approval, collabProposal: { ...p, aboutChosen: about } }, changed: true };
   }
   return { approval: lock.approval, changed: true };
 }

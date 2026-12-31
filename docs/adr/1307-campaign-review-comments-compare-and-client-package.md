@@ -56,6 +56,17 @@ second portal, a second inbox, a second comment system.
 own read and org check, with the owner's toggle as `featureId`. A campaign brief needs no
 target: its comments belong to the campaign.
 
+> **CORRECTED 2026-12-25:** these four are not entries in the `TARGETS` map. That map
+> lives in `comments`, which a core-only build compiles, so each entry pulled its owner's
+> package into core (ADR 1241 D6 refuses that). Each owner registers its target instead.
+>
+> **CORRECTED 2026-12-27:** they register through `registerCommentTarget` (ADR 0881 D11,
+> #7861), so the names follow its `<featureId>.<name>` rule:
+> `campaign-orchestration.campaign`, `campaign-orchestration.channel`, `email.template`
+> and `funnels.funnel`. Read the short names below as these. Each owner deletes its
+> threads with its row. The Comments page lists the four (`FEATURE_RESOURCE_TYPES`), so a
+> notification opens there. The checks, pins and toggles are as decided here.
+
 `email_template` takes `element` pins on `subject` and `body` at its current version.
 `campaign_channel` takes `element` pins on a draft field, with the run id as
 `subjectVersion`: a new draft makes old pins "on an earlier draft", never moved.

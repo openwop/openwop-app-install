@@ -85,5 +85,7 @@ export function registerDefaultArtifactRenderers(): void {
   // ADR 0153 Phase 4 — cad canvas (parametric solids → orthographic SVG projection).
   registerArtifactRenderer({ artifactTypeId: 'canvas.cad', editable: false, Component: CadPreview });
   registerArtifactRenderer({ artifactTypeId: 'canvas.cad.bom', editable: false, Component: BomPreview });
+  // ADR 1251 — the `community.*` viewer is registered by the ui-plugins feature itself
+  // (features/ui-plugins/routes.tsx), so a distribution without that feature ships none of it.
   registered = true;
 }

@@ -15,6 +15,8 @@ import { registerGrantAssetLookup } from '../../host/grantViewSections.js';
 import { registerSocialImageResolver } from '../../host/socialAdapter.js';
 import { backfillServeTokenIndexStep, clearUsageForRef, getAsset, imageFactsOfServeToken, orgOfServeTokenIndexed, ownerOfServeTokenIndexed, readAssetForGrant } from './mediaService.js';
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportMediaData } from './mediaService.js';
 import { registerMediaRoutes } from './routes.js';
 import { registerImageGenRoutes } from './imageGenRoutes.js';
 import { registerMediaAgentTools } from './agentTools.js';
@@ -31,6 +33,7 @@ export const mediaFeature: BackendFeature = {
   // asset with lineage. Always-on ⇒ ungated at the surface seam (ADR 0027).
   surface: { id: 'media', build: buildMediaSurface },
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('media', exportMediaData); // ADR 1227 P5
     // ADR 1122 P1c — the asset serve route's org floor reads the library's own token index.
     // ADR 1211 D6 — `ownerOf`: the same point read, for the owner backfill's `library` source.
     registerAssetOrgResolver({ orgOf: orgOfServeTokenIndexed, ownerOf: ownerOfServeTokenIndexed, backfillStep: (cursor) => backfillServeTokenIndexStep(cursor) });

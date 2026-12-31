@@ -14,7 +14,7 @@ import type { BrandEditCheck } from '../../host/siteBrand.js';
 import { createLogger } from '../../observability/logger.js';
 import { OpenwopError } from '../../types.js';
 import {
-  assertLiveUnmoved, assertNoPublishBlockers, assertResolvedPageFits, canonicalJson, getPage, listPages, liveDraftIdFor, markForRelease, settleReleasePage, unlockPage, type Page,
+  assertLiveUnmoved, blockersToday, canonicalJson, getPage, listPages, liveDraftIdFor, markForRelease, settleReleasePage, unlockPage, type Page,
 } from './cmsService.js';
 import {
   frozenItems, frozenOf, getRelease, itemKey, openReleaseOf, releases, releaseTimers, replacedKey, replacedOf, SITE_STYLE_ITEM, versionAfter,
@@ -56,9 +56,8 @@ export async function setTimer(r: SiteRelease, atMs: number): Promise<void> {
 
 /** Whether this page can be shown to visitors. */
 async function contentProblem(page: Page): Promise<ReleaseProblemReason | null> {
-  try { assertNoPublishBlockers(page); } catch { return 'publish_blocked'; }
-  try { await assertResolvedPageFits(page); } catch { return 'too_large'; }
-  return null;
+  const blockers = await blockersToday(page);
+  return blockers.length === 0 ? null : blockers.some((b) => b.rule === 'too_large') ? 'too_large' : 'publish_blocked';
 }
 async function heldElsewhere(page: Page, releaseId: string): Promise<boolean> {
   const holder = await openReleaseOf(page);

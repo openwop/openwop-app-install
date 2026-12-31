@@ -39,6 +39,28 @@ export const RLS_ROUTE_REPLAYED: readonly string[] = [
   // ADR 1254 P1 — GET /workflows/:id/population (routes/workflows.ts), reached by
   // the replay's workflow routes with the caller's tenant and no refusal.
   'countActiveRunsByNode',
+  // ADR 1185 ISO-10 batch 10 — the workspace file routes (`routes/workspace.ts`),
+  // read, written and deleted under the caller's tenant by the cross-tenant
+  // route cases, with no refusal.
+  'deleteWorkspaceFile', 'getWorkspaceFile', 'putWorkspaceFile',
+  'isRunMetadataFlagSet', // ADR 0787 D5: the executor, before every step of every run above
+];
+
+/**
+ * ADR 1185 group 2, step three — the 36 group-2 methods case 19 of
+ * `adr1185-enforce-postgres-live` calls with `events`, `interrupts`,
+ * `invocation_log`, `invocation_claim`, `webhooks`, `webhook_deliveries` and
+ * `audit_log` enforced. Kept apart because cases 4 to 6 run before group 2 is
+ * enforced, and their pin compares against the list without these.
+ */
+export const RLS_DIRECT_VERIFIED_GROUP2: readonly string[] = [
+  'appendAudit', 'backfillAuditTenant', 'blankTerminalDeliverySecrets', 'claimDueWebhookDeliveries', 'countAuditRows', 'deleteWebhook',
+  'enqueueWebhookDelivery', 'findFirstEventByPayload', 'getInterrupt', 'getInterruptByNode', 'getInterruptByToken', 'getInvocation',
+  'getInvocationLlmCacheKey', 'getLatestInvocation', 'getMaxSequence', 'getResolvedInterruptByKey', 'getWebhook', 'insertWebhook',
+  'listAudit', 'listEvents', 'listOpenInterrupts', 'listOpenInterruptsAll', 'listRunEffects', 'listTenantsWithUnknownWebhookCreators',
+  'listWebhookDeliveries', 'listWebhooks', 'markWebhookDeliveryDelivered', 'pruneWebhookDeliveries', 'releaseInvocationClaim',
+  'rescheduleWebhookDelivery', 'resolveInterrupt', 'retireExpiredWebhookSecrets', 'retryWebhookDelivery', 'rotateWebhookSecret',
+  'runLogClosedBy', 'setWebhookCreator',
 ];
 
 export const RLS_DIRECT_VERIFIED: readonly string[] = [
@@ -47,11 +69,13 @@ export const RLS_DIRECT_VERIFIED: readonly string[] = [
   'claimRunExecution', 'clearRunRemoval', 'completeDispatchOutbox', 'completeIdempotentResponse', 'countAdmissionHolding', 'countPrunableEngineRows',
   'countRowsMissingTenant', 'countTenantData', 'createChatSession', 'deleteAllTenantData', 'deleteChatSession', 'deleteOrphanAgentRunActivity', 'deleteRun',
   'deleteWorkspaceFile', 'dispatchOutboxStats', 'getChatSession', 'getDispatchOutbox', 'getRun', 'getRunsByIds', 'getWorkspaceFile',
-  'hasRunForWorkflow', 'insertInterrupt', 'insertRun', 'listAgentRunActivity', 'listChatMessagesByAuthor', 'listChatSessions', 'listDispatchOutbox',
+  'hasRunForWorkflow', 'insertInterrupt', 'insertRun', 'isRunMetadataFlagSet', 'listAgentRunActivity', 'listChatMessagesByAuthor', 'listChatSessions', 'listDispatchOutbox',
   'listHostExtTenantActivity', 'listOpenInterruptsForTenant', 'listRunIdsWithLiveDependents', 'listRunSummaries', 'listRuns', 'listRunsByParent',
   'listRunsPastRemoval', 'listTenantActivity', 'listWorkspaceFiles', 'mergeRunMetadata', 'pruneIdempotentResponses', 'pruneTerminalRuns',
   'putInvocation', 'putWorkspaceFile', 'reassignTenant', 'redactChatMessagesByAuthor', 'redriveDispatchOutbox', 'releaseIdempotentResponse',
   'renewRunDispatchLeaseIfOwner', 'rescheduleDispatchOutbox', 'setRunDispatchLease', 'updateChatSession', 'updateRun',
   'walkRunChildRuns', // ADR 1222 D2 — case 6, from inside tenant A's request and as a worker
   'cleanRunChildOrphans', // ADR 1222 P7c — case 6, the same, then the worker's delete
+  // ADR 1185 group 2, step three — case 19, with the seven group-2 tables enforced.
+  ...RLS_DIRECT_VERIFIED_GROUP2,
 ];

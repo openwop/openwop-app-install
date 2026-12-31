@@ -907,7 +907,16 @@ export async function deleteTemplate(tenantId: string, orgId: string, templateId
   if (deleted && (await campaignsUsingTemplate(tenantId, orgId, templateId)).length === 0) {
     for (let v = templateVersionOf(existing); v >= 1; v--) await templateVersions.delete(`${templateId}@${v}`);
   }
-  return deleted;
+  if (!deleted) return false;
+  // ADR-1307 D1 — its comment threads go too. Dynamic import: commentTarget imports this
+  // module. Best-effort, never silent.
+  try {
+    const { pruneTemplateComments } = await import('./commentTarget.js');
+    await pruneTemplateComments(tenantId, templateId);
+  } catch (err) {
+    svcLog.warn('comment_thread_cascade_failed', { resourceType: 'email.template', templateId, error: err instanceof Error ? err.message : String(err) });
+  }
+  return true;
 }
 
 /**
@@ -2187,3 +2196,45 @@ export async function getCampaignInTenant(tenantId: string, campaignId: string):
 }
 
 export async function __resetEmailStore(): Promise<void> { await topics.__clear(); await templateVersions.__clear(); await templates.__clear(); await campaigns.__clear(); await sendLogs.__clear(); await settings.__clear(); }
+
+/** ADR 1227 P5 (PRV-7) — the email templates. Through the tenant index, tenant re-checked on
+ *  every row. Read only. */
+export async function exportEmailTemplates(tenantId: string): Promise<EmailTemplate[]> {
+  if (!tenantId) return [];
+  return (await templates.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
+}
+
+/** ADR 1227 P5 (PRV-7) — every immutable template version. Through the tenant index, tenant re-checked on
+ *  every row. Read only. */
+export async function exportEmailTemplateVersions(tenantId: string): Promise<EmailTemplateVersion[]> {
+  if (!tenantId) return [];
+  return (await templateVersions.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
+}
+
+/** ADR 1227 P5 (PRV-7) — the email campaigns. Through the tenant index, tenant re-checked on
+ *  every row. Read only. */
+export async function exportEmailCampaigns(tenantId: string): Promise<Campaign[]> {
+  if (!tenantId) return [];
+  return (await campaigns.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
+}
+
+/** ADR 1227 P5 (PRV-7) — each campaign send attempt to a contact. Through the tenant index, tenant re-checked on
+ *  every row. Read only. */
+export async function exportEmailSendLogs(tenantId: string): Promise<SendLog[]> {
+  if (!tenantId) return [];
+  return (await sendLogs.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
+}
+
+/** ADR 1227 P5 (PRV-7) — the subscription topics. Through the tenant index, tenant re-checked on
+ *  every row. Read only. */
+export async function exportEmailTopics(tenantId: string): Promise<EmailTopic[]> {
+  if (!tenantId) return [];
+  return (await topics.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
+}
+
+/** ADR 1227 P5 (PRV-7) — each org's email settings. Keys begin with
+ *  `${tenantId}::`; tenant re-checked on every row. Read only. */
+export async function exportEmailSettings(tenantId: string): Promise<EmailSettings[]> {
+  if (!tenantId) return [];
+  return (await settings.listByPrefix(`${tenantId}::`)).filter((r) => r.tenantId === tenantId);
+}

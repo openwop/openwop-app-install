@@ -18,10 +18,10 @@ import { applyMigrations, MIGRATIONS } from '../src/storage/sqlite/schema.js';
 import type { Storage } from '../src/storage/storage.js';
 import { DurableCollection, initHostExtPersistence, setNamespaceRetentionWindow, __resetIndexGateForTests } from '../src/host/hostExtPersistence.js';
 import { legacyDbAtVersion } from './_legacyDbFixture.js';
-import { hostExtIndexDropDdl, hostExtIndexName, postgresHostExtIndexDdl, sqliteHostExtIndexDdl } from '../src/storage/hostExtIndexDdl.js';
+import { hostExtIndexDropDdl, hostExtIndexName, postgresHostExtIndexDdl, postgresHostExtIndexRead, sqliteHostExtIndexDdl } from '../src/storage/hostExtIndexDdl.js';
 import { stateKey as backfillStateKey } from '../src/host/backfill/backfillRunner.js';
 import { reconcileHostExtIndexes } from '../src/host/hostExtIndexes.js';
-import { declareCollection, type CollectionDeclaration } from '../src/host/dataCatalog.js';
+import { collectionDeclaration, declareCollection, __undeclareCollectionForTests, type CollectionDeclaration } from '../src/host/dataCatalog.js';
 import { defineKvColumnsSpec, type RawKvRow } from './_adr1180KvColumnsSpec.js';
 
 const MIG = 56; // sqlite step that adds the columns (postgres mig 54)
@@ -318,8 +318,11 @@ describe('ADR 1220 D3 (P7a) — declared host_ext_kv indexes', () => {
       { namespace: 'idx:loose', declaration: idxDecl({ tenantKey: 'field' }) },
     ];
     const invalid = new Set<string>();
+    let noCopyCalls = 0;
     const s: Storage = {
       ...storage,
+      // ADR 1220 P8c — the shared no-copy index: built only once a declared index is ready.
+      async ensureHostExtNoCopyIndex() { noCopyCalls++; return noCopyCalls === 1 ? 'built' : 'ready'; },
       async listHostExtIndexes() { return (await storage.listHostExtIndexes!()).map((i) => ({ name: i.name, valid: !invalid.has(i.name) })); },
       async buildHostExtIndex(sp) { invalid.delete(hostExtIndexName(sp)); await storage.buildHostExtIndex!(sp); },
     };
@@ -328,6 +331,8 @@ describe('ADR 1220 D3 (P7a) — declared host_ext_kv indexes', () => {
     const first = await reconcileHostExtIndexes(s, { entries, tenantIndexed, appVersion: '1.0.0' });
     expect(first.built).toEqual([deal]);
     expect(first.state!.indexes[deal]).toMatchObject({ status: 'ready' });
+    expect(first.state!.noCopyIndex).toMatchObject({ status: 'ready' });
+    expect(noCopyCalls).toBe(1);
     expect(Object.values(first.state!.indexes).find((e) => e.ns === 'idx:loose')).toMatchObject({ status: 'refused' });
     expect((await storage.listHostExtIndexes!()).map((i) => i.name)).toEqual([deal]);
     // Present and valid: nothing to do.
@@ -338,6 +343,8 @@ describe('ADR 1220 D3 (P7a) — declared host_ext_kv indexes', () => {
     // The declaration goes away: kept for the release that first sees it undeclared, dropped in the next.
     const kept = await reconcileHostExtIndexes(s, { entries: [], tenantIndexed, appVersion: '1.1.0' });
     expect(kept.dropped).toEqual([]);
+    expect(kept.state!.noCopyIndex).toBeUndefined();
+    expect(noCopyCalls).toBe(3);
     expect(kept.state!.undeclared[deal]).toMatchObject({ firstSeenVersion: '1.1.0' });
     expect((await reconcileHostExtIndexes(s, { entries: [], tenantIndexed, appVersion: '1.2.0', env: { OPENWOP_HOSTEXT_INDEXES: 'build-only' } })).dropped).toEqual([]);
     expect((await reconcileHostExtIndexes(s, { entries: [], tenantIndexed, appVersion: '1.2.0' })).dropped).toEqual([deal]);
@@ -353,10 +360,25 @@ describe('ADR 1220 D3 (P7a) — declared host_ext_kv indexes', () => {
       ['p7a:d', { indexes: [1, 2, 3, 4].map((n) => ({ name: `i${n}`, fields: ['x'] })) }, /at most 3/],
       ['p7a:e', { indexes: [{ name: 'x', fields: ['a'] }, { name: 'x', fields: ['b'] }] }, /declared twice/],
       ['p7a:f', { tenantKey: 'id-prefix' }, /id-prefix collection/],
-      ['media:bytes', {}, /value-cap-exempt/],
+      ['media:bytes', {}, /value-cap-exempt namespace may declare only projected indexes/],
       ['workflow:revision', {}, /never read/],
+      // ADR 1220 P9 — a projection is dotted paths, and carries what the read re-checks.
+      ['p9:a', { indexes: [{ name: 'x', fields: ['a'], projection: [] }] }, /1 to 24 fields/],
+      ['p9:b', { indexes: [{ name: 'x', fields: ['a'], projection: ['a', 'b.c.d.e'] }] }, /projection "b.c.d.e"/],
+      ['p9:c', { indexes: [{ name: 'x', fields: ['a'], projection: ['a', 'a'] }] }, /a field twice/],
+      ['p9:d', { indexes: [{ name: 'x', fields: ['a'], order: 'at', projection: ['a', 'b'] }] }, /must include "at"/],
     ];
     for (const [ns, over, why] of bad) expect(() => declareCollection(ns, idxDecl(over)), ns).toThrow(why);
+    // ADR 1220 P9a: an exempt namespace may carry a projected index (cms:pageversion does).
+    // A warm worker may already hold the real declaration: set it aside, then put it back.
+    const real = collectionDeclaration('cms:pageversion');
+    __undeclareCollectionForTests('cms:pageversion');
+    try {
+      expect(() => declareCollection('cms:pageversion', idxDecl({ indexes: [{ name: 'x', fields: ['a'], projection: ['a'] }] }))).not.toThrow();
+    } finally {
+      __undeclareCollectionForTests('cms:pageversion');
+      if (real) declareCollection('cms:pageversion', real);
+    }
   });
 
   it('P8a: kvListByIndex reads one page through the named index, the same rows a brute-force query finds, and refuses a query that does not fit', async () => {
@@ -430,8 +452,82 @@ describe('ADR 1220 D3 (P7a) — declared host_ext_kv indexes', () => {
       expect(indexedCalls).toBe(before + 1);
       expect(big.items.map((r) => r.id)).toEqual(slow.flat());
       expect(big.next).toBeUndefined();
+      // P8b, D3 condition 3: on a backend that keeps a JSONB copy, the indexed read
+      // also waits for kv-json-copy and kv-json-verify (ADR 1180 D5).
+      storage.kvClearStaleJsonCopyBatch = async () => ({ lastKey: null, scanned: 0, cleared: 0 });
+      __resetIndexGateForTests();
+      const held = indexedCalls;
+      expect((await pages()).flat()).toEqual(slow.flat());
+      expect(indexedCalls).toBe(held);
+      await storage.setAppMeta(backfillStateKey('kv-json-copy'), JSON.stringify({ status: 'done' }));
+      __resetIndexGateForTests();
+      await pages();
+      expect(indexedCalls, 'the copy is filled but not yet verified').toBe(held);
+      await storage.setAppMeta(backfillStateKey('kv-json-verify'), JSON.stringify({ status: 'done' }));
+      __resetIndexGateForTests();
+      expect((await pages()).flat()).toEqual(slow.flat());
+      expect(indexedCalls).toBeGreaterThan(held);
       await expect(items.listByIndex('nope', { tenantId: 'ta', equals: ['o1', 'y'], limit: 2 })).rejects.toThrow(/declares no index/);
       await expect(items.listByIndex('by_kind', { tenantId: 'ta', equals: ['o1', 'y'], limit: 2, after: Buffer.from('hostext:other:x').toString('base64url') })).rejects.toThrow(/another collection/);
+    } finally {
+      for (const i of await storage.listHostExtIndexes!()) await storage.dropHostExtIndex!(i.name);
+      delete storage.kvClearStaleJsonCopyBatch;
+      for (const id of ['kv-namespace-stamp', 'kv-json-copy', 'kv-json-verify']) await storage.setAppMeta(backfillStateKey(id), JSON.stringify({ status: 'pending' }));
+      __resetIndexGateForTests();
+    }
+  });
+
+  it('P9: on Postgres a row with no JSONB copy is projected in the statement, never returned whole unless the cast is refused', () => {
+    // The review of #8157: a canvas over the copy cap has no copy, and a list must
+    // not read its whole state. The no-copy leg builds the projection from v::jsonb.
+    const spec = { ns: 'p9:sql', name: 'by_org', fields: ['org'], hostGlobal: false, projection: ['org', 'meta.title'] };
+    const read = postgresHostExtIndexRead(spec, { tenantId: 't', equals: ['o'], limit: 5, project: true });
+    expect(read.noCopySelect).toContain("'meta.title', (v::jsonb) #> '{meta,title}'");
+    // The whole value comes back only for a row the copy writer refuses for good.
+    expect(read.noCopySelect).toMatch(/CASE WHEN \(v LIKE '\{%' AND v !~ '[^']+'\) THEN NULL ELSE v END AS v$/);
+    expect(postgresHostExtIndexRead(spec, { tenantId: 't', equals: ['o'], limit: 5 }).noCopySelect).toBeNull();
+  });
+
+  it('P9: listByIndexProjected returns the declared fields read off the rows, the same before and after the index is ready, never a marker\'s projection', async () => {
+    const ns = 'p9:item';
+    const decl = idxDecl({ indexes: [{ name: 'by_org', fields: ['org'], projection: ['id', 'tenantId', 'org', 'meta.title', 'n', 'gone'] }] });
+    declareCollection(ns, decl);
+    type Item = { id: string; tenantId: string; org: string; meta: { title: string; body: string }; n: number | null; gone?: string };
+    const items = new DurableCollection<Item>(ns, (r) => r.id, undefined, (r) => r.tenantId,
+      (r) => ({ id: r.id, tenantId: r.tenantId, org: r.org }));
+    initHostExtPersistence(storage);
+    let indexedCalls = 0;
+    const real = storage.kvListByIndex!.bind(storage);
+    storage.kvListByIndex = async (...a) => { indexedCalls++; return real(...a); };
+    __resetIndexGateForTests();
+    for (let i = 0; i < 9; i++) {
+      await items.put({ id: `j${i}`, tenantId: i % 3 === 0 ? 'tb' : 'ta', org: 'o1', meta: { title: `T${i}`, body: 'x'.repeat(2000) }, n: i === 1 ? null : i });
+    }
+    // A marker in ta's slice that claims a row of ta's org: the row is tb's. And a
+    // marker with no row at all. The marker-projected read returns both.
+    await storage.kvSet(`hostextidx:${ns}:ta:j0`, JSON.stringify({ id: 'j0', p: { id: 'j0', tenantId: 'ta', org: 'o1' } }));
+    await storage.kvSet(`hostextidx:${ns}:ta:ghost`, JSON.stringify({ id: 'ghost', p: { id: 'ghost', tenantId: 'ta', org: 'o1' } }));
+    expect((await items.listForTenantProjected('ta')).map((p) => p.id)).toEqual(expect.arrayContaining(['j0', 'ghost']));
+    const pages = async (): Promise<Record<string, unknown>[]> => {
+      const out: Record<string, unknown>[] = [];
+      let after: string | undefined;
+      do {
+        const pg = await items.listByIndexProjected('by_org', { tenantId: 'ta', equals: ['o1'], limit: 2, ...(after ? { after } : {}) });
+        out.push(...pg.items);
+        after = pg.next;
+      } while (after);
+      return out;
+    };
+    const want = [1, 2, 4, 5, 7, 8].map((i) => ({ id: `j${i}`, tenantId: 'ta', org: 'o1', meta: { title: `T${i}` }, ...(i === 1 ? {} : { n: i }) }));
+    try {
+      expect(await pages()).toEqual(want);
+      expect(indexedCalls).toBe(0);
+      await reconcileHostExtIndexes(storage, { entries: [{ namespace: ns, declaration: decl }], tenantIndexed: () => true, appVersion: '1.0.0' });
+      await storage.setAppMeta(backfillStateKey('kv-namespace-stamp'), JSON.stringify({ status: 'done' }));
+      __resetIndexGateForTests();
+      expect(await pages()).toEqual(want);
+      expect(indexedCalls).toBeGreaterThan(0);
+      await expect(items.listByIndexProjected('nope', { tenantId: 'ta', equals: ['o1'], limit: 2 })).rejects.toThrow(/declares no index/);
     } finally {
       for (const i of await storage.listHostExtIndexes!()) await storage.dropHostExtIndex!(i.name);
       await storage.setAppMeta(backfillStateKey('kv-namespace-stamp'), JSON.stringify({ status: 'pending' }));

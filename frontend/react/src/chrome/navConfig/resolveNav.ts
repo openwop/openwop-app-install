@@ -60,16 +60,34 @@ export interface NavAuthority {
   admin: boolean;
   superadmin: boolean;
   scopes: readonly string[];
+  /** Held in at least one organization: what opens a route that `opensFor` a right. */
+  holds?: (scope: string) => boolean;
 }
+
+/** The person has this admin entry by a right of their own (`opensFor`), not as an admin. */
+export const heldByRight = (f: FeatureRoute, authority?: NavAuthority): boolean =>
+  f.tier === 'admin' && authority !== undefined && !authority.admin
+  && f.opensFor !== undefined && f.opensFor !== 'admin-only' && authority.holds?.(f.opensFor) === true;
 
 /** One presentation-only authority predicate shared by the resolver and menu
  * editor. Omitted authority means "inspect the complete declared catalog". */
 export function authorityAllows(f: FeatureRoute, authority?: NavAuthority): boolean {
   if (!authority) return true;
-  if (f.tier === 'admin' && !authority.admin) return false;
+  if (f.tier === 'admin' && !authority.admin && !heldByRight(f, authority)) return false;
   if (f.nav?.superadminOnly && !authority.superadmin) return false;
   if (f.nav?.requiredScope && !authority.superadmin && !authority.scopes.includes(f.nav.requiredScope)) return false;
   return true;
+}
+
+/**
+ * ADR 1236 O2 — the declared entries with the adopter's `superadminOnly` added. It is
+ * folded into the declaration, before `authorityAllows` runs, so every reader of that
+ * predicate narrows the same way and a stored layer, which is only read later, cannot
+ * lift it. It never removes a declared restriction. Idempotent.
+ */
+export function adopterNarrowed(features: FeatureRoute[], adopter: AdopterMenuConfig): FeatureRoute[] {
+  if (!Object.values(adopter.items).some((ov) => ov.superadminOnly)) return features;
+  return features.map((f) => (f.nav && adopter.items[f.path]?.superadminOnly ? { ...f, nav: { ...f.nav, superadminOnly: true } } : f));
 }
 
 /** Merge layers into one effective config, lowest first (a later layer wins,
@@ -155,7 +173,8 @@ function applyHeaderOverrides(groups: NavGroup[], headers: Map<string, HeaderDef
 /**
  * Resolve the effective navigation. Pure: no DOM / cookie / network access.
  */
-export function resolveNav({ features, adopter = EMPTY_ADOPTER_MENU, tenant = EMPTY_MENU_CONFIG, user = EMPTY_MENU_CONFIG, access, locked = () => false, authority }: ResolveNavInput): ResolvedNav {
+export function resolveNav({ features: declared, adopter = EMPTY_ADOPTER_MENU, tenant = EMPTY_MENU_CONFIG, user = EMPTY_MENU_CONFIG, access, locked = () => false, authority }: ResolveNavInput): ResolvedNav {
+  const features = adopterNarrowed(declared, adopter);
   const merged = effectiveMenuConfig(adopter, tenant, user);
   // ADR 1154 D9 (correction 2026-12-22) — a console entry with
   // `requiresHubMember` shows only while its console has a tab the caller can see.
@@ -198,6 +217,13 @@ export function resolveNav({ features, adopter = EMPTY_ADOPTER_MENU, tenant = EM
     const ov = merged.items[f.path] ?? {};
     // 2. hide override — applies to every entry except the ADR 1106 D1 lock set.
     if (ov.hidden && !f.nav.lockVisible) continue;
+
+    // 2b. An admin screen this person has by a right of its own stands in the workspace menu.
+    //     The admin rail's arrangement (its groups and order) does not apply there.
+    if (heldByRight(f, authority)) {
+      if (f.nav.forOthers) effective.push({ ...f, tier: 'workspace', nav: { ...adopterNav({ ...f.nav, ...f.nav.forOthers }, adopter.items[f.path]) } });
+      continue;
+    }
 
     // 3. group override — a stale id pointing at a deleted header falls back to
     //    the declared group (the item is never dropped). A built-in group id is

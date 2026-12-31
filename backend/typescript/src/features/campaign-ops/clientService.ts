@@ -375,3 +375,12 @@ export async function copyWorkspaceBrandKitToHouse(input: { tenantId: string; cr
   }
   return { copied: true, brandId };
 }
+
+/** ADR 1227 P5 (PRV-7) — the client accounts, through each store's tenant index with the tenant
+ *  re-checked on every row. Read only. */
+export async function exportClientRows(tenantId: string): Promise<{ clients: ClientAccount[] }> {
+  if (!tenantId) return { clients: [] };
+  return {
+    clients: (await clients.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId),
+  };
+}

@@ -27,6 +27,7 @@ export interface PlaybookContentCtx {
   key: string;
 }
 
+export interface PlaybookContentKept { reason: 'too_long' | 'too_many'; field: string; size: number; max: number }
 export interface PlaybookContentSnapshot {
   /** The resource, normalized to the payload's shape. */
   value: Record<string, unknown>;
@@ -34,6 +35,8 @@ export interface PlaybookContentSnapshot {
   revision: string | number;
   /** The owner refuses an update through this seam now (e.g. a live CMS page, ADR 0836). */
   locked?: string;
+  /** What this write kept over a limit (`too_long`) or had no room for (`too_many`): a person should look at it. */
+  kept?: PlaybookContentKept[];
 }
 
 export interface PlaybookContentAdapter {

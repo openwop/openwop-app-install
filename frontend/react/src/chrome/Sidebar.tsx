@@ -1,4 +1,5 @@
 import { Button } from '../ui/Button.js';
+import { appHomeHref } from './appHome.js';
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, NavLink, useLocation } from 'react-router-dom';
@@ -179,13 +180,14 @@ export function Sidebar({ netOpen, onToggleNet }: { netOpen: boolean; onToggleNe
         <div className="app-sidebar-context">
           <div className="app-sidebar-head">
             {/* ADR 0487 — the in-app brand goes to the Dashboard's own URL ('/'
-                is the public marketing home; a bare '/' would only redirect here).
+                is the public marketing home; a bare '/' would only redirect here),
+                or to the brand's configured home (ADR 1236 N4).
                 Render the resolved product name as one identity instead of rebuilding
                 it from brandMark.pre/emphasis/sub: `sub` is a descriptor for the
                 stock brand, but some distributions historically used it to finish
                 their name, which split the wordmark across two lines. */}
             <Link
-              to="/dashboard"
+              to={appHomeHref()}
               className="app-sidebar-brand"
               aria-label={t('brandHome', { productName: brand.productName })}
             >

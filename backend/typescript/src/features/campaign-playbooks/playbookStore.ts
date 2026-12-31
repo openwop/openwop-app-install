@@ -222,3 +222,17 @@ export async function erasePlaybookAuthors(tenantId: string, forms: ReadonlySet<
   return (await redactRows(drafts, tenantId, (d) => forms.has(d.updatedBy) ? { ...d, updatedBy: tombstone } : null))
     + (await redactRows(versions, tenantId, (v) => forms.has(v.publishedBy) ? { ...v, publishedBy: tombstone } : null));
 }
+
+/** ADR 1227 P5 (PRV-7) — the working draft of each agency playbook. Read through the tenant index, tenant re-checked
+ *  on every row. Read only. */
+export async function exportPlaybookDrafts(tenantId: string): Promise<PlaybookDraft[]> {
+  if (!tenantId) return [];
+  return (await drafts.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
+}
+
+/** ADR 1227 P5 (PRV-7) — every published playbook version. Read through the tenant index, tenant re-checked
+ *  on every row. Read only. */
+export async function exportPlaybookVersions(tenantId: string): Promise<PlaybookVersion[]> {
+  if (!tenantId) return [];
+  return (await versions.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
+}

@@ -23,14 +23,14 @@ import { rejectPendingApprovalForPage, findPendingContentApprovalForPage, findLa
 import { claimApproval, rejectApproval } from '../../host/approvalDecision.js';
 import { isSuperadmin } from '../../host/superadmin.js';
 import { planExemptScopeOfRequest, planExemptStampOf } from '../../host/operatorPlanExemption.js';
+import { askersOfWaiting } from './pageExperimentsService.js';
 import { blockingLiveEditPages, isApprovalGateOn, liveEditRefusal, queueContentApproval, refuseLiveEdit, selfApprovalBlocked } from './contentApproval.js';
 import { personSaveRules, refusePublishedEditUnderGate } from './pageSave.js';
-import { LOCALE_RE } from '../../host/i18n/index.js';
+import { LOCALE_RE, servedLocalizationTags } from '../../host/i18n/index.js';
 import { autoTranslateMissingOverlays, translateSectionData } from './translate.js';
 import { REWRITE_ACTIONS, REWRITE_INSTRUCTION_MAX, rewriteSectionData, type RewriteAction } from './rewrite.js';
 import { ManagedProviderError } from '../../providers/managedProvider.js';
 import {
-  type Page,
   withheldLocales,
   isLiveTierPage,
   clearScheduledPublish,
@@ -59,6 +59,8 @@ import {
   agentRunChangesOf, restoreVersion, rollbackLiveVersion, openLiveDraft, publishLiveDraft, keepLiveDraft,
   setLocalePublishState,
   setScheduledPublish,
+  assertLanguagesReady,
+  blockersToday,
   setScheduledUnpublish,
   transitionPage,
   updateContentLanguageSettings,
@@ -443,6 +445,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
       // deleted (`deletePage`'s own read).
       const ok = await deletePage(tenantId, orgId, req.params.pageId, {
         actor: user.userId,
+        expectedStatus: expectedStatusOf(req.query.expectedStatus),
         authorize: async (page) => {
           if (page.status !== 'draft') await requireCmsScope(req, 'host:content:publish');
         },
@@ -489,6 +492,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
       }
       let updated = await transitionPage(tenantId, orgId, req.params.pageId, 'submit', user.userId);
       if (!updated) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId: req.params.pageId });
+      const causedBy = await askersOfWaiting(updated, true); // read before a translation below gives the page a new version
       // ADR 0064 amendment — honor `autoTranslateOnPublish` at SUBMIT time (so
       // the approval gate reviews AI output BEFORE publish), missing-only,
       // best-effort (a provider failure never fails the submit), capped. Runs
@@ -638,7 +642,7 @@ export function registerCmsRoutes(deps: RouteDeps): void {
         res.json({ ...(current ?? updated), ...(autoTranslateDegraded ? { autoTranslateDegraded } : {}) });
         return;
       }
-      await queueContentApproval(tenantId, orgId, updated, `Publish CMS page "${updated.title}"${aiNote}${degradeNote}`, { submittedBy: user.userId, notify: true });
+      await queueContentApproval(tenantId, orgId, updated, `Publish CMS page "${updated.title}"${aiNote}${degradeNote}`, { submittedBy: user.userId, causedBy, notify: true });
       res.json({
         ...updated,
         checks: await pageChecksAfterSubmit({ tenantId, orgId, pageId: updated.pageId, subject: user.userId }), // ADR-1316 P1
@@ -668,8 +672,10 @@ export function registerCmsRoutes(deps: RouteDeps): void {
           const page = await getPage(tenantId, orgId, req.params.pageId);
           if (page && page.status === 'in_review') {
             // ADR 0859 D3 (review H3) — no submitter, no notice: this runs INSIDE a decide,
-            // and the deciding manager is not the person who submitted the page.
-            await queueContentApproval(tenantId, orgId, page, `Review "${page.title ?? page.slug}"`, { notify: false });
+            // and the deciding manager is not the person who submitted the page. A promotion or a
+            // rollback that stopped before its review was filed knows who asked, and they are named.
+            const [submittedBy, ...causedBy] = await askersOfWaiting(page);
+            await queueContentApproval(tenantId, orgId, page, `Review "${page.title ?? page.slug}"`, { ...(submittedBy ? { submittedBy } : {}), causedBy, notify: false });
             appr = await findPendingContentApprovalForPage(tenantId, req.params.pageId);
           }
         }
@@ -828,7 +834,9 @@ export function registerCmsRoutes(deps: RouteDeps): void {
       const at = requireString(body.at, 'at');
       const updated = await setScheduledPublish(tenantId, orgId, req.params.pageId, at, user.userId);
       if (!updated) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId: req.params.pageId });
-      res.json(updated);
+      // ADR 1377 — the time is set either way; what would stop the page is said now, not only when it comes.
+      const blockers = await blockersToday(updated);
+      res.json({ ...updated, ...(blockers.length > 0 ? { blockers } : {}) });
     } catch (err) {
       next(err);
     }
@@ -1151,6 +1159,8 @@ export function registerCmsRoutes(deps: RouteDeps): void {
       // The REVERSE direction stays open: withholding removes content, which is
       // the fail-safe direction the `unpublish` / `schedule-unpublish` routes
       // are deliberately ungated for. Do not add the gate there by symmetry.
+      // ADR 1377 — nor is it refused for a note in the language its readers get instead: that
+      // language is withheld with it, and the answer says so (`alsoWithheld`).
       // ADR 0861 D2 (CMSL2WF-2) — the gate runs on the row the CAS compares. It
       // ran on this route's own read while the service re-read and swapped
       // against ITS read; `transitionPage` never bumps `version`, so an approve
@@ -1341,28 +1351,11 @@ export function registerCmsRoutes(deps: RouteDeps): void {
            * accurately and the code was wrong about the admin's intent: that
            * no-op is how a withheld `pt` reached `pt-BR` readers.
            */
-          const reachableOverlayKeys = (
-            supported: readonly string[],
-            page: Pick<Page, 'localePublishState'>,
-            held: ReadonlySet<string>,
-          ): Set<string> => {
-            const withheldKeys = new Set(withheldLocales(page));
-            const out = new Set<string>();
-            for (const l of supported) {
-              if (withheldKeys.has(l)) continue; // not in `deliverable` — nothing negotiates to it
-              // resolveSection: exact, then language FAMILY, then base — over
-              // the overlay map `localizePage` has already stripped.
-              if (held.has(l) && !withheldKeys.has(l)) { out.add(l); continue; }
-              if (l.includes('-')) {
-                const fam = l.split('-')[0]!;
-                if (held.has(fam) && !withheldKeys.has(fam)) out.add(fam);
-              }
-            }
-            return out;
-          };
+          // ADR 1377 — the chain itself now lives beside `resolveSection` (`servedLocalizationTags`),
+          // with its script step, and is asked per section, as delivery does.
           const candidates: Array<{ pageId: string; title: string; status: string; locales: string[] }> = [];
           for (const p of await listPages(tenantId, orgId)) {
-            const held = new Set<string>();
+            const released = new Set<string>();
             // §C9 F1 — the DELIVERABLE sections, not merely the live ones: a
             // snapshot bound to a running experiment is served verbatim, and a
             // scan over `page.sections` cannot see it.
@@ -1370,16 +1363,14 @@ export function registerCmsRoutes(deps: RouteDeps): void {
               const overlays = sec.ref
                 ? shared.get(sec.ref.sharedSectionId)?.localizations
                 : sec.localizations;
+              const served = (offered: readonly string[]): ReadonlySet<string> => servedLocalizationTags(overlays, offered, withheldLocales(p), cur.baseLocale);
+              const before = served(cur.supportedLocales);
               // An EMPTY overlay resolves to `{...base, ...{}}` — i.e. base —
               // so it changes nothing for a reader and must not block (§C8 F9:
               // the presence check is a key COUNT, so `{}` is storable).
-              for (const [k, v] of Object.entries(overlays ?? {})) {
-                if (v && typeof v === 'object' && Object.keys(v).length > 0) held.add(k);
-              }
+              for (const tag of served(nextSupported)) if (!before.has(tag) && Object.keys(overlays![tag]!).length > 0) released.add(tag);
             }
-            const before = reachableOverlayKeys(cur.supportedLocales, p, held);
-            const after = reachableOverlayKeys(nextSupported, p, held);
-            const releasing = [...after].filter((k) => !before.has(k));
+            const releasing = [...released];
             if (releasing.length > 0) {
               candidates.push({ pageId: p.pageId, title: p.title, status: p.status, locales: releasing });
             }
@@ -1405,6 +1396,14 @@ export function registerCmsRoutes(deps: RouteDeps): void {
             throw err;
           }
         }
+      }
+      // ADR 1377 — the approval gate above asks who may release these words; this asks, gate or no
+      // gate, whether they are finished.
+      if (Array.isArray(body.supportedLocales) || body.baseLocale !== undefined) {
+        await assertLanguagesReady(tenantId, orgId, cur, {
+          supportedLocales: Array.isArray(body.supportedLocales) ? body.supportedLocales.map(String) : cur.supportedLocales,
+          baseLocale: body.baseLocale === undefined ? cur.baseLocale : String(body.baseLocale),
+        });
       }
       res.json(await updateContentLanguageSettings(tenantId, orgId, body, user.userId, { expected: stored }));
     } catch (err) {

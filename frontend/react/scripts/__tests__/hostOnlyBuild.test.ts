@@ -14,9 +14,10 @@
  * the default build's entry is 130.2 kB with adopter features, 127.9 kB with this
  * flag (the same number as setting `src/adopter/` aside by hand).
  */
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { HOST_ONLY_ENV, NO_ADOPTER_DIR, hostOnlyPlugin, stripAdopter } from '../hostOnlyBuild.mjs';
 
@@ -60,9 +61,35 @@ describe('stripAdopter — the rewrite', () => {
     expect(stripAdopter("import.meta.glob('/src/adopter/menu.tsx')", '/r/src/x.ts')).toBeNull();
   });
 
+  // ADR 1090 P2 — read from the REAL module, so a renamed literal is red here.
+  it('also points the adopter project-tabs glob away', () => {
+    const file = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'features', 'projects', 'adopterProjectTabs.ts');
+    const out = stripAdopter(readFileSync(file, 'utf8'), file);
+    expect(out).toContain(`('${NO_ADOPTER_DIR}projectTabs.ts', { eager: true })`);
+  });
+
+  // ADR 1107 D2 — also read from the real module.
+  it('also points the adopter home glob away', () => {
+    const file = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'features', 'dashboard', 'adopterHome.ts');
+    const out = stripAdopter(readFileSync(file, 'utf8'), file);
+    expect(out).toContain(`('${NO_ADOPTER_DIR}home.ts')`);
+  });
+
   it('rewrites every adopter literal in a module, whatever the quote', () => {
     const code = 'import.meta.glob("/src/adopter/features/*/a.ts"); import.meta.glob(`/src/adopter/features/*/b.ts`);';
     expect(stripAdopter(code, '/r/src/x.ts')).not.toContain('/src/adopter/');
+  });
+
+  // ADR 1378 D1 — the two tutorial globs are read from the REAL modules, so a
+  // literal moved outside `/src/adopter/features/` (which this rewrite cannot
+  // see, and the leak check would then fail an adopter's budgeted build on) is red here.
+  it('points both adopter tutorials globs (config and library) away', () => {
+    const feature = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'features', 'tutorials');
+    for (const [file, name] of [['adopterTutorials.ts', 'tutorialsConfig.ts'], ['adopterLibrary.ts', 'tutorialsLibrary.ts']] as const) {
+      const out = stripAdopter(readFileSync(join(feature, file), 'utf8'), `/r/src/features/tutorials/${file}`);
+      expect(out, file).toContain(`'${NO_ADOPTER_DIR}*/${name}'`);
+      expect(out, file).not.toMatch(/['"`]\/src\/adopter\//);
+    }
   });
 
   it('leaves first-party globs, non-glob modules and adopter modules alone', () => {

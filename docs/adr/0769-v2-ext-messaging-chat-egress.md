@@ -57,6 +57,13 @@ by `assetType`. Any mapping would invent semantics the pack's authors did not
 define. `brand` (dynamic `ctx.brand[op]` plus `ctx.aiEnvelope` generators),
 `data-integration`, `coordination` and `a2ui-surface` stay as ADR 0765 left them.
 
+## Correction (2026-12-27) — a send whose outcome is not known fails the step
+
+`messaging.chatSend` and `messaging.chatReply` turned everything the host threw into the output
+`{ success: false }`, and the run went on. Codes that end in `_unconfirmed` or `_in_flight` now
+fail the step instead (pack 1.0.3): they mean that nobody knows whether the message went out, or
+that another attempt is still sending it (ADR 0619). Every other failure is still an output.
+
 ## Alternatives weighed
 
 | Option | Why not |

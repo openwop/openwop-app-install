@@ -12,7 +12,9 @@
  * holds like a suppression does). Rows are kept until erasure (a refusal must persist);
  * an erasure deletes them, which is safe because the erasure tombstone already denies all
  * marketing. A CRM merge UNIONS the source's opt-outs onto the survivor; an unmerge leaves
- * the survivor's copies (narrowing-safe residual: it can only exclude).
+ * the survivor's copies (narrowing-safe residual: it can only exclude). Deleting a contact
+ * keeps its opt-outs under its address (`byAddress`), because importing the address again
+ * makes a new contact id; an erasure removes those too.
  */
 import { assertNotErased, isErasureTombstoned } from './consentService.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
@@ -26,13 +28,21 @@ import { onCrmRecordMerged } from '../../host/crmRecordLifecycle.js';
 export interface TopicOptOut {
   tenantId: string; orgId: string; subjectKey: string; topicId: string;
   source: string; at: string;
+  /** `subjectKey` is a lower-cased email address, not a contact id: the refusal a deleted
+   *  contact left behind, applied to the next contact with that address. */
+  byAddress?: true;
 }
 
 const key = (tenantId: string, orgId: string, subjectKey: string, topicId: string): string =>
   JSON.stringify([tenantId, orgId, subjectKey, topicId]);
-const optOuts = new DurableCollection<TopicOptOut>('consent:topic-optout', (r) => key(r.tenantId, r.orgId, r.subjectKey, r.topicId), undefined, (r) => r.tenantId);
+/** An address row is keyed address first, so a new contact reads its own few rows by prefix. */
+const addressPrefix = (tenantId: string, email: string): string => `${JSON.stringify(['address', tenantId, email]).slice(0, -1)},`;
+const keyOfRow = (r: TopicOptOut): string => (r.byAddress
+  ? JSON.stringify(['address', r.tenantId, r.subjectKey, r.orgId, r.topicId])
+  : key(r.tenantId, r.orgId, r.subjectKey, r.topicId));
+const optOuts = new DurableCollection<TopicOptOut>('consent:topic-optout', (r) => keyOfRow(r), undefined, (r) => r.tenantId);
 declareCollection('consent:topic-optout', { // ADR 1169 P2
-  owner: 'consent', description: 'The opt-out of one subject from one email topic in one client org', tenantKey: 'indexed', pii: ['subjectKey'], erasure: 'eraser', eraser: 'eraseTopicOptOuts', retention: { kind: 'permanent', reason: 'kept until the subject opts back in, is erased, or the topic is deleted' }, references: [{ field: 'topicId', target: 'email:topic', onDelete: 'cascade' }],
+  owner: 'consent', description: 'The opt-out of one subject (a contact, or the address of a deleted contact) from one email topic in one client org', tenantKey: 'indexed', pii: ['subjectKey'], erasure: 'eraser', eraser: 'eraseTopicOptOuts', retention: { kind: 'permanent', reason: 'kept until the subject opts back in, is erased, or the topic is deleted' }, references: [{ field: 'topicId', target: 'email:topic', onDelete: 'cascade' }],
 });
 declarePiiFields('consent.topic-optout', ['subjectKey'], { maskGloballyByFieldName: false });
 
@@ -66,14 +76,64 @@ export async function listTopicOptOuts(tenantId: string, orgId: string, subjectK
 }
 
 async function rowsForSubject(tenantId: string, subjectKey: string): Promise<TopicOptOut[]> {
-  return (await optOuts.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId && r.subjectKey === subjectKey);
+  const email = normalizeAddress(subjectKey);
+  return (await optOuts.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId && r.subjectKey === (r.byAddress ? email : subjectKey));
+}
+
+const normalizeAddress = (raw: string): string => raw.trim().toLowerCase();
+const emailsIn = (values: readonly string[]): string[] => [...new Set(values.map(normalizeAddress).filter((v) => v.includes('@')))];
+async function rowsForAddresses(tenantId: string, addresses: readonly string[]): Promise<TopicOptOut[]> {
+  if (!tenantId) return [];
+  const out: TopicOptOut[] = [];
+  for (const email of emailsIn(addresses)) {
+    out.push(...(await optOuts.listByPrefix(addressPrefix(tenantId, email))).filter((r) => r.byAddress === true && r.tenantId === tenantId && r.subjectKey === email));
+  }
+  return out;
+}
+
+/** A contact is about to be deleted, lose these addresses, or leave its client: keep its topic
+ *  opt-outs under them. Only the address, the org, the topic, the date and `source` (which of
+ *  those it was) are kept. Throws when one cannot be written. */
+export async function keepTopicOptOutsForAddresses(tenantId: string, subjectKey: string, addresses: readonly string[], source: string): Promise<void> {
+  const emails = emailsIn(addresses);
+  if (!tenantId || !subjectKey || emails.length === 0) return;
+  for (const r of await rowsForSubject(tenantId, subjectKey)) {
+    for (const email of emails) {
+      if (await isErasureTombstoned(tenantId, email)) continue; // an erased address keeps nothing
+      await optOuts.put({ tenantId, orgId: r.orgId, subjectKey: email, topicId: r.topicId, source, at: r.at, byAddress: true });
+    }
+  }
+}
+
+/** A contact is gaining these addresses: it starts with the topic opt-outs kept under them.
+ *  The kept rows stay until the person opts back in (`setTopicOptOut` + `clearAddressTopicOptOut`),
+ *  is erased, or the topic is deleted, so a second delete and re-import holds too. */
+export async function applyAddressTopicOptOuts(tenantId: string, subjectKey: string, addresses: readonly string[]): Promise<void> {
+  for (const r of await rowsForAddresses(tenantId, addresses)) await setTopicOptOut(tenantId, r.orgId, subjectKey, r.topicId, true, r.source);
+}
+
+/** The person opted back into this topic: drop the refusal kept under their addresses. */
+export async function clearAddressTopicOptOut(tenantId: string, orgId: string, topicId: string, addresses: readonly string[]): Promise<void> {
+  for (const r of await rowsForAddresses(tenantId, addresses)) if (r.orgId === orgId && r.topicId === topicId) await optOuts.delete(keyOfRow(r));
+}
+
+/** Erasure by contact: the rows kept under the person's addresses. Returns how many went. */
+export async function eraseTopicOptOutsForAddresses(tenantId: string, addresses: readonly string[]): Promise<number> {
+  const rows = await rowsForAddresses(tenantId, addresses);
+  for (const r of rows) await optOuts.delete(keyOfRow(r));
+  return rows.length;
+}
+
+/** The access-export mirror of `eraseTopicOptOutsForAddresses`. Read only. */
+export async function exportTopicOptOutsForAddresses(tenantId: string, addresses: readonly string[]): Promise<Array<Omit<TopicOptOut, 'tenantId' | 'byAddress'>>> {
+  return (await rowsForAddresses(tenantId, addresses)).map((r) => ({ orgId: r.orgId, subjectKey: r.subjectKey, topicId: r.topicId, source: r.source, at: r.at }));
 }
 
 /** Subject erasure — throws after doing all it can, so `eraseSubject` counts a failure. */
 export async function eraseTopicOptOuts(tenantId: string, subjectKey: string): Promise<void> {
   let failed = 0;
   for (const r of await rowsForSubject(tenantId, subjectKey)) {
-    try { await optOuts.delete(key(r.tenantId, r.orgId, r.subjectKey, r.topicId)); } catch { failed += 1; }
+    try { await optOuts.delete(keyOfRow(r)); } catch { failed += 1; }
   }
   if (failed > 0) throw new Error(`topic opt-out erasure incomplete: ${failed} row(s) could not be deleted`);
 }
@@ -97,7 +157,7 @@ export async function deleteTopicOptOutsForTopic(tenantId: string, orgId: string
   let n = 0;
   for (const r of await optOuts.listForTenantIndexed(tenantId)) {
     if (r.tenantId !== tenantId || r.orgId !== orgId || r.topicId !== topicId) continue;
-    await optOuts.delete(key(r.tenantId, r.orgId, r.subjectKey, r.topicId));
+    await optOuts.delete(keyOfRow(r));
     n += 1;
   }
   return n;

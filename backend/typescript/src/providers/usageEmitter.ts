@@ -28,6 +28,11 @@ export interface ProviderUsagePayload {
   totalTokens?: number;
   costEstimateUsd?: number;
   currency?: string;
+  /** True only when the call was answered from an LLM RESPONSE cache, so no
+   *  provider was called and nothing was billed. The only stored answers this host
+   *  serves are recorded ones (replay, recovery), and a replay repeats the source's
+   *  payload as it was, so no live call sets this. It is here for the shape and for
+   *  older recorded payloads. Provider prefix reuse is `cacheReadTokens`. */
   cacheHit?: boolean;
   /** RFC 0116 — cost-only prompt-prefix cache token split. Optional, integer ≥0;
    *  NOT replay-asserted (omittable on replay, like costEstimateUsd); a hit-vs-
@@ -166,7 +171,7 @@ export function buildProviderUsagePayloadFromTokens(
   model: string,
   inputTokens: number,
   outputTokens: number,
-  opts: { totalTokens?: number; nodeId?: string; traceId?: string; cacheHit?: boolean; cacheReadTokens?: number; cacheWriteTokens?: number } = {},
+  opts: { totalTokens?: number; nodeId?: string; traceId?: string; cacheReadTokens?: number; cacheWriteTokens?: number } = {},
 ): ProviderUsagePayload {
   const totalTokens = opts.totalTokens ?? inputTokens + outputTokens;
   const costEstimateUsd = computeCostUsd(model, inputTokens, outputTokens);
@@ -183,7 +188,6 @@ export function buildProviderUsagePayloadFromTokens(
   }
   if (opts.nodeId !== undefined) payload.nodeId = opts.nodeId;
   if (opts.traceId !== undefined) payload.traceId = opts.traceId;
-  if (opts.cacheHit !== undefined) payload.cacheHit = opts.cacheHit;
   // RFC 0116 — cost-only prompt-prefix cache token split (NOT replay-asserted;
   // never changes inputTokens/outputTokens). Emitted only when present (>0 or 0
   // on a real cross-tenant miss); omit entirely when the provider didn't report.

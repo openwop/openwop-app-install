@@ -1,6 +1,6 @@
 {
   "name": "core.openwop.hitl",
-  "version": "1.0.1",
+  "version": "2.0.0",
   "description": "Human-in-the-loop primitives. form-request, approval-request, ask-user — each suspends the run via the existing interrupt mechanism. Zero npm deps.",
   "author": "OpenWOP Working Group",
   "license": "Apache-2.0",
@@ -36,7 +36,7 @@
       "typeId": "core.hitl.approval-request",
       "version": "1.0.0",
       "label": "HITL Approval",
-      "description": "Suspend on a binary approve / reject choice with optional comment. Honors quorum if the host advertises it.",
+      "description": "Suspend on an accept / reject choice with optional comment. Asks the host to enforce approvers, quorum and deadlineSeconds. The host does the enforcing; one that does not read these settings will not.",
       "category": "control",
       "role": "side-effect",
       "capabilities": [
@@ -45,7 +45,8 @@
       ],
       "configSchemaRef": "schemas/approval-request.config.json",
       "inputSchemaRef": "schemas/approval-request.input.json",
-      "outputSchemaRef": "schemas/approval-request.output.json"
+      "outputSchemaRef": "schemas/approval-request.output.json",
+      "x-keepUnsetConfig": ["approvers", "quorum", "deadlineSeconds"]
     },
     {
       "typeId": "core.hitl.ask-user",

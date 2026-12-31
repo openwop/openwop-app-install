@@ -278,7 +278,7 @@ export function registerCampaignStudioAgentTools(): void {
   // ── The deliverable path: normalize → validate → persist → real reference. ──
   registerFeatureAgentTool({
     contentTrust: 'untrusted', contentOrigin: 'workspace',
-    effect: 'write',
+    effect: 'write', ownerCheckFirst: true, // an update loads the canvas as the acting person before it writes
     def: {
       name: CAMPAIGN_STUDIO_RENDER_TOOL_ID,
       description:

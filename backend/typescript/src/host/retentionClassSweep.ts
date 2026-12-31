@@ -44,6 +44,7 @@
  * here only if it also has a class, and then by the class re-check (late, never
  * early). Its own rule is ADR 1219 P6.
  */
+import { declarePlainClassExpiry, isPlainClassExpiry } from './plainClassExpiry.js';
 import type { KvExpiredRow, Storage } from '../storage/storage.js';
 import { buildDataCatalog, type RetentionClass } from './dataCatalog.js';
 import { hostExtCollectionForPrefix, hostExtTenantOfRaw, rowExpiryHandlers } from './hostExtPersistence.js';
@@ -95,14 +96,7 @@ export function classSweepKnobs(env: NodeJS.ProcessEnv = process.env): { batch: 
 export type ClassSweepCoverage = (ns: string, windowMs: number) => boolean | Promise<boolean>;
 export const NOTHING_COVERED: ClassSweepCoverage = () => false;
 
-/** D1 — the namespaces where a plain delete of an expired row leaves nothing behind.
- *  The sweep deletes only in these. A namespace whose row points at content outside kv
- *  (blobs, companion rows, subject pointers: `analytics:replay`, media) needs an expiry
- *  handler, which this phase does not build; such a namespace is reported
- *  `needsExpiryHandler` and never swept, even when covered (review of #7484). An owner
- *  declares one here only after checking its rows hold no outside reference. */
-const PLAIN_EXPIRY = new Set<string>();
-export function declarePlainClassExpiry(ns: string): void { PLAIN_EXPIRY.add(ns); }
+export { declarePlainClassExpiry };
 
 /**
  * ADR 1221 D7 (P7a) — fold a store from `kvAgeOut` into this sweep. Call it in
@@ -252,7 +246,7 @@ export async function runRetentionClassSweepOnce(deps: ClassSweepDeps): Promise<
       if (heldList.length > 0) row.heldKept = (await storage.kvCountExpired({ ...q, excludeTenants: [] })) - row.selected;
       row.covered = await covered(t.ns, t.windowMs);
       if (effective !== 'auto' || !ready || !row.covered || row.selected === 0) continue;
-      if (!PLAIN_EXPIRY.has(t.ns)) {
+      if (!isPlainClassExpiry(t.ns)) {
         row.needsExpiryHandler = true;
         log.warn('retention_class_sweep_needs_expiry_handler', { ns: t.ns, selected: row.selected });
         continue;

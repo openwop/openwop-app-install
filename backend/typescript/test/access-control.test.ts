@@ -306,6 +306,28 @@ describe('access-control host-extension — HTTP', () => {
     expect(eff.body.scopes).not.toContain('artifacts:read'); // NOT in the custom role, no built-in role assigned
   });
 
+  it('custom roles: an edit keeps what it leaves out, reaches the people who hold the role, and takes no management scope', async () => {
+    const newOrg = async (name: string): Promise<string> => (await api<Org>('/host/openwop-app/orgs', { method: 'POST', body: JSON.stringify({ name }) })).body.orgId;
+    const orgId = await newOrg('Role Edit Co');
+    interface Role { roleId: string; name: string; scopes: string[] }
+    const role = await api<Role>(`/host/openwop-app/orgs/${orgId}/roles`, { method: 'POST', body: JSON.stringify({ name: 'Reader', scopes: ['runs:read'] }) });
+    const path = `/host/openwop-app/orgs/${orgId}/roles/${role.body.roleId}`;
+    const patch = (to: string, body: unknown) => api<Role>(to, { method: 'PATCH', body: JSON.stringify(body) });
+    const m = await api<Member>(`/host/openwop-app/orgs/${orgId}/members`, { method: 'POST', body: JSON.stringify({ displayName: 'Holder', roles: [role.body.roleId] }) });
+
+    const renamed = await patch(path, { name: 'Reviewer' });
+    expect([renamed.status, renamed.body.name, renamed.body.scopes]).toEqual([200, 'Reviewer', ['runs:read']]);
+    const widened = await patch(path, { scopes: ['runs:read', 'host:ads:spend'] });
+    expect([widened.status, widened.body.name]).toEqual([200, 'Reviewer']);
+    expect((await patch(path, { scopes: ['host:members:manage'] })).status).toBe(400);
+    const eff = await api<{ scopes: string[] }>(`/host/openwop-app/access/effective?memberId=${m.body.memberId}`);
+    expect([...eff.body.scopes].sort()).toEqual(['host:ads:spend', 'runs:read']);
+
+    // The role is not reachable through another org.
+    const other = await newOrg('Role Edit Other');
+    expect((await patch(`/host/openwop-app/orgs/${other}/roles/${role.body.roleId}`, { name: 'Taken' })).status).toBe(404);
+  });
+
   it('ADR 0942 D13: both job rights are delegable, held by admin and owner, and implied by managing members', async () => {
     const org = await api<Org>('/host/openwop-app/orgs', { method: 'POST', body: JSON.stringify({ name: 'Publisher Co' }) });
     const orgId = org.body.orgId;

@@ -11,10 +11,9 @@
  * board cohort reuses the advisors seeded by the `advisors` step (dependsOn).
  * Idempotent + all-or-nothing: the cross-references (strategy links, board
  * contextRefs) only line up when the set is built together, so a re-seed is a
- * no-op once present and `clear()` removes the whole set. RBAC: seeding runs in
- * demo mode where any subject resolves to the tenant owner, so the seed actor can
- * link priorities + attach strategy contextRefs (accessControlService §demo
- * single-tenant exception).
+ * no-op once present and `clear()` removes the whole set. RBAC: the seed actor is
+ * nobody in the workspace, so it attaches only strategies it wrote itself
+ * (`ownStrategies`, ADR 0508 correction).
  */
 import type { Storage } from '../../storage/storage.js';
 import { createLogger } from '../../observability/logger.js';
@@ -150,13 +149,11 @@ export async function seedStrategyShowcase(tenantId: string, _storage: Storage):
         contextRefs,
         visibility: 'shared',
         personaKind: 'original',
-      });
+      }, { ownStrategies: true });
       boardCreated = 1;
     } catch (err) {
-      // contextRefs validation rejects strategies the seed actor can't read —
-      // which only happens OUTSIDE demo mode (where the actor is the tenant
-      // owner). Don't fail the whole step: the strategies + priorities are the
-      // core of the showcase; the context-bearing board needs demo mode.
+      // Don't fail the whole step: the strategies + priorities are the core of the
+      // showcase.
       log.warn('strategy_showcase_board_skipped', { tenantId, error: err instanceof Error ? err.message : String(err) });
     }
   } else if (advisors.length === 0) {

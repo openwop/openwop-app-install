@@ -152,7 +152,7 @@ const COLLECTION_LIST_SITES: Record<string, number> = {
   'host/governanceService.ts': 1,
   'host/hostExtPersistence.ts': 3, // the third: listByIndex's fallback on a HOST-GLOBAL index, which has no tenant to slice by (ADR 1220 P8a)
   'host/ignitionGuard.ts': 1,
-  'host/inMemorySurfaces.ts': 4,
+  'host/inMemorySurfaces.ts': 3, // ADR 1219 P6b — the media list sweep is gone
   'host/kanbanService.ts': 21,
   'host/operatorAccess.ts': 1,
   'host/packRevocations.ts': 4,
@@ -178,7 +178,7 @@ const COLLECTION_LIST_SITES: Record<string, number> = {
 };
 
 /** The headline number: the sum of the table above. Moves with it, in the same commit. */
-const COLLECTION_LIST_CEILING = 330;
+const COLLECTION_LIST_CEILING = 329;
 
 /** src-relative file → [zero-arg `.list()` calls the scanner did NOT resolve, what they are]. */
 const UNRESOLVED_LIST_SITES: Record<string, [number, string]> = {

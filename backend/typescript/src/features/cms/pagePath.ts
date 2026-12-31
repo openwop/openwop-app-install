@@ -15,6 +15,14 @@ export function pageSlugOfPath(path: string): string | null {
   try { return decodeURIComponent(m[1]!); } catch { return null; }
 }
 
+/** `/es/p/x` without its language: a customer site serves the page there too (ADR 1370 D5,
+ *  `middleware/customDomain.ts` `languageRewrite`). Any other path as it is; a bare `/es`
+ *  too, because an old address such as `/faq` looks the same. */
+export function withoutLanguage(path: string): string {
+  const rest = /^\/[a-z]{2,3}(?:-[a-z0-9]{2,8}){0,3}(\/.+)$/.exec(path)?.[1];
+  return rest && (rest === '/blog' || pageSlugOfPath(rest) !== null) ? rest : path;
+}
+
 /** The other way round: the path a customer site serves a page at. */
 export function sitePathOfPage(page: { slug: string; kind?: string }): string {
   if (page.kind === 'post') return `/blog/${encodeURIComponent(page.slug)}`;

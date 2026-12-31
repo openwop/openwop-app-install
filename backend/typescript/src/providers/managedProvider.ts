@@ -937,10 +937,8 @@ export interface ManagedToolsRoundResult {
   outputTokens?: number;
   /** ADR 0148 A2 (OQ#3) — tokens served from MiniMax's AUTOMATIC prefix cache
    *  this round (0/absent when the prefix was below the ≥512-token floor or the
-   *  first, cache-writing round). MANAGED-path only, which never emits
-   *  `provider.usage` — so on this path it is genuinely internal (the `managed_
-   *  prompt_cache` log). The BYOK path surfaces its equivalent on the wire; see
-   *  `DispatchResult.usage.cachedReadTokens`. */
+   *  first, cache-writing round). Logged as `managed_prompt_cache`; in a run it
+   *  is also reported on `provider.usage` as `cacheReadTokens`. */
   cachedReadTokens?: number;
 }
 

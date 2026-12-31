@@ -114,6 +114,8 @@ export async function resolveRunArtifact(input: {
     const row = await getRunArtifact(artifactId.slice('run-event:'.length));
     if (!row || row.linkedArtifactId) return miss('row-absent', run.runId, artifactId);
     if (row.tenantId !== run.tenantId) return miss('row-foreign', run.runId, artifactId);
+    // #4543 — the host announces no gate preview; a node that names one does not open it here.
+    if (row.role === 'gate-preview') return miss('not-announced', run.runId, artifactId);
     if (!(await isRunOrAncestor(storage, run, row.runId))) return miss('not-owned', run.runId, artifactId);
     const type = row.announcedType ?? row.artifactTypeId ?? artifactType;
     const body: ResolvedRunArtifact['body'] = row.format === 'application/json'

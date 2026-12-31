@@ -15,19 +15,22 @@
  * ADMIN + NON-member cases; dropping the owner filter on `assignableRoleIds` or
  * the root-scope check in `canTenant` reds ADMIN; resolving a member basis to
  * empty scopes reds OWNER; `if (false)` on the create-refusal branch reds the last.
+ * Editing a role: sending both fields on every save, not resetting on an org switch, or
+ * creating instead of updating each reds an edit case.
  * ADR 0942 D13: offering no `host:` scope, or every one, reds the custom-role cases.
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, renderHook, waitFor, act, fireEvent, screen, cleanup } from '@testing-library/react';
-import type { AccessRole, EffectiveAccess } from '../../client/accessClient.js';
+import type { AccessRole, CustomRole, EffectiveAccess } from '../../client/accessClient.js';
 
 const WS = 'ws:acme';
 const access = vi.hoisted(() => {
   const value: EffectiveAccess = { roles: ['admin'], scopes: ['host:members:manage', 'host:groups:manage', 'workspace:read'], basis: 'member' };
   const roles: AccessRole[] = [];
-  return { value, roles };
+  const customRoles: CustomRole[] = [];
+  return { value, roles, customRoles };
 });
 vi.mock('../../client/accessClient.js', async (orig) => {
   const real = await orig<Record<string, unknown>>();
@@ -39,7 +42,7 @@ vi.mock('../../client/accessClient.js', async (orig) => {
     listOrgs: vi.fn(async () => [{ orgId: WS, tenantId: WS, name: 'Acme', slug: 'acme', createdBy: 'x', createdAt: '', updatedAt: '' }]),
     getEffectiveAccess: vi.fn(async () => access.value),
     listRoles: vi.fn(async () => access.roles),
-    listOrgRoles: vi.fn(async () => ({ roles: [], customRoles: [] })),
+    listOrgRoles: vi.fn(async () => ({ roles: [], customRoles: access.customRoles })),
     setActingMember: vi.fn(),
   };
 });
@@ -112,7 +115,7 @@ describe('ADR 0815 D6 — the caller’s own access bounds what the page offers'
 });
 
 describe('ADR 0942 D13 — the role editor offers what a custom role may carry', () => {
-  afterEach(() => { cleanup(); access.roles = []; });
+  afterEach(() => { cleanup(); access.roles = []; access.customRoles = []; });
 
   /** The panel wired to the real controller, as OrgsPage wires it. */
   function RoleEditor(): JSX.Element {
@@ -120,17 +123,19 @@ describe('ADR 0942 D13 — the role editor offers what a custom role may carry',
     return (
       <>
         <button type="button" onClick={() => c.setSelectedOrgId(WS)}>select org</button>
+        <button type="button" onClick={() => c.setSelectedOrgId(null)}>leave org</button>
         <CustomRolesPanel
           customRoles={c.customRoles} roleName={c.roleName} setRoleName={c.setRoleName}
           roleScopes={c.roleScopes} setRoleScopes={c.setRoleScopes} assignableScopes={c.assignableScopes}
-          onCreateRole={(e) => { void c.onCreateRole(e); }} onDeleteRole={() => {}} can={c.can} toggleStr={toggleStr}
+          onSubmitRole={(e) => { void c.onSubmitRole(e); }} editingRole={c.editingRole}
+          startEditRole={c.startEditRole} cancelEditRole={c.cancelEditRole} onDeleteRole={() => {}} can={c.can} toggleStr={toggleStr}
         />
       </>
     );
   }
 
-  async function openEditor(): Promise<void> {
-    access.value = { roles: ['owner'], scopes: ['host:roles:manage', 'host:org:manage', 'workspace:read'], basis: 'member' };
+  async function openEditor(own = ['host:roles:manage', 'host:org:manage', 'workspace:read']): Promise<void> {
+    access.value = { roles: ['owner'], scopes: own, basis: 'member' };
     access.roles = [{
       id: 'owner', name: 'Owner', description: '', builtIn: true,
       scopes: [
@@ -139,6 +144,7 @@ describe('ADR 0942 D13 — the role editor offers what a custom role may carry',
       ],
     }];
     vi.mocked(accessClient.createCustomRole).mockClear();
+    vi.mocked(accessClient.updateCustomRole).mockClear();
     render(<RoleEditor />);
     await waitFor(() => expect(vi.mocked(accessClient.listOrgs)).toHaveBeenCalled());
     await act(async () => {});
@@ -156,7 +162,7 @@ describe('ADR 0942 D13 — the role editor offers what a custom role may carry',
 
   it.each([
     ['Publisher', 'host:content:publish'],
-    ['Spender', 'host:ads:spend'],
+    ['Ad spend approver', 'host:ads:spend'],
     ['Reviewer', 'host:content:publish'],
   ])('%s saves its main right and what Reviews needs', async (label, right) => {
     await openEditor();
@@ -186,6 +192,87 @@ describe('ADR 0942 D13 — the role editor offers what a custom role may carry',
       fireEvent.click(screen.getByRole('checkbox', { name }));
     }
     expect(await savedScopes()).toEqual(['host:ads:spend', 'host:comments:write', 'host:content:publish']);
+  });
+
+  const REVIEWER: CustomRole = {
+    roleId: 'role-1', orgId: WS, tenantId: WS, name: 'Reviewer', scopes: ['runs:read', 'host:comments:write'], createdAt: '', updatedAt: '',
+  };
+  const nameBox = (): HTMLInputElement => screen.getByRole<HTMLInputElement>('textbox');
+  const ticked = (): number => screen.getAllByRole<HTMLInputElement>('checkbox').filter((b) => b.checked).length;
+  async function editReviewer(): Promise<void> {
+    access.customRoles = [REVIEWER];
+    await openEditor();
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit role Reviewer' }));
+  }
+  const save = async (): Promise<void> => { await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save' })); }); };
+
+  it('editing a role opens it in the form and saves only what changed', async () => {
+    await editReviewer();
+    expect(nameBox().value).toBe('Reviewer');
+    expect(document.activeElement).toBe(nameBox());
+    expect(ticked()).toBe(2);
+    expect(screen.queryByRole('button', { name: 'Publisher' })).toBeNull();
+    expect(screen.getByText(/Changes apply to everyone who has this role/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /^Approve ad spend/ }));
+    await save();
+    expect(vi.mocked(accessClient.updateCustomRole).mock.calls).toEqual([
+      [WS, 'role-1', { scopes: ['runs:read', 'host:comments:write', 'host:ads:spend'] }],
+    ]);
+    expect(vi.mocked(accessClient.createCustomRole)).not.toHaveBeenCalled();
+    // The form is ready for a new role again, and focus is back on the one just saved.
+    expect([nameBox().value, ticked()]).toEqual(['', 0]);
+    expect(screen.getByRole('button', { name: 'Create role' })).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Edit role Reviewer' }));
+  });
+
+  it('a rename does not send the scopes, and a cancelled edit sends nothing', async () => {
+    await editReviewer();
+    fireEvent.change(nameBox(), { target: { value: 'Client reviewer' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(nameBox().value).toBe('');
+    expect(vi.mocked(accessClient.updateCustomRole)).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Edit role Reviewer' }));
+    fireEvent.change(nameBox(), { target: { value: 'Client reviewer' } });
+    await save();
+    expect(vi.mocked(accessClient.updateCustomRole).mock.calls).toEqual([[WS, 'role-1', { name: 'Client reviewer' }]]);
+  });
+
+  it('a refused save keeps the edit open', async () => {
+    await editReviewer();
+    vi.mocked(accessClient.updateCustomRole).mockRejectedValueOnce(new ApiError({ status: 403, statusText: 'Forbidden', url: '/roles', body: { error: 'forbidden_scope' } }));
+    fireEvent.change(nameBox(), { target: { value: 'Client reviewer' } });
+    await save();
+    expect(nameBox().value).toBe('Client reviewer');
+    expect(screen.getByRole('button', { name: 'Save' })).toBeTruthy();
+  });
+
+  it('a slow save does not close the role opened after it', async () => {
+    await editReviewer();
+    let finish = (): void => {};
+    vi.mocked(accessClient.updateCustomRole).mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve(REVIEWER); }));
+    fireEvent.change(nameBox(), { target: { value: 'Client reviewer' } });
+    await save();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit role Reviewer' }));
+    fireEvent.change(nameBox(), { target: { value: 'Second edit' } });
+    await act(async () => { finish(); });
+    expect(nameBox().value).toBe('Second edit');
+    expect(screen.getByRole('button', { name: 'Save' })).toBeTruthy();
+  });
+
+  it('an open edit does not follow to another org', async () => {
+    await editReviewer();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'leave org' })); });
+    expect(nameBox().value).toBe('');
+    expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
+  });
+
+  it('a person who cannot manage roles cannot open one', async () => {
+    access.customRoles = [REVIEWER];
+    await openEditor(['workspace:read']);
+    expect((await screen.findByRole<HTMLButtonElement>('button', { name: 'Edit role Reviewer' })).disabled).toBe(true);
   });
 
   it('a management scope is never offered', async () => {

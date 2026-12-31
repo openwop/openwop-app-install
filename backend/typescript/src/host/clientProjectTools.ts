@@ -23,6 +23,7 @@
  */
 import type { GrantAction } from './externalCollaborators.js';
 import type { AgentToolDef } from './agentDispatch.js';
+import type { MessageAbout } from './messageAbout.js';
 
 /** What a client tool is told about the call. All of it comes from the grant. */
 export interface ClientToolScope {
@@ -44,7 +45,12 @@ export interface ClientToolScope {
 
 /** One file attached to the current turn. The bytes never reach a tool. */
 export interface ClientTurnAttachment { attachmentId: string; name: string; mime: string; bytes: number }
-export interface ClientTurn { text: string; attachments: ClientTurnAttachment[] }
+export interface ClientTurn {
+  text: string;
+  attachments: ClientTurnAttachment[];
+  /** ADR 1099 D13 — the item the person started from, when they may see it. */
+  about?: MessageAbout;
+}
 
 interface ClientToolBase {
   /** The tool id the model sees. Must start with `openwop:client.<kind>.` so the
@@ -78,6 +84,10 @@ export interface ClientProposal {
   summary: string;
   /** What `apply` receives on approve. JSON, ≤ 16 KB; scope keys are dropped. */
   payload: Record<string, unknown>;
+  /** ADR 1099 D13 — keep the turn's `about` link with this proposal. The host copies
+   *  it from the turn, so a tool can ask for the link but never choose it. Put it in
+   *  `idempotencyKey` too: the same words about two items are two proposals. */
+  linkAbout?: boolean;
 }
 
 export interface ClientProposeTool extends ClientToolBase {
@@ -87,12 +97,14 @@ export interface ClientProposeTool extends ClientToolBase {
   /** Called once, after a member approves. `scope` is rebuilt from the grant the
    *  proposal was made under. Should be idempotent on `ctx.approvalId`. Throwing
    *  reopens the approval (it never reads as approved when nothing landed). */
-  apply: (scope: ClientToolScope, payload: Record<string, unknown>, ctx: { approvalId: string; decidedBy: string }) => Promise<void>;
+  apply: (scope: ClientToolScope, payload: Record<string, unknown>, ctx: { approvalId: string; decidedBy: string; about?: MessageAbout }) => Promise<void>;
   /** Optional: who may decide (approve OR reject) this tool's proposals, beyond
    *  `workspace:write` in the org (e.g. only the project's lead designer). Checked
    *  before anything changes; `false` or a fault is a 403 `collab_not_decider`.
    *  Absent ⇒ any `workspace:write` member of the org. */
   mayDecide?: (scope: ClientToolScope, ctx: { userId: string }) => Promise<boolean>;
+  /** `apply` keeps `ctx.about`, so a member may change the link while approving (D13). */
+  takesAbout?: true;
   /** Who decides, for the refusal and the review card ("the project's lead designer"). */
   deciderLabel?: string;
 }
@@ -120,7 +132,7 @@ export function checkProposals(toolId: string, out: unknown): ClientProposal[] {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error(`client tool ${toolId}: proposal ${i} needs a payload object`);
     const clean = withoutScopeKeys(payload as Record<string, unknown>);
     if (Buffer.byteLength(JSON.stringify(clean), 'utf8') > MAX_PAYLOAD_BYTES) throw new Error(`client tool ${toolId}: proposal ${i} payload is over ${MAX_PAYLOAD_BYTES} bytes`);
-    return { groupKey: str('groupKey', MAX_KEY_CHARS), idempotencyKey: str('idempotencyKey', MAX_KEY_CHARS), summary: str('summary', MAX_SUMMARY_CHARS), payload: clean };
+    return { groupKey: str('groupKey', MAX_KEY_CHARS), idempotencyKey: str('idempotencyKey', MAX_KEY_CHARS), summary: str('summary', MAX_SUMMARY_CHARS), payload: clean, ...(o.linkAbout === true ? { linkAbout: true } : {}) };
   });
 }
 

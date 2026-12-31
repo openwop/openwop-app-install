@@ -22,7 +22,7 @@ export const messages = {
   noMatchBody: 'Nenhuma promoção corresponde à sua busca.',
   clearSearch: 'Limpar busca',
   noPromotionsTitle: 'Ainda não há promoções',
-  noPromotionsBody: 'Adicione uma promoção acima — um limite de carrinho, um desconto de produto ou um produto-isca com orçamento limitado.',
+  noPromotionsBody: 'Adicione uma promoção: um limite de carrinho, um desconto de produto ou um produto-isca com orçamento limitado.',
 
   captionPromotions: 'Promoções',
   colName: 'Nome',

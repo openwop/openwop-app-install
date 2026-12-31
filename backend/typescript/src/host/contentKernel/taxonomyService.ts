@@ -267,3 +267,14 @@ export async function deleteTerm(input: {
   }
   return terms.delete(termId);
 }
+
+/** ADR 1227 P5 (PRV-7) — the workspace's taxonomies and terms, through each store's
+ *  tenant index with the tenant re-checked on every row. Read only. */
+export async function exportTaxonomyRows(tenantId: string): Promise<{ taxonomies: TaxonomyRecord[]; terms: TermRecord[] }> {
+  if (!tenantId) return { taxonomies: [], terms: [] };
+  return {
+    taxonomies: (await taxonomies.listForTenantIndexed(tenantId)).filter((x) => x.tenantId === tenantId),
+    terms: (await terms.listForTenantIndexed(tenantId)).filter((x) => x.tenantId === tenantId),
+  };
+}
+

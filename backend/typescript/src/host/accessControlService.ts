@@ -55,10 +55,12 @@ import { demoMode } from './demoMode.js';
 import { registerSubjectEraser } from './subjectErasure.js';
 import { registerSubjectExporter, type SubjectExportSections } from './subjectExport.js';
 import { ERASED, subjectKeyForms } from './subjectErasureRedaction.js';
-import { isPersonalTenantId } from './requestSubject.js';
+import { isAnonTenantId, isPersonalTenantId } from './requestSubject.js';
+import { ownOidcIdFor } from './approvalIdentity.js';
+import { personalTenantForSubject } from './oidcSubjectHome.js';
 import { samlEnv } from './auth/samlEnv.js';
 import { delegationOf, isConfiguredOperatorIssuerFor, isDelegatedSubject, isNarrowingDeclaration, keyPolicyMode, notifyIssuerRemoved, notifySubjectRekeyed, reportKeyPolicy } from './delegatedSubject.js';
-import { isSessionAuthorityRegistered, resolveSessionSubject } from './sessionAuthority.js';
+import { isSessionAuthorityRegistered, resolveSessionSubject, resolveSessionSubjectByPersonalTenant } from './sessionAuthority.js';
 import { appendAudit, AUDIT_KIND_GOVERNANCE_DECISION } from './auditChainService.js';
 import { registerDefaultWindowSweep } from './retentionPurger.js';
 import { getRetentionHold } from './retentionHold.js';
@@ -934,10 +936,10 @@ export async function updateOrg(
   return org;
 }
 
-/** What a site keeps beside its pages (ADRs 1363, 1365, 1366, 1368, 1370). Its hooks remove these with the
+/** What a site keeps beside its pages (ADRs 1363, 1365, 1366, 1368, 1370, 1377). Its hooks remove these with the
  *  organisation. A live release, the site's look or the design setting has no delete of its own, so counting them
  *  here would keep the organisation for good. Its pages still count. */
-const SITE_RECORDS = ['site:state', 'site:brand', 'cms:designpolicy', 'cms:component', 'cms:release', 'cms:proposal'];
+const SITE_RECORDS = ['site:state', 'site:brand', 'cms:designpolicy', 'cms:component', 'cms:release', 'cms:proposal', 'cms:simulated-visit', 'traffic:ai-crawler-daily'];
 
 /** Delete an org and CASCADE its teams + members + groups (architect finding 7
  *  — no orphaned tenant-scoped rows). Returns the deleted counts. */
@@ -2447,7 +2449,7 @@ export interface EffectiveAccess {
  */
 export async function resolveEffectiveAccess(
   tenantId: string,
-  opts: { memberId?: string; subject?: string; orgId?: string } = {},
+  opts: AccessQuestion = {},
 ): Promise<EffectiveAccess> {
   const peers = opts.memberId === undefined ? runLimitPeers(opts.subject) : [];
   if (peers.length > 0) {
@@ -2461,13 +2463,17 @@ export async function resolveEffectiveAccess(
 
 /** What a limited run's subject keeps: the scopes every other subject of the run also
  *  holds (`host/runLimits.ts`). `held` is the asking resolver's own answer for one
- *  subject. In a personal workspace the person is the owner and needs no membership row,
- *  and an operator's env key is not a person, so neither narrows. */
+ *  subject. The owner of a personal workspace (`isPersonalWorkspaceOwner`) and the one
+ *  person of a single-principal tenant need no membership row, and an operator's env key is
+ *  not a person, so none of them narrows. A personal workspace's other members do. */
 async function narrowByRunLimits(tenantId: string, scopes: readonly Scope[], peers: readonly string[], held: (subject: string) => Promise<readonly Scope[]>): Promise<Scope[]> {
   let out = [...scopes];
   for (const peer of peers) {
     const isKey: boolean = isDelegatedSubject(peer);
-    if (!isKey && (isPersonalTenantId(tenantId) || isSinglePrincipalTenant(tenantId) || peer.startsWith('bearer:') || peer === 'anonymous')) continue;
+    if (!isKey) {
+      const owns = tenantId.startsWith('user:') ? await isPersonalWorkspaceOwner(tenantId, peer) : isSinglePrincipalTenant(tenantId);
+      if (owns || peer.startsWith('bearer:') || peer === 'anonymous') continue;
+    }
     const theirs = new Set<string>(await held(peer));
     out = out.filter((s) => theirs.has(s));
   }
@@ -2476,7 +2482,7 @@ async function narrowByRunLimits(tenantId: string, scopes: readonly Scope[], pee
 
 async function resolveUnlimitedAccess(
   tenantId: string,
-  opts: { memberId?: string; subject?: string; orgId?: string },
+  opts: AccessQuestion,
 ): Promise<EffectiveAccess> {
   if (opts.memberId === undefined && isDelegatedSubject(opts.subject)) {
     return viaDelegation<EffectiveAccess>('effective-access', tenantId, opts.subject, {
@@ -2485,7 +2491,7 @@ async function resolveUnlimitedAccess(
       none: () => ({ roles: [], scopes: [], basis: 'none' }),
       // A delegation holds scopes, not roles: a role-keyed check must not pass for it.
       narrow: (issuer, scopes) => ({ roles: [], scopes, basis: issuer.basis === 'none' ? 'none' : 'member' }),
-    }, opts.orgId);
+    }, opts.orgId, opts.rows?.tenantId === tenantId ? opts.rows : undefined);
   }
   return resolveEffectiveAccessDirect(tenantId, opts);
 }
@@ -2496,9 +2502,10 @@ async function resolveUnlimitedAccess(
  * resolver's own answer for a plain subject; the issuer is put through it
  * exactly as if the person had called, so every exit that applies to a person
  * (membership, the single-principal demo sandbox) applies to the ISSUER and
- * none applies to the key id. A personal tenant is single-principal by
- * construction, and an operator env key is the tenant's own principal
- * (ADR 0601 C4), so both resolve as the tenant owner.
+ * none applies to the key id. The owner of a personal workspace
+ * (`isPersonalWorkspaceOwner`) and an operator env key, the tenant's own principal
+ * (ADR 0601 C4), resolve as the tenant owner; a key made by another member of a
+ * personal workspace holds what that member holds.
  *
  * `OPENWOP_KEY_AUTHORITY=report` computes this answer, logs where it differs
  * from the pre-ADR one, and returns the pre-ADR one.
@@ -2509,10 +2516,11 @@ async function viaDelegation<T extends { scopes: Scope[] }>(
   subject: string,
   r: { direct: (subject: string) => Promise<T>; owner: () => T; none: () => T; narrow: (issuer: T, scopes: Scope[]) => T },
   orgId?: string,
+  rows?: AccessRows,
 ): Promise<T> {
   const mode = keyPolicyMode('OPENWOP_KEY_AUTHORITY');
   if (mode === 'off') return r.direct(subject);
-  const d = await delegationOf(subject);
+  const d = await (rows ? rows.delegation(subject) : delegationOf(subject));
   let next: T;
   if (!d || d.tenantId !== tenantId) {
     next = r.none();
@@ -2530,7 +2538,7 @@ async function viaDelegation<T extends { scopes: Scope[] }>(
     // delegations it minted in A as owner. `d.tenantId === tenantId` here.
     const issuer = d.issuer.startsWith('bearer:')
       ? (isConfiguredOperatorIssuerFor(d.issuer, tenantId) ? r.owner() : r.none())
-      : isPersonalTenantId(tenantId) ? r.owner() : await r.direct(d.issuer);
+      : isAnonTenantId(tenantId) || await (rows ? rows.ownsPersonal(d.issuer) : isPersonalWorkspaceOwner(tenantId, d.issuer)) ? r.owner() : await r.direct(d.issuer);
     // ADR 0947 D2 — a declared `workspace:write` covers what it implies, so a
     // key minted before `host:comments:write` existed keeps commenting.
     const declared = isNarrowingDeclaration(d.declaredScopes) ? new Set<string>(withImpliedScopes(d.declaredScopes)) : null;
@@ -2546,6 +2554,48 @@ async function viaDelegation<T extends { scopes: Scope[] }>(
     reportKeyPolicy('authority', d?.id ?? subject, { resolver, tenantId, lost: lost.length, gained: gained.length, live: d !== null });
   }
   return legacy;
+}
+
+/** Is `subject` the one person a `user:` workspace belongs to? Read from the workspace's own
+ *  identity: its canonical account, or the sign-in id its tenant id is derived from (either
+ *  spelling). `'inactive'`: it is that person, and the account is disabled or erased. */
+async function personOfPersonalTenant(tenantId: string, subject: string): Promise<'active' | 'inactive' | null> {
+  // `''`: only the workspace's own pointer may answer, never the row of whoever is asked about.
+  const home = isSessionAuthorityRegistered() ? await resolveSessionSubjectByPersonalTenant(tenantId, '') : null;
+  const theirs = subject === tenantId || subject === home?.userId
+    || personalTenantForSubject(await ownOidcIdFor(subject) ?? subject) === tenantId;
+  if (!theirs) return null;
+  // The pointer is made at the account's first visit. Until then its own row says whether it is closed.
+  const account = home ?? await accountBeforeFirstVisit(tenantId, subject);
+  return account && account.status !== 'active' ? 'inactive' : 'active';
+}
+
+/** The stored account of `subject`, already known to be the person of `tenantId`. Null when
+ *  none was ever stored. */
+async function accountBeforeFirstVisit(tenantId: string, subject: string): Promise<{ status: string } | null> {
+  if (!isSessionAuthorityRegistered()) return null;
+  return subject.startsWith('oidc:') ? resolveSessionSubjectByPersonalTenant(tenantId, subject) : resolveSessionSubject(subject);
+}
+
+/**
+ * ADR 0508 correction — does the personal workspace `tenantId` (`user:`) answer to
+ * `subject` as its owner without a row in the client asked about? True for the person it
+ * belongs to, and for a holder of the `owner` role on its root. Everyone else is a member
+ * like any other: a personal workspace can have members, so its SHAPE says nothing about
+ * who is asking. A key is never the owner; ask about its issuer.
+ */
+export async function isPersonalWorkspaceOwner(tenantId: string, subject: string | undefined): Promise<boolean> {
+  if (!subject || !tenantId.startsWith('user:') || isDelegatedSubject(subject)) return false;
+  const person = await personOfPersonalTenant(tenantId, subject);
+  // Decided before the root is read: that person's own root row must not answer for a closed account.
+  if (person !== null) return person === 'active';
+  const isMine = (m: OrgMember): boolean => m.tenantId === tenantId && m.subject === subject && isWorkspaceRootMembership(m);
+  // ADR 0866 — a miss from the index is confirmed by the scan.
+  const root = (await indexedTenantMembers(tenantId))?.find(isMine) ?? (await scanTenantMembers(tenantId)).find(isMine);
+  if (!root) return false;
+  if (root.roles.includes('owner')) return true;
+  // This runs on every request here: only the groups that name this member are read.
+  return (await groups.listContainingText(root.memberId, (g) => g.roles.includes('owner') && groupCountsFor(g, root))).length > 0;
 }
 
 /** Is membership how one is PRESENT in `tenantId` at all? A shared `ws:`
@@ -2579,7 +2629,9 @@ export async function delegationIssuerIsLive(tenantId: string, subject: string):
     const state = await resolveSessionSubject(d.issuer);
     if (state !== null && state.status !== 'active') return false;
   }
-  if (isPersonalTenantId(tenantId)) return true;
+  if (isAnonTenantId(tenantId) || await isPersonalWorkspaceOwner(tenantId, d.issuer)) return true;
+  // A personal workspace always knows who is in it: its owner, and its members.
+  if (isPersonalTenantId(tenantId)) return subjectHasMembershipStrict(tenantId, d.issuer);
   // Membership decides "still here" only where membership is how one is here at
   // all: a shared `ws:` workspace (ADR 0015 — strictly membership-derived), or
   // any tenant once RFC 0049 enforcement is on. In a deployment-named tenant
@@ -2631,10 +2683,53 @@ export async function delegationIssuerScopes(tenantId: string, issuer: string): 
   return (await resolveTenantLevelScopes(tenantId, issuer)).scopes;
 }
 
+/**
+ * The rows the resolver reads for one tenant, each store read at most once however many
+ * organizations are resolved from them (ADR 1377 item 8). Good for ONE request: hold it no longer,
+ * or a removed role keeps answering. The scan that confirms a miss is one of them.
+ * `many`: for a question about many organizations, where that scan is certain to be needed: it is
+ * read instead of the index, which costs a read per member.
+ */
+export interface AccessRows {
+  readonly tenantId: string;
+  indexed(): Promise<OrgMember[] | null>;
+  scanned(): Promise<OrgMember[]>;
+  customRoles(): Promise<CustomRole[]>;
+  groups(): Promise<Group[]>;
+  delegation(subject: string): ReturnType<typeof delegationOf>;
+  /** `isPersonalWorkspaceOwner`: the same answer for every organization of the workspace. */
+  ownsPersonal(subject: string | undefined): Promise<boolean>;
+}
+const once = <T>(read: () => Promise<T>): (() => Promise<T>) => { let p: Promise<T> | undefined; return () => (p ??= read()); };
+export function accessRowsOf(tenantId: string, opts: { many?: boolean } = {}): AccessRows {
+  const delegations = new Map<string, ReturnType<typeof delegationOf>>();
+  const owners = new Map<string, Promise<boolean>>();
+  return {
+    tenantId,
+    indexed: once(async () => (opts.many ? null : indexedTenantMembers(tenantId))),
+    scanned: once(() => scanTenantMembers(tenantId)),
+    customRoles: once(async () => (await customRoles.list()).filter((r) => r.tenantId === tenantId)),
+    groups: once(() => groups.list()),
+    delegation: (subject) => {
+      const read = delegations.get(subject) ?? delegationOf(subject);
+      delegations.set(subject, read);
+      return read;
+    },
+    ownsPersonal: async (subject) => {
+      if (!subject) return false;
+      const read = owners.get(subject) ?? isPersonalWorkspaceOwner(tenantId, subject);
+      owners.set(subject, read);
+      return read;
+    },
+  };
+}
+export interface AccessQuestion { memberId?: string; subject?: string; orgId?: string; rows?: AccessRows }
+
 async function resolveEffectiveAccessDirect(
   tenantId: string,
-  opts: { memberId?: string; subject?: string; orgId?: string } = {},
+  opts: AccessQuestion = {},
 ): Promise<EffectiveAccess> {
+  const rows = opts.rows?.tenantId === tenantId ? opts.rows : accessRowsOf(tenantId);
   if (opts.memberId !== undefined || opts.subject !== undefined) {
     // ADR 0006 Phase 2: when `orgId` is given, resolve the member IN THAT org —
     // a subject can be a member of several orgs with different roles, so authority
@@ -2652,8 +2747,14 @@ async function resolveEffectiveAccessDirect(
       (opts.memberId !== undefined ? m.memberId === opts.memberId : m.subject === opts.subject);
     // ADR 0866 — a miss from the index is confirmed by the scan: absence here
     // denies, or grants OWNER through the demo bypass below.
-    const member = (await indexedTenantMembers(tenantId))?.find(isTarget) ?? (await scanTenantMembers(tenantId)).find(isTarget);
+    const member = (await rows.indexed())?.find(isTarget) ?? (await rows.scanned()).find(isTarget);
     if (!member) {
+      // ADR 0508 correction, rule 3 — an operator env key is `default`'s own principal while
+      // it is configured for it (or for `*`), as `credentialAuthority` reads it. That is its
+      // configuration speaking, in any mode. A row given to the key decides instead (above).
+      if (tenantId === 'default' && opts.subject !== undefined && isConfiguredOperatorIssuerFor(opts.subject, tenantId)) {
+        return { roles: ['owner'], scopes: ownerScopes(), basis: 'tenant-owner' };
+      }
       // Demo single-tenant exception: in demo mode the tenant is a one-principal
       // sandbox (tenant == principal — see file header + the tenant-owner branch
       // below), so a subject with no explicit member record IS the de-facto owner
@@ -2673,8 +2774,12 @@ async function resolveEffectiveAccessDirect(
       // reaching here, so the shared-workspace path is unreachable and this narrowing
       // is a no-op in practice. That is precisely why it lands FIRST: fixing that
       // guard (GC-5) without this would open the bypass rather than close it.
-      if (demoMode() && isSinglePrincipalTenant(tenantId)) {
-        // LEAK-9: this grants anonymous OWNER scope to any unknown subject. It is
+      //
+      // CORRECTED (ADR 0508 correction) — a `user:` workspace can have members, so
+      // there the exception is its owner's alone. `default` is not in it: a person there
+      // needs a role (its operator key is answered above, by its configuration).
+      if (demoMode() && (isAnonTenantId(tenantId) || await rows.ownsPersonal(opts.subject))) {
+        // LEAK-9: in an `anon:` sandbox this grants OWNER scope to any unknown subject. It is
         // correctly gated on OPENWOP_DEMO_MODE (fail-closed below when off), but an
         // ACCIDENTAL demo-mode enable in an enterprise deploy would silently hand
         // out owner rights. Alarm it so the misconfiguration is visible, never
@@ -2689,11 +2794,11 @@ async function resolveEffectiveAccessDirect(
       return { roles: [], scopes: [], basis: 'none' };
     }
     // Custom roles defined in this member's org, for scope resolution.
-    const orgCustom = (await customRoles.list()).filter((r) => r.tenantId === tenantId && r.orgId === member.orgId);
+    const orgCustom = (await rows.customRoles()).filter((r) => r.orgId === member.orgId);
     const customById = new Map(orgCustom.map((r) => [r.roleId, r]));
     const directRoles = [...member.roles];
     // Roles inherited via group membership (batch permission management).
-    const memberGroups = (await groups.list()).filter((g) => groupCountsFor(g, member));
+    const memberGroups = (await rows.groups()).filter((g) => groupCountsFor(g, member));
     const groupRoles = [...new Set(memberGroups.flatMap((g) => g.roles))];
     const roles = [...new Set([...directRoles, ...groupRoles])];
     return { roles, scopes: unionScopes(roles, customById), basis: 'member', memberId: member.memberId, directRoles, groupRoles };
@@ -2722,9 +2827,9 @@ async function resolveEffectiveAccessDirect(
  *
  * The union of the subject's scopes across their org memberships, PLUS the one
  * documented exit: a **single-principal tenant is its own owner** (`default` is one
- * only on a host where SAML does not share it). An ADR 0372
- * anonymous sandbox (`anon:`), a personal tenant (`user:`) and `default` each hold
- * exactly one principal by construction, so there is nobody to escalate over —
+ * only on a host where SAML does not share it), and so is the owner of a personal one
+ * (`user:`, `isPersonalWorkspaceOwner`). An ADR 0372 anonymous sandbox (`anon:`) and
+ * `default` each hold exactly one principal, so there is nobody to escalate over —
  * this is the same rationale `resolveEffectiveAccess` states at its demo branch,
  * narrowed the same way GC-6 / ADR 0508 narrowed that one: a SHARED `ws:`
  * workspace is multi-member, so "no member row" there means NOT a member, which
@@ -2753,7 +2858,9 @@ async function resolveUnlimitedTenantScopes(
   const direct = async (sub: string): Promise<Level> => {
     const union = await resolveSubjectScopesUnionDirect(tenantId, sub);
     if (union.basis === 'member') return union;
-    if (isSinglePrincipalTenant(tenantId)) return { scopes: ownerScopes(), basis: 'tenant-owner' };
+    // A `user:` workspace can have members (ADR 0508 correction): only its owner exits here.
+    const alone = tenantId.startsWith('user:') ? await isPersonalWorkspaceOwner(tenantId, sub) : isSinglePrincipalTenant(tenantId);
+    if (alone) return { scopes: ownerScopes(), basis: 'tenant-owner' };
     return { scopes: [], basis: 'none' };
   };
   if (isDelegatedSubject(subject)) {
@@ -2843,6 +2950,17 @@ export async function hasDistinctScopeHolder(
     });
     return true;
   }
+}
+
+/**
+ * Does `subject` have ANY member row in `tenantId`, whatever its org, roles or state? For a
+ * caller that grants on absence (`decideCallerScope`), so a miss from the index is confirmed by
+ * the scan (ADR 0866) and a store error THROWS instead of reading as "no row".
+ */
+export async function subjectHasMemberRow(tenantId: string, subject: string): Promise<boolean> {
+  const isMine = (m: OrgMember): boolean => m.subject === subject;
+  if ((await indexedTenantMembers(tenantId))?.some(isMine)) return true;
+  return (await scanTenantMembers(tenantId)).some(isMine);
 }
 
 export async function resolveSubjectScopesUnion(

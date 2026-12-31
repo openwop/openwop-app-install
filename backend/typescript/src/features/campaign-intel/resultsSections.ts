@@ -11,6 +11,9 @@ import { listRecords } from '../campaign-connectors/performanceService.js';
 import { detectAnomalies, funnelByPlatform, type Anomaly } from './budgetPlanner.js';
 import { buildPacing, type PacingRow } from './pacing.js';
 import { listPlans, type ReallocationPlan } from './reallocation.js';
+import { resolveReadModel } from './attributionSettings.js';
+import { readCampaignRevenue, type CampaignDealRow, type DealRevenueCoverage } from './campaignRevenue.js';
+import type { AttributionModel } from './attributionModels.js';
 
 const FEATURE = 'campaign-intel';
 
@@ -21,6 +24,9 @@ declare module '../../host/campaignResults.js' {
     anomalies: { anomalies: Anomaly[] };
     reallocations: { plans: ReallocationPlan[] };
     funnel: { funnel: ReturnType<typeof funnelByPlatform> };
+    /** ADR 1296 — this campaign's credited deals. `coverage` is the ORG's: which
+     *  deals could be credited to any campaign at all. */
+    revenue: { model: AttributionModel; lookbackDays: number; deals: CampaignDealRow | null; coverage: DealRevenueCoverage; computedAt: string };
   }
 }
 
@@ -39,6 +45,24 @@ export function registerCampaignIntelResultsSections(): void {
   registerCampaignResultsSection('reallocations', {
     featureId: FEATURE,
     read: async ({ tenantId, orgId, campaignId }) => ({ plans: (await listPlans(tenantId, orgId)).filter((p) => p.campaignId === campaignId) }),
+  });
+  registerCampaignResultsSection('revenue', {
+    featureId: FEATURE,
+    alsoRequires: ['crm'],
+    read: async ({ tenantId, orgId, campaignId, viewerSubject }) => {
+      const model = await resolveReadModel(tenantId, viewerSubject, undefined);
+      const report = await readCampaignRevenue({ tenantId, orgId, viewerSubject, model });
+      // No viewer, or CRM went off since the seam's check: fail the section
+      // rather than show it as a campaign with no deals.
+      if (report.deals.status !== 'ok') throw new Error(`deals unavailable: ${report.deals.reason}`);
+      return {
+        model: report.model,
+        lookbackDays: report.lookbackDays,
+        deals: report.deals.rows.find((r) => r.campaignId === campaignId) ?? null,
+        coverage: report.deals.coverage,
+        computedAt: report.computedAt,
+      };
+    },
   });
   registerCampaignResultsSection('funnel', {
     featureId: FEATURE,

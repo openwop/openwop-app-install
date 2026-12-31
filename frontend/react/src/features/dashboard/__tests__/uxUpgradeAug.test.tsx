@@ -188,3 +188,14 @@ describe('DASH-1 (round 2) — move-to-top/bottom closes the keyboard O(n) tail'
     expect(toTops[toTops.length - 1]!.disabled).toBe(false);
   });
 });
+
+// ADR 1107 D2 — red when the page resolves its first layout without the adopter's values.
+it('an adopter\'s tile defaults shape the first layout, with nothing saved', async () => {
+  getLayout.mockResolvedValue(null);
+  const { ALL_DASHBOARD_TILES } = await import('../allTiles.js');
+  const only = Object.fromEntries(ALL_DASHBOARD_TILES.map((t) => [t.id, { enabled: t.id === 'personal-note' }]));
+  const { container } = render(<MemoryRouter><DashboardPage tileDefaults={only} /></MemoryRouter>);
+  await screen.findByRole('button', { name: /customize/i });
+  await waitFor(() => expect(container.querySelectorAll('[data-tile-id]')).toHaveLength(1));
+  expect(putLayout).not.toHaveBeenCalled();
+});

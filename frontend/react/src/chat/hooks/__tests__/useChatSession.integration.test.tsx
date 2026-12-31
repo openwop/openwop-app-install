@@ -952,6 +952,30 @@ describe('useChatSession conversation send lifecycle (integration)', () => {
     expect(reply?.meta?.contextOmittedTurns).toBe(6);
   });
 
+  it('a provider-wait event marks the waiting bubble, and the settled reply does not carry it (issue 7729)', async () => {
+    sendConversationTurnMock.mockResolvedValueOnce({ turns: [], lastSeq: 0 });
+    fetchTurnsMock.mockResolvedValueOnce({
+      turns: [{ messageId: 'c:2:agent', role: 'agent', turnIndex: 2, from: 'assistant', content: 'late reply', ts: 0 }],
+      lastSeq: 2,
+    });
+    const { result } = renderHook(() => useChatSession());
+    let p: Promise<unknown> = Promise.resolve();
+    const before = Date.now();
+    await act(async () => {
+      p = result.current.send('hi', CONFIG);
+      for (let i = 0; i < 30 && !captured; i += 1) await Promise.resolve();
+      await captured!.onEvent(evt('openwop-app.conversation.provider-wait', { conversationId: 'c', waitMs: 30_000 }));
+    });
+    const waiting = result.current.session.messages.filter((m) => m.meta?.providerWaitUntil !== undefined);
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0]).toMatchObject({ role: 'assistant', isStreaming: true });
+    expect(waiting[0]!.meta!.providerWaitUntil! - before).toBeGreaterThanOrEqual(30_000);
+    await act(async () => { await captured!.onEvent(evt('conversation.exchanged', { turn: { role: 'agent' } })); await p; });
+    const reply = result.current.session.messages.find((m) => m.role === 'assistant');
+    expect(reply?.content).toBe('late reply');
+    expect(result.current.session.messages.some((m) => m.meta?.providerWaitUntil !== undefined)).toBe(false);
+  });
+
   it('a model-served event stamps the provider-reported model on the reply', async () => {
     sendConversationTurnMock.mockResolvedValueOnce({ turns: [], lastSeq: 0 });
     fetchTurnsMock.mockResolvedValueOnce({

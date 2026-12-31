@@ -33,7 +33,7 @@ only source for the few settings Appearance does not hold.
 | Setting | Runtime (Appearance, no rebuild) | Build-time variable | Notes |
 |---|---|---|---|
 | Product name, wordmark | yes | `VITE_BRAND_PRODUCT_NAME`, `VITE_BRAND_MARK_PRE/EMPHASIS/SUB` | |
-| Tagline, footer, instance name, assistant name | yes | `VITE_BRAND_TAGLINE`, `VITE_BRAND_FOOTER_TEXT`, `VITE_BRAND_INSTANCE_NAME`, `VITE_BRAND_ASSISTANT_NAME` | |
+| Tagline, site footer, app footer, instance name, assistant name | yes | `VITE_BRAND_TAGLINE`, `VITE_BRAND_FOOTER_TEXT`, `VITE_BRAND_APP_FOOTER_TEXT`, `VITE_BRAND_INSTANCE_NAME`, `VITE_BRAND_ASSISTANT_NAME` | |
 | Icon mark, lockup (light and dark) | yes | `VITE_BRAND_MARK_SRC`, `VITE_BRAND_MARK_SRC_DARK`, `VITE_BRAND_LOCKUP_SRC`, `VITE_BRAND_LOCKUP_SRC_DARK` | `VITE_BRAND_LOGO_SRC` is a deprecated alias of the mark |
 | Document title, favicon | yes, after load | `VITE_BRAND_DOCUMENT_TITLE`, `VITE_BRAND_FAVICON_SRC` | First paint and the browser tab before load use the build value. Set both if they must match from the first frame |
 | Theme color, colors, typography, theme mode | yes | `VITE_BRAND_THEME_COLOR`, `VITE_BRAND_FONTS_HREF`, `VITE_BRAND_DEFAULT_THEME` (+ `src/brand/brand.css`) | The installable PWA manifest is stamped at BUILD time from name, mark and theme color, so a runtime change does not reach an already-installed app's manifest |
@@ -73,7 +73,8 @@ default in `src/brand/defaults.ts`.
 | `VITE_BRAND_MARK_EMPHASIS` | `WOP` | Wordmark — emphasized (italic) span; set empty to drop |
 | `VITE_BRAND_MARK_SUB` | `workflow engine` | Wordmark — muted sub-label |
 | `VITE_BRAND_TAGLINE` | `workflow engine` | Short descriptor |
-| `VITE_BRAND_FOOTER_TEXT` | *(blank)* | Footer line |
+| `VITE_BRAND_FOOTER_TEXT` | *(blank)* | The public site's footer line. Until 2026-12-29 the signed-in app showed it too; set the next key to keep a line there |
+| `VITE_BRAND_APP_FOOTER_TEXT` | *(blank)* | The signed-in app's footer line, before the privacy link |
 | `VITE_BRAND_ASSISTANT_NAME` | `OpenWOP` | Name the in-app AI assistant refers to itself by |
 | `VITE_BRAND_MARK_SRC` | `/OpenWOP.svg` | Square icon mark for the sidebar header + PWA manifest (path under `public/` or a URL) |
 | `VITE_BRAND_LOCKUP_SRC` | *(blank)* | Optional full lockup asset for marketing/brand surfaces; not rendered by the default sidebar |

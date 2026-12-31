@@ -13,6 +13,8 @@
  * Distinct from `channels` (ADR 0126 team channels, an always-on feature).
  */
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportChannelIngressData } from './stores.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { onConnectionRevoked } from '../../host/connectionLifecycle.js';
 import { registerExchangeSettledObserver } from '../../host/exchange/settledObservers.js';
@@ -32,6 +34,7 @@ const enabledFor = async (tenantId: string): Promise<boolean> =>
 export const channelIngressFeature: BackendFeature = {
   id: CHANNEL_INGRESS_TOGGLE,
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('channel-ingress', exportChannelIngressData); // ADR 1227 P5
     const ingressDeps = { storage: deps.storage, hostSuite: deps.hostSuite };
     registerConversationalIngress({
       enabled: enabledFor,

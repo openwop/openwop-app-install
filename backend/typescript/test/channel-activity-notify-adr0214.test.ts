@@ -182,3 +182,65 @@ describe('ADR 0214 — channel-activity notifications', () => {
     }
   });
 });
+
+// ADR 1390 — a person's message that waits on another person. Red when: the notifier drops
+// the two-people rule, the agent exclusion, the read-marker id, the mute check, or the
+// mark-read route stops clearing the notice.
+describe('ADR 1390 — "is waiting for your reply"', () => {
+  const REPLY = 'chat.reply_waiting';
+  interface Row { type: string; title: string; message: string; status: string; actionUrl?: string; metadata?: { conversationId?: string } }
+  const rows = async (c: Client, id: string): Promise<Row[]> =>
+    ((await c.get(`${NOTIFS}?includeArchived=true`)).body as { notifications: Row[] }).notifications.filter((x) => x.type === REPLY && x.metadata?.conversationId === id);
+  const post = async (c: Client, id: string, content: string): Promise<void> => {
+    const r = await c.post(`${CH}/${id}/messages`, { content });
+    expect(r.status, JSON.stringify(r.body)).toBeLessThan(300);
+  };
+  const twoPeople = async (tag: string, agentIds: string[] = []): Promise<{ owner: Client; member: Client; id: string }> => {
+    const { c: owner } = await login('Margaret');
+    const { c: member, userId } = await login('Sam');
+    const created = await owner.post(CH, { name: `${tag}-${n}`, visibility: 'private', agentIds });
+    const id = (created.body as { channel: { conversationId: string } }).channel.conversationId;
+    expect((await owner.post(`${CH}/${id}/members`, { userId })).status).toBe(200);
+    return { owner, member, id };
+  };
+
+  it('tells the other person once, until they open the chat; never the writer', async () => {
+    const { owner, member, id } = await twoPeople('rA');
+    await post(owner, id, 'Can you confirm the oak sample?');
+    await waitFor(async () => (await rows(member, id)).length === 1, 'the other person is told');
+    const [first] = await rows(member, id);
+    expect(first).toMatchObject({ title: 'Margaret P is waiting for your reply', status: 'unread', actionUrl: `/chat?conversation=${id}` });
+    expect(first!.message).toContain('Can you confirm the oak sample?');
+    expect(await rows(owner, id)).toEqual([]);
+
+    await post(owner, id, 'It needs to ship today.');
+    // Barrier: the member's own post notifies the owner through the same path, later.
+    await post(member, id, 'Looking now.');
+    await waitFor(async () => (await rows(owner, id)).length === 1, 'the reply waits on the owner');
+    expect(await rows(member, id)).toHaveLength(1);
+
+    expect((await member.post(`/host/openwop-app/chat/sessions/${id}/read`)).status).toBeLessThan(300);
+    expect((await rows(member, id)).map((r) => r.status)).toEqual(['read']);
+    await post(owner, id, 'And the brass one?');
+    await waitFor(async () => (await rows(member, id)).length === 2, 'a new wait after reading');
+  });
+
+  it('with an agent in the chat only @channel waits on people; a mute is honoured', async () => {
+    const { owner, member, id } = await twoPeople('rB', ['notif.a']);
+    await post(owner, id, 'Summarise the week, please.');
+    await post(owner, id, '@channel please approve the plan');
+    await waitFor(async () => (await rows(member, id)).length > 0, '@channel tells the member');
+    expect((await rows(member, id)).map((r) => r.message)).toEqual([expect.stringContaining('please approve the plan')]);
+
+    const prefs = await getPrefs(owner);
+    expect(prefs.types.some((t) => t.type === REPLY)).toBe(true);
+    expect((await owner.put(PREFS, { ...prefs, mutedConversations: [id] })).status).toBe(200);
+    await post(member, id, '@channel done');
+    // Barrier: after the owner reads nothing changes, and a second member hears the same post.
+    const { c: third, userId } = await login('Ana');
+    expect((await owner.post(`${CH}/${id}/members`, { userId })).status).toBe(200);
+    await post(member, id, '@channel thanks');
+    await waitFor(async () => (await rows(third, id)).length === 1, 'the unmuted member is told');
+    expect(await rows(owner, id)).toEqual([]);
+  });
+});

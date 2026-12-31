@@ -4,6 +4,8 @@
  * the shared orgs route directly (the promotions/csm convention). CMS pages for
  * the step picker come from the cms feature's own client (one page model).
  */
+import type { AnswerField } from '../forms/AnswerConditionFields.js';
+import type { FieldWhen } from '../forms/FieldWhenEditor.js';
 import { authedHeaders, config, fetchOpts } from '../../client/config.js';
 
 const base = `${config.baseUrl}/host/openwop-app/funnels`;
@@ -13,7 +15,8 @@ const jsonHeaders = (): Record<string, string> => authedHeaders({ 'content-type'
  *  server's `details.reason` / `details.code` (e.g. `funnel_changed`,
  *  `step_pages_unpublished`), never on the English message text. */
 export class FunnelsError extends Error {
-  constructor(message: string, readonly status: number, readonly reason?: string) {
+  /** `question`: the form question a refused rule by answer names (the server's `details.key`). */
+  constructor(message: string, readonly status: number, readonly reason?: string, readonly question?: string) {
     super(message || `Request failed (${status})`);
     this.name = 'FunnelsError';
   }
@@ -23,12 +26,14 @@ async function parse<T>(res: Response): Promise<T> {
   if (!res.ok) {
     let message = '';
     let reason: string | undefined;
+    let question: string | undefined;
     try {
-      const body = (await res.json()) as { message?: string; details?: { reason?: string; code?: string } };
+      const body = (await res.json()) as { message?: string; details?: { reason?: string; code?: string; key?: string } };
       message = body?.message ?? '';
       reason = body?.details?.reason ?? body?.details?.code;
+      question = body?.details?.key;
     } catch { /* non-JSON body */ }
-    throw new FunnelsError(message, res.status, reason);
+    throw new FunnelsError(message, res.status, reason, question);
   }
   return (await res.json()) as T;
 }
@@ -37,7 +42,11 @@ async function parse<T>(res: Response): Promise<T> {
 export const FUNNEL_STEP_KINDS = ['landing', 'optin', 'sales', 'checkout', 'upsell', 'downsell', 'thankyou', 'webinar', 'application'] as const;
 export type FunnelStepKind = (typeof FUNNEL_STEP_KINDS)[number];
 
-export interface StepRule { when?: { outcome?: 'accepted' | 'declined'; utm?: { key: string; value: string } }; goto: string }
+/** The backend's `STEP_DEVICES` (ADR-1326 D1). */
+export const STEP_DEVICES = ['mobile', 'tablet', 'desktop'] as const;
+/** One routing rule: every part of `when` must hold; no `when` always matches.
+ *  `answers` are conditions on this step's form (ADR-1326 D1). */
+export interface StepRule { when?: { outcome?: 'accepted' | 'declined'; utm?: { key: string; value: string }; answers?: FieldWhen[]; device?: Array<(typeof STEP_DEVICES)[number]> }; goto: string }
 export interface StepExperimentVariant { key: string; pageId: string | null; weight: number }
 export interface StepExperiment {
   experimentId: string; status: 'running' | 'stopped'; variants: StepExperimentVariant[]; createdAt: string;
@@ -50,6 +59,8 @@ export interface FunnelStep {
   position?: { x: number; y: number } | null;
   /** ADR 0948 D4 — webinar steps bind a same-org webinar; application steps a same-org form. */
   webinar?: { marketingEventId: string } | null; application?: { formId: string } | null;
+  /** ADR-1326 D1 — the step used instead while this one's page is not published; `null` clears it. */
+  whenUnavailable?: string | null;
 }
 export interface Funnel {
   funnelId: string; orgId: string; name: string; slug: string;
@@ -66,11 +77,14 @@ export interface Funnel {
   /** FUN-06 — the routing mistakes of the funnel as saved. Read-only, and present only
    *  on `getFunnel` (the server works them out; they are never sent back). */
   structureProblems?: FunnelStructureProblem[];
+  /** ADR-1326 D1 — stepId → the questions its form asks, which a rule may name.
+   *  Read-only, and present only on `getFunnel`. */
+  answerFields?: Record<string, AnswerField[]>;
 }
 /** FUN-06 — one routing mistake (backend `funnelStructure.ts`). `blocksPublish` is the
  *  server's verdict: a publish is refused while one of these is true. */
 export interface FunnelStructureProblem {
-  kind: 'unreachable_step' | 'no_way_out' | 'rule_never_used';
+  kind: 'unreachable_step' | 'no_way_out' | 'rule_never_used' | 'answer_before_offer';
   stepId: string; position: number; rule?: number; blocksPublish: boolean;
 }
 export interface Org { orgId: string; name: string }
@@ -115,7 +129,7 @@ export async function listFunnels(orgId: string): Promise<Funnel[]> {
   return (await parse<{ funnels: Funnel[] }>(res)).funnels;
 }
 
-export interface FunnelDraft { name: string; slug?: string; steps?: Array<Pick<FunnelStep, 'kind' | 'pageId'> & { stepId?: string; name?: string; routing?: StepRule[]; position?: { x: number; y: number } | null; webinar?: { marketingEventId: string } | null; application?: { formId: string } | null }>; completionCta?: { label: string; url: string } | null; primaryHostname?: string | null;
+export interface FunnelDraft { name: string; slug?: string; steps?: Array<Pick<FunnelStep, 'kind' | 'pageId'> & { stepId?: string; name?: string; routing?: StepRule[]; position?: { x: number; y: number } | null; webinar?: { marketingEventId: string } | null; application?: { formId: string } | null; whenUnavailable?: string | null }>; completionCta?: { label: string; url: string } | null; primaryHostname?: string | null;
   /** ADR 0559 — true opts in, false opts out. */
   resumeLinks?: boolean;
   /** ADR 1023 D8 — the `updatedAt` this editor loaded; a newer row refuses the edit (409 `funnel_changed`). */
@@ -128,9 +142,9 @@ export interface FunnelDraft { name: string; slug?: string; steps?: Array<Pick<F
 export async function getFunnel(orgId: string, funnelId: string): Promise<Funnel> {
   const res = await fetch(`${orgBase(orgId)}/${encodeURIComponent(funnelId)}`, { headers: authedHeaders(), ...fetchOpts });
   // The existing GET response wraps the entity beside its public URL.
-  const body = await parse<{ funnel: Funnel; publicUrl: string; structureProblems?: FunnelStructureProblem[] }>(res);
+  const body = await parse<{ funnel: Funnel; publicUrl: string; structureProblems?: FunnelStructureProblem[]; answerFields?: Record<string, AnswerField[]> }>(res);
   // Absent from a backend older than this client: then nothing is claimed either way.
-  return body.structureProblems ? { ...body.funnel, structureProblems: body.structureProblems } : body.funnel;
+  return { ...body.funnel, ...(body.structureProblems ? { structureProblems: body.structureProblems } : {}), ...(body.answerFields ? { answerFields: body.answerFields } : {}) };
 }
 
 export async function createFunnel(orgId: string, draft: FunnelDraft): Promise<Funnel> {
@@ -193,7 +207,7 @@ export async function getFunnelStats(orgId: string, funnelId: string, days?: Fun
 }
 
 /** ADR 1322 D3 — the closed sets a step's counts split by (the heat map's). */
-export const FUNNEL_SPLIT_DEVICES = ['mobile', 'tablet', 'desktop'] as const;
+export const FUNNEL_SPLIT_DEVICES = STEP_DEVICES;
 export const FUNNEL_SPLIT_SOURCES = ['direct', 'search', 'social', 'email', 'paid', 'campaign', 'referral', 'ai'] as const;
 export type FunnelSplit = { by: 'device'; value: (typeof FUNNEL_SPLIT_DEVICES)[number] } | { by: 'source'; value: (typeof FUNNEL_SPLIT_SOURCES)[number] };
 export interface FunnelSplitStats {
@@ -232,6 +246,8 @@ export async function getExperimentResults(orgId: string, funnelId: string, step
 export interface TestRunStop {
   stepId: string; position: number; kind: string; name?: string; pageId: string;
   arrivedBy: 'start' | 'rule' | 'order'; rule?: number; outcome?: 'accepted' | 'declined';
+  /** The step has a rule by answer or device that this run could not try. */
+  untestedRules?: true;
 }
 export interface TestRunResult { path: TestRunStop[]; end: 'complete' | 'loop' | 'empty'; loopStepId?: string }
 export interface TestRunVisitor { utm?: Record<string, string>; outcomes?: Record<string, 'accepted' | 'declined'> }

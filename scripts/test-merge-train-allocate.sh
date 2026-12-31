@@ -19,7 +19,7 @@
 #
 # MT_UNDER_TEST=<path> runs the cases against another copy of merge-train.sh
 # (the sabotage runs in ADR 1199 use it); VB_UNDER_TEST does the same for
-# check-pack-version-bump.mjs.
+# check-pack-version-bump.mjs, SETTLE_UNDER_TEST for settle-import-allowlist.mjs.
 set -euo pipefail
 export OPENWOP_RELEASE_BUS=off
 # Run from inside a train gate, these must not inherit its strict mode or switches.
@@ -98,7 +98,7 @@ HOOK
   [ "${2:-0}" = 0 ] || cat packs/p/*.txt | shasum | cut -c1-12 > digest.txt
   G add -A && G commit -qm base && G push -q origin main
   local n
-  for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+  for n in ${SETUP_PRS-1 2 3 4 5 6 7 8 9 10 11 12 13 14 15}; do
     G checkout -q -b "pr$n" main
     case "$n" in
       1) echo a > packs/p/a.txt ;;
@@ -468,6 +468,123 @@ rc=$(run_train 1 2)
 setup
 rc=$(OPENWOP_TRAIN_ALLOCATE=off run_train 1)
 [ "$rc" = 0 ] && gh_merged 1 && [ "$(on_main packs/p/version)" = 1.0.0 ] && ok "OPENWOP_TRAIN_ALLOCATE=off skips the hook" || bad "allocate=off: exit $rc"
+
+# ── the import-closure allowlist: this repo's own hook settles it (ADR 1252 D3) ─────
+AL=scripts/distribution-import-closure.allowlist.json
+# imp_setup <pr>… — `setup`, with this repo's real hook and real import scan over a small tree:
+# feature b is imported by features/a/x0.ts, the one listed site. Only gen-distribution.mjs
+# is a stand-in, for the registries it reads. The typescript package is in the main checkout
+# alone, as before a train's install.
+#   pr21, pr22 each add one import of b, its site and a record   pr23 adds an import it does not list
+#   pr24 lists an import that is not there      pr25, pr26 list one import with different guards
+#   pr27 edits main's record                    pr28 removes x0's import, site and a record
+#   pr29 adds a site and no record              pr30 gives b another reason, pr31 a third
+#   pr32, pr33 add an import and another field to b's group (pr33 other words)
+imp_setup() {
+  SETUP_PRS='' setup 0
+  local n lib ts
+  mkdir -p backend/typescript/src/features/a backend/typescript/src/features/b backend/typescript/node_modules
+  cp "$ROOT/scripts/train-allocate-versions.sh" scripts/
+  for lib in train-allocate-versions entry-module distribution-import-closure; do cp "$ROOT/scripts/lib/$lib.mjs" scripts/lib/; done
+  cp "${SETTLE_UNDER_TEST:-$ROOT/scripts/lib/settle-import-allowlist.mjs}" scripts/lib/settle-import-allowlist.mjs
+  for ts in "$ROOT" "$(dirname "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)")"; do
+    [ ! -d "$ts/backend/typescript/node_modules/typescript" ] || { ln -sfn "$ts/backend/typescript/node_modules/typescript" backend/typescript/node_modules/typescript; break; }
+  done
+  cat > scripts/gen-distribution.mjs <<'GEN'
+import { checkImportClosureInventory, loadImportClosureAllowlist, scanTree } from './lib/distribution-import-closure.mjs';
+const root = new URL('..', import.meta.url).pathname;
+export const checkImportClosureList = ({ allowlistPath }) => checkImportClosureInventory({
+  edges: scanTree(root), universe: new Set(['b']), declared: () => false, allowlist: loadImportClosureAllowlist(allowlistPath, root),
+});
+GEN
+  printf "import { aFeature } from './a/feature.js';\nimport { bFeature } from './b/feature.js';\n" > backend/typescript/src/features/index.ts
+  echo '{}' > backend/typescript/package.json
+  echo 'export const aFeature = 1;' > backend/typescript/src/features/a/feature.ts
+  echo 'export const bFeature = 1;' > backend/typescript/src/features/b/feature.ts
+  imp_import x0
+  echo '{"$doc":["d"],"ceilingHistory":[{"date":"2026-01-01","count":1,"why":"first"}],"auditCore":{},"features":{"b":{"why":"a reads b","sites":["backend/typescript/src/features/a/x0.ts"]}}}' > "$AL"
+  imp_edit ''
+  G add -A && G commit -qm imports && G push -q origin main
+  for n in "$@"; do
+    G checkout -q -b "pr$n" main
+    case "$n" in
+      21|22) imp_import "x$n"; imp_edit "site('x$n'); rec(2, 'why $n')" ;;
+      23) imp_import x23; imp_import hidden; imp_edit "site('x23'); rec(2, 'why 23')" ;;
+      24) imp_edit "site('gone'); rec(2, 'why 24')" ;;
+      25|26) imp_import shared; imp_edit "j.features.b.sites.push({ file: dir + 'shared.ts', guard: 'guard $n', test: '.gitignore' }); rec(2, 'why $n')" ;;
+      27) imp_import x27; imp_edit "site('x27'); j.ceilingHistory[0].why = 'rewritten'; rec(2, 'why 27')" ;;
+      28) G rm -q backend/typescript/src/features/a/x0.ts; imp_import x28; imp_edit "j.features.b.sites = []; site('x28'); rec(1, 'why 28')" ;;
+      29) imp_import x29; imp_edit "site('x29')" ;;
+      32|33) imp_import "x$n"; imp_edit "site('x$n'); j.features.b.owner = 'team $n'; rec(2, 'why $n')" ;;
+      30|31) imp_import "x$n"; imp_edit "site('x$n'); j.features.b.why = 'reason $n'; rec(2, 'why $n')" ;;
+    esac
+    G add -A && G commit -qm "pr$n" && G push -q origin "pr$n"
+    G rev-parse HEAD > "$TMP/orig-pr$n"
+  done
+  G checkout -q main
+}
+imp_import() { echo "import '../b/feature.js';" > "backend/typescript/src/features/a/$1.ts"; }
+imp_edit() { node -e "
+  const fs = require('fs'), j = JSON.parse(fs.readFileSync('$AL', 'utf8')), dir = 'backend/typescript/src/features/a/';
+  const site = (n) => j.features.b.sites.push(dir + n + '.ts');
+  const rec = (count, why) => j.ceilingHistory.push({ date: '2026-01-02', count, why });
+  $1; fs.writeFileSync('$AL', JSON.stringify(j, null, 2) + '\n');"; }
+# imp_list — the allowlist on stdin as `<count>:<why> …|<site> …`
+imp_list() { node -e "
+  const j = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+  console.log(j.ceilingHistory.map((r) => r.count + ':' + r.why).join(' / ') + ' | ' + j.features.b.sites.map((s) => (s.file ?? s).split('/').pop()).join(' '));"; }
+# imp_refused <what> <text> <pr>… — the train stops, says <text>, gates and lands nothing
+imp_refused() {
+  local what="$1" text="$2" rc; shift 2
+  imp_setup "$@"; rc=$(run_train "$@")
+  [ "$rc" = 1 ] && grep -qF "$text" "$TMP/out" && [ ! -e "$TMP/fake/gated-trees" ] && [ "$(on_main "$AL" | imp_list)" = '1:first | x0.ts' ] \
+    && ok "$what" || bad "$what: exit $rc: $(tail -6 "$TMP/out")"
+}
+
+echo "▶ import allowlist: two PRs that each add an import, its site and a record"
+imp_setup 21 22
+rc=$(run_train 21 22)
+[ "$rc" = 0 ] && merged 21 && merged 22 && ok "both land" || bad "exit $rc: $(tail -8 "$TMP/out")"
+want='1:first / 2:why 21 / 3:why 22 [Settled at merge: 2 -> 3] | x0.ts x21.ts x22.ts'
+[ "$(on_main "$AL" | imp_list)" = "$want" ] && ok "main's records stay first and unchanged; one record is added, with the PR's reason and the measured count" || bad "list: $(on_main "$AL" | imp_list)"
+gated_is_main && ok "main's tree is the gated tree" || bad "main is not the gated tree"
+
+echo "▶ import allowlist: a PR that removes an import, next to one that adds one"
+imp_setup 21 28
+rc=$(run_train 21 28)
+[ "$rc" = 0 ] && [ "$(on_main "$AL" | imp_list)" = '1:first / 2:why 21 / 2:why 28 [Settled at merge: 2 -> 2] | x21.ts x28.ts' ] \
+  && ok "the removed site stays removed" || bad "exit $rc: $(on_main "$AL" | imp_list) $(tail -4 "$TMP/out")"
+
+echo "▶ import allowlist: a field of a group that only the PR added"
+imp_setup 21 32
+rc=$(run_train 21 32)
+[ "$rc" = 0 ] && on_main "$AL" | grep -q '"owner": "team 32"' && ok "it is kept, not dropped" || bad "exit $rc: $(tail -4 "$TMP/out")"
+
+echo "▶ import allowlist: what the train may not settle goes back to the author, nothing gated or landed"
+imp_refused "an import neither side lists" "a/hidden.ts imports 'b', which neither side lists" 21 23
+imp_refused "a listed import that is not in the merged tree" "a/gone.ts x 'b' is listed, and the merged tree has no such import" 21 24
+imp_refused "one site with two different guards" "a/shared.ts x 'b': the two sides say different things" 25 26
+imp_refused "one feature with two different reasons" "the reason of features['b']: the two sides say different things" 30 31
+imp_refused "one field of a group in two wordings" "\"owner\" of features['b']: the two sides say different things" 32 33
+imp_refused "an old record that was rewritten" "the PR changed a ceilingHistory record that was already there" 21 27
+imp_refused "a longer list with no reason" "the list goes from 2 to 3 sites and the PR gives no reason" 21 29
+
+echo "▶ import allowlist: the hand command, after an owner merged main"
+imp_setup 21 22 23 28
+rc=$(run_train 21)
+hand() { ( cd "$TMP/repo" && bash scripts/train-allocate-versions.sh settle-imports > "$TMP/out" 2>&1; echo $? ); }
+cd "$TMP/repo"; git fetch -q origin
+[ "$(hand)" = 1 ] && grep -q 'is not in conflict here' "$TMP/out" && ok "without a conflict it refuses" || bad "no conflict: $(cat "$TMP/out")"
+git checkout -q pr22; G merge -q --no-edit origin/main > /dev/null 2>&1 || true
+[ "$(hand)" = 0 ] && [ "$(imp_list < "$AL")" = "$want" ] && [ -z "$(git diff --name-only --diff-filter=U)" ] && ok "it writes what the train would, main's records first" || bad "by hand: $(cat "$TMP/out")"
+# The common case for a PR that waits: settled once, then another PR lands and it is settled again.
+G commit -q --no-edit; cd "$ROOT"; rc=$(run_train 28); cd "$TMP/repo"; git fetch -q origin; git checkout -q pr22
+G merge -q --no-edit origin/main > /dev/null 2>&1 || true
+[ "$rc" = 0 ] && [ "$(hand)" = 0 ] && [ "$(imp_list < "$AL")" = '1:first / 2:why 21 / 2:why 28 [Settled at merge: 2 -> 2] / 3:why 22 [Settled at merge: 2 -> 3] | x21.ts x28.ts x22.ts' ] \
+  && ok "settled a second time, after another landing, it carries one settled note" || bad "second time (train $rc): $(imp_list < "$AL" 2>/dev/null) $(cat "$TMP/out")"
+git merge --abort; git checkout -q pr23; G merge -q --no-edit origin/main > /dev/null 2>&1 || true; cp "$AL" "$TMP/before"
+[ "$(hand)" = 1 ] && cmp -s "$AL" "$TMP/before" && [ "$(git diff --name-only --diff-filter=U)" = "$AL" ] && ok "a refusal leaves the conflict as it was" || bad "refusal by hand: $(cat "$TMP/out")"
+git merge --abort; cd "$ROOT"
 
 # ── check-pack-version-bump: a PR may leave the version to the train ────────
 # vb_setup <scope|none|broken> — a repo whose PR branch changes packs/vendor.x's

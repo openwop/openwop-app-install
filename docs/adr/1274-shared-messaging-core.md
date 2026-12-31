@@ -109,6 +109,21 @@ analysis graded it C for three reasons:
 > kernel the draft was made from. Closing it means the generate node passes on the
 > `generatedAt` it read, a change to every channel chain. Left as a follow-up.
 
+> **CORRECTED 2026-12-28 (live walkthrough).** The card told people to draft an approved,
+> out-of-date channel again, and nothing let them: the retry route refused every approved
+> channel, the page showed no button, and "Next" still said to launch. Now:
+> - `needsRedraft` (`progress.ts`): the campaign is still a draft, the channel is
+>   `approved` (not `published`), and the brief holds a **current** kernel the draft was not
+>   made from. With a stale kernel or none, the Brief step comes first.
+> - The Create step stays `in-progress` (`create_out_of_date`) and "Next" is
+>   `redraft-out-of-date`. The launch checklist does not change: launching is not blocked.
+> - `channelRedraft` adds that the approved run is over, because a run past its approval may
+>   still write its page or document. The progress read lists those channels
+>   (`redraftable`) and the retry route acts on the same predicate. It is the AGT-03 route,
+>   permission checks and compare-and-swap; the new draft waits for review again.
+> - What the first approval created stays (a page, a document, a paused ad campaign), and
+>   the dialog says so. "More like this" still works only from a draft that was not approved.
+
 ### D4 — what a model reads of the kernel
 
 `kernelForModel` (`briefContext.ts`) is used by the channel context (`surface.ts`
@@ -150,5 +165,5 @@ so only an API caller sees it.
 
 ## Open questions
 
-None for the user. A "draft again" action on an out-of-date channel is tracked under
-AGT-04 (rerun one part).
+None for the user. The "draft again" action on an out-of-date channel shipped with the
+2026-12-28 correction under D3.

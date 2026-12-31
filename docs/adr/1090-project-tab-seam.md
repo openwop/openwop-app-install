@@ -69,6 +69,18 @@ Sources and Podcast keep their place and their `useFeatureAccess` checks for now
 | P1 | D1 to D3, with tests: merge order, toggle gating, deep link and fallback, the duplicate-key guard over the shipped features, the host tabs unchanged |
 | P2 | Sources and Podcast move onto the seam (D4). A feature may name its tab the project's default for projects it recognises (`isHome?(project)`), so an adopter's dashboard can open first |
 
+> **Updated 2026-12-28 (issue 5793 part 2): the default tab and the adopter's tab bar are built.**
+> - **`isHome?(project)`** on `ProjectTab`. With no usable `?tab=`, the page opens the first
+>   visible contributed tab that returns true, else Overview.
+> - **`src/adopter/projectTabs.ts`** (`features/projects/adopterProjectTabs.ts`): `hidden` and
+>   `order`, by tab key, for host and contributed tabs alike. It is build-time data, like
+>   the adopter menu (ADR 1106 D2), so it is the same for everyone on that app.
+> - **Hiding changes no access.** Links in the app and in old messages name tabs, so
+>   `?tab=<hidden>` still opens the tab and shows it in the bar while it is open.
+> - **Still open in P2:** Sources and Podcast on the seam (D4). The issue's stock
+>   "Automation" group is not built: with `hidden`, an adopter no longer needs it, and
+>   grouping changes the page for every app.
+
 ## Alternatives weighed
 
 - **A route per feature, linked from the project.** This is today's workaround. The project's home is split, and the tabs bar no longer tells you what a project has.

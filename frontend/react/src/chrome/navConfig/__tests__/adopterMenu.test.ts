@@ -96,14 +96,14 @@ describe('checkAdopterMenu', () => {
     const menu = checkAdopterMenu(at({
       items: {
         '/dashboard': { group: 'Pinned', order: 10, label: 'Home', labelKey: 'casavoga-dashboards.homeLabel', hint: 'h', hintKey: 'k' },
-        '/work-patterns': { hidden: true, activeFor: ['/setup'], notUnder: ['/setup/old'] },
+        '/work-patterns': { hidden: true, superadminOnly: true, activeFor: ['/setup'], notUnder: ['/setup/old'] },
       },
       headers: [{ id: 'Pipeline', tier: 'workspace', labelKey: 'casavoga-intake.groupPipeline', order: 1 }],
     }));
     expect(menu).toEqual({
       items: {
         '/dashboard': { group: 'Pinned', order: 10, label: 'Home', labelKey: 'casavoga-dashboards.homeLabel', hint: 'h', hintKey: 'k' },
-        '/work-patterns': { hidden: true, activeFor: ['/setup'], notUnder: ['/setup/old'] },
+        '/work-patterns': { hidden: true, superadminOnly: true, activeFor: ['/setup'], notUnder: ['/setup/old'] },
       },
       headers: [{ id: 'Pipeline', tier: 'workspace', labelKey: 'casavoga-intake.groupPipeline', order: 1 }],
     });
@@ -113,7 +113,8 @@ describe('checkAdopterMenu', () => {
   it.each([
     ['a menu without items (the loader would hand the resolver undefined)', at({ headers: [] }), /items must be an object/],
     ['a module without ADOPTER_MENU', { '/src/adopter/menu.ts': { menu: {} } }, /must export ADOPTER_MENU/],
-    ['an unknown item field (superadminOnly is ADR 1236 PR 2)', at({ items: { '/x': { superadminOnly: true } }, headers: [] }), /unknown field\(s\): superadminOnly/],
+    ['an unknown item field', at({ items: { '/x': { superAdminOnly: true } }, headers: [] }), /unknown field\(s\): superAdminOnly/],
+    ['superadminOnly: false, which would read as lifting a restriction', at({ items: { '/x': { superadminOnly: false } }, headers: [] }), /superadminOnly can only be true/],
     ['a stored-only item field (tier)', at({ items: { '/x': { tier: 'admin' } }, headers: [] }), /unknown field\(s\): tier/],
     ['an unknown top-level field', at({ items: {}, headers: [], menus: [] }), /unknown field\(s\): menus/],
     ['a non-boolean hidden', at({ items: { '/x': { hidden: 'yes' } }, headers: [] }), /hidden must be a boolean/],

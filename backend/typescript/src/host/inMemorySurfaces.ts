@@ -2193,8 +2193,13 @@ const _legacyMediaBytes = new DurableCollection<MediaAssetEntry>('media:asset', 
 //   - Nothing a node can name reaches these keys: they sit under their own root
 //     tenant (`MEDIA_BLOB_ROOT`), which no run scope can carry.
 const MEDIA_BLOB_ROOT = '__openwop_media_bytes__';
-/** Review H1 — `inline` for the release that ships the reader; `auto` from the next. */
-export const MEDIA_BYTES_DEFAULT = 'inline';
+/** `auto` since the release after 0.28.0 (ADR 1219 D6, approved by the user
+ *  on 2026-12-29). It moves media on every install that never set the variable
+ *  (five production white-labels among them): to object storage where one is
+ *  selected, else to the `media_bytes` table. Such an install must not roll
+ *  back past 0.28.0, the first release that reads `'table'` rows. Operators
+ *  who want the old behaviour set `OPENWOP_MEDIA_BYTES=inline`. */
+export const MEDIA_BYTES_DEFAULT = 'auto';
 
 /** `media/<tenant>/<token>` — the tenant is encoded so a `/` in an id can never
  *  reach a sibling prefix; the token is base64url (no `/`). */
@@ -2231,28 +2236,33 @@ export function durableBlobSelected(): boolean {
 
 /**
  * Where NEW media bytes go. `OPENWOP_MEDIA_BYTES`:
- *   - `inline` (THIS RELEASE'S DEFAULT): always the row, as before ADR 1168.
- *   - `auto`: the blob backend when a DURABLE one is selected
- *     (`OPENWOP_SURFACE_BLOB=gcs|s3|…`), else inline. The process-local `memory`
- *     blob never counts: it loses everything on restart and is per-instance.
+ *   - `inline`: always the row, as before ADR 1168.
+ *   - `auto` (THE DEFAULT, ADR 1219 D6): the blob backend when a DURABLE
+ *     one is selected (`OPENWOP_SURFACE_BLOB=gcs|s3|azure|…`), else the
+ *     database's `media_bytes` table. The process-local `memory` blob never
+ *     counts: it loses everything on restart and is per-instance.
+ *   - `table`: always the `media_bytes` table.
  *   - `blob`: always the blob backend, even `memory`. For tests and single-node
  *     evaluation.
  *
- * WHY `inline` IS THE DEFAULT FOR NOW (review H1, expand-then-contract). A
- * binary from BEFORE this change reads a moved row's `contentBase64` — which is
- * `''` — and would serve an empty file. That happens to any old instance still
- * running during a rolling deploy, and to the whole install after a rollback.
- * So this release ships the READER (every read path understands `bytesAt`)
- * while new writes stay inline. Once an install runs a release that can read
- * moved rows everywhere, `auto` is safe; the next release makes it the
- * default. An operator who will not roll back may set `auto` now.
+ * Expand, then contract (ADR 1168 review H1, ADR 1219 D3). A binary that cannot
+ * read a moved row reads its `contentBase64`, which is `''`, and serves an empty
+ * file. Every read path has understood `'blob'` since ADR 1168 and `'table'`
+ * since 0.28.0 (ADR 1219 P4), so `auto` and `table` are safe from the release
+ * after it; an install that sets them must not roll back past 0.28.0. When the
+ * storage has no
+ * `media_bytes` methods (a custom adapter), `table` and `auto` fall back to
+ * inline rather than lose a write.
  */
-export function mediaBytesTarget(): 'blob' | 'inline' {
+export type MediaBytesTarget = 'blob' | 'table' | 'inline';
+export function mediaBytesTarget(): MediaBytesTarget {
   const mode = (process.env.OPENWOP_MEDIA_BYTES ?? MEDIA_BYTES_DEFAULT).toLowerCase();
   if (mode === 'inline') return 'inline';
   if (mode === 'blob') return 'blob';
+  if (mode === 'table') return mediaTableWritable() ? 'table' : 'inline';
   const backend = resolveBackendId('blob');
-  return backend !== MEMORY_BACKEND && hasAdapter('blob', backend) ? 'blob' : 'inline';
+  if (backend !== MEMORY_BACKEND && hasAdapter('blob', backend)) return 'blob';
+  return mediaTableWritable() ? 'table' : 'inline';
 }
 
 /** The stored row for a token (bytes NOT hydrated), from either location. */
@@ -2271,6 +2281,26 @@ function storedBlobKey(e: Pick<MediaAssetEntry, 'tenantId' | 'token' | 'blobKey'
 /** ADR 1219 D3 — the storage that holds `'table'` rows, or null before boot. */
 function mediaTable(): Storage | null {
   return __hostExtStorage();
+}
+
+/** ADR 1219 P5 — the storage can write AND read back `'table'` rows. */
+function mediaTableWritable(): boolean {
+  const t = mediaTable();
+  return typeof t?.mediaBytesPut === 'function' && typeof t.mediaBytesGet === 'function';
+}
+
+/** ADR 1219 P5 — write a file's bytes to the `media_bytes` table. False (logged)
+ *  when the table cannot take it, so the caller can keep the bytes inline. */
+async function putMediaTableBytes(tenantId: string, token: string, contentBase64: string): Promise<boolean> {
+  const t = mediaTable();
+  if (!t?.mediaBytesPut) return false;
+  try {
+    await t.mediaBytesPut({ tenantId, token, content: Buffer.from(contentBase64, 'base64'), createdAt: new Date().toISOString() });
+    return true;
+  } catch (err) {
+    log.error('media_table_put_failed', { token: token.slice(0, 8), error: err instanceof Error ? err.message : String(err), note: 'storing inline instead' });
+    return false;
+  }
 }
 
 async function deleteMediaBlob(e: Pick<MediaAssetEntry, 'tenantId' | 'token' | 'bytesAt' | 'blobKey'>): Promise<void> {
@@ -2307,8 +2337,12 @@ async function removeMediaEntry(e: MediaAssetEntry): Promise<void> {
 // the `kv-expiry-stamp` conversion stamps the rows written before this. The
 // hourly row-expiry sweep finds the expired rows by that index and removes each
 // through `removeMediaEntry`, so the object goes with its row. Default-on
-// behaviour, not behind ADR 1221's confirmation. The list sweep below stays for
-// one release, until the indexed sweep has run on every install (D4 step 3).
+// behaviour, not behind ADR 1221's confirmation. ADR 1219 P6b: the old
+// list-every-row sweep is gone, one release after this one shipped (0.27.0,
+// D4 step 3). A row written before `kv-expiry-stamp` finished has no
+// `expires_at` yet: it leaves when that conversion stamps it, or when it is
+// read after expiry, whichever comes first. With OPENWOP_ROW_EXPIRY_SWEEP set
+// to `off` or `report`, media expires only on read.
 const MEDIA_BYTES_KEY_PREFIX = 'hostext:media:bytes:';
 registerExpiresOf<MediaAssetEntry>('media:bytes', (e) =>
   typeof e?.expiresAtMs === 'number' && Number.isFinite(e.expiresAtMs) ? new Date(e.expiresAtMs).toISOString() : null);
@@ -2328,34 +2362,6 @@ registerRowExpiryHandler('media:bytes', async (key, nowMs, held) => {
  *  (see UPLOADED_ASSET_TTL_MS in routes/mediaAssets.ts) so a fork/replay of
  *  the turn within a reasonable window can still re-resolve the URL. */
 const MEDIA_ASSET_DEFAULT_TTL_MS = 60 * 60 * 1000; // 1h
-
-// Unlike the old in-memory Map (which every restart cleared), the durable
-// store keeps expired rows until something touches them — `resolveMediaAsset`
-// only deletes lazily on access, so an asset never re-fetched after its TTL
-// would linger forever in the shared host_ext_kv table. Reclaim them with a
-// throttled background sweep kicked off on store (idempotent across instances;
-// each prunes independently). Demo-grade — a production host would expire at
-// the storage layer (TTL column / object-store lifecycle rule).
-const MEDIA_SWEEP_INTERVAL_MS = 10 * 60 * 1000; // at most once / 10 min / process
-let _lastMediaSweepMs = 0;
-
-async function sweepExpiredMediaAssets(): Promise<void> {
-  const now = Date.now();
-  const all = await _mediaAssets.list();
-  for (const e of all) {
-    if (e.expiresAtMs <= now) await removeMediaEntry(e);
-  }
-}
-
-function maybeSweepExpiredMediaAssets(): void {
-  const now = Date.now();
-  if (now - _lastMediaSweepMs < MEDIA_SWEEP_INTERVAL_MS) return;
-  _lastMediaSweepMs = now;
-  // Fire-and-forget: never let GC bookkeeping delay or fail a store.
-  void sweepExpiredMediaAssets().catch((err) => {
-    log.warn('media-asset sweep failed', { error: err instanceof Error ? err.message : String(err) });
-  });
-}
 
 /** Store an asset for `tenantId` and mint a tenant-scoped capability URL.
  *  Returns the relative serve URL + decoded byte size + expiry. */
@@ -2389,22 +2395,34 @@ export async function storeMediaAsset(
   // them. In that order a crash between the two leaves an orphan object (which
   // nothing references and a prefix purge removes), never a row with no bytes.
   let externalized = false;
+  let inTable = false;
   const blobKey = mediaBlobKey(tenantId, token);
-  if (mediaBytesTarget() === 'blob') {
+  const target = mediaBytesTarget();
+  if (target === 'blob') {
     try {
       const res = (await mediaBlob().put({ key: blobKey, contentBase64: input.contentBase64, contentType: input.contentType })) as { ok?: boolean } | null | undefined;
       externalized = res?.ok === true;
-      if (!externalized) log.error('media_blob_put_refused', { token: token.slice(0, 8), note: 'storing inline instead' });
+      if (!externalized) log.error('media_blob_put_refused', { token: token.slice(0, 8), note: 'storing in the media table instead' });
     } catch (err) {
       // AVAILABILITY over placement: an object-store outage must not fail an
-      // upload or a model's generated image. The bytes go inline (as every
-      // asset did before ADR 1168) and the `media-bytes-to-object-storage`
-      // conversion moves them later.
-      log.error('media_blob_put_failed', { token: token.slice(0, 8), error: err instanceof Error ? err.message : String(err), note: 'storing inline instead' });
+      // upload or a model's generated image. ADR 1219 D3: the bytes go to the
+      // media table (inline only when the storage has none), and the
+      // `media-bytes-to-object-storage` conversion moves them later.
+      log.error('media_blob_put_failed', { token: token.slice(0, 8), error: err instanceof Error ? err.message : String(err), note: 'storing in the media table instead' });
     }
   }
-  await _mediaAssets.put(externalized ? { ...meta, contentBase64: '', bytesAt: 'blob', blobKey } : { ...meta, contentBase64: input.contentBase64 });
-  maybeSweepExpiredMediaAssets();
+  // ADR 1219 P5 — the table is the target with no object store, and the
+  // fallback when the object store refused. Table first, then the row that
+  // points at it: a crash in between leaves a table row nothing names, which
+  // teardown removes with its tenant, never a row with no bytes.
+  if (!externalized && (target === 'table' || target === 'blob') && mediaTableWritable()) {
+    inTable = await putMediaTableBytes(tenantId, token, input.contentBase64);
+  }
+  await _mediaAssets.put(
+    externalized ? { ...meta, contentBase64: '', bytesAt: 'blob', blobKey }
+      : inTable ? { ...meta, contentBase64: '', bytesAt: 'table' }
+        : { ...meta, contentBase64: input.contentBase64 },
+  );
   return { token, url: assetServeUrl(token), bytes, expiresAt: new Date(expiresAtMs).toISOString() };
 }
 
@@ -2739,25 +2757,71 @@ export async function moveInlineMediaBytesPage(afterToken: string | null, limit:
   const now = Date.now();
   for (const e of page.items) {
     if (e.bytesAt === 'blob') continue;
-    // ADR 1219 D3 — a `'table'` row holds no inline bytes; moving it to object
-    // storage is P5's job, which copies from the table first.
-    if (e.bytesAt === 'table') continue;
     if (e.expiresAtMs <= now) { await removeMediaEntry(e); continue; }
-    if (!e.contentBase64) { skipped += 1; continue; } // nothing to move
+    // ADR 1219 P5 — a `'table'` row moves too, once an operator adds object
+    // storage: its bytes are read from the table, and the table row is deleted
+    // after the swap.
+    let source = e.contentBase64;
+    if (e.bytesAt === 'table') {
+      const got = await mediaTable()?.mediaBytesGet?.(e.tenantId, e.token);
+      if (!got) { skipped += 1; continue; }
+      source = got.toString('base64');
+    }
+    if (!source) { skipped += 1; continue; } // nothing to move
     try {
       const blobKey = mediaBlobKey(e.tenantId, e.token);
-      const res = (await mediaBlob().put({ key: blobKey, contentBase64: e.contentBase64, contentType: e.contentType })) as { ok?: boolean } | null | undefined;
+      const res = (await mediaBlob().put({ key: blobKey, contentBase64: source, contentType: e.contentType })) as { ok?: boolean } | null | undefined;
       if (res?.ok !== true) { skipped += 1; continue; }
-      // Read back before dropping the inline copy: the ONLY copy must be proven
+      // Read back before dropping the old copy: the ONLY copy must be proven
       // readable and identical first.
       const back = (await mediaBlob().get({ key: blobKey })) as { found?: boolean; contentBase64?: unknown };
-      if (!back?.found || back.contentBase64 !== e.contentBase64) { skipped += 1; log.error('media_blob_move_verify_failed', { token: e.token.slice(0, 8) }); continue; }
+      if (!back?.found || back.contentBase64 !== source) { skipped += 1; log.error('media_blob_move_verify_failed', { token: e.token.slice(0, 8) }); continue; }
       // ADR 1219 D7 — the pointer records the key, so a later fold cannot lose it.
       const swapped = await _mediaAssets.compareAndSwap(e, { ...e, contentBase64: '', bytesAt: 'blob', blobKey });
+      if (swapped && e.bytesAt === 'table') await mediaTable()?.mediaBytesDelete?.(e.tenantId, e.token).catch(() => undefined);
       if (swapped) moved += 1; else skipped += 1;
     } catch (err) {
       skipped += 1;
       log.warn('media_blob_move_failed', { token: e.token.slice(0, 8), error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return { cursor: page.lastId ?? null, moved, skipped };
+}
+
+/**
+ * ADR 1219 P5 — move ONE window of inline media rows to the `media_bytes` table.
+ * The body of the `media-bytes-to-table` conversion (ADR 1164), the same shape
+ * as `moveInlineMediaBytesPage`: write the table row, read it back and compare,
+ * then compare-and-swap the pointer from the exact inline row that was read. A
+ * row that changed underneath loses the swap and is left for the next pass; if
+ * it no longer points at the table, the table row just written is deleted, so
+ * a raced delete leaves nothing behind. Expired rows are removed instead.
+ */
+export async function moveInlineMediaBytesToTablePage(afterToken: string | null, limit: number): Promise<{ cursor: string | null; moved: number; skipped: number }> {
+  const page = await _mediaAssets.listByPrefixPage('', { ...(afterToken !== null ? { afterId: afterToken } : {}), limit });
+  if (page.items.length === 0) return { cursor: page.lastId ?? null, moved: 0, skipped: 0 };
+  const table = mediaTable();
+  let moved = 0;
+  let skipped = 0;
+  const now = Date.now();
+  for (const e of page.items) {
+    if (e.bytesAt === 'blob' || e.bytesAt === 'table') continue;
+    if (e.expiresAtMs <= now) { await removeMediaEntry(e); continue; }
+    if (!e.contentBase64 || !table?.mediaBytesPut || !table.mediaBytesGet) { skipped += 1; continue; }
+    try {
+      const content = Buffer.from(e.contentBase64, 'base64');
+      await table.mediaBytesPut({ tenantId: e.tenantId, token: e.token, content, createdAt: new Date().toISOString() });
+      // Read back before dropping the inline copy: the ONLY copy must be proven
+      // readable and identical first.
+      const back = await table.mediaBytesGet(e.tenantId, e.token);
+      if (!back || !back.equals(content)) { skipped += 1; log.error('media_table_move_verify_failed', { token: e.token.slice(0, 8) }); continue; }
+      if (await _mediaAssets.compareAndSwap(e, { ...e, contentBase64: '', bytesAt: 'table' })) { moved += 1; continue; }
+      skipped += 1;
+      const now2 = await _mediaAssets.get(e.token);
+      if (now2?.bytesAt !== 'table') await table.mediaBytesDelete?.(e.tenantId, e.token).catch(() => undefined);
+    } catch (err) {
+      skipped += 1;
+      log.warn('media_table_move_failed', { token: e.token.slice(0, 8), error: err instanceof Error ? err.message : String(err) });
     }
   }
   return { cursor: page.lastId ?? null, moved, skipped };

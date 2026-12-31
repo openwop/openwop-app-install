@@ -31,7 +31,10 @@ import { ReleaseLinks } from './ReleaseLinks.js';
 import { ReleaseStateChip, releasesPath } from './releaseParts.js';
 import { RenderSections } from './SectionRenderer.js';
 import { SitePreview } from './SitePreview.js';
-import { useCmsOrgAccess } from './useCmsOrgAccess.js';
+import { stylesPath } from './stylesPath.js';
+import { SYSTEM_SITE_ORG } from './siteOrg.js';
+import { isNotTheirs, SiteNoAccess } from '../../orgs/SiteNoAccess.js';
+import { useCmsOrgAccess, useHereByRight } from './useCmsOrgAccess.js';
 
 /** How often a launch under way is read again. */
 const POLL_MS = 1500;
@@ -51,9 +54,11 @@ export function ReleasesPage(): JSX.Element {
   const access = useFeatureAccess('cms-site-releases');
   const { orgs, orgId: chosen, setOrgId, orgsFailed, retry: retryOrgs } = useOrgSelection<Org>(listOrgs, access.enabled);
   const orgId = routeOrgId ?? chosen;
+  const notTheirs = routeOrgId !== SYSTEM_SITE_ORG && isNotTheirs(routeOrgId, orgs);
+  const byRight = useHereByRight();
   return (
     <section className="u-grid u-gap-4">
-      <PageHeader eyebrow={t('headerEyebrow')} title={t('releasesTitle')} lede={t('releasesLede')} actions={
+      <PageHeader eyebrow={t(byRight ? 'nav:websiteLabel' : 'headerEyebrow')} title={t('releasesTitle')} lede={t('releasesLede')} actions={
         !releaseId && orgs && orgs.length > 1 ? (
           <select value={orgId} className="u-w-auto" aria-label={t('ui:orgPickerLabel')} onChange={(e) => { setOrgId(e.target.value); void navigate(releasesPath(e.target.value)); }}>
             {orgs.map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
@@ -61,7 +66,7 @@ export function ReleasesPage(): JSX.Element {
         ) : undefined} />
       {!access.enabled ? <StateCard icon={<PackageIcon />} title={t('releasesOffTitle')} body={t('releasesOffBody')} /> : (
         <OrgSelectionState orgs={orgs} orgsFailed={orgsFailed} retry={retryOrgs} emptyBody={t('orgsEmptyClause')} failedBody={t('orgsFailedClause')} icon={<PackageIcon />}>
-          {!orgId ? <Skeleton /> : releaseId ? <ReleaseDetail key={releaseId} orgId={orgId} releaseId={releaseId} /> : <ReleaseList key={orgId} orgId={orgId} />}
+          {notTheirs ? <SiteNoAccess others /> : !orgId || !orgs ? <Skeleton /> : releaseId ? <ReleaseDetail key={releaseId} orgId={orgId} releaseId={releaseId} /> : <ReleaseList key={orgId} orgId={orgId} />}
         </OrgSelectionState>
       )}
     </section>
@@ -74,6 +79,8 @@ function ReleaseList({ orgId }: { orgId: string }): JSX.Element {
   const { t } = useTranslation('cms');
   const navigate = useNavigate();
   const errorText = useErrorText();
+  const { canWrite, translator } = useCmsOrgAccess(orgId, null);
+  const mayWrite = canWrite !== false;
   const [rows, setRows] = useState<SiteReleaseSummary[] | null>(null);
   const [failed, setFailed] = useState(false);
   const [tries, setTries] = useState(0);
@@ -96,7 +103,7 @@ function ReleaseList({ orgId }: { orgId: string }): JSX.Element {
   ];
   return (
     <>
-      <div className="action-bar"><Button variant="primary" onClick={() => setCreating(true)}><PlusIcon size={14} /> {t('releaseCreate')}</Button></div>
+      {mayWrite ? <div className="action-bar"><Button variant="primary" onClick={() => setCreating(true)}><PlusIcon size={14} /> {t('releaseCreate')}</Button></div> : <Notice variant="info">{t(translator ? 'lookOnlyTranslator' : 'lookOnly')}</Notice>}
       {creating ? (
         <CreateDialog title={t('releaseCreate')} submitLabel={t('releaseCreateSubmit')} canSubmit={name.trim() !== ''} onSubmit={create} onClose={() => setCreating(false)} errorFallback={t('releaseActionFailed')}>
           <TextField label={t('releaseName')} required maxLength={120} placeholder={t('releaseNamePlaceholder')} value={name} onChange={(e) => setName(e.target.value)} />
@@ -105,7 +112,7 @@ function ReleaseList({ orgId }: { orgId: string }): JSX.Element {
       {failed ? (
         <StateCard announce title={t('releasesLoadFailed')} body={t('releasesLoadFailedBody')} action={<Button variant="secondary" size="sm" onClick={() => setTries((n) => n + 1)}>{t('releaseRetry')}</Button>} />
       ) : !rows ? <SkeletonRows rows={3} columns={['40%', '20%', '10%', '30%']} />
-        : rows.length === 0 ? <StateCard icon={<PackageIcon />} title={t('releasesEmptyTitle')} body={t('releasesEmptyBody')} />
+        : rows.length === 0 ? <StateCard icon={<PackageIcon />} title={t('releasesEmptyTitle')} body={mayWrite ? t('releasesEmptyBody') : undefined} />
           : <DataTable caption={t('releasesTitle')} columns={columns} rows={rows} rowKey={(r) => r.releaseId} />}
     </>
   );
@@ -117,8 +124,9 @@ function ReleaseDetail({ orgId, releaseId }: { orgId: string; releaseId: string 
   const { t } = useTranslation('cms');
   const navigate = useNavigate();
   const errorText = useErrorText();
-  const { canAdmin } = useCmsOrgAccess(orgId, null);
+  const { canAdmin, canWrite, translator } = useCmsOrgAccess(orgId, null);
   const mayPublish = canAdmin !== false;
+  const mayWrite = canWrite !== false;
   const [r, setR] = useState<SiteRelease | null>(null);
   const [others, setOthers] = useState<{ approvalRequired: boolean; releases: SiteReleaseSummary[] } | null>(null);
   const [failed, setFailed] = useState(false);
@@ -175,7 +183,7 @@ function ReleaseDetail({ orgId, releaseId }: { orgId: string; releaseId: string 
       ? <StateCard announce title={t('releaseLoadFailed')} body={t('releasesLoadFailedBody')} action={<Button variant="secondary" size="sm" onClick={reload}>{t('releaseRetry')}</Button>} />
       : <SkeletonRows rows={4} columns={['50%', '25%', '25%']} />;
   }
-  const editable = r.state === 'draft' && !r.undoOf;
+  const editable = mayWrite && r.state === 'draft' && !r.undoOf;
   const needsReview = others?.approvalRequired === true && (r.state === 'draft');
   /** Approved or timed: only someone who may launch it may stop it. */
   const stoppable = r.state === 'approved' || r.state === 'scheduled';
@@ -184,7 +192,7 @@ function ReleaseDetail({ orgId, releaseId }: { orgId: string; releaseId: string 
   const rows: Row[] = [...(r.siteStyles ? [{ kind: SITE_STYLE_ITEM, pageId: SITE_STYLE_ITEM, title: t('releaseStyles') } as const] : []), ...r.items];
   const blocked = busy || rows.length === 0 || r.problems.length > 0;
   const columns: DataColumn<Row>[] = [
-    { key: 'page', header: t('releasePageHeader'), rowHeader: true, render: (i) => i.kind === SITE_STYLE_ITEM ? <Link to="/domains#site-styles">{i.title}</Link> : <Link to={`/cms/p/${encodeURIComponent(orgId)}/${encodeURIComponent(i.kind === 'page' && editable ? `${i.pageId}~draft` : i.pageId)}`}>{i.title}</Link> },
+    { key: 'page', header: t('releasePageHeader'), rowHeader: true, render: (i) => i.kind === SITE_STYLE_ITEM ? <Link to={stylesPath(orgId)}>{i.title}</Link> : <Link to={`/cms/p/${encodeURIComponent(orgId)}/${encodeURIComponent(i.kind === 'page' && r.state === 'draft' && !r.undoOf ? `${i.pageId}~draft` : i.pageId)}`}>{i.title}</Link> },
     { key: 'kind', header: t('releaseChangeHeader'), render: (i) => t(`releaseKind_${i.kind}`) },
     { key: 'check', header: t('releaseCheckHeader'), render: (i) => {
       const reason = problemOf.get(i.pageId);
@@ -223,6 +231,7 @@ function ReleaseDetail({ orgId, releaseId }: { orgId: string; releaseId: string 
       </p>
       {r.note ? <Notice variant="warning" title={r.state === 'draft' ? t('releaseSentBack') : t('releaseNotLive')}>{r.note}</Notice> : null}
       {error ? <Notice variant="error" announce={error}>{error}</Notice> : null}
+      {mayWrite ? null : <Notice variant="info">{t(translator ? 'lookOnlyTranslator' : 'lookOnly')}</Notice>}
 
       {rows.length > 0
         ? <DataTable caption={t('releasePagesHeader')} columns={columns} rows={rows} rowKey={(i) => i.pageId} />
@@ -237,7 +246,7 @@ function ReleaseDetail({ orgId, releaseId }: { orgId: string; releaseId: string 
       {editable && others ? <AddPages orgId={orgId} release={r} others={others.releases} busy={busy} onAdd={(pageId, kind) => run(() => addToRelease(orgId, releaseId, pageId, kind))} /> : null}
 
       <div className="action-bar">
-        {needsReview && !r.undoOf ? (
+        {needsReview && !r.undoOf && mayWrite ? (
           <>
             <Button variant="primary" disabled={blocked} aria-busy={busy} onClick={() => void run(() => submitRelease(orgId, releaseId, time), t('releaseSent'))}>{time ? t('releaseSubmitAt') : t('releaseSubmit')}</Button>
             <LaunchTime value={at} onChange={setAt} />
@@ -252,13 +261,13 @@ function ReleaseDetail({ orgId, releaseId }: { orgId: string; releaseId: string 
           </>
         ) : null}
         {ready && !mayPublish ? <span className="u-label-sm muted">{t('releasePublishNotAllowed')}</span> : null}
-        {!r.undoOf && (['in_review', 'failed'].includes(r.state) || (stoppable && mayPublish)) ? (
+        {mayWrite && !r.undoOf && (['in_review', 'failed'].includes(r.state) || (stoppable && mayPublish)) ? (
           <Button variant="secondary" disabled={busy} onClick={() => void run(() => reopenRelease(orgId, releaseId))}>{t('releaseReopen')}</Button>
         ) : null}
         {r.canUndo && mayPublish ? (
           <Button variant="secondary" disabled={busy} onClick={() => void confirm({ title: t('releaseUndoConfirm', { name: r.name }), body: t(others?.approvalRequired ? 'releaseUndoConfirmBodyReview' : 'releaseUndoConfirmBody'), confirmLabel: t('releaseUndo') }).then((ok) => (ok ? undo() : undefined))}>{t('releaseUndo')}</Button>
         ) : null}
-        {(['draft', 'failed'].includes(r.state) || (r.undoOf && (r.state === 'in_review' || (stoppable && mayPublish)))) ? (
+        {mayWrite && (['draft', 'failed'].includes(r.state) || (r.undoOf && (r.state === 'in_review' || (stoppable && mayPublish)))) ? (
           <Button variant="quiet" disabled={busy} onClick={() => void confirm({ title: t('releaseDeleteConfirm', { name: r.name }), body: t('releaseDeleteConfirmBody'), danger: true, confirmLabel: t('common:delete') }).then(async (ok) => {
             if (!ok) return;
             setBusy(true);
@@ -267,7 +276,7 @@ function ReleaseDetail({ orgId, releaseId }: { orgId: string; releaseId: string 
         ) : null}
         {r.undoOf ? <Link to={releasesPath(orgId, r.undoOf)}>{t('releaseUndoneOne')}</Link> : null}
       </div>
-      {rows.length > 0 && !r.undoOf && !['live', 'undone', 'switching'].includes(r.state) ? <ReleaseLinks orgId={orgId} releaseId={releaseId} name={r.name} /> : null}
+      {mayWrite && rows.length > 0 && !r.undoOf && !['live', 'undone', 'switching'].includes(r.state) ? <ReleaseLinks orgId={orgId} releaseId={releaseId} name={r.name} /> : null}
       {showing ? <ReleasePagePreview orgId={orgId} releaseId={releaseId} item={showing} onClose={() => setShowing(null)} /> : null}
       {edited ? (
         <Modal onClose={() => setEdited(null)} label={t('releaseEditedTitle')} showClose>

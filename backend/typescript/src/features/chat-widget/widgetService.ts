@@ -12,6 +12,7 @@
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
@@ -383,3 +384,10 @@ export async function exportChatWidgetConfigSubject(tenantId: string, subjectKey
   return out.length ? { chatWidgetsCreated: out } : {};
 }
 registerSubjectExporter(exportChatWidgetConfigSubject, { mirrors: ['eraseChatWidgetConfigSubject'] });
+
+/** ADR 1227 P5 — the workspace's chat widgets. The embed capability `token` is a
+ *  credential and is withheld; the token index is not exported. */
+export async function exportChatWidgetConfigs(tenantId: string): Promise<FeatureDataSections> {
+  const rows = (await widgets.listByPrefix(`${tenantId}:`)).filter((w) => w.tenantId === tenantId);
+  return { widgets: rows.map(({ token: _token, ...rest }) => rest) };
+}

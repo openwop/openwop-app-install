@@ -137,6 +137,21 @@ describe('POST /translate-section — typed failure + one bounded repair', () =>
     expect(secondCall.some((m) => m.role === 'assistant' && typeof m.content === 'string' && /friendly explanation/.test(m.content))).toBe(true);
   });
 
+  // ADR 1377 item 27. Sabotage: cut at the limit in `cmsText.ts`; drop the try in `attempt`.
+  it('a translation past the limit is asked for again, and refused with the reason when it stays too long', async () => {
+    const long = JSON.stringify({ lede: 'palavra '.repeat(40) });
+    const { owner, orgId } = await ownerOrg();
+    const ask = (): Promise<Res> => owner.post(u(orgId, '/translate-section'), { sectionType: 'richText', data: { lede: 'Hi', text: 'T' }, targetLocale: 'pt-BR' });
+    const dispatch = vi.fn<HeadlessDispatch>().mockResolvedValueOnce(long).mockResolvedValueOnce('{"lede":"Olá"}').mockResolvedValue(long);
+    mockResolve.mockResolvedValue(dispatch);
+    expect((await ask()).body.overlay).toEqual({ lede: 'Olá' });
+    expect(JSON.stringify(dispatch.mock.calls[1]?.[0])).toMatch(/lede.*319 characters.*at most 280/);
+    const refused = await ask();
+    expect([refused.status, refused.body.error, refused.body.details?.reason]).toEqual([502, 'translation_invalid', 'too_long']);
+    expect(JSON.stringify(refused.body)).toMatch(/does not fit.*at most 280/);
+    expect(dispatch).toHaveBeenCalledTimes(4);
+  });
+
   it('valid first output → one call, no repair', async () => {
     const dispatch = vi.fn<HeadlessDispatch>(async () => '{"heading":"Olá"}');
     mockResolve.mockResolvedValue(dispatch);

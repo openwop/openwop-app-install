@@ -51,6 +51,8 @@ import {
   makeLinkValidators,
 } from './crmEntitiesService.js';
 import {
+  assertContactRoom,
+  isSampleContactId,
   createContact as ctCreateContact,
   getContact as ctGetContact,
   updateContact as ctUpdateContact,
@@ -432,6 +434,12 @@ export function buildCrmSurface(scope: BundleScope): FeatureSurface {
         // not an erasure oracle); operators see the reason in the erasure log.
         if (erasure === 'erased') throw new OpenwopError('conflict', 'An unattended run cannot create this contact.', 409, { reason: 'unattended_create_refused' });
       }
+      // ADR-1346 D1 — a NEW contact needs room in the plan; a step repeated at the same id gets its row back.
+      const contactId = optStr(args.contactId);
+      if (!contactId || !(await ctGetContact(contactId))) {
+        if (contactId && isSampleContactId(contactId)) throw new OpenwopError('validation_error', 'This contact id is reserved for sample data.', 400, { field: 'contactId' });
+        await assertContactRoom(tenantId);
+      }
       const contact = await ctCreateContact({
         tenantId,
         name: requireStr(args.name, 'name'),
@@ -444,7 +452,7 @@ export function buildCrmSurface(scope: BundleScope): FeatureSurface {
         ...(optStr(args.address) ? { address: optStr(args.address) } : {}),
         ...(optStr(args.leadSource) ? { leadSource: optStr(args.leadSource) } : {}),
         ...(optStr(args.phone) ? { phone: optStr(args.phone) } : {}),
-        ...(optStr(args.contactId) ? { contactId: optStr(args.contactId) } : {}),
+        ...(contactId ? { contactId } : {}),
         ...(scope.runId ? { createdByRun: scope.runId } : {}),
         // This step makes a contact with no client; once someone gives it one, that client's rule decides.
         mayReturnExisting: async (c) => (scope.runId !== undefined && c.createdByRun === scope.runId && !c.orgId) || canSeeContact(await contactViewerForRun(scope), c),

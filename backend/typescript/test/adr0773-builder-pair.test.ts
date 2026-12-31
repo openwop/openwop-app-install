@@ -24,7 +24,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { AddressInfo } from 'node:net';
 import http from 'node:http';
 import { createApp } from '../src/index.js';
-import { createMember, createOrg } from '../src/host/accessControlService.js';
+import { createMember, createOrg, deleteMember } from '../src/host/accessControlService.js';
 import { issueApiKey } from '../src/features/developer-keys/apiKeyService.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
@@ -38,8 +38,9 @@ import type { WorkflowDefinition } from '../src/executor/types.js';
 import { listChains } from '../src/host/workflowChainPackLoader.js';
 import { buildWorkflowAuthorSurface } from '../src/features/workflow-author/surface.js';
 import { recordOwnership } from '../src/host/workflowOwnership.js';
+import { hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { revisionHashOf } from '../src/host/definitionHash.js';
-import { patchSuggestion, readSuggestionFor, suggestFromChain, writePairContext } from '../src/features/builder-pair/pairService.js';
+import { patchSuggestion, readCanvas, readSuggestionFor, suggestFromChain, writePairContext } from '../src/features/builder-pair/pairService.js';
 import { BUILDER_PAIR_READ_CANVAS_TOOL_ID, BUILDER_PAIR_SUGGEST_EDITS_TOOL_ID } from '../src/features/builder-pair/agentTools.js';
 import { WORKFLOW_AUTHOR_GET_TOOL_ID, WORKFLOW_AUTHOR_PERSIST_TOOL_ID } from '../src/features/workflow-author/agentTools.js';
 import type { BundleScope } from '../src/host/inMemorySurfaces.js';
@@ -160,6 +161,60 @@ async function pair(userId: string, conversationId = 'sess-0773', selection: unk
   if ('refused' in out) throw new Error(`pair refused: ${out.code}`);
   return out;
 }
+
+describe('#4543 — read-canvas gives the model the last run\'s outputs only when the person asking may read them', () => {
+  it('the run\'s owner gets them; a colleague gets its status', async () => {
+    const { createWorkspace } = await import('../src/host/accessControlService.js');
+    const made = await createWorkspace({ name: 'Pair outputs', ownerSubject: 'user:pair-admin' });
+    const ws = made.orgId ?? made.tenantId;
+    const workflowId = 'wf.adr0773.outputs';
+    await registerWorkflowDurable({ ...def(), workflowId });
+    await recordOwnership(ws, workflowId, { nodeCount: 3 });
+    const at = new Date().toISOString();
+    const store = hostExtStorage();
+    await store.insertRun({ runId: 'pair-outputs', workflowId, tenantId: ws, status: 'completed', inputs: {}, metadata: { actingUserId: 'user:pair-a' }, configurable: {}, createdAt: at, updatedAt: at });
+    await store.appendEvent({ eventId: 'pair-outputs-1', runId: 'pair-outputs', type: 'run.completed', payload: { outputs: { text: 'secret-output' } }, timestamp: at });
+    for (const [userId, reads] of [['user:pair-a', true], ['user:pair-b', false], ['user:pair-admin', true]] as const) {
+      if (userId !== 'user:pair-admin') await createMember({ tenantId: ws, orgId: ws, subject: userId, displayName: userId, roles: ['editor'] });
+      const who = { tenantId: ws, actingUserId: userId };
+      const paired = await writePairContext(store, who, { conversationId: `sess-${userId}`, workflowId, selection: { nodeIds: [], edgeIds: [] }, lastRunId: 'pair-outputs' });
+      if ('refused' in paired) throw new Error(`pair refused: ${paired.code}`);
+      const read = await readCanvas(store, who, `sess-${userId}`);
+      if ('refused' in read) throw new Error(`read refused: ${read.code}`);
+      expect(read.lastRun?.digest, userId).toContain('[Workflow run pair-outputs — completed]');
+      expect(read.lastRun?.digest.includes('secret-output'), userId).toBe(reads);
+    }
+  });
+
+  it('a pairing saved before the person lost the run\'s client no longer shows the run', async () => {
+    const { createWorkspace } = await import('../src/host/accessControlService.js');
+    const made = await createWorkspace({ name: 'Pair client', ownerSubject: 'user:pair-admin' });
+    const ws = made.tenantId;
+    const client = await createOrg({ tenantId: ws, name: 'Client', createdBy: 'user:pair-admin' });
+    const workflowId = 'wf.adr0773.client-run';
+    await registerWorkflowDurable({ ...def(), workflowId });
+    await recordOwnership(ws, workflowId, { nodeCount: 3 });
+    const who = { tenantId: ws, actingUserId: 'user:pair-leaver' };
+    await createMember({ tenantId: ws, orgId: ws, subject: who.actingUserId, displayName: 'Leaver', roles: ['viewer'] });
+    const seat = await createMember({ tenantId: ws, orgId: client.orgId, subject: who.actingUserId, displayName: 'Leaver', roles: ['viewer'] });
+    const at = new Date().toISOString();
+    const store = hostExtStorage();
+    // Their own run, for the client: the payload rule alone would still let them read it.
+    await store.insertRun({ runId: 'pair-client-run', workflowId, tenantId: ws, status: 'failed', error: { code: 'internal_error', message: 'client-detail' }, inputs: {}, metadata: { actingUserId: who.actingUserId, 'openwop-app.campaignOps': { orgId: client.orgId } }, configurable: {}, createdAt: at, updatedAt: at });
+    const paired = await writePairContext(store, who, { conversationId: 'sess-leaver', workflowId, selection: { nodeIds: ['score'], edgeIds: [] }, lastRunId: 'pair-client-run' });
+    if ('refused' in paired) throw new Error(`pair refused: ${paired.code}`);
+    const read = async () => {
+      const out = await readCanvas(store, who, 'sess-leaver');
+      if ('refused' in out) throw new Error(`read refused: ${out.code}`);
+      return out;
+    };
+    expect((await read()).lastRun?.digest).toContain('client-detail');
+    expect(await deleteMember(seat.memberId)).toBe(true);
+    const after = await read();
+    expect(after.selection.nodeIds, 'the canvas itself is still read').toEqual(['score']);
+    expect(after).not.toHaveProperty('lastRun');
+  });
+});
 
 describe('ADR 0773 — routes are toggle-gated, and the witness can tell disabled from missing (A8)', () => {
   it('the same request answers 200 when on and a builder-pair 404 when off', async () => {

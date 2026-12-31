@@ -49,7 +49,7 @@ import type { AgentEvent } from './agentDispatch.js';
 import type { ContentPart } from '../providers/dispatch.js';
 import type { ProviderPolicyResolver } from './index.js';
 import type { Storage } from '../storage/storage.js';
-import { listSessionRuns, mergeSessionRunTurns, renderRunDigests, resolveRunDigests, workflowRunRefOf, type RunRef } from './exchange/runDigests.js';
+import { listSessionRuns, mergeSessionRunTurns, renderRunDigests, resolveRunDigests, workflowRunRefOf, type RunPayloadCheck, type RunRef } from './exchange/runDigests.js';
 import { parseResolveBody, validateExchangeContent } from './exchange/validateTurn.js';
 import { authorizeConversationResolve } from './exchange/authorizeResolve.js';
 import { foldVoiceClipTranscript } from './exchange/transcribeAudio.js';
@@ -68,8 +68,12 @@ import { buildRunDispatchTurns, appendRunTurnDirect, type TurnRunDispatch } from
 import { runBackgroundTurn, type TurnGuard } from './exchange/backgroundTurn.js';
 import { createModelCallLog, modelsCalledSuffix } from './exchange/modelsCalled.js';
 import { reportedModelFor, withServedModelReports, type ServedModelReport } from '../providers/servedModelReports.js';
+import { withProviderWaits } from '../providers/providerWaits.js';
 import { withTenantScope } from '../storage/eventEraAdapter.js';
-import { withRunLimits } from './runLimits.js';
+import { markClosedByOther, runPerson, STARTED_BY_OTHER_KEY, withTurnStarter } from './runOwnerActor.js';
+import { toolAuthorityHolds } from './conversationVisibility.js';
+import { assertNotSubWorkflowMirror } from './subWorkflowMirrorGuard.js';
+import { runLimitsOf, withRunLimits } from './runLimits.js';
 
 // ── Public surface (preserved across the ADR 0327 P1 split) ────────────────
 export { loadTurns, __resetTurnsCacheForTests } from './exchange/loadTurns.js';
@@ -114,6 +118,10 @@ export interface ConversationHostDeps {
    *  different key on personal-tenant bearer lanes). The tool loop honours a `bypass`
    *  only when this equals the run's acting principal. */
   callerPrincipal?: string;
+  /** That same person's spellings in the run's workspace (`callerSpellingsIn`): in their own
+   *  one, a schedule made before their session was bound carries an older one. Read only by `turnStartedByOther`;
+   *  authority over tool asks stays with `callerPrincipal`. */
+  callerSpellings?: readonly string[];
   /** ADR 0089 Phase 4 (Option B) — dispatch a deep-investigation @mentioned
    *  agent's tool loop as a SEPARATE persisted run (the synthetic
    *  `openwop-app.agent-mention` workflow), embedded in chat as a `workflow_run`
@@ -133,6 +141,9 @@ export interface ConversationHostDeps {
      *  the run lane re-checks a client-bound conversation's client for them. */
     orgScopeSubject?: string;
   }) => Promise<string | null>;
+  /** #4543 — may the person who sent THIS message read a run's payload? Decides
+   *  whether an earlier run's outputs reach the model. Absent: no. */
+  mayReadRunPayload?: RunPayloadCheck;
 }
 
 /** ADR 0089 Phase 4 (Option B) + ADR 0373 — should THIS @mentioned agent be
@@ -236,12 +247,45 @@ export async function handleConversationResolve(
   resume: ResumeFn,
   hostDeps?: ConversationHostDeps,
 ): Promise<ConversationResolveResult> {
-  const data = (interrupt.data ?? {}) as { conversationId?: string };
-  const conversationId = data.conversationId ?? `${interrupt.runId}:${interrupt.nodeId}:0`;
   const parsedResolve = parseResolveBody(resumeValue);
-
   const run = await storage.getRun(interrupt.runId);
   if (!run) throw new OpenwopError('run_not_found', `run ${interrupt.runId} missing during conversation resolve`, 404);
+  // The whole turn, the detached background reply included, knows whether it is the
+  // run's actor who posted it (`runOwnerActor.ts`).
+  return withTurnStarter(turnStartedByOther(run, hostDeps), () =>
+    resolveConversation(storage, interrupt, resumeValue, resume, hostDeps, parsedResolve, run));
+}
+
+/** The agent acts as the run's actor whoever posts. A turn is the actor's OWN only
+ *  when they posted it (`toolAuthorityHolds`, the ADR 0834 D3 comparison, or any other
+ *  spelling of the same person) into a run that is itself theirs. A narrow channel turn is an outside sender's: ingress names
+ *  the lane's owner as the caller, so the scope is what tells them apart. */
+function turnStartedByOther(run: RunRecord, hostDeps: ConversationHostDeps | undefined): boolean {
+  const actingUserId = run.metadata?.['actingUserId'];
+  // A run limited by a key acts as the key; the turn is still its person's own message.
+  const actor = runLimitsOf(run.metadata)?.people[0] ?? (typeof actingUserId === 'string' && actingUserId !== '' ? actingUserId : undefined);
+  return run.metadata?.[STARTED_BY_OTHER_KEY] === true || !postedBy(actor, hostDeps);
+}
+
+/** Did `person` send this request themselves? Never true for a channel turn (above). */
+function postedBy(person: string | undefined, hostDeps: ConversationHostDeps | undefined): boolean {
+  return hostDeps?.toolScope === undefined
+    && (toolAuthorityHolds(hostDeps?.callerPrincipal, person)
+      || (person !== undefined && hostDeps?.callerSpellings?.includes(person) === true));
+}
+
+async function resolveConversation(
+  storage: Storage,
+  interrupt: InterruptRecord,
+  resumeValue: unknown,
+  resume: ResumeFn,
+  hostDeps: ConversationHostDeps | undefined,
+  parsedResolve: ReturnType<typeof parseResolveBody>,
+  run: RunRecord,
+): Promise<ConversationResolveResult> {
+  const data = (interrupt.data ?? {}) as { conversationId?: string };
+  const conversationId = data.conversationId ?? `${interrupt.runId}:${interrupt.nodeId}:0`;
+
   // Terminal-run 409 (ADR 0067 §Security) + the CS-BE-1 caller-visibility gate
   // (throws; masks a deny with the route's own 404 vocabulary).
   const { chatSessionId } = await authorizeConversationResolve({
@@ -268,10 +312,18 @@ async function resolveAuthorized(input: ParsedResolve & {
   const log = getEventLog();
 
   if (operation === 'close') {
+    // The resume refuses a parent's copy of a child's gate too, but only after the mark
+    // and the event below: a refused close must leave neither.
+    await assertNotSubWorkflowMirror(storage, interrupt);
     const finalTurn = makeTurn({
       conversationId, turnIndex: nextIndex, role: 'system', from: 'system',
       content: 'Conversation closed.', ts: Date.now(),
     });
+    // Whoever closes the gate picks `outcome`, and the next nodes read it as the gate's
+    // output. From here the run is no longer only its person's, so it and the runs waiting
+    // on it are marked before the close is recorded or anything resumes
+    // (`runOwnerActor.ts`). A child run has no actor: the person who caused it closes it.
+    if (!postedBy(runPerson(run.metadata), hostDeps)) await markClosedByOther(storage, run);
     // stripSecretsFromPersisted — parity with ctx.emit; the outcome may echo data.
     await log.append({
       runId: interrupt.runId, nodeId: interrupt.nodeId, type: 'conversation.closed',
@@ -686,6 +738,7 @@ async function resolveAuthorized(input: ParsedResolve & {
   const digests = await resolveRunDigests(storage, {
     tenantId: run.tenantId,
     chatSessionId: runSessionId,
+    mayReadPayload: hostDeps?.mayReadRunPayload ?? (async () => false),
     refs: [...turnRefs, ...sessionRuns.map((r) => ({ runId: r.runId, ts: r.ts, source: 'session' as const }))],
   });
   // Only ADMITTED session runs (bound to this conversation) become pseudo-turns —
@@ -759,6 +812,15 @@ async function resolveAuthorized(input: ParsedResolve & {
   // ADR 1238 — `guard` is the background supervisor's: present only on the async
   // path, where a deadline may already have recorded this turn's failure.
   const finishExchange = async (guard?: TurnGuard): Promise<ConversationTurn[]> => {
+    // Issue 7729 — the provider refused for now and the call waits before it is sent
+    // again. Same rules as `context-budgeted`: host event, a number only, best-effort.
+    const onProviderWait = (waitMs: number): void => {
+      if (guard?.abandoned()) return;
+      log.append({
+        runId: interrupt.runId, nodeId: interrupt.nodeId, type: 'openwop-app.conversation.provider-wait',
+        payload: { conversationId, waitMs, ...(answeringId ? { speakerId: answeringId } : {}) },
+      }).catch(() => { /* never fails the turn */ });
+    };
     // The agent reply's index, reserved before dispatch. ADR 1017 D2 hands its wire
     // message id to the tools, so it is ONE value used both there and in `makeTurn`
     // below: a tool's artifact names exactly the turn that is persisted.
@@ -798,7 +860,7 @@ async function resolveAuthorized(input: ParsedResolve & {
       // No resolver, no tools: `toolAgent` already needs one, and this keeps it so.
       const policyResolver = hostDeps?.policyResolver;
       if (toolAgent && policyResolver) {
-        const toolTurn = await withServedModelReports(servedReports, () => runConversationAgentToolTurn({
+        const toolTurn = await withProviderWaits(onProviderWait, () => withServedModelReports(servedReports, () => runConversationAgentToolTurn({
           run, agent: toolAgent, systemPrompt: effectiveScaffold, history: messages.slice(1),
           // ADR 1195 D1 — this turn's stored content (text or parts), for untrusted tools.
           userTurnContent: userContent,
@@ -819,7 +881,7 @@ async function resolveAuthorized(input: ParsedResolve & {
           tier: modelTier,
           ...(hostDeps?.toolScope ? { toolScope: hostDeps.toolScope } : {}),
           onModelCall: modelCalls.note,
-        }));
+        })));
         if (toolTurn) {
           settledApprovals = toolTurn.settledApprovals ?? []; // before any exit: a failed turn records them too
           if (toolTurn.error) {
@@ -850,7 +912,7 @@ async function resolveAuthorized(input: ParsedResolve & {
           await onDelta(toolText);
         }
       }
-      const reply = toolText != null ? { completion: toolText } : await withServedModelReports(servedReports, () => dispatchReply(run, messages, onDelta, exchangeWebSearch, exchangeModelOverride, modelTier, turnRoute, modelCalls.note));
+      const reply = toolText != null ? { completion: toolText } : await withProviderWaits(onProviderWait, () => withServedModelReports(servedReports, () => dispatchReply(run, messages, onDelta, exchangeWebSearch, exchangeModelOverride, modelTier, turnRoute, modelCalls.note)));
       completion = sanitizeFreeText(reply.completion);
       if ('served' in reply && reply.served) served = reply.served;
       if ('budgetWarning' in reply && reply.budgetWarning) budgetNotice = reply.budgetWarning; // ADR 0178

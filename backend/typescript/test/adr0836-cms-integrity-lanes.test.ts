@@ -309,7 +309,7 @@ describe('ADR 0836 D8 — restore', () => {
     // A capture made before ADR 0836, when nothing stopped a `[TODO]` reaching a
     // submit/publish snapshot: re-shape the real publish row into one.
     const [v1] = await listVersions(p.tenantId, p.orgId, p.pageId);
-    const versions = new DurableCollection<typeof v1>('cms:pageversion', (v) => v!.versionId);
+    const versions = new DurableCollection<typeof v1>('cms:pageversion', (v) => v!.versionId, undefined, (v) => v!.tenantId);
     const old = { ...v1!, versionId: `pver:legacy-${n++}`, snapshot: { ...v1!.snapshot, sections: [{ ...v1!.snapshot.sections[0]!, data: { heading: '[TODO: write this]' } }] } };
     await versions.put(old);
     const exp = await createExperiment({ tenantId: p.tenantId, orgId: p.orgId, pageId: p.pageId, name: 'E', createdBy: 'u', variants: [{ key: 'a', weight: 50, versionId: null }, { key: 'b', weight: 50, versionId: old.versionId }] });
@@ -337,11 +337,12 @@ describe('ADR 0836 D9 — publish blockers', () => {
       .rejects.toMatchObject({ details: { reason: 'publish_blocked' } });
   });
 
-  it('a shared-section ref and a translation overlay are not checked (browser parity)', () => {
+  // Corrected 2026-12-25 (ADR 0836 D9): a translation reaches readers as it is stored, so it counts.
+  it('names the section and the language of each note; an unresolved reference holds nothing to read', () => {
     expect(publishBlockers({ sections: [
       { sectionId: 's1', type: 'richText', data: {}, ref: { sharedSectionId: 'shsec:x' } },
-      { sectionId: 's2', type: 'hero', data: { heading: 'ok' }, localizations: { es: { heading: '[TODO es]' } } },
-    ] })).toEqual([]);
+      { sectionId: 's2', type: 'hero', data: { heading: 'ok' }, localizations: { es: { heading: '[TODO es]' }, fr: { heading: 'bien' } } },
+    ] })).toEqual([{ rule: 'todo', sectionId: 's2', name: 'ok', locale: 'es' }]);
   });
 
   it('every boot-published system seed is blocker-free (a seed 422 would take `/` down)', async () => {

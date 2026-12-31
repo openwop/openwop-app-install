@@ -217,6 +217,72 @@ post-write owner check/retry so a concurrent merge cannot strand a refusal. The
 new HTTP/storage-barrier and real-send witnesses in `adr0905-p4-topics.test.ts`
 are authored; executable validation remains pending the serialized recovery gate.
 
+**Correction (2026-12-22):** a topic opt-out is keyed by contact id, so deleting a contact and
+importing the address again lost it. Deleting a contact, dropping one of its email addresses, or
+moving it to another client now keeps its topic opt-outs under its lower-cased email address (`byAddress`: address, org, topic and date, no contact id), and a contact
+that gains the address starts with them. A kept row goes when the person opts back into the topic,
+is erased, or the topic is deleted. The evaluator is unchanged.
+
+**Correction (2026-12-22): a stored `marketing: false` is not always an answer.** The consent
+record fills in `marketing: false` when nobody sent it, so a STOPALL (`marketing.sms: false` only)
+or an email opt-in looked like "no marketing". The record now says which it is
+(`marketingAnswered`, also on each history entry). When a refusal is carried on (a contact merge)
+or kept under an address (delete, address change, client move):
+
+- A channel's own answer always decides for that channel.
+- `marketing: false` that was sent refuses every channel without its own answer, also beside a yes
+  to another channel. One that was only filled in refuses nothing and is not carried.
+- A row written before the field is read from its history. A full unsubscribe, or `marketing`
+  going from on to off by anything but a contact merge, is an answer. A history that holds only
+  SMS, WhatsApp or form opt-in writes shows a default.
+- When the history does not settle it: an explicit yes to a channel is never changed; the stored
+  no stays on the row, and a merge carries it as `marketing: false`, so it keeps denying the
+  channels nobody answered; no email stop is created from it.
+
+**Correction (2026-12-22): a person's own yes ends the kept copy of their no.** A contact that says
+no to client A, moves to B and comes back left a `contact-changed` row that stopped A for good,
+while the preference page said "saved". The page now shows that channel as off, and turning it on
+from a fresh link lifts the copy, for that link's client and channel only. A ticked form opt-in does
+the same for the form's org and the address typed. A workflow, a teammate's edit, or a link that
+is too old does not. A bounce, a complaint, a hold or the person's own unsubscribe row is never
+lifted this way: turning the channel on is refused, and if it was already on the page says the
+messages are still stopped instead of "saved".
+
+**Correction (2026-12-23): a person's own yes is a record of its own.** A contact outside every
+client that said no and was deleted leaves a workspace-wide copy of that no. A client the person did
+say yes to must still reach them, and a contact's consent cannot prove that: it names neither the
+address nor the client, so an email edit, a move or a merge would hand the yes to someone who never
+gave it. So the yes is kept by itself, in `consent:client-channel` (`ownYes`):
+
+- **What:** the sender, the channel, the normalized address or number, when and how. The sender is the
+  client org, or the workspace for any other org's email. A text's sender is the org its number is
+  bound to.
+- **Written only as the person acts:** email on from a fresh preference link, a ticked optional form
+  opt-in (for the address typed), or a START (that number, that sender). An edit, move, merge, import
+  or workflow neither writes nor changes it.
+- **What it does:** that sender, at that address, passes a workspace-wide *kept* no. It grants no
+  consent. A real unsubscribe, bounce, complaint or hold always wins, and so does the sender's own row.
+- **What ends it:** the person's later no to that sender (channel off on the page, an unsubscribe, a
+  complaint, a STOP). A channel left off counts even if it already showed as off, and an unsubscribe
+  counts for texts too. A workspace-wide one (unsubscribe from all, or everything off on the
+  workspace's own link) ends every sender's, on every channel. The kept no comes from a contact of
+  the workspace itself, so a sender that is no client needs a yes said after it.
+- **Who lifts the workspace-wide copy:** only a fresh preference link, and only when its sender is no
+  client and the contact is with none. A form never does, because nobody checks who typed the
+  address. A preference link proves no phone number, so it lifts no SMS copy; START does, for its
+  own sender.
+- **No migration.** A yes from before this has no record, so the kept no blocks until they say it again.
+- An erasure removes the record and an access export shows it.
+
+**Correction (2026-12-23): an old link speaks for its own sender.** After a contact moves from client
+A to B, A's preference link still opened and wrote the contact's consent, which is B's by then. A link
+whose org is not the client that now has the contact changes only its own sender's row for the
+address, and only the channels changed on the page (all of them when everything is off). That
+includes a link of a client since deleted, or of an org that never was one: email from there is the
+workspace's, so its no is a workspace-wide kept one, which a client with the person's own yes passes.
+Push shows as off. A link from before links named an org is unchanged, and so is one-click
+unsubscribe: when its client no longer holds the contact it stops every sender (ADR 1256 D7).
+
 **D8 — Keep opaque unsubscribe tokens; do not port HMAC.** Existing `tok:<uuid>` rows are
 revocable, carry no PII and never expire — strictly better than MyndHyve's 30-day HMAC with the
 email in the URL. RFC 8058 headers already ship (ADR 0848).

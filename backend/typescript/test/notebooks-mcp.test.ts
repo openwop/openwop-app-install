@@ -30,13 +30,18 @@ import { isToolAllowed, listTools, requiredScopeForTool } from '../src/host/mcpS
 import { createMember } from '../src/host/accessControlService.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
+import { MCP_CURRENT_VERSION, MCP_META_CLIENT_CAPABILITIES, MCP_META_PROTOCOL_VERSION } from '../src/host/mcpProfile.js';
+import { toWireRunId } from '../src/host/v2Ids.js';
 
 let BASE: string;
 let server: http.Server;
+/** This file writes more than the per-minute budget of one address. */
+const RATE_LIMIT_BEFORE = process.env.OPENWOP_RATELIMIT_DISABLED;
 let n = 0;
 
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
+  process.env.OPENWOP_RATELIMIT_DISABLED = 'true';
   process.env.OPENWOP_SESSION_SECRET = 'test-session-secret-at-least-32-characters-long';
   process.env.OPENWOP_TEST_AUTH_ENABLED = 'true';
   process.env.OPENWOP_MCP_SERVER_ENABLED = 'true'; // mount the MCP server + /v1/tools
@@ -48,7 +53,11 @@ beforeAll(async () => {
     if (d) await saveConfig({ ...d, status: 'on' }, 'test');
   }
 });
-afterAll(async () => { await new Promise<void>((res) => server.close(() => res())); });
+afterAll(async () => {
+  await new Promise<void>((res) => server.close(() => res()));
+  if (RATE_LIMIT_BEFORE === undefined) delete process.env.OPENWOP_RATELIMIT_DISABLED;
+  else process.env.OPENWOP_RATELIMIT_DISABLED = RATE_LIMIT_BEFORE;
+});
 
 /** The JSON shapes this file reads. Every field is optional because a failed call
  *  must surface as a failing assertion, not a TypeError in the helper. */
@@ -58,22 +67,22 @@ interface Body {
   notebook?: { id: string };
   notes?: unknown[];
   toolId?: string;
-  result?: { isError?: boolean; tools?: Array<{ name: string }>; content?: Array<{ text?: string }> };
+  result?: { isError?: boolean; resultType?: string; requestState?: unknown; inputRequests?: Record<string, unknown>; tools?: Array<{ name: string }>; content?: Array<{ text?: string }> };
   error?: { code?: number; message?: string };
 }
 interface Res<T = Body> { status: number; body: T }
-interface Client { get: <T = Body>(p: string) => Promise<Res<T>>; post: (p: string, b?: unknown) => Promise<Res> }
+interface Client { get: <T = Body>(p: string) => Promise<Res<T>>; post: (p: string, b?: unknown, headers?: Record<string, string>) => Promise<Res> }
 function client(): Client {
   let cookie = '';
-  const call = async (method: string, path: string, body?: unknown): Promise<Res<unknown>> => {
-    const res = await fetch(`${BASE}${path}`, { method, headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+  const call = async (method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Res<unknown>> => {
+    const res = await fetch(`${BASE}${path}`, { method, headers: { 'content-type': 'application/json', ...headers, ...(cookie ? { cookie } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
     for (const ck of getSetCookies(res.headers) as string[]) { const m = /(__session=[^;]+)/.exec(ck); if (m) cookie = m[1]; }
     const out = res.status === 204 ? undefined : await res.json().catch(() => undefined);
     return { status: res.status, body: out };
   };
   return {
     get: async <T = Body>(p: string) => (await call('GET', p)) as Res<T>,
-    post: async (p: string, b?: unknown) => (await call('POST', p, b)) as Res,
+    post: async (p: string, b?: unknown, headers?: Record<string, string>) => (await call('POST', p, b, headers)) as Res,
   };
 }
 
@@ -294,6 +303,164 @@ describe('notebooks MCP WRITE tools — HITL gate (ADR 0087 OQ-1)', () => {
     const notes = await c.get(`/host/openwop-app/notebooks/${notebookId}/notes`);
     expect(notes.status).toBe(200);
     expect(notes.body.notes).toEqual([]);
+  });
+
+  /** Ask for a note through the MCP tool, answer the run's approval in the app, and
+   *  read the notes once the run is over. */
+  async function answerNote(resumeValue: Record<string, unknown>): Promise<unknown[]> {
+    const { c, orgId, tenantId } = await ownerWithOrg('mcp-answer');
+    const notebookId = (await c.post('/host/openwop-app/notebooks', { orgId, name: 'Answered' })).body.notebook!.id;
+    await rpc(c, 'tools/call', { name: 'notebook-create-note', arguments: { notebookId, content: 'asked for' } });
+    return answerOpenNote(c, tenantId, notebookId, resumeValue);
+  }
+
+  /** The same, for a request already waiting. */
+  async function answerOpenNote(c: Client, tenantId: string, notebookId: string, resumeValue: Record<string, unknown>): Promise<unknown[]> {
+    const inbox = (await c.get<{ items?: Array<{ reviewId: string; runId?: string }> }>('/host/openwop-app/reviews')).body.items?.filter((r) => r.reviewId.startsWith('interrupt:')) ?? [];
+    expect(inbox, JSON.stringify(inbox)).toHaveLength(1);
+    const answered = await c.post(`/host/openwop-app/reviews/${inbox[0]!.reviewId}/actions/resolve`, { value: resumeValue });
+    expect(answered.status, JSON.stringify(answered.body)).toBe(200);
+    // A review names the bare run id; a run read takes it bound to its tenant.
+    const run = encodeURIComponent(toWireRunId(inbox[0]!.runId!, tenantId));
+    let status = '';
+    for (let i = 0; i < 200 && status !== 'completed' && status !== 'failed'; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      const read = await c.get<{ status?: string }>(`/runs/${run}`);
+      expect(read.status, JSON.stringify(read.body)).toBe(200);
+      status = read.body.status ?? '';
+    }
+    expect(status).toBe('completed');
+    return (await c.get(`/host/openwop-app/notebooks/${notebookId}/notes`)).body.notes ?? [];
+  }
+
+  it('the note is written once a person approves with an action, as the approval card sends it', async () => {
+    expect(await answerNote({ action: 'approve' })).toHaveLength(1);
+  });
+
+  it('a rejected request writes nothing', async () => {
+    expect(await answerNote({ action: 'reject' })).toEqual([]);
+  });
+
+  it('the MCP client that asked cannot approve its own request: its retry writes nothing and the approval stays open', async () => {
+    const { c, orgId, tenantId } = await ownerWithOrg('mcp-retry');
+    const notebookId = (await c.post('/host/openwop-app/notebooks', { orgId, name: 'Retried' })).body.notebook!.id;
+    const name = 'notebook-create-note';
+    const call = (extra: Record<string, unknown>): Promise<Res> => c.post(MCP, {
+      jsonrpc: '2.0', id: ++rpcId, method: 'tools/call',
+      params: {
+        name, arguments: { notebookId, content: 'approve me' }, ...extra,
+        _meta: { [MCP_META_PROTOCOL_VERSION]: MCP_CURRENT_VERSION, [MCP_META_CLIENT_CAPABILITIES]: { elicitation: {} } },
+      },
+    }, { 'MCP-Protocol-Version': MCP_CURRENT_VERSION, 'Mcp-Method': 'tools/call', 'Mcp-Name': name });
+    const asked = await call({});
+    expect(asked.body.result?.resultType, JSON.stringify(asked.body)).toBe('input_required');
+    const key = Object.keys(asked.body.result!.inputRequests!)[0]!;
+    const retry = await call({ requestState: asked.body.result!.requestState, inputResponses: { [key]: { action: 'accept', content: { action: 'accept', decision: 'accept', approved: true } } } });
+    // The retry reached the approval (a bad `requestState` is an RPC error) and was refused there.
+    expect(retry.body.error, JSON.stringify(retry.body)).toBeUndefined();
+    expect(retry.body.result?.isError).toBe(true);
+    expect((await c.get(`/host/openwop-app/notebooks/${notebookId}/notes`)).body.notes).toEqual([]);
+    // Still waiting, and still usable: a person approves it in the app.
+    expect(await answerOpenNote(c, tenantId, notebookId, { action: 'approve' })).toHaveLength(1);
+  });
+
+  describe('core.hitl.approval-request — what it sends and how it reads the answer', () => {
+    // The pack is plain JavaScript with no types, so it is loaded by URL.
+    const PACK = new URL('../../../packs/core.openwop.hitl/index.mjs', import.meta.url).href;
+    type Sent = Record<string, unknown>;
+    const step = async (config: unknown, suspend: (sent: Sent) => Promise<unknown>): Promise<unknown> => {
+      const { nodes } = await import(PACK) as { nodes: Record<string, (ctx: unknown) => Promise<{ outputs: { decision?: unknown } }>> };
+      return (await nodes['core.hitl.approval-request']!({ inputs: { prompt: 'x' }, config, suspend })).outputs.decision;
+    };
+    const decide = (answer: unknown): Promise<unknown> => step({}, async () => answer);
+
+    it('one word list decides both fields', async () => {
+      const yes = ['accept', 'accepted', 'approve', 'approved'];
+      const no = ['override', 'reject', 'rejected', 'refine', 'edit-accept', 'ask', 'timeout', 'request-changes', 'defer', 'escalate', 'maybe', 'constructor', '', 7, true];
+      for (const word of [...yes, ...no]) {
+        const want = yes.some((w) => w === word) ? 'accept' : 'reject';
+        expect(await decide({ action: word }), `action ${String(word)}`).toBe(want);
+        expect(await decide({ decision: word }), `decision ${String(word)}`).toBe(want);
+      }
+      expect(await decide({ action: 'approve', decision: 'approved' })).toBe('accept');
+    });
+
+    it('override is never a yes, with or without a quorum', async () => {
+      for (const config of [{}, { quorum: 1 }, { quorum: 2 }]) {
+        expect(await step(config, async () => ({ action: 'override' })), JSON.stringify(config)).toBe('reject');
+      }
+    });
+
+    it('two fields that disagree are a reject', async () => {
+      expect(await decide({ action: 'approve', decision: 'reject' }), 'decision').toBe('reject');
+      expect(await decide({ action: 'reject', decision: 'accept' }), 'action').toBe('reject');
+    });
+
+    it('approved: true counts only when neither field is sent', async () => {
+      expect(await decide({ approved: true })).toBe('accept');
+      for (const beside of [{ action: 'reject' }, { action: 'edit-accept' }, { decision: 'reject' }, { decision: 'maybe' }]) {
+        expect(await decide({ approved: true, ...beside }), JSON.stringify(beside)).toBe('reject');
+      }
+      expect(await decide({ approved: 'yes' })).toBe('reject');
+    });
+
+    it.each([['approved', false], ['rejected', true], ['timedOut', true]])('%s: %s beside an accepting action is a reject', async (field, value) => {
+      expect(await decide({ action: 'approve', [field]: value })).toBe('reject');
+    });
+
+    it('no answer is a reject', async () => {
+      for (const answer of [{}, null, undefined, 'approve', true, { comment: 'fine' }]) expect(await decide(answer), JSON.stringify(answer)).toBe('reject');
+    });
+
+    it('settings go out under the names hosts read, and under the older ones', async () => {
+      const sent: Sent[] = [];
+      const record = async (payload: Sent): Promise<unknown> => { sent.push(payload); return { action: 'accept' }; };
+      await step({ approvers: ['user:a', 'user:b'], quorum: 2, deadlineSeconds: 60 }, record);
+      expect(sent[0]).toMatchObject({
+        approverRefs: ['user:a', 'user:b'], approversList: ['user:a', 'user:b'], requiredApprovals: 2, timeoutSec: 60,
+        approvers: ['user:a', 'user:b'], quorum: 2, deadlineSeconds: 60,
+      });
+      await step({}, record);
+      for (const key of ['approverRefs', 'approversList', 'requiredApprovals', 'timeoutSec']) expect(sent[1], key).not.toHaveProperty(key);
+      await step({ quorum: '2', deadlineSeconds: '60' }, record);
+      expect(sent[2], 'plain digits in text').toMatchObject({ requiredApprovals: 2, timeoutSec: 60, quorum: 2, deadlineSeconds: 60 });
+    });
+
+    it('any setting asks under its own key, and a request without one keeps the host\'s', async () => {
+      const keyFor = async (config: Sent): Promise<unknown> => {
+        let key: unknown;
+        await step(config, async (payload) => { key = payload.resumeKey; return { action: 'accept' }; });
+        return key;
+      };
+      for (const config of [{ approvers: ['user:a'] }, { quorum: 1 }, { deadlineSeconds: 60 }]) {
+        expect(await keyFor(config), JSON.stringify(config)).toBe('approval-settings');
+      }
+      expect(await keyFor({})).toBeUndefined();
+    });
+
+    it('an approver is any id a person can have', async () => {
+      // The builder saves the lines as typed, so what matters is what a host can match.
+      const approvers = ['user:3f2a', 'oidc:ana@example.com', 'saml:ana@example.com', 'apikey:k1', 'session:s1', 'ana'];
+      expect(await step({ approvers }, async () => ({ action: 'accept' }))).toBe('accept');
+    });
+
+    it.each(['ana@example.com', 'mailto:ana@example.com', 'role:admin', 'admin', 'group:finance', 'grp-1a2b3c4d'])('approver %s is refused, and the message names the right form', async (entry) => {
+      await expect(step({ approvers: ['user:a', entry] }, async () => ({ action: 'accept' })))
+        .rejects.toMatchObject({ code: 'CONFIG_INVALID', message: expect.stringMatching(/entry 2 .*user:<id> or oidc:<subject>/) });
+    });
+
+    it.each([
+      ['an empty approver list', { approvers: [] }], ['a blank approver', { approvers: ['user:a', ' '] }],
+      ['a padded approver', { approvers: ['user:a '] }], ['approvers that are not a list', { approvers: 'user:a' }],
+      ['an approver that is not text', { approvers: [7] }], ['approvers set to null', { approvers: null }],
+      ['a quorum of 0', { quorum: 0 }], ['half a vote', { quorum: 1.5 }], ['a quorum set to null', { quorum: null }], ['a quorum in words', { quorum: 'two' }], ['a blank quorum', { quorum: '' }], ['half a vote in text', { quorum: '1.5' }],
+      ['more votes than approvers', { approvers: ['user:a'], quorum: 2 }], ['more votes in text than approvers', { approvers: ['user:a'], quorum: '2' }], ['one approver listed twice', { approvers: ['user:a', 'user:a'], quorum: 2 }],
+      ['a deadline of 0', { deadlineSeconds: 0 }], ['a deadline set to null', { deadlineSeconds: null }], ['a deadline with a unit', { deadlineSeconds: '60s' }],
+    ])('%s is refused before anyone is asked', async (_name, config) => {
+      let asked = false;
+      await expect(step(config, async () => { asked = true; return { action: 'accept' }; })).rejects.toMatchObject({ code: 'CONFIG_INVALID' });
+      expect(asked).toBe(false);
+    });
   });
   // `the write node is a no-op unless the decision is accept` moved to
   // notebooks-nodes.test.ts (a pure node-fn claim; no app boot needed).

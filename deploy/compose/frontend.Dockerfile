@@ -8,7 +8,9 @@
 
 # ── Build stage ──────────────────────────────────────────────────────────────
 FROM node:22-slim AS build
-WORKDIR /app
+# The repo's own layout: vite.config.ts and the prebuild step import `../../scripts/…`,
+# and the sources import `../../contracts/…`.
+WORKDIR /app/frontend/react
 
 ARG VITE_OPENWOP_BASE_URL=/api
 ARG VITE_OPENWOP_SSE_BASE_URL=
@@ -19,6 +21,7 @@ ARG VITE_BRAND_MARK_EMPHASIS=
 ARG VITE_BRAND_MARK_SUB=
 ARG VITE_BRAND_TAGLINE=
 ARG VITE_BRAND_FOOTER_TEXT=
+ARG VITE_BRAND_APP_FOOTER_TEXT=
 ARG VITE_BRAND_ASSISTANT_NAME=
 ARG VITE_BRAND_MARK_SRC=
 ARG VITE_BRAND_MARK_SRC_DARK=
@@ -50,9 +53,21 @@ ARG VITE_BRAND_SITE_PUBLIC_MENU=
 # left behind when that one was fixed, and nothing was watching until
 # scripts/check-build-installs.mjs. The lockfile is REQUIRED (npm ci errors
 # without one) — that is the intended loud failure.
+# `patches/` first: the postinstall applies it, and without the folder it finds no
+# patch, says so, and exits 0.
 COPY frontend/react/package.json frontend/react/package-lock.json* ./
+COPY frontend/react/patches/ ./patches/
 RUN npm ci --include=dev
 
+COPY scripts/ /app/scripts/
+COPY distributions/ /app/distributions/
+COPY contracts/ /app/contracts/
+COPY providers.json /app/
+COPY examples/workflow-chain-packs/ /app/examples/workflow-chain-packs/
+# The feature list is made from both halves of the app, so it reads the backend's sources too.
+COPY backend/typescript/package.json /app/backend/typescript/
+COPY backend/typescript/scripts/ /app/backend/typescript/scripts/
+COPY backend/typescript/src/ /app/backend/typescript/src/
 COPY frontend/react/ ./
 
 # Materialize build-time env. Vite's loadEnv(mode='production') reads this file.
@@ -66,6 +81,7 @@ RUN printf '%s\n' \
       "VITE_BRAND_MARK_SUB=${VITE_BRAND_MARK_SUB}" \
       "VITE_BRAND_TAGLINE=${VITE_BRAND_TAGLINE}" \
       "VITE_BRAND_FOOTER_TEXT=${VITE_BRAND_FOOTER_TEXT}" \
+      "VITE_BRAND_APP_FOOTER_TEXT=${VITE_BRAND_APP_FOOTER_TEXT}" \
       "VITE_BRAND_ASSISTANT_NAME=${VITE_BRAND_ASSISTANT_NAME}" \
       "VITE_BRAND_MARK_SRC=${VITE_BRAND_MARK_SRC}" \
       "VITE_BRAND_MARK_SRC_DARK=${VITE_BRAND_MARK_SRC_DARK}" \
@@ -90,11 +106,17 @@ RUN printf '%s\n' \
       "VITE_BRAND_APP_HOME_PATH=${VITE_BRAND_APP_HOME_PATH}" \
       "VITE_BRAND_PRICING_NAV=${VITE_BRAND_PRICING_NAV}" \
       "VITE_BRAND_SITE_PUBLIC_MENU=${VITE_BRAND_SITE_PUBLIC_MENU}" \
-      > .env.production \
-  && npm run build
+      > .env.production
+
+# The bundle only. `npm run build` also runs the type check and some thirty source gates;
+# those read the whole repository and belong to CI, which has already run them. No source
+# maps: they need more memory than a 4 GB Docker has, and would be served to every visitor.
+RUN npm run prebuild \
+  && node --max-old-space-size=2560 node_modules/vite/bin/vite.js build --sourcemap false \
+  && node scripts/write-build-info.mjs
 
 # ── Runtime stage ────────────────────────────────────────────────────────────
 FROM nginx:1.27-alpine AS runtime
 COPY deploy/compose/nginx.conf /etc/nginx/conf.d/default.conf
-COPY --from=build /app/dist /usr/share/nginx/html
+COPY --from=build /app/frontend/react/dist /usr/share/nginx/html
 EXPOSE 80

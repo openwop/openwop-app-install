@@ -1,0 +1,31 @@
+{
+  "$comment": "Written by scripts/vendor-openflow3d-twin.mjs. The viewer, the twin schema and the node facts are pinned to one openflow3d commit.",
+  "package": "openflow3d",
+  "version": "1.4.0",
+  "ref": "v1.4.0",
+  "commit": "74f0627af0070e0d324eb0c260c0052aedc1868d",
+  "entry": {
+    "file": "packs/vendor.openwop.openflow3d-twin3d-viewer/entry.html",
+    "bytes": 1066389,
+    "sha256": "ecd86a51c2da25e392c8e1ade2922132e2ef6fa80ddebef520495821d7463991"
+  },
+  "twinSchema": {
+    "file": "packs/feature.twin3d.canvas-twin3d/schemas/openflow3d-twin-artifact-v1.json",
+    "sha256": "44ee21dd8b6681fe8fd2b14a1690a5c0fc89b87b30022993af07ab1127fcd60c",
+    "sources": {
+      "schema/twin-artifact-v1.json": {
+        "canonicalSha256": "81e2d4ad43974697653084fbf1c7275f7206a38987b094c0d70e7c4801058039"
+      },
+      "schema/scenario-v1.json": {
+        "canonicalSha256": "5f009ed2788ab67662b0b42f647d1626e34fb79696075cab3586d480df3e03b1"
+      },
+      "schema/scenario-extra-v1.json": {
+        "canonicalSha256": "38eabd27df1a0e38cb05d5164621745c6efa2d4d7f430ac8c3c9bee8c8dfe860"
+      }
+    }
+  },
+  "nodeFacts": {
+    "file": "packs/feature.twin3d.nodes/twinSchemaFacts.mjs",
+    "sha256": "ac1dd1e5837a84f63b40cbbcbf39594bbfacc0fc818eb29465b8df0a334ebd17"
+  }
+}

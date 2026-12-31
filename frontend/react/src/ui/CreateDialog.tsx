@@ -13,6 +13,7 @@
  *  - submit is a real `<form>` submit, so Enter works; the button is disabled
  *    until `canSubmit` and while busy;
  *  - a failure keeps the dialog open with the message in it, announced;
+ *  - a plan limit (ADR-1346) is worded in the reader's language, with the plan link;
  *  - a page that shows a refusal on the field it belongs to resolves `false`:
  *    the dialog stays open with no second, dialog-level copy of that message
  *    (the field's own error is already announced);
@@ -30,6 +31,8 @@ import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Modal } from './Modal.js';
 import { Button } from './Button.js';
+import { RefusalText, useRefusalText } from './Refusal.js';
+import { refusalOf, type Refusal } from '../client/planLimit.js';
 
 export function CreateDialog({
   title,
@@ -64,7 +67,8 @@ export function CreateDialog({
 }): JSX.Element {
   const { t } = useTranslation('common');
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<Refusal | null>(null);
+  const announced = useRefusalText(error ?? '');
 
   const submit = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault();
@@ -75,13 +79,13 @@ export function CreateDialog({
       if ((await onSubmit()) === false) { setBusy(false); return; }
       onClose();
     } catch (err) {
-      setError(err instanceof Error && err.message ? err.message : errorFallback);
+      setError(refusalOf(err, err instanceof Error && err.message ? err.message : errorFallback));
       setBusy(false);
     }
   };
 
   return (
-    <Modal label={title} onClose={busy ? () => undefined : onClose} error={error} errorAnnounce={error ?? undefined}>
+    <Modal label={title} onClose={busy ? () => undefined : onClose} error={error === null ? null : <RefusalText refusal={error} />} errorAnnounce={announced || undefined}>
       <h2 className="u-mt-0">{title}</h2>
       <form className="u-flex u-flex-col u-gap-3" noValidate={noValidate} onSubmit={(e) => void submit(e)} aria-busy={busy || undefined}>
         {children}

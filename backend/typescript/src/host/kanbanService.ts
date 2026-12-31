@@ -428,6 +428,14 @@ export type KanbanWorkItemProjection = Pick<
 /** Who may start it: a held item counts as `manual`. */
 const startMode = (execution: KanbanWorkItemExecution): 'manual' | 'auto' => (execution.held ? 'manual' : execution.mode);
 
+/** ADR 1220 P9b — what the `by_board` projection reads off a work-item row: every
+ *  field {@link toKanbanWorkItemProjection} uses, and never `input` or `runLimits`. */
+const WORK_ITEM_PROJECTION_PATHS = [
+  'tenantId', 'workItemId', 'boardId', 'cardId', 'scope.kind', 'source.kind', 'dependencyIds', 'workflowId', 'state', 'order',
+  'execution.held', 'execution.mode', 'execution.maxAttempts', 'execution.attempts', 'execution.status', 'execution.runId', 'execution.lastError',
+  'createdAt', 'updatedAt',
+] as const;
+
 export function toKanbanWorkItemProjection(item: KanbanWorkItem): KanbanWorkItemProjection {
   return {
     workItemId: item.workItemId,
@@ -976,6 +984,8 @@ const workItems = new DurableCollection<KanbanWorkItem>(
 );
 declareCollection('kanban:work-item', { // ADR 1169 P2
   owner: 'host', description: 'The work aggregate behind a kanban card: scope, source, dependencies, workflow, run input, execution state and attempts, and the requesting user', tenantKey: 'indexed', pii: ['requestedBy', 'runLimits', 'input'], erasure: 'eraser', eraser: 'eraseSubjectKanban', retention: { kind: 'permanent', reason: 'kept until its card or board is deleted' }, references: [{ field: 'cardId', target: 'kanban:card', onDelete: 'cascade' }, { field: 'boardId', target: 'kanban:board', onDelete: 'cascade' }],
+  // ADR 1220 P9b — a board's work items as their projection, read off the rows.
+  indexes: [{ name: 'by_board', fields: ['boardId'], projection: [...WORK_ITEM_PROJECTION_PATHS] }],
 });
 const workItemAudit = new DurableCollection<KanbanWorkItemAuditEntry>(
   'kanban:work-item-audit',
@@ -2707,18 +2717,35 @@ export async function listWorkItemsForBoard(tenantId: string, boardId: string): 
 }
 
 /**
- * Bounded, input-free board read. The tenant index carries this projection, so
- * an operational board page avoids decoding every workflow input owned by the
- * tenant. This is read-only: mutations must use the authoritative aggregate.
+ * Bounded, input-free board read. ADR 1220 P9b: through the declared `by_board`
+ * index, whose projection is read off the work-item rows (never a tenant-index
+ * marker), so a board page never decodes a workflow input and never shows an item
+ * whose row is gone or is another tenant's. This is read-only: mutations must use
+ * the authoritative aggregate.
  */
 export async function listWorkItemProjectionsForBoard(
   tenantId: string,
   boardId: string,
 ): Promise<KanbanWorkItemProjection[]> {
-  return (await workItems.listForTenantProjected(tenantId))
-    .filter(isKanbanWorkItemProjection)
-    .filter((item) => item.boardId === boardId)
-    .sort((a, b) => a.order - b.order || a.createdAt.localeCompare(b.createdAt) || a.workItemId.localeCompare(b.workItemId));
+  const out: KanbanWorkItemProjection[] = [];
+  let after: string | undefined;
+  do {
+    const page = await workItems.listByIndexProjected('by_board', { tenantId, equals: [boardId], limit: 500, ...(after ? { after } : {}) });
+    for (const p of page.items) {
+      const execution = isRecord(p.execution) ? p.execution : {};
+      const row = {
+        ...p,
+        scope: isRecord(p.scope) ? p.scope : {},
+        source: isRecord(p.source) ? p.source : {},
+        dependencyIds: Array.isArray(p.dependencyIds) ? p.dependencyIds : [],
+        execution,
+      } as unknown as KanbanWorkItem;
+      const projection = toKanbanWorkItemProjection(row);
+      if (isKanbanWorkItemProjection(projection) && projection.boardId === boardId) out.push(projection);
+    }
+    after = page.next;
+  } while (after);
+  return out.sort((a, b) => a.order - b.order || a.createdAt.localeCompare(b.createdAt) || a.workItemId.localeCompare(b.workItemId));
 }
 
 export async function listPendingWorkItemOutbox(tenantId: string): Promise<KanbanWorkItemOutboxEntry[]> {

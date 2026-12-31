@@ -34,9 +34,11 @@ import { join } from 'node:path';
 const calls: string[] = [];
 let failures: Error[] = [];
 let reportAs: string | null = null;
+let waitFor: number | null = null;
 vi.mock('../src/providers/dispatch.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/providers/dispatch.js')>();
   const { noteServedModel } = await import('../src/providers/servedModelReports.js');
+  const { noteProviderWait } = await import('../src/providers/providerWaits.js');
   return {
     ...actual,
     dispatchChat: vi.fn(async (req: { model: string }) => {
@@ -44,6 +46,7 @@ vi.mock('../src/providers/dispatch.js', async (importOriginal) => {
       const next = failures.shift();
       if (next) throw next;
       noteServedModel('anthropic', req.model, reportAs);
+      if (waitFor !== null) noteProviderWait(waitFor);
       return { completion: `answered by ${req.model}`, usage: { inputTokens: 1, outputTokens: 1 } };
     }),
   };
@@ -65,6 +68,7 @@ import { resolveTurnModelRoute } from '../src/features/model-router/resolveRoute
 import { getAgentRegistry } from '../src/executor/agentRegistry.js';
 import { dispatchReply } from '../src/host/exchange/dispatchTurn.js';
 import { __resetConversationModelRouteResolver } from '../src/host/conversationModelRouteSeam.js';
+import { noteProviderWait, withProviderWaits } from '../src/providers/providerWaits.js';
 import type { InterruptRecord, RunRecord } from '../src/types.js';
 
 const storage = await openStorage('memory://');
@@ -218,6 +222,39 @@ describe('the models a chat turn called, and the one the provider says served it
     expect(replies).toHaveLength(2);
     expect(served[0]!.sequence).toBeGreaterThan(replies[0]!.sequence);
     expect(served[0]!.sequence).toBeLessThan(replies[1]!.sequence);
+  });
+});
+
+describe('issue 7729 — the chat is told while the provider makes it wait', () => {
+  it('a wait is a host event before the reply, with a number only; the free retry of a plain reply says so too', async () => {
+    const interrupt = await seedConversation('r-provider-wait', BYOK);
+    await exchange(interrupt, 'hello');
+    waitFor = 30_000;
+    try { await exchange(interrupt, 'again'); } finally { waitFor = null; }
+    process.env.OPENWOP_PROVIDER_429_RETRY_MS = '2000';
+    failures = [new Error('anthropic_429: slow down')];
+    try { await exchange(interrupt, 'third'); } finally { delete process.env.OPENWOP_PROVIDER_429_RETRY_MS; failures = []; }
+    const events = await storage.listEvents('r-provider-wait');
+    const waits = events.filter((e) => e.type === 'openwop-app.conversation.provider-wait');
+    expect(waits.map((e) => e.payload)).toEqual([30_000, 2_000].map((waitMs) => ({ conversationId: 'r-provider-wait:gate:0', waitMs })));
+    const replies = events.filter((e) => e.type === 'conversation.exchanged' && field(e.payload, 'turn', 'role') === 'agent');
+    expect(replies).toHaveLength(3);
+    expect(waits[0]!.sequence).toBeGreaterThan(replies[0]!.sequence);
+    expect(waits[0]!.sequence).toBeLessThan(replies[1]!.sequence);
+    expect(waits[1]!.sequence).toBeLessThan(replies[2]!.sequence);
+  });
+});
+
+describe('issue 7729 — a wait that is not the turn\'s own is not told to the chat', () => {
+  it('work the turn left running reports nothing once the turn settled', async () => {
+    const told: number[] = [];
+    let detached: Promise<void> = Promise.resolve();
+    await withProviderWaits((ms) => { told.push(ms); }, async () => {
+      noteProviderWait(5_000); // control: the turn's own wait
+      detached = new Promise((resolve) => { setImmediate(() => { noteProviderWait(30_000); resolve(); }); });
+    });
+    await detached;
+    expect(told).toEqual([5_000]);
   });
 });
 

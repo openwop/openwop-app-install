@@ -555,6 +555,9 @@ function describe(c: DataHealthCheck, t: T): { label: string; detail: string; ac
     case 'media-bytes/target-blob': return { label: t('dhMedia'), detail: t('dhMediaTargetBlob') };
     case 'media-bytes/target-inline': return { label: t('dhMedia'), detail: t('dhMediaTargetInline'), action: t('dhMediaTargetInlineAction') };
     case 'media-bytes/in-table': return { label: t('dhMedia'), detail: t('dhMediaInTable', { count: Number(p.rows), kb: formatNumber(Number(p.kb)) }), action: t('dhMediaInTableAction') };
+    // ADR 1219 P5 — the media table is the target with no object storage.
+    case 'media-bytes/moving-to-table': return { label: t('dhMedia'), detail: t('dhMediaMovingToTable', { count: Number(p.rows), kb: formatNumber(Number(p.kb)) }), action: t('dhMediaInTableAction') };
+    case 'media-bytes/target-table': return { label: t('dhMedia'), detail: t('dhMediaTargetTable'), action: t('dhMediaInTableAction') };
     case 'tenant-keys/complete': return { label: t('dhTenantKeys'), detail: t('dhTenantKeysComplete') };
     case 'tenant-keys/filling': return { label: t('dhTenantKeys'), detail: `${t('dhTenantKeysFilling', { count: Number(p.total) })}${Number(p.unfillable ?? 0) > 0 ? ` ${t('dhTenantKeysUnfillableMore', { count: Number(p.unfillable) })}` : ''}` };
     // TK-W3-2 — rows whose run, session or relay device is gone: no conversion can fill them.

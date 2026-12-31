@@ -31,8 +31,8 @@ import { createSecretConnection } from '../src/features/connections/connectionsS
 import { setInboundConfig, inboundSupported } from '../src/features/connections/inboundWebhooks.js';
 import { setSmsSender } from '../src/features/crm/smsSenders.js';
 import { makeSmsAdapter } from '../src/host/smsAdapter.js';
-import { createContact } from '../src/features/crm/contactsService.js';
-import { getConsent, isAllowed, recordConsent } from '../src/features/consent/consentService.js';
+import { createContact, deleteContact } from '../src/features/crm/contactsService.js';
+import { getConsent, isAllowed, recordClientChannelConsent, recordConsent } from '../src/features/consent/consentService.js';
 import { classifyKeyword } from '../src/features/consent/keywordLadder.js';
 
 type SmsSendNode = (ctx: Record<string, unknown>) => Promise<{ status: string; outputs: { sent: boolean; error?: string } }>;
@@ -216,6 +216,47 @@ describe('ADR 0955 D2/D3 — a STOP blocks the next send from every caller', () 
     await addSuppression(TENANT, person, 'manual', 'operator', 'legal hold', { channel: 'sms', senderOrgId: orgA });
     await inbound(person, NUM_A, 'START');
     expect(await sms().sendSms({ to: person, from: NUM_A, text: 'x' })).toMatchObject({ sent: false, error: 'sms_recipient_opted_out' });
+  });
+
+  it('a STOP under an operator hold survives the hold being lifted', async () => {
+    const person = fresh();
+    const { addSuppression, removeSuppression } = await import('../src/features/crm/suppressionService.js');
+    const scope = { channel: 'sms' as const, senderOrgId: orgA };
+    await addSuppression(TENANT, person, 'manual', 'operator', 'dispute', scope);
+    await inbound(person, NUM_A, 'STOP');
+    expect(await removeSuppression(TENANT, person, scope)).toBe(true);
+    expect(await sms().sendSms({ to: person, from: NUM_A, text: 'x' })).toMatchObject({ sent: false, error: 'sms_recipient_opted_out' });
+    await inbound(person, NUM_A, 'START');
+    expect(await sms().sendSms({ to: person, from: NUM_A, text: 'back' })).toMatchObject({ sent: true });
+  });
+
+  it('a withdrawal a deleted contact left behind stops that client, and the person’s START lifts it', async () => {
+    const person = fresh();
+    const contact = await createContact({ tenantId: TENANT, orgId: orgA, name: 'Gone', phone: person });
+    await recordClientChannelConsent({ tenantId: TENANT, orgId: orgA, subjectKey: contact.contactId, channel: 'sms', granted: false, source: 'test' });
+    expect(await sms().sendSms({ to: person, from: NUM_A, text: 'control: no row yet' })).toMatchObject({ sent: true });
+    await deleteContact(contact.contactId);
+    expect(await sms().sendSms({ to: person, from: NUM_A, text: 'x' })).toMatchObject({ sent: false, error: 'sms_recipient_opted_out' });
+    expect(await sms().sendSms({ to: person, from: NUM_B, text: 'the other client' })).toMatchObject({ sent: true });
+    await inbound(person, NUM_A, 'START');
+    expect(await sms().sendSms({ to: person, from: NUM_A, text: 'back' })).toMatchObject({ sent: true });
+  });
+
+  it('a START counts for that number and that client only: not after a phone edit, and until a later STOP', async () => {
+    const { addSuppression, removeSuppression, suppressionCheck } = await import('../src/features/crm/suppressionService.js');
+    const { updateContact } = await import('../src/features/crm/contactsService.js');
+    const [person, next] = [fresh(), fresh()];
+    for (const p of [person, next]) await addSuppression(TENANT, p, 'unsubscribed', 'contact-deleted', undefined, { channel: 'sms' });
+    const contact = await createContact({ tenantId: TENANT, orgId: orgA, name: 'Edited', phone: person });
+    const check = (address: string, senderOrgId: string) => suppressionCheck(TENANT, { channel: 'sms', address, senderOrgId });
+    await inbound(person, NUM_A, 'START');
+    expect([await check(person, orgA), await check(person, orgB)]).toEqual(['clear', 'suppressed']);
+    await updateContact(contact.contactId, { phone: next });
+    expect([await check(person, orgA), await check(next, orgA)], 'the number that never said yes').toEqual(['clear', 'suppressed']);
+
+    await inbound(person, NUM_A, 'STOP');
+    await removeSuppression(TENANT, person, { channel: 'sms', senderOrgId: orgA, force: true, shown: 'unsubscribed' });
+    expect(await check(person, orgA), 'the STOP ended the yes').toBe('suppressed');
   });
 
   it.each(['complaint', 'manual'] as const)('START cannot erase a concurrent %s hold on that sender', async (reason) => {

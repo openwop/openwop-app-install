@@ -15,7 +15,7 @@ import { Parser } from 'htmlparser2';
 import { findCredentialShape } from '../../host/redactSecrets.js';
 import { refuseRead } from './pageImportRead.js';
 
-export const IMPORT_PARSE_LIMITS = { textChars: 300_000, blocks: 2_000, pictures: 20, depth: 512, examples: 5, exampleChars: 160, buttonChars: 120, priceChars: 40 } as const;
+export const IMPORT_PARSE_LIMITS = { textChars: 300_000, blocks: 2_000, /** Below what one text section holds, with room for a list or heading mark. */ blockChars: 19_900, pictures: 20, depth: 512, examples: 5, exampleChars: 160, buttonChars: 120, priceChars: 40 } as const;
 
 export type BlockKind = 'heading' | 'question' | 'text' | 'item' | 'button';
 export interface SourceBlock { kind: BlockKind; text: string }
@@ -74,6 +74,20 @@ function kindOf(name: string, a: Record<string, string>): BlockKind | undefined 
   return undefined;
 }
 
+/** A text no single section holds, in parts that one does: cut after a sentence, else between words. */
+export function inParts(text: string, max: number): string[] {
+  const out: string[] = [];
+  let rest = text;
+  while (rest.length > max) {
+    const head = rest.slice(0, max);
+    const sentence = Math.max(...['. ', '! ', '? ', '。', '！', '？'].map((end) => head.lastIndexOf(end) + 1));
+    const at = sentence > max / 2 ? sentence : head.lastIndexOf(' ') > 0 ? head.lastIndexOf(' ') : max;
+    out.push(rest.slice(0, at).trim());
+    rest = rest.slice(at).trim();
+  }
+  return rest ? [...out, rest] : out;
+}
+
 interface Open { name: string; kind?: BlockKind; breaks: boolean }
 
 export function parseSourcePage(html: string, pageUrl: URL): ParsedPage {
@@ -110,7 +124,7 @@ export function parseSourcePage(html: string, pageUrl: URL): ParsedPage {
     }
     if (kind === 'button' && text.length > IMPORT_PARSE_LIMITS.buttonChars) kind = 'text';
     chars += text.length;
-    blocks.push({ kind, text });
+    for (const part of inParts(text, IMPORT_PARSE_LIMITS.blockChars)) blocks.push({ kind, text: part });
     if (kind === 'heading' && !firstHeading) firstHeading = text;
   };
 
@@ -122,7 +136,7 @@ export function parseSourcePage(html: string, pageUrl: URL): ParsedPage {
     url.hash = '';
     if (seen.has(url.href)) return;
     seen.add(url.href);
-    const alt = fold(a.alt ?? '').slice(0, 200);
+    const alt = fold(a.alt ?? '');
     if (url.protocol !== 'https:' || /\.svgz?$/i.test(url.pathname) || pictures.length >= IMPORT_PARSE_LIMITS.pictures) { leftOut.add('picture', alt || url.pathname.split('/').pop()); return; }
     // Not a break: a picture inside a sentence leaves the sentence whole.
     pictures.push({ url: url.href, alt, before: blocks.length });

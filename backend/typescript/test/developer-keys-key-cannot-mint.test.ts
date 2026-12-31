@@ -23,10 +23,11 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
+import { createMember } from '../src/host/accessControlService.js';
 import { __issueUndeclaredLegacyKeyForTest, issueApiKey, listApiKeys } from '../src/features/developer-keys/apiKeyService.js';
 
 const TENANT = 'adr0800-key-mint';
-// Single-principal: the tenant shape the demo-mode owner fallback applies to.
+// A personal workspace, owned by the person whose keys these are.
 const PERSONAL = 'user:adr0800personal';
 const ENV_KEY = 'adr0800-operator-key';
 const KEYS = '/host/openwop-app/developer-keys';
@@ -45,6 +46,7 @@ beforeAll(async () => {
   process.env.OPENWOP_API_KEYS = `${ENV_KEY}:${TENANT}`;
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'adr0800', serviceVersion: '0.0.1', enableConsoleTracer: false });
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
+  await createMember({ orgId: PERSONAL, tenantId: PERSONAL, displayName: 'Owner', subject: 'user:adr0800', roles: ['owner'] });
 }, 120_000);
 afterAll(async () => {
   await new Promise<void>((res) => server.close(() => res()));

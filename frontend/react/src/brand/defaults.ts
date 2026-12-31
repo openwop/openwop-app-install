@@ -33,8 +33,10 @@ export interface BrandConfig {
   brandMark: { pre: string; emphasis: string; sub: string };
   /** Short descriptor; rendered as the header sub-label by default. */
   tagline: string;
-  /** Footer disclaimer line. */
+  /** The public site's footer line. */
   footerText: string;
+  /** The signed-in app's own footer line (ADR 1107 D4); empty shows none. */
+  appFooterText: string;
   /** ADR 1062 D5 — the grouped footer's copyright line (the brand's
    *  `chromePolicy.customCopyright`); absent = the generated "© year name". */
   customCopyright?: string;
@@ -163,6 +165,7 @@ export const BRAND_DEFAULTS: BrandConfig = {
   brandMark: { pre: 'Open', emphasis: 'WOP', sub: 'agent platform' },
   tagline: 'agent platform',
   footerText: '',
+  appFooterText: '',
   assistantName: 'OpenWOP',
   markSrc: '/OpenWOP.svg',
   markSrcDark: '',
@@ -272,6 +275,7 @@ export const BRAND_ENV_KEYS = {
   markSub: 'VITE_BRAND_MARK_SUB',
   tagline: 'VITE_BRAND_TAGLINE',
   footerText: 'VITE_BRAND_FOOTER_TEXT',
+  appFooterText: 'VITE_BRAND_APP_FOOTER_TEXT',
   assistantName: 'VITE_BRAND_ASSISTANT_NAME',
   markSrc: 'VITE_BRAND_MARK_SRC',
   markSrcDark: 'VITE_BRAND_MARK_SRC_DARK',
@@ -387,6 +391,7 @@ export function resolveBrandFromEnv(
     },
     tagline: coalesce(env[k.tagline], BRAND_DEFAULTS.tagline),
     footerText: coalesce(env[k.footerText], BRAND_DEFAULTS.footerText),
+    appFooterText: coalesce(env[k.appFooterText], BRAND_DEFAULTS.appFooterText),
     assistantName: coalesce(env[k.assistantName], BRAND_DEFAULTS.assistantName),
     markSrc,
     markSrcDark,

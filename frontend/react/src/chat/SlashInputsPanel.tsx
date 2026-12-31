@@ -71,10 +71,13 @@ export function SlashInputsPanel({ text, onChange }: {
     return () => { live = false; };
   }, [workflowId]);
 
+  const slug = entry?.slug ?? null;
   const show = entry !== null && variables !== null && variables.length >= 2;
+  // Keyed on the slug: `entry` is a new object on every render, and the chat input
+  // renders again on each report, so keying on it reported forever.
   const state = useMemo<SlashInputsState | null>(
-    () => (show && entry && variables ? { slug: entry.slug, variables, values } : null),
-    [show, entry, variables, values],
+    () => (show && slug && variables ? { slug, variables, values } : null),
+    [show, slug, variables, values],
   );
   useEffect(() => { onChange(state); }, [state, onChange]);
 

@@ -18,6 +18,12 @@
  * instant is rendered to local fields via `Intl`). Absent a timezone, fields are
  * evaluated in UTC (the fast path).
  *
+ * Daylight saving (ADR 0787 D6, corrected 2026-12-23): when the hour AND the minute are
+ * plain numbers, the expression names times of day, and each fires once per matching day:
+ * a time the clocks skip moves forward by the gap, and a time they repeat fires the first
+ * time only. A wildcard, step or range in either field names a rhythm instead, and keeps
+ * firing at every matching real minute, so an hourly job still runs every real hour.
+ *
  * Anything that fails to parse — including an unknown time zone — yields `null`
  * from `computeNextFire`; it never throws, so a stored bad zone cannot wedge a
  * job after its fire claim (ADR 0787 D6).
@@ -25,7 +31,10 @@
  * @see RFCS/0052-scheduling-and-time-based-triggers.md §B
  */
 
+import { zonedDayToInstants } from './localClock.js';
+
 const MINUTE_MS = 60_000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
 
 /** The farthest-future a run may be scheduled — the ONE source for the advertised
  *  `capabilities.scheduling.maxFutureHorizon` (ADR 0787 D6). 366 days covers
@@ -40,6 +49,10 @@ export const MAX_FUTURE_HORIZON_ISO = `P${MAX_FUTURE_HORIZON_DAYS}D`;
  *  refused at write (`schedule_horizon_exceeded`, RFC 0052 §B.3). */
 const SEARCH_HORIZON_MS = MAX_FUTURE_HORIZON_MS + MINUTE_MS;
 
+/** The longest expression accepted at write. Every value of every field written out as a
+ *  list is 358 characters, so nothing a schedule can say needs more. */
+export const MAX_CRON_LENGTH = 400;
+
 interface CronFields {
   minute: Set<number>;
   hour: Set<number>;
@@ -50,6 +63,8 @@ interface CronFields {
   domRestricted: boolean;
   /** Whether day-of-week was explicitly restricted (not `*`). */
   dowRestricted: boolean;
+  /** Hour and minute are plain numbers (or lists of them): times of day, not a rhythm. */
+  fixedTime: boolean;
 }
 
 /** Expand one cron field token (e.g. `*`, `1-5`, `* /2`, `0,30`) into the set of
@@ -109,6 +124,7 @@ export function parseCron(cronExpr: string): CronFields | null {
     dow,
     domRestricted: fields[2] !== '*',
     dowRestricted: fields[4] !== '*',
+    fixedTime: /^[\d,]+$/.test(fields[0]) && /^[\d,]+$/.test(fields[1]),
   };
 }
 
@@ -175,7 +191,7 @@ function wallClockUtc(ms: number): WallClock {
   };
 }
 
-function dayMatches(wc: WallClock, c: CronFields): boolean {
+function dayMatches(wc: Pick<WallClock, 'month' | 'day' | 'dow'>, c: CronFields): boolean {
   if (!c.month.has(wc.month)) return false;
   const domOk = c.dom.has(wc.day);
   const dowOk = c.dow.has(wc.dow);
@@ -200,6 +216,29 @@ export function isValidTimeZone(timeZone: string): boolean {
   }
 }
 
+/** The next fire of a `fixedTime` cron in a zone: walk the local DAYS, and turn each named
+ *  time into its one instant that day (`zonedDayToInstants` holds the DST rule). The zone is
+ *  read per DAY, never per time: a list may name all 1,440. */
+function nextFixedFire(c: CronFields, afterMs: number, timezone: string): number | null {
+  const limit = afterMs + SEARCH_HORIZON_MS;
+  // From two days back: a zone's date is at most a day from UTC's.
+  for (let day = Math.floor(afterMs / DAY_MS) * DAY_MS - 2 * DAY_MS; day <= limit + 2 * DAY_MS; day += DAY_MS) {
+    const { month, day: dom, dow } = wallClockUtc(day);
+    if (!dayMatches({ month, day: dom, dow }, c)) continue;
+    const instantOf = zonedDayToInstants(day, timezone);
+    if (!instantOf) return null;
+    let next: number | null = null;
+    for (const hour of c.hour) {
+      for (const minute of c.minute) {
+        const at = instantOf(hour * 60 + minute);
+        if (at > afterMs && (next === null || at < next)) next = at;
+      }
+    }
+    if (next !== null) return next <= limit ? next : null;
+  }
+  return null;
+}
+
 /**
  * Compute the next wall-clock fire time strictly after `afterMs` for `cronExpr`,
  * as epoch milliseconds (aligned to the minute). Returns null when the
@@ -213,6 +252,7 @@ export function computeNextFire(cronExpr: string, afterMs: number, timezone?: st
   const c = parseCron(cronExpr);
   if (!c) return null;
   if (timezone !== undefined && !isValidTimeZone(timezone)) return null;
+  if (timezone !== undefined && c.fixedTime) return nextFixedFire(c, afterMs, timezone);
   // Build the timezone formatter ONCE (construction is heavy).
   const dtf = timezone ? tzFormatter(timezone) : null;
   const wallAt = (ms: number): WallClock => (dtf ? wallClockInTz(ms, dtf) : wallClockUtc(ms));

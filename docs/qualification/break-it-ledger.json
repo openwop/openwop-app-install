@@ -3437,6 +3437,393 @@
         "skipped": 0,
         "loadError": false
       }
+    },
+    {
+      "ratchet": "storage-adapter-parity",
+      "patchSha256": "f6cd416892ada7a61589b4bfc9119ac35c000da8918c41b2ad695730f6392ac7",
+      "commit": "c7f903cc407f69930eeffc32b32fc7a6192f38a4",
+      "date": "2026-12-28T16:53:03.105Z",
+      "runner": "openwop-app-campaign",
+      "outcome": "red",
+      "case": "every Storage method is exercised by the suite or allowlisted with a reason",
+      "failingCases": [
+        "every Storage method is exercised by the suite or allowlisted with a reason"
+      ],
+      "firstFailure": {
+        "case": "every Storage method is exercised by the suite or allowlisted with a reason",
+        "file": "backend/typescript/test/storage-adapter-parity.test.ts",
+        "line": 1092
+      },
+      "control": {
+        "result": "green",
+        "passed": 214,
+        "failed": 0,
+        "skipped": 67
+      },
+      "sabotaged": {
+        "passed": 213,
+        "failed": 1,
+        "skipped": 67,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "pgvector-embedder-identity-live",
+      "patchSha256": "33b39fd0f276c328f3858889210306fb6f61e046997a45a93945a641545566eb",
+      "commit": "a4443eab533e80783aaf49ae1c4a2b1e8677d47e",
+      "date": "2026-12-29T08:10:42.878Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "two embedders at the same width: a query from A never returns B's rows",
+      "failingCases": [
+        "two embedders at the same width: a query from A never returns B's rows",
+        "legacy rows: served in the migration window, hidden after the first stamped write; empty namespace is not an error",
+        "upgrades a table created before embedder_id: idempotent, rows kept as legacy",
+        "a pre-existing table with rows: boot adds the column, then builds the index CONCURRENTLY in the background",
+        "once the column exists, boot takes no table lock: it completes even while another session holds ACCESS EXCLUSIVE; a blocked index build is deferred, not fatal"
+      ],
+      "firstFailure": {
+        "case": "two embedders at the same width: a query from A never returns B's rows",
+        "file": "backend/typescript/test/pgvector-embedder-identity-postgres-live.test.ts",
+        "line": 96
+      },
+      "control": {
+        "result": "green",
+        "passed": 9,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 4,
+        "failed": 5,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "pgvector-hnsw-live",
+      "patchSha256": "983d722b156df4c3f4ffdfc2f898008e1f4b2fe08e63d5dfc141444d2e0aca74",
+      "commit": "2c9b64f1f940ea00544b66c78790c41b086bf266",
+      "date": "2026-12-29T09:37:37.022Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "the planner uses the partial index for the real query shape on a large namespace, and never runs it for a small one",
+      "failingCases": [
+        "the planner uses the partial index for the real query shape on a large namespace, and never runs it for a small one",
+        "ANN results match the exact top-10 with recall >= 0.95; small namespaces are exactly the exact answer"
+      ],
+      "firstFailure": {
+        "case": "the planner uses the partial index for the real query shape on a large namespace, and never runs it for a small one",
+        "file": "backend/typescript/test/pgvector-hnsw-postgres-live.test.ts",
+        "line": 216
+      },
+      "control": {
+        "result": "green",
+        "passed": 6,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 4,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1167-data-health",
+      "patchSha256": "7c8a6bfcbd7f43585d5cdd99062362a417f6ec4f935aec72bfef46e2c0fb35f6",
+      "commit": "b8f72e3589f4f725fd404da2e310edd658d22bf3",
+      "date": "2026-12-29T11:24:38.897Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "2. backups are NEVER reported ok: the app cannot see them",
+      "failingCases": [
+        "2. backups are NEVER reported ok: the app cannot see them",
+        "each outcome has its own code and status, and none of them is ok"
+      ],
+      "firstFailure": {
+        "case": "2. backups are NEVER reported ok: the app cannot see them",
+        "file": "backend/typescript/test/adr1167-data-health.test.ts",
+        "line": 63
+      },
+      "control": {
+        "result": "green",
+        "passed": 38,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 36,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1180-kv-json-copy-postgres-live",
+      "patchSha256": "1a527a442069a390392a1e9b68f4405e190c2d777eaf65073885349033fa9f6d",
+      "commit": "b8f72e3589f4f725fd404da2e310edd658d22bf3",
+      "date": "2026-12-29T11:25:34.280Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "kvSet writes the copy beside v, v keeps its exact bytes, and a later non-JSON write clears the copy",
+      "failingCases": [
+        "an OLD binary that sets v alone clears the copy (plain UPDATE and the upsert DO UPDATE arm), so no stale copy survives",
+        "a new-binary write whose copy equals the old one is cleared (harmless) and the CAS result is unchanged",
+        "a value over OPENWOP_KV_JSON_COPY_MAX_BYTES gets no copy, from a writer or the backfill",
+        "kvSet writes the copy beside v, v keeps its exact bytes, and a later non-JSON write clears the copy",
+        "DurableCollection put / compareAndSwap / putIfAbsent carry the copy, and the P5 version CAS still holds",
+        "ADR 1180 D5: the verification sweep clears a stale copy and an uncastable value's copy, keeps a true one, and writes nothing else",
+        "a write between the job's read and its fill: the fill copies what the row holds NOW, never what the job read"
+      ],
+      "firstFailure": {
+        "case": "an OLD binary that sets v alone clears the copy (plain UPDATE and the upsert DO UPDATE arm), so no stale copy survives",
+        "file": "backend/typescript/test/adr1180-kv-json-copy-postgres-live.test.ts",
+        "line": 139
+      },
+      "control": {
+        "result": "green",
+        "passed": 18,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 11,
+        "failed": 7,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1180-kv-version-cas-postgres-live",
+      "patchSha256": "b6f36cc9a95d4229abf455c2218f6b4beef8b0196292b0afe788a8561fa4f41c",
+      "commit": "b8f72e3589f4f725fd404da2e310edd658d22bf3",
+      "date": "2026-12-29T11:26:43.681Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "storage: a text ABA between read and CAS is ACCEPTED text-only (the old behaviour) and REFUSED with the version",
+      "failingCases": [
+        "storage: a text ABA between read and CAS is ACCEPTED text-only (the old behaviour) and REFUSED with the version",
+        "storage: text AND version must both match; a matching pair swaps and bumps the version by one",
+        "collection: a text ABA between get() and compareAndSwap makes the CAS fail",
+        "collection: the same ABA is caught for objects read through list() and listByPrefix()",
+        "collection: an indexed (tenantOf) collection checks the version too and repairs nothing it should not",
+        "collection: the first CAS of a read is still version-checked, and consumes it"
+      ],
+      "firstFailure": {
+        "case": "storage: a text ABA between read and CAS is ACCEPTED text-only (the old behaviour) and REFUSED with the version",
+        "file": "backend/typescript/test/adr1180-kv-version-cas-postgres-live.test.ts",
+        "line": null
+      },
+      "control": {
+        "result": "green",
+        "passed": 19,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 13,
+        "failed": 6,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1189-worker-job-names",
+      "patchSha256": "f1340cb5d97e9c059627d4092a3235667bc0eac0b6172b68a7b1e8ac80529a6c",
+      "commit": "b8f72e3589f4f725fd404da2e310edd658d22bf3",
+      "date": "2026-12-29T11:27:06.402Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "no runUnderWorkerContract call site relies on the stack-derived name",
+      "failingCases": [
+        "no runUnderWorkerContract call site relies on the stack-derived name"
+      ],
+      "firstFailure": {
+        "case": "no runUnderWorkerContract call site relies on the stack-derived name",
+        "file": "backend/typescript/test/adr1189-worker-job-names.test.ts",
+        "line": 87
+      },
+      "control": {
+        "result": "green",
+        "passed": 2,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 1,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "ri12-approval-authority-and-retention",
+      "patchSha256": "f5fd962d18de98050c10577fa5e39ed56660205c87f721cbe2ee95cbbd997704",
+      "commit": "b8f72e3589f4f725fd404da2e310edd658d22bf3",
+      "date": "2026-12-29T11:27:18.118Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "3. the scope gate folds no approval whose approver lost authority",
+      "failingCases": [
+        "1. an approval by a former owner no longer lets the call through; it is asked again",
+        "3. the scope gate folds no approval whose approver lost authority"
+      ],
+      "firstFailure": {
+        "case": "1. an approval by a former owner no longer lets the call through; it is asked again",
+        "file": "backend/typescript/test/ri12-approval-authority-and-retention.test.ts",
+        "line": 125
+      },
+      "control": {
+        "result": "green",
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 2,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "ri12-approval-authority-and-retention--2",
+      "patchSha256": "e3113d190bafd2f45b67851f98c4a7cb8658b8c3f86d39cbddcc2bad8ba46d7d",
+      "commit": "b8f72e3589f4f725fd404da2e310edd658d22bf3",
+      "date": "2026-12-29T11:27:29.557Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "4. an undecided in-app ask past 30 days and an expired channel row go; decisions and fresh asks stay",
+      "failingCases": [
+        "4. an undecided in-app ask past 30 days and an expired channel row go; decisions and fresh asks stay"
+      ],
+      "firstFailure": {
+        "case": "4. an undecided in-app ask past 30 days and an expired channel row go; decisions and fresh asks stay",
+        "file": "backend/typescript/test/ri12-approval-authority-and-retention.test.ts",
+        "line": 180
+      },
+      "control": {
+        "result": "green",
+        "passed": 4,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 3,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "teardown-child-drift-guard",
+      "patchSha256": "ca9fc49038829992cc8e9ccf98a922f39a30fd3915e90074180db256c662dac5",
+      "commit": "b8f72e3589f4f725fd404da2e310edd658d22bf3",
+      "date": "2026-12-29T11:27:31.260Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "every run_id/session_id-keyed table (no tenant_id) is cascaded or explicitly allow-listed",
+      "failingCases": [
+        "every run_id/session_id-keyed table (no tenant_id) is cascaded or explicitly allow-listed"
+      ],
+      "firstFailure": {
+        "case": "every run_id/session_id-keyed table (no tenant_id) is cascaded or explicitly allow-listed",
+        "file": "backend/typescript/test/teardown-child-drift-guard.test.ts",
+        "line": 70
+      },
+      "control": {
+        "result": "green",
+        "passed": 2,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 1,
+        "failed": 1,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1218-qualification-table",
+      "patchSha256": "19e7330436231603f295bcd991873849f62f94160939076275c45f7ccc0c5b52",
+      "commit": "b8f72e3589f4f725fd404da2e310edd658d22bf3",
+      "date": "2026-12-29T11:27:33.812Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "3. a passed step has its evidence; a not-run step says why",
+      "failingCases": [
+        "1. packs.md is generated from packs.json",
+        "3. a passed step has its evidence; a not-run step says why"
+      ],
+      "firstFailure": {
+        "case": "1. packs.md is generated from packs.json",
+        "file": "backend/typescript/test/adr1218-qualification-table.test.ts",
+        "line": 36
+      },
+      "control": {
+        "result": "green",
+        "passed": 7,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 5,
+        "failed": 2,
+        "skipped": 0,
+        "loadError": false
+      }
+    },
+    {
+      "ratchet": "adr1215-upgrade-fixtures-postgres-live",
+      "patchSha256": "146141599ae29ff4cb3b555a5ff0392e139c3b2e748b7b98ca148eeff5ec21fe",
+      "commit": "b8f72e3589f4f725fd404da2e310edd658d22bf3",
+      "date": "2026-12-29T11:32:57.246Z",
+      "runner": "claude-session-63927b55",
+      "outcome": "red",
+      "case": "0.23.0-50t upgrades and meets all six D6 conditions",
+      "failingCases": [
+        "0.23.0-50t upgrades and meets all six D6 conditions",
+        "seed 818715: killed mid-upgrade, the next boot finishes it (D7)",
+        "seed 818716: killed mid-upgrade, the next boot finishes it (D7)",
+        "seed 818717: killed mid-upgrade, the next boot finishes it (D7)",
+        "seed 818718: killed mid-upgrade, the next boot finishes it (D7)",
+        "seed 818719: killed mid-upgrade, the next boot finishes it (D7)",
+        "seed 818720: killed mid-upgrade, the next boot finishes it (D7)",
+        "seed 818721: killed mid-upgrade, the next boot finishes it (D7)",
+        "seed 818722: killed mid-upgrade, the next boot finishes it (D7)",
+        "seed 818723: killed mid-upgrade, the next boot finishes it (D7)",
+        "seed 818724: killed mid-upgrade, the next boot finishes it (D7)",
+        "seed 818725: killed mid-upgrade, the next boot finishes it (D7)",
+        "seed 818726: killed mid-upgrade, the next boot finishes it (D7)",
+        "seed 818727: killed mid-upgrade, the next boot finishes it (D7)",
+        "seed 818728: killed mid-upgrade, the next boot finishes it (D7)",
+        "seed 818729: killed mid-upgrade, the next boot finishes it (D7)",
+        "seed 818730: killed mid-upgrade, the next boot finishes it (D7)",
+        "seed 818731: killed mid-upgrade, the next boot finishes it (D7)",
+        "seed 818732: killed mid-upgrade, the next boot finishes it (D7)",
+        "seed 818733: killed mid-upgrade, the next boot finishes it (D7)",
+        "seed 818734: killed mid-upgrade, the next boot finishes it (D7)"
+      ],
+      "firstFailure": {
+        "case": "0.23.0-50t upgrades and meets all six D6 conditions",
+        "file": "backend/typescript/test/adr1215-upgrade-fixtures-postgres-live.test.ts",
+        "line": 219
+      },
+      "control": {
+        "result": "green",
+        "passed": 27,
+        "failed": 0,
+        "skipped": 0
+      },
+      "sabotaged": {
+        "passed": 6,
+        "failed": 21,
+        "skipped": 0,
+        "loadError": false
+      }
     }
   ]
 }

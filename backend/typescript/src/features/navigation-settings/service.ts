@@ -12,8 +12,10 @@
  *
  * @see docs/adr/0139-configurable-navigation-menu.md
  */
+import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
+import { isWorkspaceRootPair, onOrgDeleted } from '../../host/accessControlService.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
@@ -171,9 +173,23 @@ export async function tenantConfigVersion(tenantId: string): Promise<string> {
   return (await store.get(tenantKey(tenantId)))?.updatedAt ?? '';
 }
 
-/** The combined bundle the FE provider fetches on load (one round-trip). */
-export async function getBundle(tenantId: string, userId: string): Promise<MenuConfigBundle> {
-  const [tenant, user] = await Promise.all([read(tenantKey(tenantId)), read(userKey(tenantId, userId))]);
+/** The `ETag` of a menu answer. It covers every layer in the body, or a browser that asks
+ *  "still the same?" after the caller changed their own menu is told yes and keeps the old one.
+ *  The tenant version stands first: it is the part a tenant write compares. */
+export function bundleTag(tenantVersion: string, bundle: MenuConfigBundle): string {
+  return JSON.stringify(`${tenantVersion}~${createHash('sha256').update(JSON.stringify(bundle)).digest('hex').slice(0, 16)}`);
+}
+
+/** The tenant version in an `If-Match`: the tag of a GET or of a tenant PUT, weakened
+ *  (`W/`) or not, as the gzip layer sends a long answer. */
+export function tenantVersionOf(ifMatch: string): string {
+  return ifMatch.replace(/^(?:W\/)?"|"$/g, '').split('~')[0]!;
+}
+
+/** The combined bundle the FE provider fetches on load (one round-trip): the default of the
+ *  workspace the caller is in, and the caller's own layer, which stands under their home. */
+export async function getBundle(tenantId: string, userId: string, homeTenant = tenantId): Promise<MenuConfigBundle> {
+  const [tenant, user] = await Promise.all([read(tenantKey(tenantId)), read(userKey(homeTenant, userId))]);
   return { tenant, user };
 }
 
@@ -236,6 +252,11 @@ export async function eraseNavigationSettingsSubject(tenantId: string, subjectKe
 }
 
 registerSubjectEraser(eraseNavigationSettingsSubject);
+
+// A deleted workspace takes its default menu with it. An organization inside one has none.
+onOrgDeleted('navigation-settings.workspace-default', async ({ tenantId, orgId }) =>
+  (isWorkspaceRootPair(orgId, tenantId) && await store.delete(tenantKey(tenantId)) ? 1 : 0),
+{ collections: ['navigation-settings:config'], keyedByOrg: true });
 
 /**
  * ADR 1170 P2 — the access-export mirror of `eraseNavigationSettingsSubject`,

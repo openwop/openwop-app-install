@@ -23,6 +23,7 @@ import { declarePiiFields } from '../dataClassification.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../retentionPurger.js';
 import { registerSubjectEraser } from '../subjectErasure.js';
 import { registerSubjectExporter, type SubjectExportSections } from '../subjectExport.js';
+import { registerFeatureDataExporter } from '../featureDataExport.js';
 import { ERASED, subjectKeyForms, mentionsSubject, freeTextMentionForms } from '../subjectErasureRedaction.js';
 import { OpenwopError } from '../../types.js';
 import type { IntentLedger } from './types.js';
@@ -156,6 +157,15 @@ export async function eraseIntentLedgerSubject(tenantId: string, subjectKey: str
 export function registerIntentLedgerErasure(): void {
   registerSubjectEraser(eraseIntentLedgerSubject);
   registerSubjectExporter(exportIntentLedgerSubject, { mirrors: ['eraseIntentLedgerSubject'] }); // ADR 1170 P2
+  registerFeatureDataExporter('intent-ledger', exportIntentLedgers); // ADR 1227 P5: the workspace's business export
+}
+
+/** ADR 1227 P5 (PRV-7) — the workspace's mission ledgers, one per conversation.
+ *  Keys begin with the tenant id and tenant ids can contain colons, so each row's
+ *  tenant is re-checked. Read only. */
+export async function exportIntentLedgers(tenantId: string): Promise<{ ledgers: IntentLedger[] }> {
+  if (!tenantId) return { ledgers: [] };
+  return { ledgers: (await store.listByPrefix(`${tenantId}:`)).filter((l) => l.tenantId === tenantId) };
 }
 
 /**

@@ -37,9 +37,12 @@ import { hostExtStorage } from '../../host/hostExtPersistence.js';
 import { crmMutated, type CrmEmitOptions } from './emit.js';
 import { cleanTagList } from '../../host/boundedStrings.js';
 import { fireCrmRecordMerged, fireCrmRecordUnmerged } from '../../host/crmRecordLifecycle.js';
-import { type Contact, casUpdateContact, getContact, getContactForCas, listContacts, tombstoneContact, unmergeRestore, repointContactKeyClaimForMerge } from './contactsService.js';
+import { type Contact, casUpdateContact, clearContactOwner, getContact, getContactForCas, listContacts, tombstoneContact, unmergeRestore, repointContactKeyClaimForMerge } from './contactsService.js';
 import { reindexContact, unionIdentifiers, normalizeIdentifierValue, type ContactIdentifier } from './contactIdentityService.js';
-import { recordMergeEvent, getMergeEvent, consumeMergeEvent } from './crmMergeEventsService.js';
+import { recordMergeEvent, getMergeEvent, consumeMergeEvent, eraseMergeEventOwner } from './crmMergeEventsService.js';
+import { isErasureTombstoned } from '../consent/consentService.js';
+import { ERASED_USER_REF } from '../../host/subjectErasureRedaction.js';
+import { createLogger } from '../../observability/logger.js';
 import { recordCompanyMergeEvent, getCompanyMergeEvent, consumeCompanyMergeEvent } from './crmCompanyMergeEventsService.js';
 import { captureContactRefIds, restoreContactRefs } from './entities/activities.js';
 import {
@@ -56,6 +59,8 @@ import {
   captureCompanyRefIds,
   restoreCompanyRefsToSource,
 } from './crmEntitiesService.js';
+
+const log = createLogger('features.crm.merge');
 
 /** Two attempts total: the first read + one retry on a lost CAS race. */
 const MAX_MERGE_ATTEMPTS = 2;
@@ -210,6 +215,23 @@ async function mergeContactsUnlocked(tenantId: string, survivorId: string, sourc
   await fireCrmRecordMerged({ tenantId, entity: 'contact', sourceId: sourceContactId, survivorId });
   // ADR 0627 D2 — the ONE `contact.merged` site (direct route + steward approval lane).
   crmMutated({ entity: 'contact', verb: 'merged', tenantId, entityId: survivorId, sourceEntityId: sourceContactId, actor, ...opts });
+  // ADR 0464 §11 — the source was read once, at the start. If its owner was erased since,
+  // the eraser may have passed the survivor and this record before the owner was written.
+  // Last, because the merge has committed and every step above must still run.
+  const filledOwner = capturedFill.owner;
+  if (filledOwner && await isErasureTombstoned(tenantId, filledOwner)) {
+    // Both are tried. A failure is an error of its own kind: the merge is done, the id is not gone.
+    const cleanup = await Promise.allSettled([
+      clearContactOwner(tenantId, (id) => id === filledOwner, survivorId),
+      eraseMergeEventOwner(tenantId, { survivorId, sourceId: sourceContactId }, filledOwner, ERASED_USER_REF),
+    ]);
+    const failed = cleanup.flatMap((r) => (r.status === 'rejected' ? [r.reason instanceof Error ? r.reason.message : String(r.reason)] : []));
+    if (failed.length > 0) {
+      log.error('crm_merge_erased_owner_left', { tenantId, survivorId, sourceId: sourceContactId, errors: failed });
+      throw new OpenwopError('internal_error', 'The contacts were merged, but the owner, who was erased, could not be removed. Run the erasure again.', 500, { reason: 'merged_erased_owner_left', contactId: survivorId });
+    }
+    return (await getContact(survivorId)) ?? merged;
+  }
   return merged;
 }
 

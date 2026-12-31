@@ -60,6 +60,7 @@ import { agentMatchKeys, conversationHasAgent } from '../host/conversationAgentF
 import { resolveBoardContextResult, resolveBoardCohortForCaller } from '../host/boardContextResolver.js';
 import { deleteConversationCompletely } from '../host/conversationCascade.js';
 import { readMarkersOf, readMarkersByConversation, type ReadMarkerView } from '../host/conversationReadState.js';
+import { clearReplyWaiting } from '../host/replyWaitingNotify.js';
 import { publishChatMessageAppended, publishConversationFrame } from '../host/chatMessageBus.js';
 import { addReaction, removeReaction, listReactionsForConversation, aggregateReactions, deleteReactionsForMessage, isReactionEmoji, REACTION_EMOJI } from '../host/messageReactionsStore.js';
 import { resolveSubjectAccess, levelSatisfies } from '../host/subjectAccess.js';
@@ -1372,7 +1373,10 @@ export function registerChatSessionRoutes(app: Express, deps: { storage: Storage
       const owner = actingUserOf(req);
       // ADR 0192 D6 — stamp the session's messageCount at read; the projection
       // derives unreadCount by differencing (exact, zero append-time writes).
-      if (owner) await markRead(tenantId, req.params.sessionId, userRef(owner), new Date().toISOString(), session.messageCount);
+      if (owner) {
+        await clearReplyWaiting(tenantId, req.params.sessionId, userRef(owner)); // ADR 1390 — before the marker moves
+        await markRead(tenantId, req.params.sessionId, userRef(owner), new Date().toISOString(), session.messageCount);
+      }
       res.status(204).end();
     } catch (err) {
       next(err);

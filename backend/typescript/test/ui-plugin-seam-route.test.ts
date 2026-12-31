@@ -14,10 +14,12 @@
  * answers the same 400, so the "rejects a non-ui-plugin/1 message" case goes red only
  * when all three are removed (w33 probe `sr-nonmsg-all-guards`).
  */
-import { describe, expect, it, beforeAll, afterAll } from 'vitest';
+import { describe, expect, it, beforeAll, afterAll, afterEach } from 'vitest';
 import type { AddressInfo } from 'node:net';
 import http from 'node:http';
 import { createApp } from '../src/index.js';
+import { listFrontendPluginPacks } from '../src/features/ui-plugins/frontendPluginPacks.js';
+import { APPROVED_ARTIFACT_VIEWERS, approvedArtifactTypes, artifactViewerPluginsEnabled } from '../src/features/ui-plugins/approvedArtifactViewers.js';
 
 let BASE: string;
 let server: http.Server;
@@ -97,5 +99,48 @@ describe('ui-plugin/1 over HTTP (RFC 0238; ADR 0840 D7)', () => {
     for (const gone of ['/host/openwop-app/ui-plugin/rpc', '/host/sample/ui-plugin/rpc']) {
       expect((await post(gone, body)).status, gone).toBe(404);
     }
+  });
+});
+
+// ADR 1251 Phase 3 — the host, not the pack, decides which artifact-viewer plugin may
+// show which artifact type in chat, and only behind OPENWOP_ARTIFACT_VIEWER_PLUGINS=on.
+describe('ADR 1251 — approved artifact viewers', () => {
+  const prior = process.env.OPENWOP_ARTIFACT_VIEWER_PLUGINS;
+  afterEach(() => {
+    if (prior === undefined) delete process.env.OPENWOP_ARTIFACT_VIEWER_PLUGINS;
+    else process.env.OPENWOP_ARTIFACT_VIEWER_PLUGINS = prior;
+  });
+  const twin = () => listFrontendPluginPacks().find((p) => p.packName === 'vendor.openwop.openflow3d-twin3d-viewer' && p.pluginId === 'twin3d-viewer');
+
+  describe('cases', () => {
+    it('is off by default: no served plugin is offered an artifact type', () => {
+      delete process.env.OPENWOP_ARTIFACT_VIEWER_PLUGINS;
+      expect(artifactViewerPluginsEnabled()).toBe(false);
+      expect(twin()).toBeDefined();
+      expect(listFrontendPluginPacks().filter((p) => p.artifactTypes)).toEqual([]);
+      for (const v of ['', 'true', '1', 'yes']) expect(artifactViewerPluginsEnabled({ OPENWOP_ARTIFACT_VIEWER_PLUGINS: v })).toBe(false);
+    });
+
+    it('on, the twin viewer is offered exactly its own type, and nothing else is offered anything', () => {
+      process.env.OPENWOP_ARTIFACT_VIEWER_PLUGINS = 'on';
+      expect(twin()?.artifactTypes).toEqual(['community.openflow3d.canvas.twin3d']);
+      const offered = listFrontendPluginPacks().filter((p) => p.artifactTypes).map((p) => `${p.packName}/${p.pluginId}`);
+      expect(offered).toEqual(['vendor.openwop.openflow3d-twin3d-viewer/twin3d-viewer']);
+      // The reference viewer is served but not listed, so it is offered nothing.
+      expect(approvedArtifactTypes('community.openwop.artifact-viewer', 'artifact-viewer', { OPENWOP_ARTIFACT_VIEWER_PLUGINS: 'on' })).toEqual([]);
+    });
+
+    it('every listed row is a served artifact-viewer holding artifact.read, for community.* types only', () => {
+      process.env.OPENWOP_ARTIFACT_VIEWER_PLUGINS = 'on';
+      const served = listFrontendPluginPacks();
+      for (const [key, types] of Object.entries(APPROVED_ARTIFACT_VIEWERS)) {
+        const p = served.find((s) => `${s.packName}/${s.pluginId}` === key);
+        expect(p, key).toBeDefined();
+        expect(p!.surface).toBe('artifact-viewer');
+        expect(p!.hostApi).toContain('artifact.read');
+        // The chat workbench routes only community.* types to a plugin (defaultRenderers).
+        for (const t of types) expect(t.startsWith('community.'), t).toBe(true);
+      }
+    });
   });
 });

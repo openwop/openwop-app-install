@@ -39,6 +39,7 @@ import type { WorkflowRunState } from './types.js';
 import { RunArtifactCards, useRunArtifacts } from './RunArtifactCards.js';
 import { findRunResultRenderer, mayMatchRunResult } from './lib/runResultRenderers.js';
 import { ErrorBoundary } from '../ui/ErrorBoundary.js';
+import { RunResultActions } from './RunResultActions.js';
 
 interface Props {
   run: WorkflowRunState;
@@ -217,6 +218,7 @@ export function WorkflowCompletionCard({ run, onPreviewArtifact, onOpenArtifact 
             <OpenRunLink runId={run.runId} unavailable={unavailable} />
           </span>
         )}
+        <RunResultActions run={run} />
       </Actions>
     </CompletionShell>
   );

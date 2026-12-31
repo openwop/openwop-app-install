@@ -316,12 +316,19 @@ describe('cta background film (ADR 1243 D5)', () => {
 describe('logo strip: columns layout `logos` (ADR 1243 D6)', () => {
   const mark = (i: number, extra: Record<string, unknown> = {}) => ({ imageToken: `tok${i}`, alt: `Brand ${i}`, ...extra });
   it('keeps up to 24 marks with their alt text and links, and monochrome only on a logos strip', () => {
-    const d = v('columns', { layout: 'logos', monochrome: true, columns: Array.from({ length: 30 }, (_, i) => mark(i, i === 0 ? { href: '/customers' } : {})) }).data;
+    const strip = (n: number): Record<string, unknown> => ({ layout: 'logos', monochrome: true, columns: Array.from({ length: n }, (_, i) => mark(i, i === 0 ? { href: '/customers' } : {})) });
+    const d = v('columns', strip(24)).data;
+    expect(() => v('columns', strip(25))).toThrow(/`columns` has 25 items and holds at most 24/);
+    // A translation names no layout, so its limit is the base's: all 24 marks stay. Sabotage: drop `{ base: baseData }`.
+    const es = v('columns', strip(24), { localizations: { es: { columns: strip(24).columns } } }).localizations?.es;
+    expect(es?.columns).toHaveLength(24);
     expect((d.columns as unknown[]).length).toBe(24);
     expect(d).toMatchObject({ layout: 'logos', monochrome: true });
     expect((d.columns as unknown[])[0]).toMatchObject({ imageToken: 'tok0', alt: 'Brand 0', href: '/customers' });
     expect(v('columns', { layout: 'cards', monochrome: true, columns: [{ title: 'A' }] }).data).not.toHaveProperty('monochrome');
-    expect((v('columns', { layout: 'cards', columns: Array.from({ length: 20 }, (_, i) => ({ title: `T${i}` })) }).data.columns as unknown[]).length).toBe(16);
+    const cards = (n: number): Record<string, unknown> => ({ layout: 'cards', columns: Array.from({ length: n }, (_, i) => ({ title: `T${i}` })) });
+    expect((v('columns', cards(16)).data.columns as unknown[]).length).toBe(16);
+    expect(() => v('columns', cards(17))).toThrow(/`columns` has 17 items and holds at most 16/);
   });
   it('refuses a mark without a picture or without alt text', () => {
     expect(() => v('columns', { layout: 'logos', columns: [mark(1), { title: 'No picture' }] })).toThrow(/logos strip needs an imageToken/);

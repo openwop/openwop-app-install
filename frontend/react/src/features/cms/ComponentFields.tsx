@@ -15,6 +15,7 @@ import { designFor, useComponents } from './componentClient.js';
 import { bucketOf, lostFields, sampleItem, type ComponentField, type ComponentItem } from './componentDesign.js';
 import { useDesignLock } from './designPolicy.js';
 import { movedItem } from './listItems.js';
+import { LimitNote } from './TextLimits.js';
 
 const MAX_ITEMS = 12;
 type Entry = { key: string; text?: string; label?: string; href?: string; imageToken?: string; alt?: string };
@@ -62,19 +63,19 @@ export function ComponentFields({ data, baseData, onChange, picture }: {
     const write = (patch: Partial<Entry>): void => setItem(i, withEntry(item, f, patch));
     const own = { label: f.label, required: f.needed === true };
     switch (f.kind) {
-      case 'text': return <TextField key={f.key} {...own} maxLength={f.max ?? 5000} value={entry?.text ?? ''} onChange={(e) => write({ text: e.target.value })} />;
-      case 'rich': return <TextareaField key={f.key} {...own} rows={4} maxLength={f.max ?? 5000} help={t('componentRichHelp')} value={entry?.text ?? ''} onChange={(e) => write({ text: e.target.value })} />;
-      case 'lines': return <TextareaField key={f.key} {...own} rows={3} maxLength={f.max ?? 5000} help={t('componentLinesHelp')} value={entry?.text ?? ''} onChange={(e) => write({ text: e.target.value })} />;
+      case 'text': return <div key={f.key} className="u-grid u-gap-1"><TextField {...own} value={entry?.text ?? ''} onChange={(e) => write({ text: e.target.value })} />{f.max ? <LimitNote value={entry?.text ?? ''} max={f.max} advice /> : null}</div>;
+      case 'rich': return <div key={f.key} className="u-grid u-gap-1"><TextareaField {...own} rows={4} help={t('componentRichHelp')} value={entry?.text ?? ''} onChange={(e) => write({ text: e.target.value })} />{f.max ? <LimitNote value={entry?.text ?? ''} max={f.max} advice /> : null}</div>;
+      case 'lines': return <div key={f.key} className="u-grid u-gap-1"><TextareaField {...own} rows={3} help={t('componentLinesHelp')} value={entry?.text ?? ''} onChange={(e) => write({ text: e.target.value })} />{f.max ? <LimitNote value={entry?.text ?? ''} max={f.max} advice /> : null}</div>;
       case 'link': return (
         <div key={f.key} className="u-grid u-gap-2">
-          <TextField {...own} maxLength={120} value={entry?.label ?? ''} onChange={(e) => write({ label: e.target.value })} />
+          <TextField {...own} value={entry?.label ?? ''} onChange={(e) => write({ label: e.target.value })} />
           {wordsOnly ? null : <TextField label={t('componentLinkAddress', { field: f.label })} maxLength={2048} placeholder="/contact" value={entry?.href ?? ''} onChange={(e) => write({ href: e.target.value })} />}
         </div>
       );
       case 'image': return (
         <div key={f.key} className="u-grid u-gap-2">
           {wordsOnly ? null : picture(entry?.imageToken ?? '', (imageToken) => write({ imageToken }), f.label)}
-          {entry?.imageToken ? <TextField label={t('componentAlt', { field: f.label })} required maxLength={400} value={entry.alt ?? ''} onChange={(e) => write({ alt: e.target.value })} /> : null}
+          {entry?.imageToken ? <TextField label={t('componentAlt', { field: f.label })} required value={entry.alt ?? ''} onChange={(e) => write({ alt: e.target.value })} /> : null}
         </div>
       );
     }

@@ -18,6 +18,554 @@ Commits by the `/cut-app-release` skill; required upgrade stops are tracked in
 
 ## [Unreleased]
 
+## [0.29.0] — 2026-12-29
+
+#### Upgrading from 0.28.0
+
+- **Required stop:** no. **Rolling-safe:** yes, from 0.28.0: no schema change, and 0.28.0 reads moved media.
+- **Schema:** unchanged (sqlite 69 / postgres 67). **App migrations:** none (28).
+- **Operator actions** (as in `releases.json`):
+  - Media, action needed before upgrading if you want the old behaviour: OPENWOP_MEDIA_BYTES=auto
+    now puts new media files in the database's media_bytes table when there is no object storage
+    (object storage when there is), and the media-bytes-to-table conversion moves the older ones
+    there; OPENWOP_MEDIA_BYTES=table selects the table outright (ADR 1219 P5). The default is now
+    auto: an install that never set OPENWOP_MEDIA_BYTES starts moving its media on this upgrade, to
+    object storage where it has one, else to the media_bytes table. After this upgrade, do not roll
+    back past 0.28.0. To keep media bytes in their rows as before, set OPENWOP_MEDIA_BYTES=inline
+    before you upgrade.
+  - Media expiry now runs only in the hourly row-expiry sweep (ADR 1219 P6b): with
+    OPENWOP_ROW_EXPIRY_SWEEP=off or report, or OPENWOP_RETENTION_SWEEP_DRY_RUN=true, expired media
+    files are removed only when someone reads them.
+  - Coming from 0.26.x or older, without object storage: that code cannot read a media file in the
+    new media_bytes table, so its last instances show new media as missing until they stop; set
+    OPENWOP_MEDIA_BYTES=inline for the first deploy if that matters, and remove it once 0.29.0 is
+    settled
+- **Breaking config** (as in `releases.json`):
+  - With OPENWOP_AUTHORIZATION_ENFORCEMENT on, an OPENWOP_API_KEYS key with no member row now has
+    the owner's rights in the tenant it is bound to (a key written without a tenant is bound to
+    default), and removing a key's member row gives it those rights; to stop a key take it out of
+    OPENWOP_API_KEYS, and to restrict a caller issue an owk_ key with only the scopes it needs (ADR
+    0006)
+  - Intranet pages: OPENWOP_WEBHOOK_ALLOW_PRIVATE and OPENWOP_WEBHOOK_ALLOW_ORIGINS no longer open
+    private addresses for web research, core.web.fetch, an agent's page reading, knowledge links,
+    brand rules from a website or a page brought in to the site; upload that content as a file (ADR
+    1320)
+  - Website content that is too long or has too many items is refused with HTTP 400
+    validation_error, where it was cut before and answered 200; publishing can be refused with 422
+    publish_blocked for a note or an undescribed picture that is new to readers
+  - A message that starts or answers a workflow no longer carries the provider's reply credential
+    (any field whose name ends in token, and the fields secret, response_url, response_urls,
+    trigger_id and interactivity_pointer); a workflow that replied with one must send through the
+    connection (ADR 0175)
+  - The public site's footer text (footerText, VITE_BRAND_FOOTER_TEXT) no longer shows inside the
+    signed-in app; set App footer text in Appearance or VITE_BRAND_APP_FOOTER_TEXT (ADR 1107 D4)
+  - Copies of Re-engage a Contact and Segment Winback made earlier are refused in a workspace with
+    clients; make each again from its template (ADR 0955 D1)
+  - A default menu saved before must be saved once more, in the workspace it is for, before
+    colleagues get it
+  - Comparing runs and diagnosing a failed one show what a run was given and produced only to the
+    person who started it and to workspace admins, as the run page does; the response header
+    X-Run-Results-Withheld says when results are left out (#4543)
+  - The approval step core.hitl.approval-request (pack core.openwop.hitl 2.0.0), if your own
+    workflows use it: its approvers, quorum and deadlineSeconds settings now take effect, so only
+    the people whose ids are in approvers, or someone actively standing in for one of them, can
+    decide; it fails with CONFIG_INVALID on an empty approvers list, an email, role or group in it,
+    a quorum below 1 or above the number of approvers, a deadline of 0, or one of the three bound to
+    a run input with no value; its decision output is always accept or reject, so an edge that
+    compares it with approve must compare it with accept; and a request already waiting with any of
+    these settings is asked once more (ADR 0899)
+- **New settings, all optional:** `OPENWOP_ANALYTICS_DASHBOARD_READS`, `OPENWOP_ARTIFACT_VIEWER_PLUGINS`,
+  `OPENWOP_PG_RLS_GROUPS`, and for the frontend build `VITE_BRAND_APP_FOOTER_TEXT`.
+- **Background conversion:** `media-bytes-to-table`. Without object storage it moves media files into their own
+  table, now by default. With object storage, `media-bytes-to-object-storage` (from an earlier release) moves them there.
+- Back up the database first. After the upgrade, `/readiness` reports `version` 0.29.0.
+
+### Added
+
+- **A contact limit for a plan** (ADR-1346), set with `contacts` in `OPENWOP_BILLING_PLAN_LIMITS`; without
+  a number nothing changes. At the limit a person or a workflow cannot add a contact, and an import that
+  does not fit is refused before its first row. Contacts from forms, chat and bookings are always kept.
+- **A site can send old addresses to new ones (ADR 1315).** Content has a **Redirects** screen: add, change or remove
+  a redirect, or load up to 500 from a file and see what each line would do before saving. Whole addresses can be
+  pasted. Circles, addresses of another website and an address that already has a page are refused. Parameters that
+  only count visits (`utm_*`, `gclid` and the like) and a place on the page (`#team`) are left out; any other `?…` is
+  refused, because it can name another page. On the address that organizations share, only an old page address
+  (`/p/…`, `/blog/…`) can lead to another website; on your own domain every address can. The screen says when a
+  redirect cannot work yet, and which step is missing.
+  While your own domain is being set up, other addresses can be saved too; they start to work with that domain.
+- **Analytics shows how fast each page is on visitors' own devices (ADR 1370 D4).** Loading, reacting and movement,
+  by page, with a plain verdict, the usual cause of a slow part, and a link to the page in the editor. No verdict is
+  given while a part has too few visits.
+- **Analytics shows page views from AI tools and which pages AI crawlers read (ADR 1377).** Crawlers whose address
+  could be confirmed are marked.
+- **Simulated visitors (ADR 1377), off by default (`cms-simulated-visitors`).** AI plays up to five kinds of visitor
+  with a task you give, on a draft or a live page, and says where each one stopped and why, in your language. It
+  follows links and the site's redirects, says when a link leads to a page that does not exist or is not published,
+  and never sends a form. Results are marked as simulated, only people who may see the page's client can read them,
+  and a workspace has 20 tries an hour. `feature.cms.nodes` 1.12.1.
+- **Correct a wrong column match when importing results** (Campaign Studio INT-01,
+  ADR-1304). After a CSV is checked, each field is a list of the file's own columns.
+  Changing one checks the file again, and the import saves with the match that was
+  checked. A file whose columns were not recognised can be matched by hand.
+- **Won and lost deals credited to campaigns (Campaign Studio CRM-13, ADR 1296 P1).**
+  - Campaign Intelligence has a deals section: won, lost and open deals per campaign, each
+    currency apart, with the attribution model named. It counts only deals you may see. The
+    same figures are at `GET /campaign-intel/orgs/:orgId/revenue` and in campaign results.
+  - A deal has an optional `lossReason` (price, timing, competitor, no budget, no response,
+    not a fit, other). It can be set only on a lost deal and is cleared when the deal leaves
+    lost.
+  - The deals CSV export has a `lossReason` column, added last so the other columns keep
+    their places.
+- **A warning before any connection ends for good (Campaign Studio PLT-14).** Only Meta
+  connections used to get one. Now any sign-in whose provider gave an end date and no way to
+  renew gets one notice a week ahead, and the Connections page offers Reconnect. Sign-ins
+  shorter than 24 hours are left out. Existing connections join at their next reconnect.
+- **Find a past test by its result, losses included (ADR 0949, EXP-20).** When a Decide test
+  stops, its result is now kept: won, lost, no clear difference, invalid, or not enough data.
+  The experiment list shows it, filters by it, and also searches the change that was tested.
+  Conversions that arrive late can still change a result for 30 days after the stop; the list
+  says so until then. Tests that already ended get their result from the hourly check, within
+  a few hours of the upgrade.
+- **Funnel rules by answer and device (Campaign Studio FUN-04, ADR-1326 D1).** A step's
+  rule can send a visitor on by what they answered on that step's form, by their device,
+  or by several conditions together. The server reads the answers from the stored
+  submission, never from the address. A step can name another step to use while its page
+  is not published; without one, visitors go to the next step in order. This changes live
+  funnels: when a landing, opt-in, sales, webinar or thank-you page in the middle is
+  unpublished, visitors now go on to the next step, where before they got "not found". A
+  checkout is never skipped, and the first step takes no such step. A buyer who acts on
+  an offer that has closed is told that it is not available and that nothing was charged,
+  instead of "Order not found". When an accepted offer gets no answer, the page no longer
+  says that nothing was charged. A routing rule with a condition the server does not know is now refused
+  instead of losing that condition. A condition on a
+  multiple-choice question now offers "contains" with its options; "is" could never match,
+  in a form or a funnel. A form that has such an "is" condition must be corrected before
+  its next save.
+- **A client's message can say which item it is about (ADR 1099 D13, #7925).** A portal section can offer "Ask about
+  this". The item is named on the message, the review card and the client thread, to whoever may see it. The member
+  who approves the message can add, change or remove the link. A portal section can also put a question in the chat
+  box for the client to send (#7924).
+- **A chat says when it is waiting for the AI provider (#7729),** and a feature can offer next steps on the card of a
+  finished run.
+- **Your inbox tells you when somebody in a shared chat waits on your reply (ADR 1390, #5922):** when a message
+  addresses `@channel`, or in a chat of two people with no agent. One notice per chat until you open it.
+- **More create forms open from a button instead of standing above the list (#5921).**
+- **One campaign calendar, on the server (Campaign Studio CMP-11, ADR 1302 P1); it has no screen yet.**
+  `GET …/campaign-orchestration/calendar` lists campaign dates, launches, emails, posts, page
+  schedules, reviews, deliverables and milestones in time order, each read under its own feature's access rule. A
+  source that fails or is off is named; the others still show.
+- **The business data export covers many more features (ADR 1227 P5).** Among them billing, brand, campaigns, content,
+  documents, email, knowledge bases and social posts. It reads only the workspace being exported, and leaves
+  out the digests of tool approvals.
+- **3D material-flow twins can open in chat (ADR 1251), behind a switch that is off by
+  default.** A workflow's `feature.twin3d.nodes.render` node emits a
+  `community.openflow3d.canvas.twin3d` artifact. With `OPENWOP_ARTIFACT_VIEWER_PLUGINS=on`,
+  the chat workbench shows it in the sandboxed openflow3d viewer plugin
+  (`vendor.openwop.openflow3d-twin3d-viewer`), which the host approves per artifact type.
+  The viewer can read only the artifact on screen, and no read of it goes to the server.
+  With the switch off, a twin shows as its JSON. The artifact validates against
+  openflow3d's own twin schema, vendored with the viewer from openflow3d 1.4.0.
+- **For a distribution of its own, under `frontend/react/src/adopter/`:**
+  - `home.ts` gives the app its own home at `/dashboard`, or chooses the starting tiles. The sidebar logo goes to the
+    home set by `VITE_BRAND_APP_HOME_PATH` (ADR 1107 D2).
+  - `superadminOnly: true` in `menu.ts` shows a menu entry to operators only. It hides the entry and closes nothing:
+    turn the feature's toggle off to refuse its routes (ADR 1236 O2).
+  - `projectTabs.ts` hides and orders the tabs of a project, and a feature's tab can be the one a project opens on
+    (#5793).
+  - A feature package can replace the stock tutorials and place its own hints (ADR 1378).
+- **The signed-in app has a footer line of its own (ADR 1107 D4):** "App footer text" in Appearance, or
+  `VITE_BRAND_APP_FOOTER_TEXT`. `--app-footer-font` and `--app-footer-case` style it.
+- **Heat maps show scroll depth and attention on the page (ADR 0951 P5, Campaign Studio BEH-02).**
+  Scroll depth is drawn as a band for every 5% of the page, with the average first screen
+  marked. Attention tints each section of the chosen page layout, and says where on the page
+  the time goes. A map can be saved as CSV or an image that names its page, filters, sample
+  size and date; one with too few page views cannot. "Copy link to this view" keeps the
+  filters, and whoever opens it needs their own access.
+- **Comments on campaigns, channels, email templates and funnels (Campaign Studio
+  GOV-04, ADR-1307 D1).** Each can now hold a comment thread, visible only to people
+  who can open the item. A comment can point at a template's subject or body, or at a
+  field of a channel's draft. The template and funnel editors link to their thread, and
+  a campaign's Review step links to the campaign's and each channel's.
+  Deleting the item deletes its comments.
+- **Client requests in the inbox (Campaign Studio GOV-06, ADR-1307 D6).** Requests
+  that wait on the agency are cards in the Inbox's "Needs you" list and count in its
+  tab, each with a link to the request. The newest 50 are shown, and the list says when
+  more wait. New read: `GET /host/openwop-app/campaign-orchestration/attention`, with
+  `?source=` to read one source.
+
+### Changed
+
+- **New media files leave the database rows by default (ADR 1219 D6).** `OPENWOP_MEDIA_BYTES` now defaults to `auto`:
+  new media goes to object storage where one is configured, else to the database's `media_bytes` table, and the
+  conversions move older files there. An install that never set the variable starts moving its media on this upgrade
+  and must not roll back past 0.28.0 afterwards. Set `OPENWOP_MEDIA_BYTES=inline` before upgrading to keep the old
+  behaviour.
+
+- **A web address that a person or a run supplies is read from the public web only (ADR 1320).**
+  `OPENWOP_WEBHOOK_ALLOW_PRIVATE` and `OPENWOP_WEBHOOK_ALLOW_ORIGINS` no longer open private or
+  intranet pages for these:
+  - web research and the `core.web.fetch` step
+  - the page-reading tool of an agent
+  - a link added to the knowledge base
+  - brand rules imported from a website
+  - a page brought in to the site
+
+  Operators, before you upgrade: if you read intranet pages this way, it stops working; upload the
+  content as a file where the feature takes one. The settings still apply to the search provider
+  address you choose (`OPENWOP_WEBSEARCH_BASE_URL`).
+- **People with a website role reach the website screens (ADR 1377).** Anyone who may read a
+  workspace's website now has a "Website" entry in the menu: pages, releases, redirects, components
+  and site styles, for the sites where they hold the right. What they may not do is hidden or explained.
+  Before, a Writer, Reviewer or Publisher was told to ask for an admin role. A workspace Viewer
+  sees it too, read only. Languages, page tests and host settings stay with administrators.
+- **Pictures copied by a page import stay hidden until the page is saved (ADR 1320).** Until then the
+  media library does not show them and nothing else can use them. If the server stops in between,
+  they appear in the library after an hour.
+- **Personal workspaces answer by membership (ADR 0508).** The person a personal workspace
+  belongs to, and anyone given the owner role on it, has owner access in every client, as
+  before. Every other member has the role they were given in each client, and nothing where
+  they have none. An API key made in a personal workspace holds what the person who made it
+  holds, limited to its declared scopes. This applies to existing keys, and a key stops
+  working when its maker is no longer in the workspace.
+  A schedule saved before signing up runs as the account it was moved to.
+  Operators: with `OPENWOP_DEMO_MODE=true`, a person in `default` is no longer its owner by
+  default; give them a role. A configured operator key stays its owner, with no row needed.
+- **A person's own canvas opens only for a run that person started.** A run they
+  merely caused, such as a nested workflow or a triggered one, could read and write
+  it. It now stops with a message that says what to do: use the canvas in the
+  workflow that person starts, or share it with a project. App Builder steps in a
+  nested workflow, or in a run started from a board card, answer "not found" for a
+  design that is private to one person. Canvases of a project or the organization are
+  unchanged.
+  - **"Run now" on a colleague's schedule** still runs as that colleague, with their
+    connections and shared items, but no longer opens their private canvases. The
+    same applies when you approve a held run of theirs. Their own "Run now" and the
+    schedule itself still open them.
+  - **Picking a new workflow for a project's schedule** makes it run as the person who
+    picked it, as on the Schedules page. Changing only its time or switching it on or off
+    does not.
+  - **In a shared chat** an agent opens a private canvas only for its owner's own
+    messages. When a colleague posts, it says that the owner has to ask themselves.
+    The same goes for a message posted into a workflow that waits for a reply, and
+    for people who write in through a connected channel. When a colleague ends that
+    conversation, the rest of the workflow, and any workflow that waits for it, no longer
+    opens the owner's private canvases.
+  - **An approval you gave an agent for one call** is not used up when a colleague's
+    message comes first and the agent is refused something private to you before it
+    changes anything.
+  - **A workflow no longer exports an app design that is private to one person,** not
+    even for its owner, because the download link would stay in the run where other
+    people can see it. Export it from the canvas, or share it with a project first.
+- The checks before publishing warn about a button that leads to an address with nothing behind it, such as
+  `/contact`, in the editor and for agents.
+- A workflow template opened from a client's page, or with a client's organization chosen, is made for that client.
+- Each public page sends one speed report per visit instead of several.
+- The assistant button leaves room below a page that has a table. On phones it comes after the page.
+- **Usage events no longer mark a billed AI call as free (ADR 0148).** When a provider reused
+  part of a prompt it had seen before, the run's `provider.usage` event said `cacheHit: true`,
+  which in OpenWOP means that no AI call was made and nothing was charged. Those calls were
+  made and charged, with a discount on the reused part. The event now reports only the reused
+  tokens, as `cacheReadTokens`. If you add up AI cost from usage events and skipped the ones
+  with `cacheHit: true`, count each one in the run that made the call. Do not count it again
+  in a replay or fork of that run, which repeats the original run's usage events as copies.
+  Events already recorded are not changed. The trace attribute `openwop.ai.cacheHit` is gone;
+  use `openwop.ai.cachedReadTokens`.
+- **Page text is never cut (ADR 1377).** A text longer than its field holds used to be
+  stored up to the limit, sometimes in the middle of a word. It is now refused, and the
+  form counts under the field and says by how much to shorten it. An AI rewrite or
+  translation is told the limit and asked once more. Words stored before a limit stay
+  whole: the page opens, saves, publishes, restores and translates, and only a changed
+  text is refused. An installation's own seed pages, posts and packs never stop a start
+  over length; the log names them once (`cms_long_text_kept`: page, field, length).
+- **A note left for the author can no longer reach visitors through a shared section or a
+  translation (ADR 0836 D9).** Every way to publish reads what visitors would get, in every
+  language. The refusal names the section, the language and the shared section, and the
+  editor leads there. Editing a shared section that a live page uses is checked too.
+- **Upgrading: writers that relied on silent cutting now get a refusal.** HTTP 400,
+  `error: "validation_error"`, `details: { field, reason: "too_long", length, max }`, where
+  a write was answered 200 and cut before. `field` is now a path that says which section and
+  which item (`sections[1].plans[2].blurb`), with `path`, `section` (its name) and `locale`
+  beside it; a page's title and tags keep the bare name. For a shared section the path
+  starts at the field itself (`plans[2].blurb`), without `sections[n]`.
+  It applies to creating and changing pages and shared sections by API, the protocol's
+  section write, page import, proposals, the page tools of agents, and the nodes
+  that add or change a section. A new draft made by a node (`create-draft-page`,
+  `store-draft-pages`, `publish-landing-page`) keeps the words whole and returns
+  `longTexts` instead. `store-translations` stores the other languages and reports
+  `too_long` for the one that does not fit. Limits in characters: page title 160,
+  heading 200, eyebrow 80, intro line 280, caption 240, picture description 200, label 120,
+  text 5,000, long text 20,000, menu label 40, address 2,048.
+- **Upgrading: a list with too many items is refused too.** HTTP 400, `validation_error`,
+  `details: { field, reason: "too_many", count, max }`, for a page's sections (over 50),
+  its tags (over 12) and every list inside a section, a shared section included. A row left empty is not counted.
+  Before, the rest was dropped without a word. A longer list that is already stored stays
+  whole and saves until that list is changed. A draft made by
+  a node keeps what fits and names what it left out (`leftOut`). An installation's own
+  seeds and packs never stop a start over it; the log names the lists that were cut
+  (`cms_list_items_left_out`: page, lists).
+- **Upgrading: more can be refused with 422 `publish_blocked`.** Publishing, approving, a
+  release, an edit of a live page or of a shared section on one, and releasing a language
+  on a page answer `details: { reason: "publish_blocked", blockers: [{ rule, sectionId, name, locale?,
+  sharedSectionId?, words? }] }` for a note or an undescribed picture that is new to readers,
+  in any language they are served: a `pt-BR` reader gets what is stored under `pt` when there
+  is no `pt-BR`. What readers see already does not block. `PUT …/language-settings` can answer
+  the same, with `pages: [{ title, slug, onlyShared? }]`, when a language you add would show notes on live
+  pages: finish, remove or withhold those translations first. `onlyShared` says that the text sits in shared
+  sections, which have their own editor. The page editor now also shows
+  a stored language that the organisation does not offer. With content localization switched off,
+  stored translations can still be read, changed and cleared; withholding, releasing, confirming and AI translation
+  need the switch, so the editor does not offer them then.
+  **Before you take a page down, or set a time for it, describe its pictures and finish its
+  notes,** also those in a translation or a shared section. When it goes live again, every note
+  is asked for, and every picture that readers have not had from the last published version,
+  also by a timer that nobody is watching. A page whose last published version is no longer
+  kept gets only a warning for undescribed pictures.
+- **Upgrading: with page approvals on, promoting a test's winner no longer takes the page off
+  the site.** Visitors keep the page they have while the winner waits for approval as the page's
+  draft. Approval replaces the page in one step, and turning it down changes nothing for
+  visitors. Taking a promotion back works the same way. In the answer of
+  `POST …/experiments/{id}/promote`, `page` is now that draft (`draftOf` names the live page).
+  A page whose draft holds other changes answers 409, `reason: "draft_exists"`; page and draft
+  stay as they are. When that stops an automatic rollback, the test says so, and whoever may
+  publish the page gets one notice (type `cms.rollback-held`). It goes on by itself when the
+  draft is discarded; a draft that is published replaces the page instead. A page whose content
+  was changed in the meantime is not written over: the test and a second notice say so (a
+  person can dismiss it on the test), and the earlier version stays in History. A waiting winner
+  that somebody changed stays as a draft when its test is rolled back.
+  The review names everybody who asked, also when a rollback had to wait or another person
+  finished what a server stop cut short, so none of them can approve it while somebody else can.
+  In the workspace, a page's `promotionReceipts` list them in `askedBy` until the review is filed.
+- **Upgrading: new fields in answers.** `POST …/pages/{id}/schedule` adds `blockers` when the
+  page could not go live as it is (the time is set all the same). Pages can carry
+  `scheduledPublishBy` and `leftOut`; draft steps return `longTexts`, `leftOut` and
+  `toCheck`. A playbook's applied item can carry `kept`. A change job can end with the reason
+  `too_long` or `too_many`, which read `publish_blocked` before.
+- **A time that could not be kept is told to someone.** Everyone who may publish the
+  page, and the person who set it if they can still read it, get one notice
+  (type `cms.schedule-stopped`) with the reason and a link.
+- **A picture needs a description before it goes live.** Publishing asks for one, or for
+  the new tick "Decorative", which writes an empty `alt` on purpose. A picture that was
+  already live without one stays a warning, so an old page can still be edited and published.
+- **A language that is withheld no longer blocks the page.** It is checked when it is released.
+  Withholding one always works. When its readers would then get another language that has a
+  note, that one is withheld with it, and the answer (`alsoWithheld`) and the editor say so.
+- **A built-in page could go offline after an upgrade.** Newer built-in content took the home,
+  features, comparison or marketing page down before it was checked, so content of your own
+  installation with a note or an undescribed picture left it down on every start. The page now
+  stays live as it was, and the log says why (`system_site_seed_refused`).
+- **Drafts made by a run say what a person has to look at.** `store-draft-pages` returns
+  `toCheck`, and both checklists list long texts and items that were left out.
+- **Upgrading: the public site's footer text no longer shows inside the signed-in app.** An install that set it
+  (`footerText`, `VITE_BRAND_FOOTER_TEXT`) shows only the privacy link there until it sets the app's own line.
+- **Dashboards can read closed days from stored daily totals (ADR 1226 P4a).**
+  `OPENWOP_ANALYTICS_DASHBOARD_READS` takes `live`, `auto` or `warehouse`. `auto` is the default only on an install
+  first started on 0.29.0 or later; it falls back to live reads.
+
+### Fixed
+
+- **The plan editor's delete button says "Delete plan".** It said "Delete campaign", but it deletes only the
+  plan. The dialog now says the linked campaign is kept.
+- **The public showcase no longer rebuilds itself each time the server starts.** Its oldest
+  runs were deleted by the hourly clean-up, so the next start put all of them back while requests waited. They are
+  now kept. Expect one more rebuild after this upgrade.
+- **Page history, kanban boards and canvas lists read the items themselves (ADR 1220 P9).** They used to read a
+  stored summary that could be out of date or point at a removed item. For a canvas, the summary's owner and
+  organization also decided who could see it in a list; the canvas's own now do.
+- **Approving a note or source an MCP client asked for adds it (ADR 0087).** The approval step
+  (`core.hitl.approval-request`, pack `core.openwop.hitl` 2.0.0) now reads the `action` the
+  approval cards send. A missing or unknown answer, or two that disagree, is a reject.
+  Operators, before you upgrade, if your own workflows use this step:
+  - **Its `decision` output is always `accept` or `reject`.** An edge that compares it with
+    `approve` should compare it with `accept`.
+  - **`approvers`, `quorum` and `deadlineSeconds` now take effect.** Until now anyone who could
+    approve could decide, once, at any time. Check that `approvers` holds the ids of the people
+    you mean: nobody else can decide, except someone actively standing in for one of them.
+  - **The step fails with `CONFIG_INVALID`** when `approvers` is empty, has a blank entry, or
+    names an email, a role or a group; when `quorum` is below 1 or above the number of
+    approvers; when `deadlineSeconds` is 0; or when one of the three is bound to a run input
+    that has no value.
+  - **Requests already waiting when you upgrade, if they have any of these settings, are asked
+    once more.** When someone answers the old request, the answer does not count. The step
+    asks again, now with the settings, and the deadline starts over. Requests without these
+    settings are not asked again.
+- **What a waiting step asks is shown to the people it concerns (#4543).** Its prompt, options and
+  draft go to the people who may act on it, the run's owner and the workspace's admins. Others see
+  its kind, title and status, in the inbox and on the run. The draft saved for the step opens for
+  the same people, and an escalation notice names the step by its title to anyone else. In a shared chat, a channel and Builder
+  Pair, an earlier run's outputs reach the model only when the person who sent the message may read
+  that run.
+- **An opt-out now outlives a hold, a contact merge and a re-import.**
+  - Placing or lifting your own hold on an address no longer erases that person's
+    unsubscribe. The suppression list shows both, and lifting the hold leaves the
+    unsubscribe in place. A hold no longer replaces a bounce or a complaint.
+  - Releasing a bounce or a complaint no longer removes an unsubscribe with it. That
+    is a second release, and its dialog says so. A release now names the reason you
+    were shown; if the entry has changed since, nothing is released and you are told.
+    API callers of a forced release must send `reason` (400 without it, 409 if it differs).
+  - Release on the suppression list now acts on the row you clicked: its channel
+    (email or SMS) and its client. Before, it could lift the workspace-wide entry, or
+    nothing, and still say "released". SMS rows show their number.
+  - Merging a contact who refused all marketing into one who accepted email now stops
+    email too, and that no still counts for the other channels after they said yes to
+    one. A STOPALL text is no longer read as a no to email.
+  - Deleting a contact, by hand or by retention, keeps its email, SMS and topic
+    refusals under the address, so importing the address again does not undo them.
+    The same holds when you change or remove a contact's email or phone, and when you
+    move a contact to another client: the client it leaves keeps the no.
+    If a refusal cannot be saved, the change is not made and you are told why. In a bulk
+    move the other contacts still move, and the result says how many did not.
+  - When a person turns messages back on themselves, on the preference page or with a
+    form's opt-in box, that ends the kept no for that client. The preference page no
+    longer says "saved" while a bounce, a complaint or a hold still stops them.
+  - A no kept from a deleted contact outside any client no longer stops a sender that the
+    person said yes to themselves, at that address: on a preference page, with a form's
+    opt-in box, or by texting START. It still stops every other sender. Editing, moving,
+    merging or importing a contact does not carry that yes along. A yes from before this
+    version is not on record, so the no holds until they say yes again.
+  - After a contact moves to another client, an old preference link changes only what its
+    own sender may send, also when that client was deleted. Before, it could stop the new client.
+  - After a bulk assign, the contacts that were not assigned stay selected.
+    A personal-data erasure request is never held up by a full suppression list.
+  - An erasure request by address now also cleans the notes and names on suppression
+    rows of a contact that was already deleted. The address stays, so it is still not
+    contacted.
+  - Releasing an unsubscribe, bounce or complaint is now kept in the decision log
+    with who released it, not only in the server log.
+  - Refusals already lost this way are not recovered.
+- Saved redirects also work on the address that organizations share.
+- iPhones no longer report every page as perfectly still. Older readings of movement are left out.
+- Four more AI crawlers are recognised.
+- The example site's "Shop" buttons lead to its shop page.
+- **A test's winner, or its rollback, could leave the site without the page** when
+  the last step was refused. A live page now changes in one write, and a promotion that a
+  server stop cut short goes on when it is asked for again.
+- **Words of an old live page could be missing from History** after a roll back or a
+  published draft took their place. They are kept first now.
+- **Three things failed whole over one long text.** A funnel from a template with a long name, a
+  playbook with a page stored before the limits, and an import with one very long paragraph.
+- **A list was cut without a word in two more places.** A shared section, and a
+  section changed by a tool or an agent, stored a long list up to its limit and reported
+  success. Both are refused now.
+- **A translated strip of logos lost its last marks.** A strip holds 24, but its
+  translation was cut to 16.
+- **A change to your own menu is there on the next load.** The server told the browser that
+  nothing had changed, because it only looked at the workspace's part of the menu. Entries you
+  hid, moved or renamed for yourself could come back after a reload. Saving the workspace default
+  no longer fails with a conflict when the menu is long enough to be sent compressed.
+- **The default menu of a workspace reaches everybody in it.** A default saved in Menu settings
+  was stored for the person who saved it, so nobody else got it. Menu settings now also names the
+  workspace the default is for, and a deleted workspace takes its default with it.
+  **Upgrading:** a default that was saved before must be saved once more, in the workspace it is
+  for. From then on it changes the menu of every colleague there. Until then nobody's menu changes,
+  except that the person who saved it no longer sees it in that workspace.
+- **A contact keeps its hold on its email address when two saves arrive together.** When one
+  contact was saved twice at the same moment with the same new email, or assigned twice to one
+  client, the save that was refused also gave up the address for the one that went through
+  (ADR 0627).
+- **Saving a test's plan on screen keeps its guardrails** (ADR 0949 P7, Campaign Studio).
+  The plan form has no guardrail editor and saved an empty list, so limits set through the
+  API were erased by any save or lock. They are now kept and shown, and a person can remove
+  one after a confirmation. When the page or step can't measure one, the lock is refused
+  and the message names the limit to remove.
+- **Going straight from one agent to another starts its page afresh.** The Instructions tab kept
+  the first agent's description, and Save wrote it to the second. Every tab and dialog on the
+  agent page is now reset when the agent changes.
+- **The team-ledger check no longer reads approval previews (ADR 0855).** Its findings
+  go to the whole project, so it now compares only what a run finished: its results, its
+  documents and its final output.
+- **Schedules on the days the clocks change.** A schedule at a fixed time, such as 02:00 on
+  Sundays or 01:00 on the 1st, was skipped on the spring day when that time does not exist
+  and ran twice on the autumn day when it happens twice. It now runs once: moved forward by
+  the skipped hour in spring, and at the first of the two in autumn. Hourly and other
+  repeating schedules are unchanged. This applies to every schedule that has a time zone.
+- **A custom role can be edited, and the roles page describes the scopes correctly
+  (ADR 0942 D13).** Each custom role has an Edit button that opens it in the same form;
+  the change applies to everyone who has the role. The page no longer says that every
+  `host:` scope manages the workspace, or that a custom role can carry any scope.
+- **The two relay chat steps stop when nobody knows whether the message went out.** They used to
+  report it as an ordinary failure in their output, and the workflow went on (ADR 0769).
+- **A legal hold no longer keeps a person's subscription charging (ADR 1328).** When a hold
+  refuses an erasure, the app now cancels that person's product subscriptions at Stripe and
+  still deletes nothing: every record and the link to the person stay. The answer says that the
+  deletion waits for the hold, and whether the charge has stopped. If Stripe cannot be reached,
+  the host tries again every 15 minutes. If it is not certain whose subscriptions they are, none
+  is cancelled. No payment is refunded. On the Consent page, Erase becomes "Stop their charges"
+  while a hold is on; that button can never delete anything, also when the hold is lifted before
+  the click. Send the erasure again once the hold is lifted.
+- **Re-engage a Contact and Segment Winback start in a workspace with clients (ADR 0955 D1).**
+  A copy made for a client and started without naming the client again did not start. Segment
+  Winback was refused. Re-engage was refused too, or, for a contact assigned to a client,
+  finished without enrolling anyone, as if the contact could not receive it. Both now carry
+  their client: the contact is enrolled under it, and a segment sweep reaches only that
+  client's contacts. A copy made without a client is always refused, and the message names
+  the field to fill in (`orgId`).
+  **After you upgrade:** copies of these two made earlier keep the old steps and are refused,
+  even when a client was picked. Make each one again from its template; the message says so
+  too. In a workspace with clients, a saved workflow that uses the older journey
+  `eligibility` step is also refused there, because that step cannot name a client. Replace
+  it with `channel-eligibility`.
+- **An approval read too early can no longer skip a proposal's checks (#7925).** A decision stops when the approval
+  has already been decided.
+- **The `/workflow` inputs form no longer redraws without end (#8100),** and a form field's label keeps a usable width
+  on a phone (#7640).
+- **The offline write queue (#7904).** Signing out of all devices warns about unsent changes, a change that was refused
+  can be tried again, and switching workspace no longer marks waiting changes as refused.
+- **The Docker Compose pack builds, starts and accepts changes from a browser.**
+
+- **With `OPENWOP_AUTHORIZATION_ENFORCEMENT` on, an `OPENWOP_API_KEYS` key without
+  a member row is the owner of its own tenant (ADR 0006 Phase 3).** Boards, content and MCP already
+  read these keys this way. In the one tenant it is bound to, such a key can now:
+  - start, read and cancel runs, read their artifacts, and answer approvals;
+  - manage webhooks and trigger subscriptions, and send trigger events that start runs;
+  - call the A2A methods that need those rights, and start voice sessions;
+  - read the connection-provider, plugin and tool catalogs, and the dashboards built from runs.
+
+  It can read the artifacts of every run in its tenant, except runs that belong to a client. It
+  cannot see the inputs, variables or event data of runs it did not start, or open runs that
+  belong to a client.
+
+  Operators with enforcement on: this covers every key in `OPENWOP_API_KEYS`. A key written without
+  a tenant is bound to `default`. **When a key has a member row in its own tenant, that row decides
+  the rights listed above.** It does not decide everything: boards, content, MCP and creating an
+  organization do not read it. To restrict a caller, issue an API key in the app (`owk_`) that
+  declares only the scopes it needs. Cases to check:
+  - **Removing the row gives the key the owner's rights**, because nothing is left to tell it from
+    a key that never had one. Deleting the organization the row is in does the same. A replaced
+    key also starts without a row.
+  - A row in one organization of a shared workspace gives no workspace-wide rights, so the key is
+    refused. Creating an organization with the key adds such a row. Give the key a role in the
+    workspace itself to lift that.
+  - To stop a key, take it out of `OPENWOP_API_KEYS`. A row without a role stops only the rights
+    listed above.
+
+  In any other tenant a key still needs a member row. API keys issued in the app (`owk_`), and installs with enforcement off, do
+  not change.
+
+### Security
+
+- **`ws` 8.23.4 (and 6.2.9) and `js-yaml` 4.3.3**, past three high-severity advisories published on 2026-12-30:
+  GHSA-rx28-c24h-x234 and GHSA-w7p6-25gg-jppr (the server's live-editing and terminal connections use `ws`), and
+  GHSA-2xrw-5p2q-h55j (`js-yaml`, build tools only). No settings change.
+- **Postgres row-level security can watch a second group of tables (ADR 1185).** `OPENWOP_PG_RLS_GROUPS=1,2` adds
+  events, interrupts, webhooks and the audit log, among others, in shadow mode only. Unset means group 1, as before.
+- **Channel reply credentials stay with the host (ADR 0175).** A message that starts or
+  answers a workflow no longer hands it the provider's own reply credential. Removed
+  from the message event, at any depth and in any spelling: fields whose name ends in
+  `token`, and `secret`, `response_url`, `response_urls`, `trigger_id` and
+  `interactivity_pointer`. Operators: a workflow that replied with one should send
+  through the connection instead.
+- **The notice about webhooks nobody is recorded for is not lost or repeated (ADR 0755).** If the
+  server stops while sending it, the next start sends it again, and nobody gets it twice. A
+  workspace that turns the Operations Console on later gets it then, without a restart.
+- **A chat turn that runs through an API key is under the personal daily AI budget of whoever issued the
+  key** (ADR 0396), and its use counts for them. A key that cannot be traced to a person has only the
+  workspace's cap, as before.
+- **Run comparison and failure diagnosis follow the run-payload rule.** What a run was given and
+  produced is shown to the person who started it and to workspace admins, as on the run page.
+  Other members still see which steps ran, which one failed, and the error (#4543). A comparison
+  that leaves results out now says so (response header `X-Run-Results-Withheld`), and the campaign
+  replay then says the steps match instead of calling the results identical.
+
 ## [0.28.0] — 2026-12-27
 
 A MINOR release under ADR 0052: Postgres migration 67 (SQLite 69 is an empty step that keeps

@@ -9,9 +9,9 @@
  *     deliberate gaps (owner-less initiative, KRs behind target);
  *   - it is idempotent and clears cleanly.
  *
- * Runs in demo mode so the seed actor + convener resolve to the tenant owner
- * (accessControlService §demo single-tenant exception) — the same posture a real
- * demo deployment runs under.
+ * Runs in demo mode, as a real demo deployment does. The workspace is a personal one: the
+ * convener is the person it belongs to, and the seeder is nobody there (ADR 0508 correction),
+ * so the board exists only because a seeder may attach the strategies it wrote itself.
  *
  * Why it exists: ADR 0229 (the showcase seeder must compose strategy + priority-matrix +
  * advisory-board into one linked set), ADR 0321 (a re-seed is a no-op; clear removes only
@@ -31,14 +31,14 @@ import { __hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { seedAdvisoryBoards } from '../src/features/advisory-board/advisoryBoardSeed.js';
 import { seedStrategyShowcase, clearStrategyShowcase, countStrategyShowcase } from '../src/features/strategy/strategyShowcaseSeed.js';
 import { listLists, listRankedIdeas } from '../src/features/priority-matrix/priorityMatrixService.js';
-import { listStrategies } from '../src/features/strategy/strategyService.js';
+import { createStrategy, hardDeleteStrategy, listStrategies } from '../src/features/strategy/strategyService.js';
 import { buildStrategySurface } from '../src/features/strategy/surface.js';
-import { listBoards } from '../src/features/advisory-board/service.js';
+import { createBoard, listBoards } from '../src/features/advisory-board/service.js';
 import { resolveBoardContextResult } from '../src/host/boardContextResolver.js';
 
 let server: http.Server;
 const TENANT = 'user:strategy-showcase-test';
-const CONVENER = 'demo:convener';
+const CONVENER = TENANT;
 
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
@@ -111,6 +111,19 @@ describe('strategy showcase seeder', () => {
     expect(block).toContain('Become the category leader by FY28');
     expect(block).toContain('Enterprise SSO & SCIM');             // a LINKED priority idea
     expect(block).toContain('Net revenue retention');             // a key result (analyzable)
+    // Somebody who is not in the workspace gets none of it, the seeder included.
+    expect((await resolveBoardContextResult(TENANT, board.boardId, 'demo:strategy-showcase')).block).toBeNull();
+
+    // `ownStrategies` covers the seeder's own rows only: another author's strategy is still refused.
+    const theirs = await createStrategy(TENANT, board.orgId, 'user:somebody-else', { scope: 'org', title: 'Not the seeder\'s' });
+    await expect(createBoard(TENANT, board.orgId, 'demo:strategy-showcase', {
+      name: 'Borrowed', advisors: board.advisors, visibility: 'shared', personaKind: 'original', contextRefs: [{ kind: 'strategy', strategyId: theirs.id }],
+    }, { ownStrategies: true })).rejects.toMatchObject({ code: 'not_found' });
+    await hardDeleteStrategy(TENANT, theirs.id);
+    // Without the option (a request never passes it) the seeder is refused even its own.
+    await expect(createBoard(TENANT, board.orgId, 'demo:strategy-showcase', {
+      name: 'No option', advisors: board.advisors, visibility: 'shared', personaKind: 'original', contextRefs: [{ kind: 'strategy', strategyId: fy26.id }],
+    })).rejects.toMatchObject({ code: 'not_found' });
 
     // ── ANALYZE: the health rollup yields real, differentiated guidance ───────
     const health = (await surface().getHealth!({})) as { strategies: Array<{ title: string; health: string; signals?: { hasExecution?: boolean } }> };

@@ -56,8 +56,9 @@ describe('hero flow', () => {
     // wipe a step the author is still writing (renderers show labelled ones).
     expect(f.nodes.map((n) => n.label)).toEqual(['Brief', 'Draft', 'Ship', '', 'x']);
     expect('state' in f.nodes[4]!).toBe(false);
-    const seven = hero({ nodes: Array.from({ length: 7 }, (_, i) => ({ label: `n${i}` })) }).flow as { nodes: unknown[] };
-    expect(seven.nodes).toHaveLength(6);
+    const many = (n: number): unknown[] => Array.from({ length: n }, (_, i) => ({ label: `n${i}` }));
+    expect((hero({ nodes: many(6) }).flow as { nodes: unknown[] }).nodes).toHaveLength(6);
+    expect(() => hero({ nodes: many(7) })).toThrow(/has 7 items and holds at most 6/);
     expect((hero({ nodes: [{ label: '' }, { label: '' }] }).flow as { nodes: unknown[] }).nodes).toHaveLength(2);
     expect('flow' in hero({ nodes: [] })).toBe(false);
   });
@@ -82,6 +83,9 @@ describe('columns flow', () => {
     const many = Array.from({ length: 7 }, (_, i) => ({ title: `s${i}`, text: '' }));
     expect(() => validateSection({ type: 'columns', data: { layout: 'flow', columns: many } })).toThrow(/at most 6 steps/);
     expect(() => validateSection({ type: 'columns', data: { layout: 'cards', columns: many } })).not.toThrow();
+    // A row nobody wrote in is not a step. Sabotage: count it.
+    const blank = many.map((c, i) => (i === 2 ? { title: '', text: '' } : c));
+    expect((validateSection({ type: 'columns', data: { layout: 'flow', columns: blank } }).data.columns as Array<{ title: string }>).map((c) => c.title)).toEqual(['s0', 's1', 's3', 's4', 's5', 's6']);
   });
 
   it('reaches crawlers and markdown in order: label, status, text', () => {
@@ -100,6 +104,11 @@ describe('columns flow', () => {
     const html = sectionHtml(capped, { assetBase: 'https://app.example.test' })!;
     expect(html.match(/<li>/g)).toHaveLength(6);
     expect(html).toContain('<strong>s0</strong> — a <strong>bold</strong> step');
+    // An empty row in a translation takes no place. Sabotage: count six before dropping it.
+    const blank = sectionHtml({ ...capped, data: { layout: 'flow', columns: seven.map((c, i) => (i === 2 ? { title: '', text: '' } : c)) } }, { assetBase: 'https://app.example.test' })!;
+    expect(blank).toContain('<strong>s6</strong>');
+    const md = sectionMarkdown({ ...capped, data: { layout: 'flow', columns: seven.map((c, i) => (i === 2 ? { title: '', text: '' } : c)) } }, 'https://app.example.test')!;
+    expect(md).toContain('6. **s6**');
   });
 
   it('the hero flow reaches crawlers as a captioned figure', () => {

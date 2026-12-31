@@ -21,7 +21,7 @@
 import { registerPageCheckRunner } from '../src/host/pageCheckPort.js';
 import { runPageChecks } from '../src/features/publishing/pageChecks.js';
 import http from 'node:http';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
@@ -205,6 +205,34 @@ describe('feature.cms.nodes', () => {
     // this test asserted `outputs.updated === false` and passed only because it
     // calls the raw pack function rather than the registered NodeModule: green
     // against an artifact no chain ever runs.
+  });
+
+  // ADR 1377 item 27. Sabotage: drop `toCheck` from the step's result.
+  it('store-draft-pages names the texts it kept past a limit and the items it had no room for', async () => {
+    const items = Array.from({ length: 32 }, (_, i) => ({ q: `Q${i}`, a: 'A' }));
+    const out = await pack.nodes['feature.cms.nodes.store-draft-pages']!({ runId: 'run-1377', nodeId: 'step', ...ctxFor({
+      orgId: SYSTEM_SITE_ORG, pages: [{ key: 'a', title: 'Fits', sections: [{ type: 'richText', data: { text: 'T' } }] }, { key: 'b', title: 'Questions', sections: [{ type: 'faq', data: { heading: 'x'.repeat(201), items } }] }],
+    }) });
+    expect(out.status).toBe('success');
+    expect((out.outputs as { toCheck?: unknown }).toCheck).toEqual([expect.objectContaining({
+      title: 'Questions', longTexts: [{ field: 'heading', length: 201, max: 200 }], itemsLeftOut: [expect.objectContaining({ field: 'items', count: 32, max: 20 })],
+    })]);
+  });
+
+  // ADR 1377 item 27. Sabotage: let the refusal of one translation end the step.
+  it('store-translations names a translation that is too long and stores the others', async () => {
+    const page = await createPage({
+      tenantId: SYSTEM_SITE_TENANT, orgId: SYSTEM_SITE_ORG, title: 'Two languages', createdBy: 'test',
+      sections: [{ type: 'hero', data: { heading: 'base' } }],
+    });
+    const sectionId = page.sections[0]!.sectionId;
+    const toggle = getToggleDefault('cms-localization')!;
+    await saveConfig({ ...toggle, status: 'on' }, 'test');
+    onTestFinished(async () => { await saveConfig({ ...toggle, status: 'off' }, 'test'); });
+    const out = await pack.nodes['feature.cms.nodes.store-translations']!(ctxFor({
+      orgId: SYSTEM_SITE_ORG, pageId: page.pageId, translations: [{ locale: 'es', sectionId, data: { heading: 'x'.repeat(201) } }, { locale: 'fr', sectionId, data: { heading: 'Bonjour' } }],
+    }));
+    expect(out).toMatchObject({ status: 'success', outputs: { translated: [{ locale: 'fr', sections: 1 }], failed: [{ locale: 'es', sectionId, reason: 'too_long' }], complete: false } });
   });
 
   it('submit-page FAILS on a refusal instead of reporting a review that never queued', async () => {

@@ -45,6 +45,7 @@ import {
 } from '../../host/uiPluginRpc.js';
 import { VENDOR_ROOT } from '../../middleware/protocolVersion.js';
 import { operatorTrustedPacks } from './operatorTrustedPacks.js';
+import { approvedArtifactTypes } from './approvedArtifactViewers.js';
 
 const log = createLogger('feature.ui-plugins.packs');
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -86,6 +87,9 @@ export interface ServedPlugin {
   surface: UiPluginDecl['surface'];
   /** RFC 0130 — present for canvas-preview plugins that declared it. */
   canvasTypes?: string[];
+  /** ADR 1251 — artifact-viewer only: the artifact types the HOST approved this plugin
+   *  to show in chat (`approvedArtifactViewers.ts`). Absent = offered nothing. */
+  artifactTypes?: string[];
   /** hostApi ∩ the host's advertised set — the closed allowlist for THIS plugin. */
   hostApi: HostUiPluginMethod[];
   /** Host-relative path the FE loader GETs the entry bytes from. */
@@ -141,6 +145,12 @@ function projectServed(manifest: FrontendPluginManifest): ServedPlugin[] {
       // RFC 0130: the canvas-preview binding key — without it on the wire the
       // FE discovery→mount match can never fire (code-review C1).
       ...(Array.isArray(p.canvasTypes) && p.canvasTypes.length ? { canvasTypes: p.canvasTypes } : {}),
+      ...(() => {
+        // ADR 1251 — only a vendored/served artifact-viewer that holds artifact.read, and only the types the host approved.
+        if (p.surface !== 'artifact-viewer' || !hostApi.includes('artifact.read')) return {};
+        const types = approvedArtifactTypes(manifest.name, p.pluginId);
+        return types.length ? { artifactTypes: types } : {};
+      })(),
       entryPath: `${VENDOR_ROOT}/ui-plugin/packs/${encodeURIComponent(manifest.name)}/plugins/${encodeURIComponent(p.pluginId)}/entry`,
       ...uiPluginOperationPaths(manifest.name, p.pluginId),
       connectSrc: Array.isArray(p.connectSrc) ? [...p.connectSrc] : [],

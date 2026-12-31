@@ -18,7 +18,9 @@
  * member can name a workflow — goes inside ONE untrusted fence per run. The host
  * frame outside it carries only the run id and the status enum (ADR 0764 B2).
  * Run read visibility is the tenant (`runAccess.ts` `loadReadableRun`), and every
- * read passes the same pinned-run disposition an authorized read does.
+ * read passes the same pinned-run disposition an authorized read does. What a run
+ * PRODUCED is narrower (#4543, `runPayloadAccess.ts`): it reaches the model only
+ * when the person whose message this turn answers may read that run's payload.
  *
  * NEVER a guessed status: a read fault renders "status unavailable", not the last
  * thing we believed, and never the raw JSON.
@@ -135,16 +137,25 @@ export function waitingLine(status: string): string {
   return 'paused, waiting for input';
 }
 
+/** Whether the person this turn answers may read `run`'s payload (#4543). */
+export type RunPayloadCheck = (run: RunRecord) => Promise<boolean>;
+
+/** What the model is told instead of the outputs, so it neither guesses them nor
+ *  reports that the run produced nothing. */
+const OUTPUTS_WITHHELD = 'outputs: not shown here. Only the person who started this run and workspace admins can read them.';
+
 /** The headline alone: host-authored run id + status enum, nothing run-derived. */
 function headlineFor(run: RunRecord): string {
   return `[Workflow run ${run.runId} — ${run.status}]`;
 }
 
 /** The full digest: headline + ONE fence around everything run-derived. */
-async function detailedDigest(storage: Storage, tenantId: string, ref: RunRef, run: RunRecord): Promise<RunDigest> {
+async function detailedDigest(storage: Storage, tenantId: string, ref: RunRef, run: RunRecord, mayReadPayload: RunPayloadCheck): Promise<RunDigest> {
   const lines: string[] = [`workflow: ${excerpt(ref.workflowName ?? run.workflowId)}`];
   if (run.status === 'failed' && run.error) {
     lines.push(`error ${excerpt(run.error.code)}: ${excerpt(run.error.message)}`);
+  } else if (run.status === 'completed' && !(await mayReadPayload(run))) {
+    lines.push(OUTPUTS_WITHHELD);
   } else if (run.status === 'completed') {
     const key = cacheKey(tenantId, run.runId);
     let out = outputCache.get(key);
@@ -177,7 +188,7 @@ async function detailedDigest(storage: Storage, tenantId: string, ref: RunRef, r
  */
 export async function resolveRunDigests(
   storage: Storage,
-  input: { tenantId: string; chatSessionId?: string | undefined; refs: readonly RunRef[] },
+  input: { tenantId: string; chatSessionId?: string | undefined; refs: readonly RunRef[]; mayReadPayload: RunPayloadCheck },
 ): Promise<Map<string, RunDigest>> {
   const out = new Map<string, RunDigest>();
   const byId = new Map<string, RunRef>();
@@ -205,7 +216,7 @@ export async function resolveRunDigests(
   await Promise.all(admitted.map(async ({ ref, run }, i) => {
     if (i >= RUN_DIGEST_MAX_RUNS) { out.set(run.runId, { headline: headlineFor(run) }); return; }
     try {
-      out.set(run.runId, await detailedDigest(storage, input.tenantId, ref, run));
+      out.set(run.runId, await detailedDigest(storage, input.tenantId, ref, run, input.mayReadPayload));
     } catch (err) {
       // The status is KNOWN (the record was read); only the detail failed.
       log.warn('run_digest_detail_failed', { runId: run.runId, error: err instanceof Error ? err.message : String(err) });

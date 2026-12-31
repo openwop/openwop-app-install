@@ -46,7 +46,7 @@ const { addDomain, listOrgs, listDomainPage, retryDomain, forceRemoveDomain, get
 import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
 vi.mock('../domainsClient.js', async (orig) => ({
   ...(await orig<typeof import('../domainsClient.js')>()),
-  addDomain, listOrgs, listDomainPage, retryDomain, forceRemoveDomain, getSiteLook, saveSiteLookDraft, publishSiteLook, discardSiteLookDraft,
+  addDomain, listOrgs, listReadableOrgs: listOrgs, listDomainPage, retryDomain, forceRemoveDomain, getSiteLook, saveSiteLookDraft, publishSiteLook, discardSiteLookDraft,
 }));
 vi.mock('../../cms/cmsClient.js', async (orig) => ({ ...(await orig<typeof import('../../cms/cmsClient.js')>()), listPages }));
 vi.mock('../../../featureToggles/FeatureAccessContext.js', async (orig) => ({
@@ -57,13 +57,17 @@ vi.mock('../../../ui/toast.js', () => ({ toast }));
 vi.mock('../../../ui/confirm.js', () => ({ confirm: vi.fn(async () => true) }));
 
 import { DomainsPage } from '../DomainsPage.js';
-import { dnsRecordsFor, SiteLookMovedError, type CustomDomain, type EdgeSummary } from '../domainsClient.js';
+import { SiteStylesPage } from '../SiteStylesPage.js';
+import { dnsRecordsFor, SiteLookDraftMovedError, SiteLookMovedError, type CustomDomain, type EdgeSummary } from '../domainsClient.js';
 
 const GCP: EdgeSummary = { provider: 'gcp-certificate-manager', ready: true, lbIp: '203.0.113.7', edgeHostname: 'edge.example.net' };
 const base = (hostname: string, extra: Partial<CustomDomain> = {}): CustomDomain => ({
   hostname, orgId: 'o1', status: 'live', verificationToken: 'owp-verify=abc', createdAt: '2026-10-01T00:00:00.000Z', ...extra,
 });
 const CERT = { type: 'CNAME' as const, name: '_acme-challenge_owp-cd-1.shop.example.com', value: 'owp-cd-1.authorize.certificatemanager.goog', purpose: 'certificate' as const };
+
+const rights = vi.hoisted(() => ({ scopes: null as string[] | null }));
+vi.mock('../../../client/useEffectiveAccess.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), useOrgEffectiveAccess: () => (rights.scopes ? { roles: [], basis: 'member', scopes: rights.scopes } : null) }));
 
 describe('dnsRecordsFor', () => {
   it('a subdomain gets TXT + certificate CNAME + routing CNAME, with the A record as the alternative', () => {
@@ -218,7 +222,7 @@ const LOOK: import('../domainsClient.js').SiteLookView = {
 describe('DomainsPage — site styles (ADR 1363)', () => {
   it('offers every brand, says who else a colour changes, and publishes what is on screen', async () => {
     getSiteLook.mockResolvedValue(LOOK);
-    saveSiteLookDraft.mockResolvedValue(LOOK);
+    saveSiteLookDraft.mockResolvedValue({ ...LOOK, draft: { brandId: 'brand:green', theme: {}, style: { button: 'pill' }, baseVersion: 3, savedAt: 'mine' } });
     publishSiteLook.mockResolvedValue({ ...LOOK, version: 4, live: { brandId: 'brand:green', style: { button: 'pill' } } });
     await mount([], null);
     const brand = screen.getByLabelText<HTMLSelectElement>('Brand');
@@ -238,9 +242,69 @@ describe('DomainsPage — site styles (ADR 1363)', () => {
     fireEvent.change(screen.getByLabelText('Buttons'), { target: { value: 'pill' } });
     await act(async () => { fireEvent.click(publish); });
     expect(saveSiteLookDraft).toHaveBeenCalledWith('o1', { brandId: 'brand:green', theme: { accentSeed: '#ffee88' }, style: { button: 'pill' } }, 3);
-    expect(publishSiteLook).toHaveBeenCalledWith('o1', 3);
+    expect(publishSiteLook).toHaveBeenCalledWith('o1', 3, 'mine');
     expect(toast.success.mock.calls).toEqual([['Published. Your site has the new look.']]);
     expect(screen.queryByText(/Visitors see plain pages for now/)).toBeNull();
+  });
+
+  // ADR 1377 item 8. Sabotage: offer Publish to a writer; lock the reviewer out of it; save again before it.
+  it('a writer prepares the styles, a reviewer puts the waiting draft live, a reader looks', async () => {
+    const buttons = () => ['Publish styles', 'Save draft', 'Undo last publish'].map((name) => screen.queryByRole<HTMLButtonElement>('button', { name })).map((b) => b !== null && !b.disabled);
+    const waiting = { ...LOOK, draft: { brandId: 'brand:green', theme: {}, style: { button: 'square' }, baseVersion: 3, savedAt: 'a' } };
+    getSiteLook.mockResolvedValue(waiting);
+    publishSiteLook.mockResolvedValue(LOOK); saveSiteLookDraft.mockClear(); publishSiteLook.mockClear();
+    const as = async (...scopes: string[]): Promise<void> => { cleanup(); rights.scopes = ['workspace:read', ...scopes]; await mount([], null); };
+    try {
+      await as('workspace:write');
+      fireEvent.change(screen.getByLabelText('Buttons'), { target: { value: 'pill' } });
+      expect(buttons()).toEqual([false, true, false]);
+      expect(screen.getByText(/Someone who may publish puts them live/)).toBeTruthy();
+      await as();
+      expect(buttons()).toEqual([false, false, false]);
+      expect(screen.getByLabelText<HTMLSelectElement>('Buttons').matches(':disabled')).toBe(true);
+      expect(screen.getByText(/needs the right to write/)).toBeTruthy();
+      await as('host:content:publish');
+      expect(screen.getByLabelText<HTMLSelectElement>('Buttons').matches(':disabled')).toBe(true);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Publish styles' })); });
+      expect([saveSiteLookDraft.mock.calls.length, publishSiteLook.mock.lastCall]).toEqual([0, ['o1', 3, 'a']]);
+    } finally { rights.scopes = null; }
+  });
+
+  // Sabotage: publish without `savedAt`; keep the old choices on screen after `draft_moved`.
+  it('a waiting draft that changed is not put live: the new one is shown first', async () => {
+    const draft = (button: string, savedAt: string) => ({ ...LOOK, draft: { brandId: 'brand:green', theme: {}, style: { button }, baseVersion: 3, savedAt } });
+    getSiteLook.mockResolvedValueOnce(draft('square', 'a')).mockResolvedValue(draft('pill', 'b'));
+    publishSiteLook.mockReset().mockRejectedValueOnce(new SiteLookDraftMovedError('moved')).mockResolvedValue(LOOK);
+    const publish = () => act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Publish styles' })); });
+    rights.scopes = ['workspace:read', 'host:content:publish'];
+    try {
+      await mount([], null);
+      expect(screen.getByLabelText<HTMLSelectElement>('Buttons').value).toBe('square');
+      await publish();
+      expect(screen.getByLabelText<HTMLSelectElement>('Buttons').value).toBe('pill');
+      expect(screen.getAllByText(/Someone saved or published other choices after you opened this page/).length).toBeGreaterThan(0);
+      await publish();
+      expect(publishSiteLook.mock.calls).toEqual([['o1', 3, 'a'], ['o1', 3, 'b']]);
+    } finally { rights.scopes = null; }
+  });
+
+  // Sabotage: let a link to a site that is not theirs fall back to the first one.
+  it('Site styles opens the site a link names, and says so when it is not theirs', async () => {
+    const open = async (query: string): Promise<void> => {
+      cleanup(); getSiteLook.mockReset().mockResolvedValue(LOOK);
+      listOrgs.mockResolvedValue([{ orgId: 'o1', name: 'Acme' }, { orgId: 'o2', name: 'Bakery' }]);
+      render(<MemoryRouter initialEntries={[`/cms/styles${query}`]}><SiteStylesPage /></MemoryRouter>);
+      await act(async () => {}); await act(async () => {});
+    };
+    await open('?org=o2');
+    expect(getSiteLook.mock.calls).toEqual([['o2']]);
+    expect(screen.getByRole('link', { name: 'Pages' }).getAttribute('href')).toBe('/cms?org=o2');
+    await open('?org=not-theirs');
+    expect(screen.getAllByText('You don’t have access to this website').length).toBeGreaterThan(0);
+    expect(getSiteLook).not.toHaveBeenCalled();
+    expect(screen.queryByLabelText('Buttons')).toBeNull();
+    await act(async () => { fireEvent.change(screen.getByRole('combobox', { name: 'Organization' }), { target: { value: 'o1' } }); });
+    expect(getSiteLook.mock.calls).toEqual([['o1']]);
   });
 
   it('where designed pages are off, says so and never claims the site changed', async () => {
@@ -283,9 +347,8 @@ describe('DomainsPage — site styles (ADR 1363)', () => {
   });
 
   it('keeps the choices and says so when somebody else published meanwhile', async () => {
-    getSiteLook.mockResolvedValue(LOOK);
+    getSiteLook.mockResolvedValueOnce(LOOK).mockResolvedValue({ ...LOOK, version: 9 });
     saveSiteLookDraft.mockRejectedValueOnce(new SiteLookMovedError('moved'));
-    discardSiteLookDraft.mockResolvedValue({ ...LOOK, version: 9 });
     publishSiteLook.mockResolvedValue({ ...LOOK, version: 10 });
     await mount([], null);
     fireEvent.change(screen.getByLabelText('Page width'), { target: { value: 'wide' } });
@@ -295,6 +358,68 @@ describe('DomainsPage — site styles (ADR 1363)', () => {
     saveSiteLookDraft.mockResolvedValue({ ...LOOK, version: 9 });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Publish styles' })); });
     expect(saveSiteLookDraft).toHaveBeenLastCalledWith('o1', expect.objectContaining({ style: { width: 'wide' } }), 9);
+  });
+
+  // Sabotage: discard the draft on `live_moved`; keep the old choices of someone who changed nothing.
+  it('after another publish the waiting draft is read again, never thrown away', async () => {
+    const draft = (button: string, savedAt: string, version: number) => ({ ...LOOK, version, draft: { brandId: 'brand:green', theme: {}, style: { button }, baseVersion: version, savedAt } });
+    const publish = () => act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Publish styles' })); });
+    try {
+      // The reviewer, who may not write, and someone who may.
+      for (const scopes of [['workspace:read', 'host:content:publish'], ['workspace:read', 'workspace:write', 'host:content:publish']]) {
+        cleanup();
+        rights.scopes = scopes;
+        getSiteLook.mockReset().mockResolvedValueOnce(draft('square', 'a', 3)).mockResolvedValue(draft('pill', 'b', 4));
+        publishSiteLook.mockReset().mockRejectedValueOnce(new SiteLookMovedError('moved')).mockResolvedValue(LOOK);
+        discardSiteLookDraft.mockReset().mockResolvedValue({ ...LOOK, version: 4 });
+        await mount([], null);
+        await publish();
+        expect(discardSiteLookDraft).not.toHaveBeenCalled();
+        expect(screen.getByLabelText<HTMLSelectElement>('Buttons').value).toBe('pill');
+        expect(screen.getAllByText(/Someone saved or published other choices/).length).toBeGreaterThan(0);
+        await publish();
+        expect(publishSiteLook.mock.calls).toEqual([['o1', 3, 'a'], ['o1', 4, 'b']]);
+      }
+    } finally { rights.scopes = null; }
+  });
+
+  // Sabotage: discard without saying which draft was on screen.
+  it('discards only the draft that was on screen, and shows a newer one instead', async () => {
+    const draft = (button: string, savedAt: string) => ({ ...LOOK, draft: { brandId: 'brand:green', theme: {}, style: { button }, baseVersion: LOOK.version, savedAt } });
+    getSiteLook.mockReset().mockResolvedValueOnce(draft('square', 'a')).mockResolvedValue(draft('pill', 'b'));
+    discardSiteLookDraft.mockReset().mockRejectedValueOnce(new SiteLookDraftMovedError('moved')).mockResolvedValue(LOOK);
+    await mount([], null);
+    const discard = () => act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Discard draft' })); });
+    await discard();
+    expect(screen.getByLabelText<HTMLSelectElement>('Buttons').value).toBe('pill');
+    expect(screen.getAllByText(/Someone saved or published other choices/).length).toBeGreaterThan(0);
+    await discard();
+    expect(discardSiteLookDraft.mock.calls).toEqual([['o1', 'a'], ['o1', 'b']]);
+  });
+
+  // Sabotage: drop the `baseVersion` condition; never look for a newer draft.
+  it('says what is live before a draft from an earlier look is published, and that a newer draft waits', async () => {
+    const draft = { brandId: 'brand:plain', theme: {}, style: {}, baseVersion: 3, savedAt: 'a' };
+    const replaced = /Brand on the live site now: Green\. If you publish/, latest = /The latest are shown now/;
+    getSiteLook.mockResolvedValue({ ...LOOK, version: 4, draft });
+    await mount([], null);
+    expect(screen.getAllByText(replaced).length, 'opened fresh').toBeGreaterThan(0);
+    cleanup();
+    getSiteLook.mockReset().mockResolvedValueOnce({ ...LOOK, draft }).mockResolvedValue({ ...LOOK, version: 4, draft });
+    publishSiteLook.mockReset().mockRejectedValueOnce(new SiteLookMovedError('moved'));
+    await mount([], null);
+    expect(screen.queryByText(replaced), 'nothing changed yet').toBeNull();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Publish styles' })); });
+    expect(screen.getAllByText(replaced).length, 'after the refusal').toBeGreaterThan(0);
+    expect(screen.queryByText(latest)).toBeNull();
+    cleanup();
+    getSiteLook.mockReset().mockResolvedValueOnce(LOOK).mockResolvedValue({ ...LOOK, version: 4, draft: { ...draft, baseVersion: 4, savedAt: 'b' } });
+    saveSiteLookDraft.mockReset().mockRejectedValueOnce(new SiteLookMovedError('moved'));
+    await mount([], null);
+    fireEvent.change(screen.getByLabelText('Page width'), { target: { value: 'wide' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Publish styles' })); });
+    expect(screen.getAllByText(/a newer saved draft is waiting too/).length).toBeGreaterThan(0);
+    expect(screen.getByLabelText<HTMLSelectElement>('Page width').value).toBe('wide');
   });
 
   it('a look in a release waits for it, and a refusal never throws the draft away (ADR 1366)', async () => {

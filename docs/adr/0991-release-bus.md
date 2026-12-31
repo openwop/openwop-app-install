@@ -166,6 +166,22 @@ Releases to different servers run at the same time; gates never wait.
     "unavailable, proceed". Each bus call keeps its own 10 s deadline; the wait
     does not.
 
+  > **CORRECTED 2026-12-28: a slow bus is not a down bus.** Between 12-26 and
+  > 12-28 the Air and Pro-48 deployed the same version at once several times, and
+  > verify failed on the second image build. Several of the Air's leases had no
+  > `queuedAt` (the mark of the fail-open path or `OPENWOP_DEPLOY_QUEUE=off`) and
+  > were never released. One lease update is three gcloud starts, 4-5 s at load 16,
+  > against the 10 s limit.
+  >
+  > - `acquire` and `release` now get 30 s per try.
+  > - A timeout, or any failure after the deploy has been queued, is retried for up to
+  >   `OPENWOP_DEPLOY_QUEUE_RETRY_S` (default 180 s). After that the rules are
+  >   unchanged: a hand deploy proceeds, an unattended one refuses.
+  > - `deploy.sh` starts its peer-build window when it gets a clean turn. It used to
+  >   count queue time, so a deploy that waited correctly could still see the build
+  >   it had waited behind. A deploy that goes ahead past its bound, or without the
+  >   bus, keeps the whole window, so verify still sees an overlap.
+
   > **CORRECTED 2026-12-22 (user decision): unattended deploys fail closed.**
   > The user answered "Yes, fail closed" in session 76. The bullets above still
   > hold for a deploy someone starts by hand. They no longer hold for an

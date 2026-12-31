@@ -85,10 +85,9 @@ describe('video section — validation', () => {
   });
 
   it('bounds the text fields', () => {
-    const d = video({ ...GOOD, title: 'word '.repeat(100), description: 'd '.repeat(1000) }).data;
-    expect((d.title as string).length).toBeLessThanOrEqual(160);
-    expect((d.title as string).length).toBeGreaterThan(150);
-    expect((d.description as string).length).toBeLessThanOrEqual(1000);
+    expect(video({ ...GOOD, title: 'x'.repeat(160), description: 'd'.repeat(1000) }).data).toMatchObject({ title: 'x'.repeat(160), description: 'd'.repeat(1000) });
+    expect(() => video({ ...GOOD, title: 'x'.repeat(161) })).toThrow(/at most 160/);
+    expect(() => video({ ...GOOD, description: 'd'.repeat(1001) })).toThrow(/at most 1000/);
   });
 
   it('length must be m:ss; uploadDate must be YYYY-MM-DD', () => {
@@ -172,9 +171,8 @@ describe('video section — chipLabel and caption (ADR 1068 D1)', () => {
     expect([d.chipLabel, d.caption]).toEqual(['Watch the tour', 'Agents, then workflows.']);
     const f2 = d.film2 as Record<string, unknown>;
     expect([f2.chipLabel, f2.caption]).toEqual(['Watch two', 'The second line.']);
-    const long = video({ ...GOOD, chipLabel: 'x'.repeat(500), caption: 'y'.repeat(900) }).data;
-    expect((long.chipLabel as string).length).toBeLessThanOrEqual(120);
-    expect((long.caption as string).length).toBeLessThanOrEqual(240);
+    expect(() => video({ ...GOOD, chipLabel: 'x'.repeat(121) })).toThrow(/at most 120/);
+    expect(() => video({ ...GOOD, caption: 'y'.repeat(241) })).toThrow(/at most 240/);
   });
 
   it('carries both into a localization overlay', () => {

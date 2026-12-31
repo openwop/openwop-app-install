@@ -40,7 +40,7 @@ import type { EventRecord, RunRecord } from '../src/types.js';
 import type { Storage } from '../src/storage/storage.js';
 import { issueApiKey } from '../src/features/developer-keys/apiKeyService.js';
 import { mintRunStreamToken } from '../src/host/runStreamToken.js';
-import { getRunArtifact } from '../src/host/runArtifactStore.js';
+import { getRunArtifact, persistRunArtifact } from '../src/host/runArtifactStore.js';
 
 const V2_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'schemas', 'v2');
 
@@ -328,6 +328,21 @@ describe('RFC 0205 §A — a Documents-backed announcement reads through the ONE
     const foreignEvents: EventRecord[] = [{ ...events[0]!, payload: { artifactId: foreign.versionId, artifactType: 'doc.sow', documentId: doc.documentId, versionId: foreign.versionId } }];
     const foreignRead = await resolveRunArtifact({ storage: logReader(foreignEvents, run), run, artifactId: foreign.versionId, subject: 'u-member' });
     expect(foreignRead, 'a member can read the doc, but r1 did not produce this version').toBeNull();
+  });
+});
+
+describe('#4543 — a gate preview is not a run artifact on the protocol route', () => {
+  it('an announcement that names one opens nothing; the same row as a deliverable opens', async () => {
+    const tenantId = `gate-prev-${Date.now()}`;
+    for (const [role, opens] of [['deliverable', true], ['gate-preview', false]] as const) {
+      const runId = `r-${role}-${Date.now()}`;
+      const run: RunRecord = { runId, workflowId: 'w', tenantId, status: 'completed', inputs: {}, metadata: {}, configurable: {}, createdAt: '', updatedAt: '' };
+      const saved = await persistRunArtifact({ tenantId, runId, nodeId: 'gate', role, output: 'The draft', now: new Date().toISOString() });
+      const artifactId = saved!.artifactId;
+      const events: EventRecord[] = [{ eventId: 'e1', runId, sequence: 1, type: 'artifact.created', nodeId: 'gate', timestamp: '', payload: { artifactId, artifactType: 'doc.sow' } }];
+      const got = await resolveRunArtifact({ storage: logReader(events, run), run, artifactId, subject: 'u-member' });
+      expect(got !== null, role).toBe(opens);
+    }
   });
 });
 

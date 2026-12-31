@@ -5,6 +5,7 @@
  * `recommendations` toggle (hidden in nav when off; disabled state on the page).
  */
 import { Button } from '../../ui/Button.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { PageHeader } from '../../ui/PageHeader.js';
@@ -53,6 +54,7 @@ export function RecommendationsPage(): JSX.Element {
   /** The rows read FAILED — distinct from "this store has none yet". */
   const [placementsFailed, setPlacementsFailed] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
 
   // create form
   const [slot, setSlot] = useState<RecoSlot>('pdp');
@@ -82,14 +84,10 @@ export function RecommendationsPage(): JSX.Element {
 
   const add = useCallback(async () => {
     if (!orgId) return;
-    setBusy(true);
-    try {
-      await createPlacement(orgId, { slot, source, ...(holdout > 0 ? { holdoutPct: holdout } : {}), ...(segmentId.trim() ? { segmentId: segmentId.trim() } : {}) });
-      setSegmentId(''); setHoldout(0);
-      toast.success(t('placementAdded'));
-      await load(orgId);
-    } catch (e) { toast.error(e instanceof Error ? e.message : t('addFailed')); }
-    finally { setBusy(false); }
+    await createPlacement(orgId, { slot, source, ...(holdout > 0 ? { holdoutPct: holdout } : {}), ...(segmentId.trim() ? { segmentId: segmentId.trim() } : {}) });
+    setSegmentId(''); setHoldout(0);
+    toast.success(t('placementAdded'));
+    await load(orgId);
   }, [orgId, slot, source, holdout, segmentId, load, t]);
 
   const toggleActive = useCallback(async (p: Placement) => {
@@ -183,6 +181,8 @@ export function RecommendationsPage(): JSX.Element {
     );
   }
 
+  const addButton = <Button variant="primary" disabled={!orgId} onClick={() => setAddOpen(true)}>{t('addPlacement')}</Button>;
+
   return (
     <section className="u-grid u-gap-4" data-walkthrough="recommendations.page">
       <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('lede')} />
@@ -207,11 +207,16 @@ export function RecommendationsPage(): JSX.Element {
           the form and an empty combobox is no better there. */}
       <OrgSelectionState orgs={orgs} orgsFailed={orgsFailed} retry={retryOrgs}
         emptyBody={t('orgsEmptyClause')} failedBody={t('orgsFailedClause')} icon={<SparklesIcon />}>
-      <form className="surface-card u-p-4 surface-form" onSubmit={(e) => { e.preventDefault(); void add(); }}>
+      <div className="action-bar u-items-end">
         <SelectField label={t('ui:orgPickerLabel')} value={orgId} onChange={(e) => setOrgId(e.target.value)}>
           {orgs === null ? <option value="">{t('ui:orgPickerLoading')}</option> : null}
           {(orgs ?? []).map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
         </SelectField>
+        {addButton}
+        <Button variant="quiet" disabled={busy || !orgId} onClick={() => void rebuild()}>{t('rebuildAffinity')}</Button>
+      </div>
+      {addOpen ? (
+        <CreateDialog title={t('addPlacement')} submitLabel={t('addPlacement')} canSubmit={!!orgId} onSubmit={add} onClose={() => setAddOpen(false)} errorFallback={t('addFailed')}>
         <SelectField label={t('fieldSlot')} value={slot} onChange={(e) => setSlot(e.target.value as RecoSlot)}>
           {RECO_SLOTS.map((s) => <option key={s} value={s}>{t(`slot_${s}`)}</option>)}
         </SelectField>
@@ -224,11 +229,8 @@ export function RecommendationsPage(): JSX.Element {
           type="number" min={0} max={100} value={holdout}
           onChange={(e) => setHoldout(Math.min(100, Math.max(0, Math.trunc(Number(e.target.value)) || 0)))} />
         <TextField label={t('fieldSegment')} value={segmentId} onChange={(e) => setSegmentId(e.target.value)} placeholder={t('segmentPlaceholder')} />
-        <span className="action-bar">
-          <Button variant="primary" type="submit" disabled={busy || !orgId}>{t('addPlacement')}</Button>
-          <Button variant="quiet" disabled={busy || !orgId} onClick={() => void rebuild()}>{t('rebuildAffinity')}</Button>
-        </span>
-      </form>
+        </CreateDialog>
+      ) : null}
 
             <DataTable
         stack
@@ -240,7 +242,7 @@ export function RecommendationsPage(): JSX.Element {
           ? <StateCard announce icon={<SparklesIcon />} title={t('rowsFailedTitle')} body={t('rowsFailedBody')} action={<Button variant="secondary" onClick={() => void load(orgId)}>{t('orgsRetry')}</Button>} />
           : placements === null
           ? <SkeletonRows rows={3} columns={[120, 140, 120, 80, 80, 80]} />
-          : <StateCard icon={<SparklesIcon />} title={t('noPlacementsTitle')} body={t('noPlacementsBody')} />}
+          : <StateCard icon={<SparklesIcon />} title={t('noPlacementsTitle')} body={t('noPlacementsBody')} action={addButton} />}
       />
 
       {/* INSIDE the wrapper, and it was not. Taking `children` stops a caller

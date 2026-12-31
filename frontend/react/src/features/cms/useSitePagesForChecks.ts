@@ -9,6 +9,7 @@
  */
 import { useEffect, useState } from 'react';
 import { listPages, type Page } from './cmsClient.js';
+import { listRedirects } from './redirectClient.js';
 
 export function useSitePagesForChecks(orgId: string, active: boolean): readonly Page[] | undefined {
   const [loaded, setLoaded] = useState<{ orgId: string; pages: readonly Page[] } | null>(null);
@@ -20,4 +21,18 @@ export function useSitePagesForChecks(orgId: string, active: boolean): readonly 
     return () => { current = false; };
   }, [orgId, active]);
   return active && loaded?.orgId === orgId ? loaded.pages : undefined;
+}
+
+/** The old addresses whose redirect works, read and forgotten the same way: a button to one of them
+ *  leads somewhere. No answer where the app itself answers at `/login` and the like. */
+export function useRedirectsForChecks(orgId: string, active: boolean): readonly string[] | undefined {
+  const [loaded, setLoaded] = useState<{ orgId: string; from: readonly string[] } | null>(null);
+  useEffect(() => {
+    if (!active || !orgId) return;
+    let current = true;
+    setLoaded(null);
+    void listRedirects(orgId).then((r) => { if (current && !r.site.withApp) setLoaded({ orgId, from: r.redirects.flatMap((x) => (x.kind === 'path' && x.fromPath && (!x.problem || x.problem === 'page_here') ? [x.fromPath] : [])) }); }).catch(() => { if (current) setLoaded(null); });
+    return () => { current = false; };
+  }, [orgId, active]);
+  return active && loaded?.orgId === orgId ? loaded.from : undefined;
 }

@@ -35,7 +35,7 @@
  *
  * Sabotage-witnessed (/grade-tests w16): emptying the language-settings route's
  * `blockingLiveEditPages(…, candidates)` result, the family arm or its withheld
- * guard in `reachableOverlayKeys`, the before/after diff, the empty-overlay key
+ * guard in `servedLocalizationTags`, the before/after diff, the empty-overlay key
  * count, the shared-ref overlay read, the release-only configured-locale check,
  * the withhold tag validation, the page-derived withheld set in `localizePage`,
  * or `liveEditGateActive`'s toggle read each reds the named cases.
@@ -508,6 +508,41 @@ describe('CMSA-10 — the refusal has a CHEAP exit, not just "unpublish the site
       expect(errorCodeOf(r.body)).toBe('validation_error');
       expect(assertFlatErrorEnvelope(r.body, `withhold ${tag}`).message).toMatch(/not a valid non-base translation locale/);
     }
+  });
+});
+
+describe('ADR 1377 — a language goes live only with finished words, gate or no gate', () => {
+  // Sabotage: drop `assertLanguagesReady` from the settings route.
+  it('adding pt-BR is refused while a live page holds a note under pt, and lands once it is finished', async () => {
+    const { c, orgId } = await owner();
+    await setGate('off');
+    const at = (heading: string): object => ({ sections: [{ type: 'hero', data: { heading: BASE_TEXT }, localizations: { pt: { heading } } }] });
+    const { pageId, slug } = (await c.post(u(orgId, '/pages'), { title: 'Prices', ...at('[TODO: título]') })).body;
+    expect((await c.post(u(orgId, `/pages/${pageId}/publish`))).status).toBe(200);
+    const widen = await c.put(u(orgId, '/language-settings'), { supportedLocales: ['pt-BR'] });
+    expect(widen.status, JSON.stringify(widen.body)).toBe(422);
+    expect(assertFlatErrorEnvelope(widen.body, 'unfinished language').details).toMatchObject({ reason: 'publish_blocked', pages: [{ title: 'Prices', slug }], blockers: [{ rule: 'todo', locale: 'pt' }] });
+    expect((await publicRead(orgId, slug, 'pt-BR')).body.sections[0]!.data.heading).toBe(BASE_TEXT);
+    expect((await c.patch(u(orgId, `/pages/${pageId}`), at('Preços'))).status).toBe(200);
+    expect((await c.put(u(orgId, '/language-settings'), { supportedLocales: ['pt-BR'] })).status).toBe(200);
+    expect((await publicRead(orgId, slug, 'pt-BR')).body.sections[0]!.data.heading).toBe('Preços');
+  });
+});
+
+describe('ADR 1377 — a wrong translation can always be taken down at once', () => {
+  // Sabotage: refuse the withhold; or withhold the asked language alone.
+  it('withholding always goes through, and takes with it a language its readers would get with a note in it', async () => {
+    const { c, orgId } = await owner();
+    await setGate('off');
+    expect((await c.put(u(orgId, '/language-settings'), { supportedLocales: ['zh-Hant-TW'] })).status).toBe(200);
+    const { pageId, slug } = (await c.post(u(orgId, '/pages'), { title: 'Prices', sections: [{ type: 'hero', data: { heading: BASE_TEXT }, localizations: { 'zh-Hant': { heading: 'Wrong price' }, zh: { heading: '[TODO: price]' } } }] })).body;
+    expect((await c.post(u(orgId, `/pages/${pageId}/publish`))).status).toBe(200);
+    const heading = async (): Promise<unknown> => (await publicRead(orgId, slug, 'zh-Hant-TW')).body.sections[0]!.data.heading;
+    expect(await heading()).toBe('Wrong price');
+    const res = await c.post(u(orgId, `/pages/${pageId}/locales/zh-Hant/unpublish`));
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body).toMatchObject({ alsoWithheld: ['zh'], localePublishState: { 'zh-Hant': 'draft', zh: 'draft' } });
+    expect(await heading()).toBe(BASE_TEXT);
   });
 });
 

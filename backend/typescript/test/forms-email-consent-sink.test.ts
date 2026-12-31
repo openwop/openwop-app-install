@@ -24,6 +24,8 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { getConsent, recordConsent, isAllowed } from '../src/features/consent/consentService.js';
 import { registerSubmitGuard, clearSubmitGuardsForTest } from '../src/features/forms/submitGuards.js';
+import { addSuppression, listSuppressions, suppressionCheck } from '../src/features/crm/suppressionService.js';
+import { createClient } from '../src/features/campaign-ops/clientService.js';
 import { runSubmissionSinks } from '../src/features/forms/submissionSinks.js';
 import type { FormDef, FormField, Submission } from '../src/features/forms/formsService.js';
 
@@ -43,7 +45,7 @@ afterEach(() => clearSubmitGuardsForTest());
 
 /** The response fields these cases read. */
 type Body = {
-  user?: { tenantId?: string }; orgId?: string; formId?: string; emailOptInField?: string; submissionId?: string;
+  user?: { tenantId?: string; userId?: string }; orgId?: string; formId?: string; emailOptInField?: string; submissionId?: string;
   flaggedCount?: number; submissions?: Array<{ submissionId: string; contactId?: string; flagged?: string }>;
 };
 interface Res { status: number; body: Body }
@@ -65,7 +67,7 @@ const FIELDS: FormField[] = [
   { key: 'newsletter', label: 'Subscribe?', type: 'checkbox', required: false },
 ];
 
-async function fixture(extra: Record<string, unknown> = {}): Promise<{ user: ReturnType<typeof client>; orgId: string; tenantId: string; formId: string }> {
+async function fixture(extra: Record<string, unknown> = {}): Promise<{ user: ReturnType<typeof client>; orgId: string; tenantId: string; formId: string; userId: string }> {
   const user = client();
   const login = await user.post('/host/openwop-app/test/login', { email: `ecs-${Date.now()}-${n++}@acme.test` });
   const org = await user.post('/host/openwop-app/orgs', { name: 'Consent Co' });
@@ -75,7 +77,7 @@ async function fixture(extra: Record<string, unknown> = {}): Promise<{ user: Ret
   });
   expect(form.status, JSON.stringify(form.body)).toBe(201);
   await user.patch(`/host/openwop-app/forms/orgs/${encodeURIComponent(orgId)}/forms/${form.body.formId}/status`, { status: 'published' });
-  return { user, orgId, tenantId: login.body.user?.tenantId ?? '', formId: form.body.formId! };
+  return { user, orgId, tenantId: login.body.user?.tenantId ?? '', formId: form.body.formId!, userId: login.body.user!.userId! };
 }
 
 /** Switch the `consent` toggle on for `fn`, and back off after, so no case leaks it. */
@@ -165,6 +167,48 @@ describe('ADR 0338 — email opt-in consent sink', () => {
     expect(consent?.categories.analytics).toBe(true);
     expect(await isAllowed(tenantId, contactId, 'marketing.email')).toBe(true);
     });
+  });
+
+  it('a ticked opt-in ends the kept copy of an earlier no, for the address typed and that org only', async () => {
+    const { tenantId, orgId, formId } = await fixture();
+    const kept = (address: string, senderOrgId: string, reason: 'unsubscribed' | 'bounced' = 'unsubscribed') =>
+      addSuppression(tenantId, address, reason, reason === 'bounced' ? 'webhook:test' : 'contact-deleted', undefined, { channel: 'email', senderOrgId });
+    const of = (address: string, senderOrgId: string) => suppressionCheck(tenantId, { channel: 'email', address, senderOrgId });
+    await kept('back@x.com', orgId);
+    await kept('back@x.com', 'org:another');
+    await kept('bounce@x.com', orgId, 'bounced');
+    await submit(formId, { name: 'Back', email: 'Back@x.com', newsletter: false });
+    expect(await of('back@x.com', orgId), 'an empty box is no yes').toBe('suppressed');
+    for (const email of ['Back@x.com', 'bounce@x.com']) expect((await submit(formId, { name: 'Back', email, newsletter: true })).status).toBe(201);
+    expect([await of('back@x.com', orgId), await of('back@x.com', 'org:another'), await of('bounce@x.com', orgId)]).toEqual(['clear', 'suppressed', 'suppressed']);
+  });
+
+  it('a ticked opt-in is a yes to the form\'s own sender: a workspace-wide kept no still stops the rest', async () => {
+    const { user, orgId, tenantId, formId, userId } = await fixture();
+    const clientOrg = (await createClient({ tenantId, name: 'Alpha Bakery', createdBy: userId })).orgId;
+    const made = await user.post(`/host/openwop-app/forms/orgs/${encodeURIComponent(clientOrg)}/forms`, { title: 'Client form', fields: FIELDS, createToContact: true, emailOptInField: 'newsletter' });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    const clientForm = made.body.formId!;
+    await user.patch(`/host/openwop-app/forms/orgs/${encodeURIComponent(clientOrg)}/forms/${clientForm}/status`, { status: 'published' });
+    await addSuppression(tenantId, 'gone@x.com', 'unsubscribed', 'contact-deleted');
+    await addSuppression(tenantId, 'hard@x.com', 'bounced', 'webhook:test');
+    const send = async (org: string, form: string, email: string, newsletter: boolean): Promise<boolean> => {
+      const { submissionId } = (await submit(form, { name: 'Pat', email, newsletter })).body;
+      const rows = await user.get(`/host/openwop-app/forms/orgs/${encodeURIComponent(org)}/forms/${encodeURIComponent(form)}/submissions`);
+      return !!rows.body.submissions!.find((s) => s.submissionId === submissionId)!.contactId;
+    };
+    const check = (senderOrgId?: string) => suppressionCheck(tenantId, { channel: 'email', address: 'gone@x.com', ...(senderOrgId ? { senderOrgId } : {}) });
+    expect(await send(clientOrg, clientForm, 'gone@x.com', false), 'an empty box is no yes').toBe(false);
+    expect(await send(clientOrg, clientForm, 'hard@x.com', true), 'a bounce is not lifted').toBe(false);
+
+    expect(await send(clientOrg, clientForm, 'gone@x.com', true)).toBe(true);
+    expect([await check(clientOrg), await check()], 'the client only').toEqual(['clear', 'suppressed']);
+    // Anyone can type an address: the workspace's own form frees the workspace, no client.
+    await addSuppression(tenantId, 'other@x.com', 'unsubscribed', 'contact-deleted');
+    expect(await send(orgId, formId, 'other@x.com', true)).toBe(true);
+    const other = (senderOrgId?: string) => suppressionCheck(tenantId, { channel: 'email', address: 'other@x.com', ...(senderOrgId ? { senderOrgId } : {}) });
+    expect([await other(), await other(orgId), await other(clientOrg)]).toEqual(['clear', 'clear', 'suppressed']);
+    expect((await listSuppressions(tenantId)).filter((r) => r.actor === 'contact-deleted'), 'the copies stay').toHaveLength(2);
   });
 
   it('an unchecked opt-in records NOTHING (skip, never an opt-out)', async () => {

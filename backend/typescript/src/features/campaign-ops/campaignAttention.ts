@@ -37,11 +37,13 @@ declare module '../../host/campaignAttention.js' {
   interface CampaignAttentionMap { clientRequests: ClientRequestAttention }
 }
 
-/** Items per read. The newest first; the rest are in Operations. */
+/** Items per read. The newest first; the read says `truncated` when more wait, and
+ *  they are in Operations. */
 export const MAX_ATTENTION_ITEMS = 50;
 const TEXT_MAX = 140;
 
-const line = (text: string): string => {
+/** A request's own words, cut to a line. */
+export const requestLine = (text: string): string => {
   const one = text.replace(/\s+/g, ' ').trim();
   return one.length > TEXT_MAX ? `${one.slice(0, TEXT_MAX - 1)}…` : one;
 };
@@ -66,11 +68,12 @@ export function registerClientRequestAttention(): void {
           out.push({
             orgId: client.orgId, clientName: client.displayName, requestId: r.requestId,
             ...(r.campaignId ? { campaignId: r.campaignId } : {}),
-            reason, text: line(r.text), updatedAt: r.updatedAt,
+            reason, text: requestLine(r.text), updatedAt: r.updatedAt,
           });
         }
       }
-      return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, MAX_ATTENTION_ITEMS);
+      out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      return { items: out.slice(0, MAX_ATTENTION_ITEMS), truncated: out.length > MAX_ATTENTION_ITEMS };
     },
   });
 }

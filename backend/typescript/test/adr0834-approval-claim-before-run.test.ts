@@ -6,7 +6,8 @@
  * probe tool are fixtures.
  *
  * Sabotage notes: making `claimForRun` always true reds 1 and 3; skipping it in the chat loop
- * reds 2 and 3, in the voice bridge 5; reading a ledger error as a win reds 3b; not writing the
+ * reds 2 and 3, in the voice bridge 5; not handing a colleague's refused call back reds 8, and handing back
+ * more than the owner check's own refusal reds 8b; a whole-metadata stamp reds 9; reading a ledger error as a win reds 3b; not writing the
  * settled events reds 6 (failed turn) and 7 (deadline); dropping the note from the scaffold, or
  * never clearing it, reds 6.
  */
@@ -34,12 +35,16 @@ vi.mock('../src/providers/managedProvider.js', async (importOriginal) => {
 import { createApp } from '../src/index.js';
 import { getAgentRegistry, type ResolvedAgentManifest } from '../src/executor/agentRegistry.js';
 import { __clearAgentIdentityCache } from '../src/host/agentIdentity.js';
-import { registerFeatureAgentTool } from '../src/host/agentToolProvider.js';
+import { registerFeatureAgentTool, type BuiltinTool } from '../src/host/agentToolProvider.js';
 import { runConversationAgentToolTurn } from '../src/host/conversationToolLoop.js';
 import { ensureConversationMeta, setConversationCapabilityScope } from '../src/host/conversationStore.js';
 import { listToolApprovals, makeApprovalGrant, recordToolApprovalRequested, resolveToolApproval, revokeToolApproval } from '../src/host/conversationTools/approvalLedger.js';
 import { APPROVAL_GONE_MESSAGE, TOOL_APPROVAL_SETTLED_EVENT, unreportedCallsNote } from '../src/host/heldCallCard.js';
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
+import { markClosedByOther, NOT_OWNER_HINT, runActorOwns, STARTED_BY_OTHER_KEY, withTurnStarter } from '../src/host/runOwnerActor.js';
+import { CAPABILITY_FIREWALL_KEY } from '../src/features/capability-firewall/firewallHook.js';
+import { setCapabilityRules } from '../src/features/capability-firewall/ruleStore.js';
+import { CAPABILITY_SCOPE_KEY } from '../src/host/conversationTools/capabilityScopeStamp.js';
 import { executeRealtimeToolCall } from '../src/features/voice/realtime/toolBridge.js';
 import type { Storage } from '../src/storage/storage.js';
 import type { RunRecord } from '../src/types.js';
@@ -49,6 +54,19 @@ const AGENT: ResolvedAgentManifest = { agentId: 'adr0834.claim-agent', persona: 
 const T = 't-0834-claim'; const OWNER = 'owner-claim'; const X = { to: 'the window' };
 const ran: Array<Record<string, unknown>> = [];
 let duringRun: () => Promise<void> = async () => {};
+/** What the probe does before it answers: nothing, the owner check first (as the canvas
+ *  tools do), a write and then the owner check, or a not-found that is about something else. */
+let refusal: 'none' | 'owner-first' | 'write-then-owner' | 'missing' = 'none';
+const notFound = { content: JSON.stringify({ error: 'not_found', message: 'That was not found in this workspace.' }), isError: true, hostMessage: true } as const;
+const probe: BuiltinTool = {
+  contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'write', def: { name: PROBE, description: 'claim probe', inputSchema: { type: 'object' } },
+  run: async (input: Record<string, unknown>) => {
+    if (refusal === 'missing') return notFound;
+    if (refusal === 'owner-first' && !runActorOwns(OWNER, OWNER)) return notFound;
+    ran.push(input); await duringRun();
+    return refusal === 'write-then-owner' && !runActorOwns(OWNER, OWNER) ? notFound : { content: 'moved' };
+  },
+};
 let storage: Storage; let server: http.Server; let BASE = ''; let n = 0;
 
 beforeAll(async () => {
@@ -58,16 +76,13 @@ beforeAll(async () => {
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   storage = app.locals.storage as Storage;
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
-  registerFeatureAgentTool({
-    contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'write', def: { name: PROBE, description: 'claim probe', inputSchema: { type: 'object' } },
-    run: async (input: Record<string, unknown>) => { ran.push(input); await duringRun(); return { content: 'moved' }; },
-  });
+  registerFeatureAgentTool(probe);
   getAgentRegistry().register(AGENT);
   __clearAgentIdentityCache();
 }, 120_000);
 afterAll(async () => { await new Promise<void>((res) => server.close(() => res())); });
 beforeEach(() => {
-  script.rounds = []; script.seen = []; script.tool = PROBE; ran.length = 0; duringRun = async () => {};
+  script.rounds = []; script.seen = []; script.tool = PROBE; ran.length = 0; duringRun = async () => {}; refusal = 'none'; delete probe.ownerCheckFirst;
   delete process.env.OPENWOP_APPROVED_CALL_RUN; delete process.env.OPENWOP_CONVERSATION_TURN_DEADLINE_MS;
 });
 
@@ -81,9 +96,9 @@ async function approved(t: string, session: string, owner: string): Promise<void
   if (!asked) throw new Error('fixture: an ask is pending');
   expect((await resolveToolApproval(t, session, PROBE, 'approved', owner, asked.requestedAt, 'call')).ok).toBe(true);
 }
-function chatTurn(session: string) {
-  const run: RunRecord = { runId: `r-${session}`, workflowId: 'claim.chat', tenantId: T, status: 'running', inputs: { credentialRef: 'managed:openwop-free' }, metadata: { actingUserId: OWNER, chatSessionId: session }, configurable: {}, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' };
-  return runConversationAgentToolTurn({ run, agent: AGENT, systemPrompt: 'sp', history: [{ role: 'user', content: 'go' }], runId: run.runId, nodeId: 'gate', conversationId: `${run.runId}:gate:0`, policyResolver: { resolveForRun: async () => [] }, turnMessageId: `turn-${n++}` });
+const runFor = (session: string): RunRecord => ({ runId: `r-${session}`, workflowId: 'claim.chat', tenantId: T, status: 'running', inputs: { credentialRef: 'managed:openwop-free' }, metadata: { actingUserId: OWNER, chatSessionId: session }, configurable: {}, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' });
+function chatTurn(session: string, run: RunRecord = runFor(session), stored?: Storage) {
+  return runConversationAgentToolTurn({ run, ...(stored ? { storage: stored } : {}), agent: AGENT, systemPrompt: 'sp', history: [{ role: 'user', content: 'go' }], runId: run.runId, nodeId: 'gate', conversationId: `${run.runId}:gate:0`, policyResolver: { resolveForRun: async () => [] }, turnMessageId: `turn-${n++}` });
 }
 
 describe('ADR 0834 — a one-call approval is claimed before its call runs', () => {
@@ -152,6 +167,67 @@ describe('ADR 0834 — a one-call approval is claimed before its call runs', () 
     expect(left).toBeUndefined();
     expect(second?.status).toBe('requires_approval');
     expect(ran).toEqual([X]);
+  });
+
+  it.each([['the host runs the approved call', undefined], ['the model repeats it', 'off']] as const)('8. a colleague\'s message does not use up an approval for something private to the owner (%s)', async (_how, mode) => {
+    const rounds = (): Round[] => (mode ? [{ call: X }] : []);
+    const settled = { askId: 'ask-1', toolName: PROBE, outcome: 'ran' };
+    if (mode) process.env.OPENWOP_APPROVED_CALL_RUN = mode;
+    refusal = 'owner-first'; probe.ownerCheckFirst = true;
+    const s = `s-${n++}`; await approved(T, s, OWNER);
+    const before = await rowOf(T, s);
+    script.rounds = rounds();
+    const colleague = await withTurnStarter(true, () => chatTurn(s));
+    expect(script.seen.at(-1)).toContain(NOT_OWNER_HINT);
+    expect(colleague?.settledApprovals, 'the card stays open').toBeUndefined();
+    expect(await rowOf(T, s)).toEqual(before);
+    script.rounds = rounds();
+    const owner = await withTurnStarter(false, () => chatTurn(s));
+    expect(ran).toEqual([X]);
+    expect(owner?.settledApprovals).toContainEqual(settled);
+    expect(await rowOf(T, s)).toBeUndefined();
+    // Control: what is shared runs on the colleague's message and uses the approval, as before.
+    refusal = 'none';
+    const shared = `s-${n++}`; await approved(T, shared, OWNER);
+    script.rounds = rounds();
+    expect((await withTurnStarter(true, () => chatTurn(shared)))?.settledApprovals).toContainEqual(settled);
+    expect(await rowOf(T, shared)).toBeUndefined();
+  });
+
+  it.each([
+    ['the tool changed something before the owner check refused it', 'write-then-owner', false, [X]],
+    ['the tool does not say its owner check comes first', 'owner-first', false, []],
+    ['the not-found was not the owner check\'s', 'missing', true, []],
+  ] as const)('8b. a colleague\'s message uses the approval up when %s', async (_why, how, checksFirst, did) => {
+    refusal = how;
+    if (checksFirst) probe.ownerCheckFirst = true;
+    const s = `s-${n++}`; await approved(T, s, OWNER);
+    await withTurnStarter(true, () => chatTurn(s));
+    expect(script.seen.at(-1), 'the agent is told the same either way').toContain(NOT_OWNER_HINT);
+    expect(ran).toEqual(did);
+    expect(await rowOf(T, s)).toBeUndefined();
+    refusal = 'none';
+    await withTurnStarter(false, () => chatTurn(s));
+    expect(ran, 'the owner\'s next message does not run it again').toEqual(did);
+  });
+});
+
+describe('ADR 0787 D5 — a turn\'s own stamps keep what landed on the run since the turn read it', () => {
+  it('9. a mark made after the turn read its run survives the tool-scope stamp and the firewall stamp', async () => {
+    const s = `s-${n++}`; await approved(T, s, OWNER); // restricts the tools, so the scope is stamped
+    await setCapabilityRules(T, [], 'skip', undefined, { mode: 'enforce', defaultDenyVerdict: 'require-approval' });
+    try {
+      const run = runFor(s);
+      await storage.insertRun(run);
+      const read = await storage.getRun(run.runId);
+      if (!read) throw new Error('fixture: the run is stored');
+      await markClosedByOther(storage, run); // another request, after this turn's read
+      await chatTurn(s, read, storage);
+      const stored = (await storage.getRun(run.runId))?.metadata;
+      expect(stored).toHaveProperty([CAPABILITY_SCOPE_KEY]);
+      expect(stored).toHaveProperty([CAPABILITY_FIREWALL_KEY]);
+      expect(stored?.[STARTED_BY_OTHER_KEY]).toBe(true);
+    } finally { await setCapabilityRules(T, [], 'skip'); }
   });
 });
 

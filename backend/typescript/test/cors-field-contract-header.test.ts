@@ -39,7 +39,7 @@ import express from 'express';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { corsMiddleware } from '../src/middleware/cors.js';
+import { corsMiddleware, RESULTS_WITHHELD_HEADER } from '../src/middleware/cors.js';
 import { VERSION_RESPONSE_HEADER } from '../src/middleware/protocolVersion.js';
 import { FIELD_CONTRACT_HEADER } from '../src/host/preserveDroppedFields.js';
 
@@ -96,6 +96,11 @@ describe('CORS preflight admits the custom headers the SPA sends', () => {
     // see it: pinned by name, like the negotiation header.
     expect(await allowed()).toContain('if-match');
     expect(tokens((await preflight()).get('access-control-expose-headers'))).toContain('etag');
+  });
+
+  it('exposes the header that says a run diff left the results out (#4543)', async () => {
+    // Unexposed, a cross-origin SPA reads the withheld diff as "the results are identical".
+    expect(tokens((await preflight()).get('access-control-expose-headers'))).toContain(RESULTS_WITHHELD_HEADER.toLowerCase());
   });
 
   it('still admits the pre-existing headers', async () => {

@@ -289,3 +289,14 @@ scope carries no dispatch sink).
 - OQ2 — should a `/slug` run's pseudo-turn be attributed to the user (they started it)?
   Rendered as an assistant-side host fact, matching how feature-tool runs already
   render; the digest text says who started it is irrelevant to the model's use.
+
+## Correction (2026-12-23) — outputs follow the person who sent the message (#4543)
+
+A digest carried a run's outputs to the model for anyone in the conversation. They now reach it
+only when the person who sent THIS message may read that run's payload
+(`host/runPayloadAccess.ts`): its owner, or an admin. Anyone else's turn gets the status, the
+error, and a line saying who can read the outputs. The check runs on every turn, because the
+digest is rebuilt on every turn. What the agent already said in the chat stays, since everyone
+in the chat has seen it. In a channel, only the owner's own account counts as the owner; an
+outside sender's turn gets no outputs. Builder Pair's `read-canvas` (ADR 0773 D2) applies the
+same rule to the last run.

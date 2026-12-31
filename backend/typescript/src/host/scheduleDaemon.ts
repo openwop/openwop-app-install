@@ -39,12 +39,13 @@ import type { StartRunDeps } from './runStarter.js';
 import { runUnderWorkerContract } from '../storage/eventEraAdapter.js';
 import { startWorkflowRun } from './runStarter.js';
 import { createHash } from 'node:crypto';
-import { listJobsForDaemon, claimDueSlot, recordJobRun, recordJobSkipped, currentTick, scheduleSubject, isStalled, reviveStalledJob, jobActorIsInactive, jobPersonalTenant, resumeJobFromPlanPause, type ScheduledJob, type ScheduleSkipReason } from './schedulingService.js';
+import { listJobsForDaemon, claimDueSlot, recordJobRun, recordJobSkipped, currentTick, scheduleSubject, isStalled, reviveStalledJob, jobActorIsInactive, jobPersonalTenant, resumeJobFromPlanPause, updateJob, type ScheduledJob, type ScheduleSkipReason } from './schedulingService.js';
 import { WorkflowFeatureRefusedError } from './workflowFeatureGate.js';
 import { scheduledJobFireRefusal } from './scheduledJobFireGates.js';
 import { autonomousDispatchVerdict, jobAgentRef } from './autonomousDispatchPolicy.js';
 import { createApproval, hasPendingApprovalForJob } from './approvalService.js';
 import { subjectScope } from './subject.js';
+import { movedVisitorStamp } from './movedVisitor.js';
 import { checkAutonomousRunBudget, pruneRunBudget } from './runBudgetService.js';
 import { resolveOne } from './featureToggles/service.js';
 import { getInstanceId } from './instanceId.js';
@@ -53,6 +54,7 @@ import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 import { CALLER_AI_DEFAULT_KEYS, CALLER_LINKAGE_KEYS } from './runLinkage.js';
 import { ANON_ACTOR_KEYS } from './runDispatch.js';
+import { startedByOtherStamp } from './runOwnerActor.js';
 
 const log = createLogger('scheduleDaemon');
 
@@ -83,6 +85,24 @@ export function scheduledRunId(tenantId: string, jobId: string, slot: number): s
 
 export type FireOutcome = { runId: string } | { skipped: ScheduleSkipReason };
 
+/** ADR 0508 correction, rule 6 — a job its owner saved before they signed up acts as the
+ *  account they became. Stored once, so every later reader sees that account. When it
+ *  cannot be told, the job is left as it is and its run acts for nobody here. */
+async function withMovedVisitor(deps: StartRunDeps, job: ScheduledJob): Promise<ScheduledJob> {
+  try {
+    const stamp = await movedVisitorStamp(deps.storage, job.tenantId, job.metadata);
+    if (!stamp) return job;
+    const same = (j: Readonly<ScheduledJob>): boolean => j.tenantId === job.tenantId
+      && j.metadata?.actingUserId === job.metadata?.actingUserId && j.metadata?.orgScopeSubject === job.metadata?.orgScopeSubject
+      && j.metadata?.personalTenant === job.metadata?.personalTenant;
+    const stored = await updateJob(job.jobId, (j) => (same(j) ? { mergeMetadata: stamp } : null));
+    return stored?.metadata ? { ...job, metadata: stored.metadata } : job;
+  } catch (err) {
+    log.warn('schedule saved before sign-up could not be matched to its account', { jobId: job.jobId, error: err instanceof Error ? err.message : String(err) });
+    return job;
+  }
+}
+
 /**
  * ADR 0787 D5 — THE recipe for turning a job into a run, shared by the daemon and
  * the "Run now" route so the button fires exactly what the schedule fires: the
@@ -96,11 +116,14 @@ export type FireOutcome = { runId: string } | { skipped: ScheduleSkipReason };
  */
 export async function fireJob(
   deps: StartRunDeps,
-  job: ScheduledJob,
+  saved: ScheduledJob,
   opts: {
     runId?: string;
     trigger: 'schedule' | 'manual';
     triggeredBy?: string;
+    /** Every spelling of the person who started a `manual` fire. A run they start
+     *  as somebody else is marked as such (`runOwnerActor.ts`); omitted ⇒ marked. */
+    startedBy?: readonly string[];
     applyBudget: boolean;
     now?: number;
     /** ADR 0775 P3b — this fire is the APPROVED proposal a `hitl` hold filed; the
@@ -109,6 +132,7 @@ export async function fireJob(
   },
 ): Promise<FireOutcome> {
   const now = opts.now ?? Date.now();
+  const job = await withMovedVisitor(deps, saved);
   // ADR 0599 §6 — OWNING-FEATURE gate, resolved PER TENANT at fire time.
   // Absent `featureId` ⇒ ungated (every pre-existing job). When present, the job
   // fires only while the feature is enabled for THIS job's tenant. A listener on
@@ -240,6 +264,12 @@ export async function fireJob(
           // Nor the anon-actor markers (RFC 0132): a fired run is never a visitor's turn.
           Object.entries(job.metadata ?? {}).filter(([k]) => k !== 'heartbeat' && k !== 'kanban' && k !== 'approval' && k !== 'schedule' && !(CALLER_LINKAGE_KEYS as readonly string[]).includes(k) && !(CALLER_AI_DEFAULT_KEYS as readonly string[]).includes(k) && !(ANON_ACTOR_KEYS as readonly string[]).includes(k)),
         ),
+        // "Run now" runs as the job's actor whoever pressed it. Only when that person
+        // pressed it may the run use what is private to them. A scheduled fire is
+        // the actor's own standing instruction and adds nothing.
+        ...(opts.trigger === 'manual'
+          ? startedByOtherStamp(typeof job.metadata?.actingUserId === 'string' ? job.metadata.actingUserId : job.ownerUserId, opts.startedBy)
+          : {}),
         schedule: {
           jobId: job.jobId,
           source: 'schedule',

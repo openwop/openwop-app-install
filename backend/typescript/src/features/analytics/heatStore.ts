@@ -470,3 +470,17 @@ export async function __resetHeatStoreForTests(): Promise<void> {
 }
 /** Test-only: the raw stored rows (the schema test reads them). */
 export async function __listHeatRowsForTests(): Promise<HeatRow[]> { return rows.list(); }
+
+/** ADR 1227 P5 (PRV-7) — one export page of the daily heatmap aggregates, through the tenant index with
+ *  the tenant re-checked on every row. Read only. */
+export async function exportHeatRowsPage(tenantId: string, after: string | undefined, limit: number): Promise<{ items: HeatRow[]; lastId?: string }> {
+  const got = await rows.listForTenantIndexedPage(tenantId, { limit, ...(after !== undefined ? { afterId: after } : {}) });
+  return { items: got.items.filter((r) => r.tenantId === tenantId), ...(got.lastId ? { lastId: got.lastId } : {}) };
+}
+
+/** ADR 1227 P5 (PRV-7) — one export page of the heatmap page catalogs, through the tenant index with
+ *  the tenant re-checked on every row. Read only. */
+export async function exportHeatCatalogsPage(tenantId: string, after: string | undefined, limit: number): Promise<{ items: HeatPageCatalog[]; lastId?: string }> {
+  const got = await catalogs.listForTenantIndexedPage(tenantId, { limit, ...(after !== undefined ? { afterId: after } : {}) });
+  return { items: got.items.filter((r) => r.tenantId === tenantId), ...(got.lastId ? { lastId: got.lastId } : {}) };
+}

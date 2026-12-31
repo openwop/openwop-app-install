@@ -71,3 +71,41 @@ export async function collectPerOrg<T>(tenantId: string, list: (orgId: string) =
 /** ADR 0820 §7 — the door pages every section so a response stays bounded: at
  *  most this many rows per section per request (`?offset=` walks the rest). */
 export const EXPORT_PAGE_MAX = 2000;
+
+/**
+ * ADR 1227 P5 (PRV-7) — a paged exporter built from ordered phases, each a keyed page
+ * read (`afterId` in, `lastId` out when the page was full). Each call returns one
+ * page of one phase as that phase's section; the first call also names every
+ * section, empty, so a merged download keeps its shape. The cursor is opaque
+ * (base64url JSON of the phase index and the key to resume after).
+ */
+export interface ExportPhase {
+  section: string;
+  page: (after: string | undefined, limit: number) => Promise<{ items: readonly unknown[]; lastId?: string }>;
+}
+export function phasedPagedExporter(phases: (tenantId: string) => readonly ExportPhase[]): FeatureDataPagedExporter {
+  return async (tenantId, page) => {
+    if (!tenantId) return { sections: {} };
+    const list = phases(tenantId);
+    let at: { p: number; a?: string } = { p: 0 };
+    if (page.cursor) {
+      try {
+        const v = JSON.parse(Buffer.from(page.cursor, 'base64url').toString('utf8')) as { p?: unknown; a?: unknown };
+        if (typeof v.p === 'number' && Number.isInteger(v.p) && v.p >= 0 && (v.a === undefined || typeof v.a === 'string')) at = { p: v.p, ...(v.a !== undefined ? { a: v.a as string } : {}) };
+      } catch { /* an unreadable cursor restarts the export */ }
+    }
+    const sections: Record<string, readonly unknown[]> = page.cursor ? {} : Object.fromEntries(list.map((ph) => [ph.section, []]));
+    const write = (c: { p: number; a?: string }): string => Buffer.from(JSON.stringify(c), 'utf8').toString('base64url');
+    for (let p = at.p; p < list.length; p += 1) {
+      const ph = list[p] as ExportPhase;
+      const got = await ph.page(p === at.p ? at.a : undefined, page.limit);
+      if (got.items.length > 0 || got.lastId) {
+        sections[ph.section] = got.items;
+        const next = got.lastId ? { p, a: got.lastId } : p + 1 < list.length ? { p: p + 1 } : null;
+        return { sections, ...(next ? { nextCursor: write(next) } : {}) };
+      }
+    }
+    return { sections };
+  };
+}
+

@@ -12,7 +12,8 @@ import { OpenwopError } from '../src/types.js';
 describe('cleanSiteNav groupLabel (ADR 1105 D11)', () => {
   it('keeps a trimmed, capped heading beside its group', () => {
     expect(cleanSiteNav({ group: 'product', groupLabel: '  Try it  ' })).toEqual({ group: 'product', groupLabel: 'Try it' });
-    expect(cleanSiteNav({ group: 'company', groupLabel: 'x'.repeat(60) })?.groupLabel).toHaveLength(40);
+    expect(cleanSiteNav({ group: 'company', groupLabel: 'x'.repeat(40) })).toMatchObject({ groupLabel: 'x'.repeat(40) });
+    expect(() => cleanSiteNav({ group: 'company', groupLabel: 'x'.repeat(41) })).toThrow(/at most 40/);
   });
 
   it('refuses a heading with no group, and a non-string', () => {

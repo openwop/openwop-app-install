@@ -20,6 +20,7 @@ import { createKnowledgeSurface } from './knowledgeSurface.js';
 import { createWebResearchSurface } from './webResearchSurface.js';
 import { extractToolErrorCode } from './toolHooks.js';
 import { LeaseLostError } from './runEffectContext.js';
+import { explainNotOwner } from './runOwnerActor.js';
 import type { BundleScope } from './inMemorySurfaces.js';
 import type { TurnRunDispatchSink } from './turnRunDispatch.js';
 import type { AgentToolDef, ExecuteAgentTool, ResolveAgentTool } from './agentDispatch.js';
@@ -89,6 +90,13 @@ export interface BuiltinTool {
    *  `'read'` once the turn has read outside content. So a write mislabelled
    *  `'read'` also escapes the hold; label by what a call CAN do. */
   effect: 'read' | 'write';
+  /** ADR 0787 D5 — for a `'write'` tool: every check that can refuse something private to
+   *  the acting person comes before anything the call changes. Then a one-call approval
+   *  spent on a colleague's message goes back to the owner when that check refuses it
+   *  (`runOwnerActor.ts`). Set it only after reading the tool's whole `run`: with it on a
+   *  tool that writes first, the owner's next message does that write again. Omitted means
+   *  the approval stays used. */
+  ownerCheckFirst?: true;
   /** RFC 0256 G3 / §D (ADR 1011 P2g) — the tool's `replayPolicy`. OPTIONAL, and
    *  absent means `non-deterministic`, which is the fail-closed reading: on a
    *  lease-reclaim recovery a call in doubt is re-run only when this says
@@ -987,7 +995,10 @@ export function createAgentToolProvider(
         // `SyntaxError: Unexpected token 'B', "BEGIN UNTR"`.
         // ADR 1195 D2 — the person's turn and files reach only a tool whose
         // results are fenced as untrusted when the model reads them.
-        return await tool.run(input, scopeForTool(scope, tool));
+        // A colleague's turn or run cannot open what is private to the actor; the
+        // refusal is the tool's own not-found, plus why it may be one.
+        return await explainNotOwner(tool.effect === 'read' || tool.ownerCheckFirst === true, () =>
+          tool.run(input, scopeForTool(scope, tool)));
       } catch (err) {
         // ADR 0764 (grade-code CHATCD-3) — a LOST LEASE is not a tool failure: this
         // instance no longer owns the run, and swallowing it into a tool error let

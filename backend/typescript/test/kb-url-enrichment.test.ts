@@ -13,7 +13,7 @@
  */
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// Mock the web-research surface at the MODULE seam — ssrfGuardedFetch inside it
+// Mock the web-research surface at the MODULE seam — the guarded fetch inside it
 // does its own resolution (a globalThis.fetch stub leaks to the real network).
 vi.mock('../src/host/webResearchSurface.js', () => ({
   createWebResearchSurface: () => ({

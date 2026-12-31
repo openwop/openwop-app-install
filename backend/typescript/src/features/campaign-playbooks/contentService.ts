@@ -15,7 +15,7 @@
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { declareCollection } from '../../host/dataCatalog.js';
-import { getPlaybookContentAdapter, type PlaybookContentAdapter, type PlaybookContentSnapshot } from '../../host/playbookContentAdapters.js';
+import { getPlaybookContentAdapter, type PlaybookContentAdapter, type PlaybookContentSnapshot, type PlaybookContentKept } from '../../host/playbookContentAdapters.js';
 import { OpenwopError } from '../../types.js';
 import { playbookHashOf } from './playbookStore.js';
 import type { PlaybookInstallation, PlaybookVersion } from './types.js';
@@ -37,7 +37,7 @@ export interface PlaybookContentRow {
 export type ContentAction = 'add' | 'update' | 'unchanged' | 'removed';
 export interface ContentItemPlan { slot: string; kind: string; action: ContentAction; fields: string[]; edited: boolean; locked?: string }
 export interface ContentApplyResult {
-  applied: Array<{ slot: string; resourceId: string; action: 'created' | 'updated' }>;
+  applied: Array<{ slot: string; resourceId: string; action: 'created' | 'updated'; /** What to look at in it. */ kept?: PlaybookContentKept[] }>;
   unchanged: string[];
   removed: string[];
   failed: Array<{ slot: string; reason: string; message: string }>;
@@ -108,7 +108,7 @@ export async function applyContent(install: PlaybookInstallation, version: Playb
       const record = async (cur: PlaybookContentRow, resourceId: string, action: 'created' | 'updated', snap: PlaybookContentSnapshot): Promise<void> => {
         const next: PlaybookContentRow = { ...cur, kind: item.kind, status: 'applied', resourceId, appliedHash: desiredHash, snapshotHash: snapshotHashOf(snap.value), at: new Date().toISOString() };
         if (!(await rows.compareAndSwap(cur, next))) throw new OpenwopError('conflict', 'This content changed while it was being applied.', 409, { reason: 'content_changed' });
-        result.applied.push({ slot: item.slot, resourceId, action });
+        result.applied.push({ slot: item.slot, resourceId, action, ...(snap.kept ? { kept: snap.kept } : {}) });
       };
       if (row?.status === 'updating' && opts.overwrite !== true) {
         result.failed.push({ slot: item.slot, reason: 'content_outcome_unconfirmed', message: 'An earlier write has an unconfirmed outcome. Review the resource before replacing it.' });
@@ -148,4 +148,11 @@ export async function applyContent(install: PlaybookInstallation, version: Playb
   const slots = new Set((version.content ?? []).map((c) => c.slot));
   for (const r of await rowsFor(tenantId, orgId, playbookId)) if (!slots.has(r.slot)) result.removed.push(r.slot);
   return result;
+}
+
+/** ADR 1227 P5 (PRV-7) — the apply state of each playbook content slot per org, with the resource it created. Read through the tenant index, tenant re-checked
+ *  on every row. Read only. */
+export async function exportPlaybookContentRows(tenantId: string): Promise<PlaybookContentRow[]> {
+  if (!tenantId) return [];
+  return (await rows.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
 }

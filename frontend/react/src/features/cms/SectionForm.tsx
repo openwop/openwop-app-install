@@ -141,7 +141,7 @@ function Leaf({ field: f, path, ctx }: { field: SectionField; path: string; ctx:
     choices = new Map(siblings.map((s: Data) => [String(s[idKey] ?? ''), firstText(s) || String(s[idKey] ?? '')] as const).filter(([k]) => k));
   }
   switch (f.kind) {
-    case 'text': case 'rich': def.maxLength = f.max; if (f.kind === 'rich' || f.max > 200) def.type = 'longtext'; break;
+    case 'text': case 'rich': /* no `maxLength`: a browser cuts a paste at it (`TextLimits.tsx`) */ if (f.kind === 'rich' || f.max > 200) def.type = 'longtext'; break;
     case 'ref': case 'link': def.maxLength = f.max; break;
     case 'media': def.maxLength = 2048; break;
     case 'currency': def.maxLength = 3; break;

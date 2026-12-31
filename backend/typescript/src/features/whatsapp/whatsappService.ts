@@ -27,6 +27,7 @@
  */
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { brokeredPost, type BrokeredEgressDeps } from '../../host/brokeredEgress.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
@@ -829,4 +830,10 @@ export async function exportWhatsAppSubject(tenantId: string, subjectKey: string
     ...(conv.length ? { whatsappConversations: conv } : {}),
     ...(sent.length ? { whatsappMessagesSent: sent } : {}),
   };
+}
+
+/** ADR 1227 P5 — the workspace's WhatsApp reply windows (30-day retention). The
+ *  send ledger, its indexes and the delivery bookkeeping are operational state. */
+export async function exportWhatsAppConversations(tenantId: string): Promise<FeatureDataSections> {
+  return { conversations: (await conversations.listForTenantIndexed(tenantId)).filter((c) => c.tenantId === tenantId) };
 }

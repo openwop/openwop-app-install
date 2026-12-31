@@ -45,7 +45,7 @@ import { setVisitorApiBase } from '../../features/site/visitorApi.js';
 import { pageSlugOf, readTarget, startSiteRuntime } from '../main.js';
 import { __resetPageTestForTests } from '../pageTest.js';
 import { catalogLocale, mountBanner, shadowCss } from '../mountBanner.js';
-import { interactionMeter } from '../../platform/measureWebVitals.js';
+import { interactionMeter, measureWebVitals, shiftMeter, type VitalSample } from '../../platform/measureWebVitals.js';
 import { isSweptOnSignOut } from '../../platform/storage.js';
 
 // The build inlines runtime.css's `@import`s; vitest returns '' for a CSS
@@ -346,6 +346,49 @@ describe('ADR 1370 D4 — INP', () => {
     const busy = interactionMeter();
     busy.add(Array.from({ length: 100 }, (_, i) => ({ interactionId: i + 1, duration: (i + 1) * 10 })));
     expect(busy.inp()).toBe(980);
+  });
+});
+
+describe('ADR 1377 item 7 — layout movement', () => {
+  const shift = (startTime: number, value: number, hadRecentInput = false) => ({ startTime, value, hadRecentInput });
+  it('is the largest burst, not the sum of a long visit, and leaves out what a tap caused', () => {
+    const still = shiftMeter();
+    expect(still.cls()).toBe(0);
+    const m = shiftMeter();
+    m.add([shift(100, 0.05), shift(600, 0.05), shift(700, 0.9, true)]);
+    expect(m.cls()).toBeCloseTo(0.1);
+    m.add([shift(5000, 0.02), shift(9000, 0.02)]);
+    expect(m.cls(), 'later small moves are not added').toBeCloseTo(0.1);
+    const long = shiftMeter();
+    long.add(Array.from({ length: 12 }, (_, i) => shift(i * 900, 0.01)));
+    expect(long.cls(), 'a burst ends after five seconds').toBeCloseTo(0.06);
+  });
+});
+
+// Sabotage: always send CLS; measure a page that opened in the background.
+describe('ADR 1377 item 7 — only what the browser measured is sent', () => {
+  const visit = (types: string[], shown: 'visible' | 'hidden' = 'visible'): VitalSample[][] => {
+    class Observer { static supportedEntryTypes = types; observe(): void {} disconnect(): void {} takeRecords(): [] { return []; } }
+    vi.stubGlobal('PerformanceObserver', Observer);
+    vi.spyOn(performance, 'getEntriesByType').mockImplementation((type) => (type === 'navigation' ? [{ startTime: 0, responseStart: 80 }] as unknown as PerformanceEntryList : []));
+    let state = shown;
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => state);
+    const sent: VitalSample[][] = [];
+    try {
+      measureWebVitals((s) => sent.push(s));
+      state = 'hidden';
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('pagehide'));
+      return sent;
+    } finally { vi.unstubAllGlobals(); vi.restoreAllMocks(); }
+  };
+  it('no layout movement from a browser that cannot tell it; a real 0 from one that can', () => {
+    const names = (s: VitalSample[][]): string[] => s.flat().map((x) => x.metric);
+    expect(names(visit(['largest-contentful-paint', 'event']))).not.toContain('CLS');
+    expect(visit(['layout-shift']).flat()).toContainEqual({ metric: 'CLS', value: 0 });
+  });
+  it('nothing from a tab that opened in the background', () => {
+    expect(visit(['layout-shift'], 'hidden')).toEqual([]);
   });
 });
 

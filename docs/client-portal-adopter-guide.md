@@ -83,11 +83,41 @@ tool.
   titleKey, i18nNamespace, component }]`. The component receives
   `{ grantId, data, refresh }`, its own section's data only. The host draws the
   heading, loading, failure and least view.
+  - **`ask(text)`** (optional) puts a question in the page's chat box, below
+    anything the client has typed, and moves focus there. It never sends. It is
+    absent when the page has no chat, so draw the button only when it is set.
+    **`ask(text, { about: { kind, id, label } })`** also links the message to an item
+    (below). The client sees "About: <label>" and can remove it; `label` is not sent.
 - **Tests:** mount your component with fixture data in the host's frame with
   `PortalSectionFrame` (`features/collab/ProjectPortal.tsx`).
 - **Your obligation, which the host cannot check:** answer from `scope.audience`,
   and never return another party's rows. A builder's grant must never receive a
   client's rows.
+
+### What a message is about (D13)
+
+A client's message can carry the item it is about, for example an invoice. Register
+each kind from your backend feature with `registerMessageAboutKind`
+(`host/messageAbout.ts`):
+
+- **`kind`** is `<featureId>.<name>`. **Ids are opaque:** never one that names a person.
+- **`resolve(reader, id)`** returns `{ label, href? }`, or `null` when this reader may
+  not see the item. `reader.as` is `collaborator` (with the grant's scope) or
+  `member` (with their user id). **Check that the item belongs to the reader's
+  project:** the id comes from a browser. The host has already checked that a member may
+  read the project. On a resource kind with no access check of its own (only `project` and
+  `board` have one), a review card shows no link. An answer slower than three seconds counts as `null`. While a
+  member approves, that drops the link for good, so answer from an indexed read.
+- **`list(reader, { query?, limit, sharedWith })`** (optional) lets a member change the link
+  while approving. Return `{ id, label }` rows, most useful first, matching `query` against the
+  label. **Return only items both the member and the client may see:** `sharedWith` is the
+  client's grant scope. Without `list` the kind can't be chosen, and
+  an approval that names one is refused (`about_not_supported`).
+- When a member can't be shown the client's link, the card says so and lets them remove it.
+- In your own propose tool, set `takesAbout: true` when `apply` keeps `ctx.about`.
+- The host stores the kind and id only, and asks again on approval and on every read.
+- In your own propose tool, return `linkAbout: true` to keep the link, and add
+  `scope.turn.about` to the `idempotencyKey`. `apply` gets it as `ctx.about`.
 
 ## 5. Erasure (D8)
 

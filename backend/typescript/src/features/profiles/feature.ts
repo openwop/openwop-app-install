@@ -15,12 +15,17 @@
 
 import type { BackendFeature } from '../types.js';
 import { registerProfilesRoutes } from './routes.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportProfilesData } from './exportData.js';
 import { buildProfilesSurface } from './surface.js';
 
 export const profilesFeature: BackendFeature = {
   id: 'profiles',
   requiredPacks: ['feature.profiles.nodes'], // NP-STALE-PROFILES-1 · ADR 0624 D1 (get honest: { userId } → { profile, found })
-  registerRoutes: (deps) => registerProfilesRoutes(deps),
+  registerRoutes: (deps) => {
+    registerFeatureDataExporter('profiles', exportProfilesData); // ADR 1227 P5
+    registerProfilesRoutes(deps);
+  },
   // ADR 0014 — `ctx.features.profiles` descriptive read surface (listProfiles /
   // getProfile). Always-on/ungated (no toggleDefault) — the intended path.
   surface: { id: 'profiles', build: buildProfilesSurface },

@@ -62,9 +62,12 @@ describe('ADR 1047 — feature cards', () => {
     expect(c.tags).toEqual([{ label: 'Kept' }]);
   });
   it('bounds pill count and every string', () => {
-    const many = Array.from({ length: 10 }, (_, i) => ({ label: `P${i}`.padEnd(100, 'x'), state: 'now' }));
-    const d = data('columns', { layout: 'features', columns: [{ title: 'A', text: 'B', tags: many, callout: { label: 'l'.repeat(300), text: 't'.repeat(900) }, more: { text: 'm'.repeat(5000) } }] });
+    const many = Array.from({ length: 6 }, (_, i) => ({ label: `P${i}`.padEnd(60, 'x'), state: 'now' }));
+    const d = data('columns', { layout: 'features', columns: [{ title: 'A', text: 'B', tags: many, callout: { label: 'l'.repeat(80), text: 't'.repeat(280) }, more: { text: 'm'.repeat(2000) } }] });
     const c = colsOf(d)[0]!;
+    for (const over of [{ tags: [...many, { label: 'P6' }] }, { tags: [{ label: 'x'.repeat(61) }] }, { callout: { label: 'l'.repeat(81), text: 't' } }, { callout: { text: 't'.repeat(281) } }, { more: { text: 'm'.repeat(2001) } }]) {
+      expect(() => data('columns', { layout: 'features', columns: [{ title: 'A', text: 'B', ...over }] })).toThrow(/holds at most/);
+    }
     expect(c.tags?.length).toBe(6);
     expect(c.tags?.[0]?.label?.length).toBe(60);
     expect(c.callout?.label?.length).toBe(80);
@@ -91,8 +94,9 @@ describe('ADR 1047 — hero hub', () => {
   });
   it('caps places at eight and refuses a centre picture without alt', () => {
     const spokes = Array.from({ length: 12 }, (_, i) => ({ label: `Place ${i}` }));
-    const hub = data('hero', { heading: 'H', visual: 'hub', hub: { center: { label: 'C' }, spokes } }).hub as { spokes: unknown[] };
+    const hub = data('hero', { heading: 'H', visual: 'hub', hub: { center: { label: 'C' }, spokes: spokes.slice(0, 8) } }).hub as { spokes: unknown[] };
     expect(hub.spokes.length).toBe(8);
+    expect(() => data('hero', { heading: 'H', visual: 'hub', hub: { center: { label: 'C' }, spokes: spokes.slice(0, 9) } })).toThrow(/has 9 items and holds at most 8/);
     expect(() => data('hero', { heading: 'H', visual: 'hub', hub: { center: { label: 'C', imageToken: 'tok_1' }, spokes: [{ label: 'A' }, { label: 'B' }] } })).toThrow(/alt is required/);
   });
   it('holds an overlay hub to the same cleaner', () => {

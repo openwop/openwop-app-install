@@ -25,6 +25,7 @@ import { isAdaptiveThinkingOnly } from './catalog.js';
 import type { LogReasonCode } from '../observability/logReasonCodes.js';
 import { toGeminiSchema, geminiSchemaViolations } from './geminiSchema.js';
 import { noteServedModel } from './servedModelReports.js';
+import { noteProviderWait } from './providerWaits.js';
 
 const log = createLogger('providers.dispatch');
 
@@ -133,8 +134,8 @@ export interface DispatchResult {
     outputTokens?: number;
     /** ADR 0148 A2 — prompt-cache token split for THIS call (0/absent when
      *  caching is off). On the BYOK/aiProvidersHost path the emit site forwards
-     *  this to the RFC 0026/0116 `provider.usage` event (`cacheHit` +
-     *  `cacheReadTokens`) — both RFC-accepted fields, so this is honest usage
+     *  this to the RFC 0026/0116 `provider.usage` event
+     *  (`cacheReadTokens`, an RFC-accepted field), so this is honest usage
      *  reporting, not an un-gated advert. NOTE the cross-provider semantics
      *  differ: Anthropic's `cache_read_input_tokens` is DISJOINT from
      *  `inputTokens`; OpenAI/MiniMax's `cached_tokens` is a SUBSET of
@@ -536,6 +537,7 @@ async function fetchWith429Retry(
     // Drain the body before sleeping so the underlying socket can be
     // reused on retry (Undici/Node fetch otherwise holds the chunk).
     try { await res.body?.cancel(); } catch { /* */ }
+    noteProviderWait(waitMs);
     await delayAbortable(waitMs, signal);
   }
 }

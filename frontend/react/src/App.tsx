@@ -1,6 +1,6 @@
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Link, Navigate, Route, Routes, matchPath, useLocation } from 'react-router-dom';
+import { Navigate, Route, Routes, matchPath, useLocation } from 'react-router-dom';
 import { useNotificationStore } from './notifications/notificationStore.js';
 
 // Overlays are lazy-loaded and mounted only when actually opened, so the
@@ -89,6 +89,7 @@ import { matchBlogRoute } from './features/site/blogRoute.js';
 import { matchPricingRoute } from './features/site/pricingRoute.js';
 import { matchPrivacyRoute, privacyRedirect } from './features/site/privacyRoute.js';
 import { PRIVACY_HREF } from './brand/privacyHref.js';
+import { AppFooter } from './chrome/AppFooter.js';
 import { FRONTEND_FEATURES, featureGlobalOverlays, findFeaturePublicRoute, anyWriteQueue, lastKnownEntitlementFeatureIds } from './features/registry.js';
 import { resolvePublicChrome } from './chrome/publicChrome.js';
 import { config } from './client/config.js';
@@ -555,10 +556,7 @@ export function App() {
             privacy footer rail just steals vertical space below the composer
             there. Hide it on the chat chrome; every other surface keeps it. */}
         {chrome !== 'chat' && (
-          <footer className="app-footer">
-            {brand.footerText ? <>{brand.footerText} ·{' '}</> : null}
-            <Link to={PRIVACY_HREF}>{t('footerPrivacy')}</Link>
-          </footer>
+          <AppFooter />
         )}
       </div>
       <Suspense fallback={null}><NetworkInspectorMount open={netOpen} onClose={() => setNetOpen(false)} /></Suspense>

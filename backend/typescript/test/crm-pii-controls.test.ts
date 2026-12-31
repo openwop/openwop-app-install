@@ -27,18 +27,20 @@
  * the tenant-prefixed KEY and by the row-tenant check, so breaking one alone
  * stays green.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import http from 'node:http';
 import { createApp } from '../src/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import { initHostExtPersistence, __hostExtStorage } from '../src/host/hostExtPersistence.js';
-import { createContact, deleteContact, __resetCrmStore } from '../src/features/crm/contactsService.js';
+import { addContactIdentifier, createContact, deleteContact, removeContactIdentifier, updateContact, __resetCrmStore } from '../src/features/crm/contactsService.js';
 import { resolveContactIdByIdentifier } from '../src/features/crm/contactIdentityService.js';
 import { purgeRetained } from '../src/host/retentionPurger.js';
 import {
-  addSuppression, isSuppressed, suppressionBlocksSend, __clearSuppressions,
+  addSuppression, isSuppressed, listSuppressions, suppressionBlocksSend, suppressionCheck, __clearSuppressions,
 } from '../src/features/crm/suppressionService.js';
 import { onCrmRecordDeleted } from '../src/host/crmRecordLifecycle.js';
+import { recordConsent } from '../src/features/consent/consentService.js';
+import { mergeContacts } from '../src/features/crm/crmMergeService.js';
 
 const T = 'crm-pii-controls-tenant';
 let server: http.Server;
@@ -95,6 +97,74 @@ describe('CRM-3 — the retention purger goes through deleteContact', () => {
     // Before the fix the raw collection delete skipped `fireCrmRecordDeleted`
     // entirely, so all 8 registered consumers kept pointing at a gone contact.
     expect(seen).toContainEqual({ entity: 'contact', recordId: contact.contactId });
+  });
+
+  it('a retention purge keeps a recorded "no" as a suppression row, and keeps nothing for anyone else', async () => {
+    const said = async (email: string, categories?: Record<string, boolean>): Promise<string> => {
+      const { contactId } = await createContact({ tenantId: T, name: 'Said', stage: 'lead', email, identifiers: [{ type: 'phone', value: '+15550102031', source: 'manual' }] });
+      if (categories) await recordConsent({ tenantId: T, subjectKey: contactId, categories, source: 'test' });
+      return contactId;
+    };
+    await said('no-email@acme.test', { marketing: true, 'marketing.email': false });
+    await said('no-marketing@acme.test', { marketing: false });
+    await said('yes@acme.test', { marketing: true });
+    await said('texts-only@acme.test', { 'marketing.sms': true }); // stored with the default `marketing: false`
+    await said('silent@acme.test');
+    // A merged-away contact: its "no" is the survivor's now, and the survivor said yes since.
+    const survivor = await said('survivor@acme.test');
+    await mergeContacts(T, survivor, await said('absorbed@acme.test', { marketing: false }));
+    await recordConsent({ tenantId: T, subjectKey: survivor, categories: { marketing: true }, source: 'test' });
+    await addSuppression(T, 'no-email@acme.test', 'unsubscribed', 'contact:self', 'campaign:1');
+    try {
+      await purgeRetained(T, 'confidential-pii', FUTURE);
+      const stopped = async (e: string): Promise<boolean> => isSuppressed(T, e);
+      expect([await stopped('no-email@acme.test'), await stopped('no-marketing@acme.test')]).toEqual([true, true]);
+      expect((await listSuppressions(T)).find((s) => s.email === 'no-email@acme.test'), 'their own unsubscribe is not replaced by the copy').toMatchObject({ actor: 'contact:self', note: 'campaign:1' });
+      expect(await stopped('texts-only@acme.test'), 'a yes to SMS is not a no to email').toBe(false);
+      expect([await stopped('yes@acme.test'), await stopped('silent@acme.test'), await stopped('absorbed@acme.test')]).toEqual([false, false, false]);
+    } finally { await __clearSuppressions(); }
+  });
+
+  it('changing or removing an address keeps the "no" for the one that is dropped, and only for it', async () => {
+    const [oldPhone, newPhone] = ['+15550102041', '+15550102042'];
+    const sms = (address: string) => suppressionCheck(T, { channel: 'sms', address });
+    const { contactId } = await createContact({ tenantId: T, name: 'Mover', stage: 'lead', email: 'old@acme.test', phone: oldPhone });
+    await addContactIdentifier(contactId, T, { type: 'email', value: 'second@acme.test' });
+    await recordConsent({ tenantId: T, subjectKey: contactId, categories: { marketing: true, 'marketing.email': false, 'marketing.sms': false }, source: 'test' });
+    try {
+      await updateContact(contactId, { name: 'Renamed' });
+      expect(await listSuppressions(T), 'an edit that drops no address writes nothing').toEqual([]);
+
+      await updateContact(contactId, { email: 'new@acme.test', phone: newPhone });
+      expect([await isSuppressed(T, 'old@acme.test'), await isSuppressed(T, 'new@acme.test'), await isSuppressed(T, 'second@acme.test')]).toEqual([true, false, false]);
+      expect([await sms(oldPhone), await sms(newPhone)]).toEqual(['suppressed', 'clear']);
+
+      await removeContactIdentifier(contactId, T, 'email', 'Second@acme.test');
+      await updateContact(contactId, { email: null });
+      expect([await isSuppressed(T, 'second@acme.test'), await isSuppressed(T, 'new@acme.test')]).toEqual([true, true]);
+      expect(new Set((await listSuppressions(T)).map((s) => `${s.reason} ${s.actor} ${s.note}`))).toEqual(new Set(['unsubscribed contact-changed undefined']));
+
+      const yes = await createContact({ tenantId: T, name: 'Yes', stage: 'lead', email: 'was-yes@acme.test' });
+      await recordConsent({ tenantId: T, subjectKey: yes.contactId, categories: { marketing: true }, source: 'test' });
+      await updateContact(yes.contactId, { email: 'is-yes@acme.test' });
+      expect(await isSuppressed(T, 'was-yes@acme.test')).toBe(false);
+    } finally { await __clearSuppressions(); }
+  });
+
+  it('a "no" that cannot be kept stops the delete', async () => {
+    const { contactId } = await createContact({ tenantId: T, name: 'Kept', stage: 'lead', email: 'kept@acme.test' });
+    await recordConsent({ tenantId: T, subjectKey: contactId, categories: { 'marketing.email': false }, source: 'test' });
+    const storage = __hostExtStorage()!;
+    const cas = storage.kvCompareAndSwap.bind(storage);
+    const spy = vi.spyOn(storage, 'kvCompareAndSwap').mockImplementation(async (k, a, b) => {
+      if (k.startsWith('hostext:crm:suppression:')) throw new Error('injected write outage');
+      return cas(k, a, b);
+    });
+    try { await expect(deleteContact(contactId)).rejects.toThrow('injected write outage'); } finally { spy.mockRestore(); }
+    expect(await resolveContactIdByIdentifier(T, 'email', 'kept@acme.test', {}), 'the contact is still whole').toBe(contactId);
+    expect(await deleteContact(contactId)).toBe(true);
+    expect(await isSuppressed(T, 'kept@acme.test')).toBe(true);
+    await __clearSuppressions();
   });
 
   it('a contact NEWER than the cutoff is retained — the purge still discriminates', async () => {

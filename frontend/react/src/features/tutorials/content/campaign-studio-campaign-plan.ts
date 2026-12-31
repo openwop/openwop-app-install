@@ -50,7 +50,7 @@ export const campaignStudioCampaignPlan: TutorialData = {
               { text: 'On any step, press “Overview” in the bar at the bottom to see the whole campaign: “Everything in this campaign”, “Decided so far” and “Still ahead”.' },
               { text: 'If the Overview shows a warning you have dealt with, press “Mark as reviewed” to dismiss it.' },
             ] },
-            { type: 'callout', variant: 'info', title: 'The Brief step is the brief editor', body: 'The Brief step shows what the brief still needs and the same editor as the Campaign Briefs page. See “Campaign Studio: Campaign Briefs” for every field.' },
+            { type: 'callout', variant: 'info', title: 'The Brief step is the brief editor', body: 'The Brief step shows what the brief still needs, what is optional, and the same editor as the Campaign Briefs page. See “Campaign Studio: Campaign Briefs” for every field.' },
           ],
         },
         {

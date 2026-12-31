@@ -91,3 +91,10 @@ export async function excludedAutomatedSince(tenantId: string, orgId: string, si
   }
   return total;
 }
+
+/** ADR 1227 P5 (PRV-7) — one export page of the daily excluded-traffic counts, through the tenant index with
+ *  the tenant re-checked on every row. Read only. */
+export async function exportExcludedDaysPage(tenantId: string, after: string | undefined, limit: number): Promise<{ items: ExcludedDay[]; lastId?: string }> {
+  const got = await rows.listForTenantIndexedPage(tenantId, { limit, ...(after !== undefined ? { afterId: after } : {}) });
+  return { items: got.items.filter((r) => r.tenantId === tenantId), ...(got.lastId ? { lastId: got.lastId } : {}) };
+}

@@ -19,6 +19,8 @@ const fileURLToPathSafe = () => fileURLToPath(import.meta.url);
 const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-selftest-'));
 const ledger = fs.mkdtempSync(path.join(os.tmpdir(), 'tracegate-ledger-'));
 delete process.env.OPENWOP_QUARANTINE_START_HEAD; delete process.env.OPENWOP_QUARANTINE_START_CLEAN; // ci.sh exports the gate's own (ADR 1231)
+// The gate's own mode (the release run sets `off`) must not decide what these cases read.
+delete process.env.OPENWOP_TRACEGATE; delete process.env.OPENWOP_TRACEGATE_BACKEND; delete process.env.OPENWOP_TRACEGATE_FRONTEND;
 process.env.OPENWOP_TRACEGATE_ROOT = repo;
 process.env.OPENWOP_TRACEGATE_LEDGER = ledger;
 process.env.OPENWOP_TRACEGATE_TEST_LIST = 'backend/typescript/test/x.test.ts';

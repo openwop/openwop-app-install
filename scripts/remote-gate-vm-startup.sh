@@ -6,7 +6,9 @@
 # Inputs (instance metadata, set by the operator; none of them is a secret):
 #   openwop-ci-install-b64  base64 tar.gz of the reviewed worker files
 #   openwop-ci-install-sha  its sha256 (the startup script refuses a mismatch)
-#   openwop-ci-client-key   the gate client's ed25519 PUBLIC key
+#   openwop-ci-client-key   the gate clients' ed25519 PUBLIC keys, one per line: one
+#                           per machine that may gate here, each minted on its own
+#                           machine (a key is never copied between machines)
 #   openwop-ci-policy-sha   the runner policy digest the Macs pin
 #   openwop-ci-pinned-image / openwop-ci-pinned-playwright
 #                           the e2e renderer, from frontend/react/e2e/pinned-browser.json
@@ -135,11 +137,26 @@ WantedBy=multi-user.target
 EOF
 }
 
-# owci_write_sshd <from-cidr> <client-ed25519-public-key>: sshd accepts exactly one
-# key, for one forced command, from one source range. Does not restart sshd.
+# owci_write_sshd <from-cidr> <client-ed25519-public-keys>: sshd accepts the listed
+# keys (one per line, one per machine), each for the one forced command, from one
+# source range. A line that is not an ed25519 public key is refused, and with no key
+# left the function fails rather than leave sshd open to nothing or to anything.
+# Does not restart sshd.
 owci_write_sshd() {
+  local line out='' n=0
   install -d -m 755 /etc/ssh/authorized_keys
-  printf 'restrict,command="%s/openwop-ci-worker",from="%s" %s\n' "$LIBEXEC" "$1" "$2" > /etc/ssh/authorized_keys/ci
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    [ -n "${line//[[:space:]]/}" ] || continue
+    case "$line" in
+      'ssh-ed25519 '*) ;;
+      *) echo "owci_write_sshd: refusing a client key that is not ssh-ed25519" >&2; return 1 ;;
+    esac
+    out+="$(printf 'restrict,command="%s/openwop-ci-worker",from="%s" %s' "$LIBEXEC" "$1" "$line")"$'\n'
+    n=$((n + 1))
+  done <<<"$2"
+  [ "$n" -gt 0 ] || { echo "owci_write_sshd: no client key" >&2; return 1; }
+  printf '%s' "$out" > /etc/ssh/authorized_keys/ci
   chmod 644 /etc/ssh/authorized_keys/ci
   [ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key
   cat > /etc/ssh/sshd_config.d/00-openwop-ci.conf <<'EOF'

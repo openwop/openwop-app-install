@@ -67,6 +67,7 @@ from outside the feature tree. Two consequences, both recorded here:
 | Backend feature package | `backend/typescript/src/adopter/features/<id>/feature.ts` exporting `<camelId>Feature: BackendFeature` | adopter |
 | Adopter pack pins | `backend/typescript/src/adopter/packPins.ts` exporting `ADOPTER_PACK_PINS` (optional) | adopter |
 | Adopter default menu *(row added 2026-12-08, ADR 1106 D2 / ADR 1236 PR 1)* | `frontend/react/src/adopter/menu.ts` exporting `ADOPTER_MENU: AdopterMenuConfig` (optional) | adopter |
+| Adopter home *(row added 2026-12-29, ADR 1107 D2 / ADR 1236 PR 7)* | `frontend/react/src/adopter/home.ts` exporting `ADOPTER_HOME: AdopterHome` (optional) | adopter |
 | Tests | `backend/typescript/test/adopter/**`, `frontend/react/src/adopter/**/__tests__/` | adopter |
 | Packs | `packs/<name>/` with a name upstream never uses | adopter |
 

@@ -1,7 +1,7 @@
 /**
  * ADR 1060 — the editor fields for the illustrated hero visuals, built from
  * the same spec the validator enforces (`heroArtSpec.ts`): a text input per
- * text field (its `maxLength` is the server's cap), a fieldset per nested
+ * text field (its limit is told by `TextLimits`), a fieldset per nested
  * object, and a repeatable card per list item with an Add button that stops at
  * the list's cap (the server refuses one more, it never cuts).
  *
@@ -124,7 +124,7 @@ function ShapeFields({ shape, value, onChange, showState, path, item }: ShapePro
           return (
             <label key={key} className="u-grid u-gap-1">
               <span className="u-label-sm">{label}</span>
-              <input aria-label={aria} maxLength={f.max} value={str(value[key])} onChange={(e) => set(key, e.target.value)} />
+              <input aria-label={aria} value={str(value[key])} onChange={(e) => set(key, e.target.value)} />
             </label>
           );
         }

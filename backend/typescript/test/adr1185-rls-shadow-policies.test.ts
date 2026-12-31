@@ -27,8 +27,8 @@ vi.mock('pg', () => ({ default: pgMemAdapters, ...pgMemAdapters }));
 
 import { openPostgresStorage } from '../src/storage/postgres/index.js';
 import {
-  createShadowPolicySql, dbShadowSnapshot, lastRlsShadowReconcile, noteDbShadowNotice, PgRlsModeRefusedError, readPgRlsMode,
-  reconcileRlsShadow, resetRlsShadowStateForTests, rlsShadowGroup1, rlsShadowRetryScheduled, stopRlsShadowRetry, type ReconcilePool, rlsShadowReconcileSettled, targetShadowTables,
+  createShadowPolicySql, dbShadowSnapshot, lastRlsShadowReconcile, noteDbShadowNotice, PgRlsModeRefusedError, readPgRlsMode, readRlsShadowGroups,
+  reconcileRlsShadow, resetRlsShadowStateForTests, rlsShadowGroup1, rlsShadowManagedTables, rlsShadowRetryScheduled, stopRlsShadowRetry, type ReconcilePool, rlsShadowReconcileSettled, targetShadowTables,
   type RlsShadowReconcileResult,
 } from '../src/storage/postgres/rlsShadowPolicies.js';
 import { RLS_SHAPE_MAP } from '../src/storage/postgres/rlsShapeMap.js';
@@ -36,7 +36,7 @@ import { rlsShadowCheck } from '../src/features/data-health/service.js';
 import { resetTenantRowShadowForTests, tenantRowShadowSnapshot } from '../src/storage/tenantRowShadow.js';
 import type { DbIsolationPosture } from '../src/storage/isolationPosture.js';
 
-const KEYS = ['OPENWOP_PG_RLS', 'OPENWOP_PG_RLS_TABLES', 'OPENWOP_TENANT_SHADOW'] as const;
+const KEYS = ['OPENWOP_PG_RLS', 'OPENWOP_PG_RLS_TABLES', 'OPENWOP_PG_RLS_GROUPS', 'OPENWOP_TENANT_SHADOW'] as const;
 const saved = Object.fromEntries(KEYS.map((k) => [k, process.env[k]]));
 beforeEach(() => { for (const k of KEYS) delete process.env[k]; resetRlsShadowStateForTests(); resetTenantRowShadowForTests(); });
 afterAll(() => { for (const k of KEYS) { const v = saved[k]; if (v === undefined) delete process.env[k]; else process.env[k] = v; } });
@@ -88,6 +88,39 @@ describe('ISO-6b — mode and tables', () => {
     expect(targetShadowTables({ OPENWOP_PG_RLS: 'shadow', OPENWOP_PG_RLS_TABLES: '' }).tables).toEqual([]);
     expect(targetShadowTables({ OPENWOP_PG_RLS: 'shadow', OPENWOP_PG_RLS_TABLES: 'runs,events,host_ext_kv' })).toEqual({ tables: ['runs'], ignored: ['events', 'host_ext_kv'] });
     expect(targetShadowTables({ OPENWOP_PG_RLS_TABLES: 'runs' }).tables).toEqual([]);
+  });
+
+  it('OPENWOP_PG_RLS_GROUPS (ADR 1185 group 2, step two): unset is group 1, 1,2 adds group 2, anything without 1 or past 2 is refused', () => {
+    const group2 = ['audit_log', 'events', 'interrupts', 'invocation_claim', 'invocation_log', 'webhook_deliveries', 'webhooks'];
+    expect(readRlsShadowGroups({})).toEqual([1]);
+    expect(readRlsShadowGroups({ OPENWOP_PG_RLS_GROUPS: ' 2, 1 ,2' })).toEqual([1, 2]);
+    expect(rlsShadowManagedTables()).toEqual([...rlsShadowGroup1(), ...group2].sort());
+    expect(targetShadowTables({ OPENWOP_PG_RLS: 'shadow' }).tables).toEqual(rlsShadowGroup1());
+    expect(targetShadowTables({ OPENWOP_PG_RLS: 'shadow', OPENWOP_PG_RLS_GROUPS: '1,2' }).tables).toEqual([...rlsShadowGroup1(), ...group2].sort());
+    // Group 2 named with only group 1 selected is ignored, as before.
+    expect(targetShadowTables({ OPENWOP_PG_RLS: 'shadow', OPENWOP_PG_RLS_TABLES: 'runs,events' })).toEqual({ tables: ['runs'], ignored: ['events'] });
+    expect(targetShadowTables({ OPENWOP_PG_RLS: 'shadow', OPENWOP_PG_RLS_GROUPS: '1,2', OPENWOP_PG_RLS_TABLES: 'runs,events' })).toEqual({ tables: ['events', 'runs'], ignored: [] });
+    for (const bad of ['2', '1,3', '1,4', 'one', '1,-2']) {
+      expect(() => readRlsShadowGroups({ OPENWOP_PG_RLS_GROUPS: bad }), bad).toThrow(PgRlsModeRefusedError);
+      expect(() => targetShadowTables({ OPENWOP_PG_RLS: 'shadow', OPENWOP_PG_RLS_GROUPS: bad }), bad).toThrow(PgRlsModeRefusedError);
+    }
+    // Off ignores the groups, so a bad list cannot stop an install that never turned the layer on.
+    expect(targetShadowTables({ OPENWOP_PG_RLS_GROUPS: '3' }).tables).toEqual([]);
+    for (const t of group2) expect(RLS_SHAPE_MAP[t]).toMatchObject({ shape: 'tenant-private', tenantKey: 'nullable', group: 2 });
+  });
+
+  it('a bad OPENWOP_PG_RLS_GROUPS is refused when the adapter opens, in every mode that is on (review of #8121)', async () => {
+    for (const mode of ['shadow', 'rehearse']) {
+      process.env.OPENWOP_PG_RLS = mode;
+      for (const bad of ['1,3', '2', '1.2']) {
+        process.env.OPENWOP_PG_RLS_GROUPS = bad;
+        const e = await openPostgresStorage('postgres://test/test').then(() => null, (err: unknown) => err);
+        expect(e, `${mode} ${bad}`).toBeInstanceOf(PgRlsModeRefusedError);
+        expect(String(e), `${mode} ${bad}`).toContain('OPENWOP_PG_RLS_GROUPS');
+      }
+    }
+    delete process.env.OPENWOP_PG_RLS;
+    delete process.env.OPENWOP_PG_RLS_GROUPS;
   });
 
   it('the policy is permissive, for all commands, and reaches report only in the CASE ELSE arm', () => {

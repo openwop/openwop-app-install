@@ -171,10 +171,10 @@ export const campaignStudioPlanEditor: TutorialData = {
           title: 'Delete a plan',
           content: [
             { type: 'instructions', items: [
-              { text: 'Press “Delete campaign” in the toolbar and confirm.' },
-              { text: 'The message says “Campaign deleted.”, and you land on the app’s home page.' },
+              { text: 'Press “Delete plan” in the toolbar and confirm.' },
+              { text: 'The message says “Plan deleted.”, and you land on the app’s home page.' },
             ] },
-            { type: 'callout', variant: 'warning', title: 'The button deletes the plan, not the campaign', body: 'Despite its label, this removes this plan and its version history for good. The campaign it was linked to is not deleted.' },
+            { type: 'callout', variant: 'warning', title: 'Only the plan is deleted', body: 'This removes the plan and its version history for good. The campaign it was linked to is not deleted.' },
           ],
         },
       ],

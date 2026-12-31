@@ -1,0 +1,4 @@
+# Every PR appends to CHANGELOG.md's [Unreleased] section, so any two PRs conflict there
+# and nowhere else (57 of 91 conflicting PRs on 2026-12-28). Keep both sides' lines;
+# /cut-app-release curates the section when a version is cut (ADR 0052).
+CHANGELOG.md merge=union

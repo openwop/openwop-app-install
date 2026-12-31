@@ -119,6 +119,15 @@ A new adopter seam file, `frontend/react/src/adopter/home.ts`, exporting
 
 Absent file means today's behaviour, byte for byte.
 
+> **CORRECTED 2026-12-29 (P3 built, ADR 1236 PR 7).**
+> - An unknown tile id does not fail the build. As for the menu and the project tabs, the
+>   loader checks nothing, and the adopter's own test runs `adopterHomeProblems` over the
+>   real value. At runtime an unknown id does nothing.
+> - The file is read when `/dashboard` opens (`features/dashboard/adopterHome.ts`), so the
+>   entry chunk does not grow with it, and a home with an `element` never downloads the
+>   stock dashboard.
+> - The sidebar logo now follows `VITE_BRAND_APP_HOME_PATH` (ADR 1236 N4).
+
 ### D3 — Adopter wording for the shell's own namespaces
 
 A new adopter seam file, `frontend/react/src/adopter/i18n/overrides/<locale>.ts`,

@@ -115,13 +115,13 @@ export const messages = {
   // RoleCatalogPanel
   roleCatalogHeading: 'Catálogo de papéis',
   roleCatalogIntro:
-    'Papéis internos e os escopos que eles concedem. Escopos simples são escopos do protocolo OpenWOP; escopos host: gerenciam esta superfície de organização/equipe/membro.',
+    'Papéis internos e os escopos que eles concedem. Escopos simples são escopos do protocolo OpenWOP. A maioria dos escopos host: gerencia o espaço de trabalho, e só administradores e proprietários os têm. Alguns, como comentar, publicar páginas e aprovar gastos com anúncios, também podem ser dados a um papel personalizado.',
 
   // CustomRolesPanel
   customRolesHeading: 'Papéis personalizados',
   customRolesHeadingSuffix: '· defina os seus',
   customRolesIntro:
-    'Agrupe quaisquer escopos em um papel nomeado e então o atribua a membros e grupos exatamente como um papel interno.',
+    'Agrupe os escopos abaixo em um papel nomeado e então o atribua a membros e grupos como um papel interno. Os escopos que gerenciam o espaço de trabalho, como pessoas, papéis, chaves e cobrança, ficam com administradores e proprietários, por isso não aparecem.',
   newRolePlaceholder: 'Nome do novo papel',
   newRoleAriaLabel: 'Nome do novo papel personalizado',
   createRole: 'Criar papel',
@@ -130,13 +130,16 @@ export const messages = {
   roleStarterPublisher: "Publicador",
   roleStarterReviewer: "Revisor",
   roleStarterDesigner: "Design",
-  roleStarterSpender: "Responsável por gastos",
+  roleStarterSpender: "Aprovador de gastos com anúncios",
   scopeContentPublish: "Publicar páginas: publicar, agendar, retirar, restaurar e aprovar páginas",
   scopeContentDesign: "Mudar a aparência das páginas e dos sites",
   scopeAdsSpend: "Aprovar gastos com anúncios",
   scopeCommentsWrite: "Comentar e anotar",
   noCustomRolesYet: 'Nenhum papel personalizado ainda.',
   deleteRoleAriaLabel: 'Excluir papel {{name}}',
+  editRoleAriaLabel: 'Editar papel {{name}}',
+  roleNameAriaLabel: 'Nome do papel',
+  editingRoleNote: 'Editando {{name}}. As mudanças valem para todas as pessoas que têm este papel, diretamente ou por um grupo.',
   noScopes: 'sem escopos',
 
   // Built-in role display labels (codes are persisted wire data; these are UI copy)

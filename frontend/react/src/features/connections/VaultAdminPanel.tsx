@@ -11,6 +11,7 @@
  * delete surfaces live references and requires an explicit forced retry.
  */
 import { Button } from '../../ui/Button.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Notice } from '../../ui/Notice.js';
@@ -50,6 +51,7 @@ export function VaultAdminPanel(): JSX.Element | null {
     const timer = window.setTimeout(() => setRevealed(null), 60_000);
     return () => window.clearTimeout(timer);
   }, [revealed]);
+  const [addOpen, setAddOpen] = useState(false);
   const [addRef, setAddRef] = useState('');
   const [addValue, setAddValue] = useState('');
   const [addScope, setAddScope] = useState<Scope>('tenant');
@@ -71,16 +73,13 @@ export function VaultAdminPanel(): JSX.Element | null {
 
   const add = useCallback(async () => {
     if (!addRef.trim() || !addValue.trim()) return;
-    setBusy('add');
-    try {
-      await vaultAddSecret(addRef.trim(), addValue, addScope);
-      toast.success(t('vaultSecretAdded'));
-      setAddRef(''); setAddValue('');
-      load();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : t('vaultActionFailed'));
-    } finally { setBusy(null); }
+    await vaultAddSecret(addRef.trim(), addValue, addScope);
+    toast.success(t('vaultSecretAdded'));
+    load();
   }, [addRef, addValue, addScope, load, t]);
+
+  // A secret typed and not stored does not wait behind a closed dialog.
+  const closeAdd = useCallback(() => { setAddOpen(false); setAddRef(''); setAddValue(''); }, []);
 
   const reveal = useCallback(async (entry: VaultSecretEntry, scope: Scope) => {
     setBusy(entry.credentialRef);
@@ -250,7 +249,9 @@ export function VaultAdminPanel(): JSX.Element | null {
         </div>
       ) : null}
 
-      <form className="action-bar" onSubmit={(e) => { e.preventDefault(); void add(); }}>
+      <div><Button variant="primary" disabled={busy !== null} onClick={() => setAddOpen(true)}>{t('vaultAdd')}</Button></div>
+      {addOpen ? (
+        <CreateDialog title={t('vaultAdd')} submitLabel={t('vaultAdd')} canSubmit={!!addRef.trim() && !!addValue.trim()} onSubmit={add} onClose={closeAdd} errorFallback={t('vaultActionFailed')}>
         <TextField label={t('vaultAddRefLabel')} value={addRef} onChange={(e) => setAddRef(e.target.value)}
           placeholder="my-provider-key" />
         <TextField label={t('vaultAddValueLabel')} type="password" value={addValue}
@@ -260,10 +261,8 @@ export function VaultAdminPanel(): JSX.Element | null {
           <option value="tenant">{t('vaultScopeTenant')}</option>
           <option value="host">{t('vaultScopeHost')}</option>
         </SelectField>
-        <Button variant="primary" type="submit" disabled={busy !== null || !addRef.trim() || !addValue.trim()} aria-busy={busy === 'add' || undefined}>
-          {t('vaultAdd')}
-        </Button>
-      </form>
+        </CreateDialog>
+      ) : null}
     </div>
   );
 }

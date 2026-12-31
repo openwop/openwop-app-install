@@ -14,7 +14,7 @@
  * only the toast, so dropping the list's own re-read stayed green; it now asserts the refreshed list.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, cleanup, fireEvent, act } from '@testing-library/react';
+import { render, screen, cleanup, fireEvent, act, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { WebinarsApiError, type MarketingEvent, type OrgRef, type PushResult, type SyncResult, type PendingRegistrant } from '../webinarsClient.js';
 import { messages as en } from '../i18n/en.js';
@@ -70,9 +70,10 @@ describe('ADR 1054 — the page names the new outcomes', () => {
     createWebinarEvent.mockRejectedValue(new WebinarsApiError('This webinar is already tracked by another client in this workspace.', 'event_in_other_org'));
     render(<MemoryRouter><WebinarsPage /></MemoryRouter>);
     await act(async () => {});
+    fireEvent.click(screen.getAllByRole('button', { name: 'Track webinar' })[0]!);
     const field = await screen.findByLabelText(/Zoom webinar ID/);
     fireEvent.change(field, { target: { value: '891' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Track webinar' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Track webinar' }));
     await act(async () => {});
     expect(createWebinarEvent).toHaveBeenCalledWith('org-1', { providerEventId: '891' });
     expect(screen.getByRole('alert').textContent).toBe('Another organization in this workspace already tracks this Zoom webinar.');
@@ -146,8 +147,9 @@ describe('ADR 1054 — the page names the new outcomes', () => {
     createWebinarEvent.mockRejectedValue(new WebinarsApiError('x', 'event_in_other_org'));
     render(<MemoryRouter><WebinarsPage /></MemoryRouter>);
     await act(async () => {});
+    fireEvent.click(screen.getAllByRole('button', { name: 'Track webinar' })[0]!);
     fireEvent.change(await screen.findByLabelText(/Zoom webinar ID/), { target: { value: '891' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Track webinar' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Track webinar' }));
     await act(async () => {});
     expect(screen.getByRole('alert').textContent).toBe('Another organization in this workspace already tracks this Zoom webinar.');
     fireEvent.change(screen.getByRole('combobox', { name: /organization/i }), { target: { value: 'org-2' } });

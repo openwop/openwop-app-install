@@ -12,6 +12,8 @@
  */
 
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataPagedExporter } from '../../host/featureDataExport.js';
+import { exportCdpDataPage } from './exportData.js';
 import { registerDiscoveryFacet } from '../../host/discoveryFacets.js';
 import { dataResidencyFacet } from './dataResidency.js';
 import { registerCdpRoutes } from './routes.js';
@@ -28,6 +30,7 @@ export const cdpFeature: BackendFeature = {
   demo: cdpDemo, // ADR 1241 S4 — this feature's example-data seeders
   requiredPacks: ['feature.cdp.nodes'], // NP-HOLE-CDP-1; 1.1.0 = CLNP-3 masked output
   registerRoutes: (deps) => {
+    registerFeatureDataPagedExporter('cdp', exportCdpDataPage); // ADR 1227 P5
     // Core-shrink S6 (ADR 1241) — discovery advertises `dataResidency` only from this registration.
     registerDiscoveryFacet('dataResidency', 'cdp', dataResidencyFacet);
     registerCdpRoutes(deps);

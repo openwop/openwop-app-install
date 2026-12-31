@@ -11,6 +11,8 @@
  */
 
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportCreativeVideoData } from './exportData.js';
 import { registerCreativeVideoRoutes } from './routes.js';
 import { buildCreativeVideoSurface, CREATIVE_VIDEO_SURFACE_POLICY } from './surface.js';
 import { registerVideoMediaCascade } from './videoService.js';
@@ -21,6 +23,7 @@ import { eraseCreativeVideoSubject, exportCreativeVideoSubject } from './erasure
 export const creativeVideoFeature: BackendFeature = {
   id: 'creative-video',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('creative-video', exportCreativeVideoData); // ADR 1227 P5
     registerVideoMediaCascade();
     // ADR 1051 D8 — a module-level named reference (registration dedupes by
     // reference), registered whatever the toggle says: an erasure must never

@@ -17,7 +17,8 @@
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { surfaceStr as str, surfaceOptStr as optStr, type FeatureSurface } from '../../host/featureSurfaces.js';
 import { OpenwopError } from '../../types.js';
-import { getContentLanguageSettings, getLocaleGrant, getPage as getStoredPage, getPublishedBySlug, listPages, liveDraftIdFor, createPage, localizePage, openLiveDraft, pageTranslationStatus, restoreItemStates, sanitizeSectionOverlay, transitionPage, updatePage, validateSection, type Page, type Section, type SectionType, MAX_PAGE_SECTIONS, PAGE_STATUSES, SECTION_TYPES } from './cmsService.js';
+import { getContentLanguageSettings, getLocaleGrant, getPage as getStoredPage, getPublishedBySlug, listPages, liveDraftIdFor, longTextsIn, createPage, localizePage, openLiveDraft, pageTranslationStatus, restoreItemStates, sanitizeSectionOverlay, transitionPage, updatePage, validateSection, type Page, type Section, type SectionType, MAX_PAGE_SECTIONS, PAGE_STATUSES, SECTION_TYPES } from './cmsService.js';
+import { askersOfWaiting } from './pageExperimentsService.js';
 import { analyticsEventsRetainedSince, pathVisitorsInWindows } from '../analytics/analyticsService.js';
 import { pageSlugOfPath } from './pagePath.js';
 import { queueContentApproval } from './contentApproval.js';
@@ -29,8 +30,10 @@ import { getRelease, MAX_RELEASE_ITEMS, RELEASE_ITEM_KINDS, type ReleaseAbout, t
 import { resolveOne } from '../../host/featureToggles/service.js';
 import { runOrgScopeSubject } from '../../host/accessControlService.js';
 import { actingPersonOnce } from '../../host/actingRun.js';
-import { assertEffectAllowed } from '../../host/runEffectContext.js';
+import { assertEffectAllowed, currentEffectContext } from '../../host/runEffectContext.js';
 import { currentPageChecks, pageChecksAfterSubmit } from '../../host/pageCheckPort.js';
+import { readPageAsVisitor } from './visitorPage.js';
+import { cleanTries, keepSimulatedVisit, MAX_PAGES_EACH, MAX_VISITORS, onlyWordsOnPage, SCREENS, SIMULATED_VISITORS_TOGGLE, takeTry, TASK_MAX, TRIES_PER_HOUR, VISITOR_TYPES } from './simulatedVisitStore.js';
 import { writeDraftPageDescription, writeDraftPageSeo } from '../../host/draftPageDescription.js';
 
 /** ADR 1369 D1 — how many pages one search returns at most. */
@@ -232,6 +235,46 @@ export function buildCmsSurface(scope: BundleScope): FeatureSurface {
       };
     },
 
+    // ── ADR 1377 item 20 — simulated visitors ───────────────────────────────
+    // Who can be played and how far a run may go, a page as a visitor reads it, and the
+    // result. Reading a page changes nothing; no form is ever sent.
+    // All ask for `workspace:write` in this organisation (`feature.ts`): a run that may
+    // not keep its result is refused here, before any AI is paid for.
+    // The floor on who may (`orgPolicy`) looks at the organisation a call names, and lets a
+    // call that names none through: so these two do not run without one.
+    visitorGuide: async (args) => {
+      if (!str(args.orgId)) throw new OpenwopError('validation_error', '`orgId` is required.', 400, { field: 'orgId' });
+      await needFeature(SIMULATED_VISITORS_TOGGLE);
+      return { visitors: VISITOR_TYPES, screens: SCREENS, maxVisitors: MAX_VISITORS, maxPages: MAX_PAGES_EACH, taskMax: TASK_MAX };
+    },
+    // Asked once a run, before the AI is. It counts the try, whatever comes of it. A replay
+    // is given the whole recorded step and does not get here; were it to, it may not ask the
+    // AI anything new, so it does not count. A branch asks again, so that one counts.
+    startSimulatedVisit: async (args) => {
+      if (!str(args.orgId)) throw new OpenwopError('validation_error', '`orgId` is required.', 400, { field: 'orgId' });
+      await needFeature(SIMULATED_VISITORS_TOGGLE);
+      const allowed = currentEffectContext()?.replaying === true || (await takeTry(tenantId));
+      return { allowed, perHour: TRIES_PER_HOUR };
+    },
+    readAsVisitor: async (args) => {
+      await needFeature(SIMULATED_VISITORS_TOGGLE);
+      return { reading: await readPageAsVisitor({ tenantId, orgId: str(args.orgId), pageId: str(args.pageId), screen: args.screen === 'mobile' ? 'mobile' : 'desktop' }) };
+    },
+    keepSimulatedVisit: async (args) => {
+      const orgId = str(args.orgId);
+      const pageId = str(args.pageId);
+      await needFeature(SIMULATED_VISITORS_TOGGLE);
+      assertEffectAllowed('cms-write', 'cms.keep-simulated-visit');
+      if (!(await getStoredPage(tenantId, orgId, pageId))) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId });
+      const visitId = str(args.visitId);
+      if (!/^sim-[A-Za-z0-9._:-]{1,200}$/.test(visitId)) throw new OpenwopError('validation_error', '`visitId` must start with `sim-`.', 400, { field: 'visitId' });
+      const task = str(args.task).trim().slice(0, TASK_MAX);
+      if (!task) throw new OpenwopError('validation_error', '`task` is required.', 400, { field: 'task' });
+      const tries = await onlyWordsOnPage(cleanTries(args.tries), (id, screen) => readPageAsVisitor({ tenantId, orgId, pageId: id, screen }));
+      const kept = await keepSimulatedVisit({ visitId, tenantId, orgId, pageId, version: Math.trunc(Number(args.version) || 0), task, tries });
+      return { stored: true, visitId: kept.visitId };
+    },
+
     // ── ADR 1369 D1 ─────────────────────────────────────────────────────────
     // Pages of any status by status, tag, age and translation state. Titles and
     // states, never section bodies. `truncated` says when more pages matched.
@@ -309,7 +352,7 @@ export function buildCmsSurface(scope: BundleScope): FeatureSurface {
       const edit = (page: Page): Section[] => page.sections.map((s) => {
         const data = wanted.get(s.sectionId);
         if (s.ref || typeof data !== 'object' || data === null || !SECTION_TYPES.includes(s.type as SectionType)) return s;
-        const next = { ...s.data, ...sanitizeSectionOverlay(s.type, data as Record<string, unknown>) };
+        const next = { ...s.data, ...sanitizeSectionOverlay(s.type, data as Record<string, unknown>, { stored: s.data }) };
         if (JSON.stringify(next) === JSON.stringify(s.data)) return s;
         changed += 1;
         return { ...s, data: next };
@@ -390,6 +433,7 @@ export function buildCmsSurface(scope: BundleScope): FeatureSurface {
         sections: args.sections,
         createdBy: scope.runId ?? 'workflow',
         agent,
+        longText: 'keep', // one long text must not lose the whole page: `longTexts` below names it
         ...(slug ? { slug } : {}),
         ...(pageId ? { pageId } : {}),
       });
@@ -407,7 +451,8 @@ export function buildCmsSurface(scope: BundleScope): FeatureSurface {
           metaDescription = 'failed';
         }
       }
-      return { pageId: page.pageId, slug: page.slug, status: page.status, title: page.title, ...(metaDescription ? { metaDescription } : {}) };
+      const long = longTextsIn(page);
+      return { pageId: page.pageId, slug: page.slug, status: page.status, title: page.title, ...(metaDescription ? { metaDescription } : {}), ...(long.length > 0 ? { longTexts: long } : {}), ...(page.leftOut ? { leftOut: page.leftOut } : {}) };
     },
 
     // A DRAFT/in-review page's RAW sections (base data + overlay locales) so a
@@ -505,7 +550,8 @@ export function buildCmsSurface(scope: BundleScope): FeatureSurface {
         const raw = (typeof args.data === 'object' && args.data !== null ? args.data : {}) as Record<string, unknown>;
         // ADR 1038 D8 — a locale overlay's list-item states come from the base
         // (a drafted translation turns "waiting" into prose, which the cleaner drops).
-        const cleaned = sanitizeSectionOverlay(section.type, locale ? restoreItemStates(section.data, raw, section.type) : raw);
+        const cleaned = sanitizeSectionOverlay(section.type, locale ? restoreItemStates(section.data, raw, section.type) : raw,
+          locale ? { stored: section.localizations?.[locale], source: section.data } : { stored: section.data });
         if (Object.keys(cleaned).length === 0) return { updated: false, reason: 'empty' };
         const settings = await getContentLanguageSettings(tenantId, orgId);
         const sections = page.sections.map((s) => {
@@ -555,7 +601,7 @@ export function buildCmsSurface(scope: BundleScope): FeatureSurface {
       const cause = scope.actingUserId ? undefined : runOrgScopeSubject(scope);
       await queueContentApproval(tenantId, orgId, updated, `Publish CMS page "${updated.title}" (submitted by a workflow)`, {
         ...(scope.actingUserId ? { submittedBy: scope.actingUserId } : {}),
-        ...(cause ? { causedBy: cause } : {}),
+        causedBy: [...(cause ? [cause] : []), ...(await askersOfWaiting(updated, true))],
         notify: true,
       });
       // ADR-1316 P1 — the pre-publish check results. Null: not checked. No `subject`: this

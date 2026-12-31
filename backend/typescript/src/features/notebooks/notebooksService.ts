@@ -37,6 +37,7 @@ import {
 import { getSubjectKnowledge, setSubjectKnowledge, clearSubjectKnowledge } from '../../host/subjectKnowledge.js';
 import { addSubjectNote, listSubjectNotes, type SubjectNote } from '../../host/subjectMemory.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 // Cross-feature read: the transformation OUTPUT lives in Documents (the single
@@ -887,4 +888,15 @@ async function mustGet(tenantId: string, id: string): Promise<Notebook> {
   const nb = await getNotebook(tenantId, id);
   if (!nb) throw new OpenwopError('not_found', 'Notebook not found.', 404, { id });
   return nb;
+}
+
+/** ADR 1227 P5 — the workspace's notebook source levels and summaries. Both keys
+ *  begin `${tenantId}:`; each row is re-checked so a longer tenant id that shares
+ *  the prefix never comes back. */
+export async function exportNotebookSourceState(tenantId: string): Promise<FeatureDataSections> {
+  const own = <T extends { tenantId: string }>(rows: T[]): T[] => rows.filter((r) => r.tenantId === tenantId);
+  return {
+    sourceLevels: own(await sourceLevels.listByPrefix(`${tenantId}:`)),
+    sourceSummaries: own(await sourceSummaries.listByPrefix(`${tenantId}:`)),
+  };
 }

@@ -84,6 +84,23 @@ export function matchedLocalizationTag(
 }
 
 /**
+ * ADR 1377 — which stored languages of a section readers are served, given the languages the
+ * organisation offers. A stored `pt` is what a `pt-BR` reader gets when `pt-BR` has no words of
+ * its own, so "is it offered" is not the question to ask of a stored language. One that is
+ * `withheld` on the page is neither negotiated to nor fallen back on, as in `localizePage`.
+ * The editor's twin is `servedOverlayTags` (`resolvePreviewLocale.ts`), pinned by a shared table.
+ */
+export function servedLocalizationTags(
+  localizations: Record<string, unknown> | undefined,
+  offered: readonly string[],
+  withheld: readonly string[],
+  baseLocale: string,
+): ReadonlySet<string> {
+  const left = Object.fromEntries(Object.entries(localizations ?? {}).filter(([tag]) => !withheld.includes(tag)));
+  return new Set(offered.filter((l) => !withheld.includes(l)).flatMap((l) => matchedLocalizationTag(left, l, baseLocale) ?? []));
+}
+
+/**
  * ADR 0406 D3 — the values-level resolution for localized ENTITY fields.
  * A named wrapper over the SAME normative chain (exact → family → base;
  * RFC 0103 §C) so entities and sections can never drift: one algorithm,

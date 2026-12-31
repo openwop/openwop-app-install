@@ -234,6 +234,15 @@ const runs: PortCases = [
     expect((await s.getRun(r.runId))?.metadata).toEqual({ keep: 1, add: 'x', stamp: 'first' });
     expect(await s.mergeRunMetadata(`nope-${uid()}`, { a: 1 })).toBe(false);
   }],
+  ['isRunMetadataFlagSet: only a top-level JSON true, by its exact key, on that run', async (s) => {
+    const on = mkRun(`c-mf-${uid()}`, { metadata: { 'x.y-app.flag': true, off: false, text: 'true', one: 1, nested: { inner: true } } });
+    const bare = mkRun(`c-mf-${uid()}`);
+    await s.insertRun(on); await s.insertRun(bare);
+    expect(await s.isRunMetadataFlagSet(on.runId, 'x.y-app.flag')).toBe(true);
+    for (const key of ['off', 'text', 'one', 'nested', 'inner', 'x', 'absent']) expect(await s.isRunMetadataFlagSet(on.runId, key), key).toBe(false);
+    expect(await s.isRunMetadataFlagSet(bare.runId, 'x.y-app.flag')).toBe(false);
+    expect(await s.isRunMetadataFlagSet(`nope-${uid()}`, 'x.y-app.flag')).toBe(false);
+  }],
   ['listRuns: workflow + status filters, newest first, keyset `before` page', async (s) => {
     const t = `c-lr-${uid()}`;
     const at = (i: number) => new Date(Date.UTC(2026, 4, 18, 12, 0, i)).toISOString();
@@ -558,28 +567,50 @@ const kv: PortCases = [
     }
     expect((await s.listHostExtIndexes!()).some((i) => i.name === name)).toBe(false);
   }],
-  ['kvListByIndex (SQLite until ADR 1220 P8b): one tenant\'s matching rows in key order, keyset paged, versions reported', async (s, kind) => {
-    if (kind !== 'sqlite') {
-      // Documented (storage.ts): Postgres reads through the slow path until P8b adds
-      // the v_json verification sweep that D3's indexed read depends on.
-      expect(s.kvListByIndex).toBeUndefined();
-      return;
-    }
+  ['kvListByIndex: one tenant\'s matching rows in key order, keyset paged, versions reported; a row with no JSONB copy is not missed', async (s) => {
+    // ADR 1220 D3. SQLite reads the declared index over `v`; Postgres (P8b) reads it
+    // over the JSONB copy and adds the rows that have none. `c` below is such a row:
+    // jsonb refuses a \u0000 escape, so it has no copy on Postgres, and it still
+    // matches through the second leg.
     const ns = `c-lbi${uid().replace(/[^a-z0-9]/gi, '').slice(0, 12).toLowerCase()}`;
     const spec = { ns, name: 'by_status', fields: ['status'], hostGlobal: false };
     const k = (id: string) => `hostext:${ns}:${id}`;
-    for (const [id, tenantId, status] of [['a', 't1', 'open'], ['b', 't1', 'won'], ['c', 't2', 'open'], ['d', 't1', 'open'], ['e', 't1', 'open']] as const) {
+    for (const [id, tenantId, status] of [['a', 't1', 'open'], ['b', 't1', 'won'], ['c2', 't2', 'open'], ['d', 't1', 'open'], ['e', 't1', 'open']] as const) {
       await s.kvSet(k(id), JSON.stringify({ status, tenantId }), { ns, tenantId });
     }
+    await s.kvSet(k('c'), '{"status":"open","tenantId":"t1","note":"\\u0000"}', { ns, tenantId: 't1' });
+    // Two more rows with no copy that must NOT come back: another tenant's matching row,
+    // and this tenant's row that does not match. Without them, the second leg's tenant
+    // condition and its value filter could each be deleted with this case still green.
+    await s.kvSet(k('cb'), '{"status":"open","tenantId":"t2","note":"\\u0000"}', { ns, tenantId: 't2' });
+    await s.kvSet(k('cw'), '{"status":"won","tenantId":"t1","note":"\\u0000"}', { ns, tenantId: 't1' });
+    // P9 — a row over the copy cap (256 KiB): no copy on Postgres, castable, so its
+    // projection is built from `v::jsonb` in the statement, not by returning it.
+    await s.kvSet(k('f'), JSON.stringify({ status: 'open', tenantId: 't1', note: 'big', state: 'x'.repeat(300 * 1024) }), { ns, tenantId: 't1' });
     await s.buildHostExtIndex!(spec);
     try {
       const seen = new Map<string, number>();
       const first = await s.kvListByIndex!(spec, { tenantId: 't1', equals: ['open'], limit: 2 }, (key, v) => seen.set(key, v));
-      expect(first.map((r) => r.key)).toEqual([k('a'), k('d')]);
-      expect([...seen.keys()]).toEqual([k('a'), k('d')]);
-      const rest = await s.kvListByIndex!(spec, { tenantId: 't1', equals: ['open'], afterKey: k('d'), limit: 2 });
-      expect(rest.map((r) => r.key)).toEqual([k('e')]);
+      expect(first.map((r) => r.key)).toEqual([k('a'), k('c')]);
+      expect([...seen.keys()]).toEqual([k('a'), k('c')]);
+      const rest = await s.kvListByIndex!(spec, { tenantId: 't1', equals: ['open'], afterKey: k('c'), limit: 3 });
+      expect(rest.map((r) => r.key)).toEqual([k('d'), k('e'), k('f')]);
       expect(await s.kvListByIndex!(spec, { tenantId: 't3', equals: ['open'], limit: 2 })).toEqual([]);
+      // ADR 1220 P9 — the projection, built in the statement (and, for the row with no
+      // copy, from `v`): one key per declared path, null where the path is absent.
+      const pspec = { ...spec, projection: ['status', 'note', 'missing.deep'] };
+      const projected = await s.kvListByIndex!(pspec, { tenantId: 't1', equals: ['open'], limit: 6, project: true });
+      expect(projected.map((r) => r.key)).toEqual([k('a'), k('c'), k('d'), k('e'), k('f')]);
+      expect(projected.map((r) => JSON.parse(r.value) as unknown)).toEqual([
+        { status: 'open', note: null, 'missing.deep': null },
+        { status: 'open', note: '\u0000', 'missing.deep': null },
+        { status: 'open', note: null, 'missing.deep': null },
+        { status: 'open', note: null, 'missing.deep': null },
+        { status: 'open', note: 'big', 'missing.deep': null },
+      ]);
+      // The big row comes back as its projection, never whole.
+      expect(Math.max(...projected.map((r) => r.value.length))).toBeLessThan(1024);
+      await expect(s.kvListByIndex!(spec, { tenantId: 't1', equals: ['open'], limit: 2, project: true })).rejects.toThrow(/declares no projection/);
     } finally {
       await s.dropHostExtIndex!(hostExtIndexName(spec));
     }
@@ -1244,6 +1275,8 @@ const interrupts: PortCases = [
     expect(await s.getInterruptByToken(`nope-${uid()}`)).toBeNull();
     await s.resolveInterrupt(`${r.runId}-a`, { decision: 'approve' }, '2026-05-18T11:00:00.000Z');
     expect(await s.getInterrupt(`${r.runId}-a`)).toMatchObject({ resolvedAt: '2026-05-18T11:00:00.000Z', resolvedValue: { decision: 'approve' } });
+    expect(await s.getInterruptByNode(r.runId, 'a'), 'by node: open ones only').toBeNull();
+    expect((await s.getInterruptByNode(r.runId, 'a', { includeResolved: true }))?.interruptId).toBe(`${r.runId}-a`);
     expect((await s.listOpenInterrupts(r.runId)).map((i) => i.interruptId)).toEqual([`${r.runId}-b`]);
     expect(await s.listOpenInterrupts(`nope-${uid()}`)).toEqual([]);
   }],

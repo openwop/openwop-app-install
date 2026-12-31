@@ -57,6 +57,20 @@ export function isFeatureReservedJobId(jobId: string): boolean {
 }
 
 /**
+ * ADR 0787 D3 — a job a FEATURE built for one workflow. Its `configurable`
+ * (e.g. a platform credential ref), seeded `inputs`, owning `featureId` or
+ * feature marker were stamped server-side for THAT workflow; retargeting it would
+ * hand them to a workflow the patcher chose. Change such a job through its
+ * feature.
+ */
+export function isFeatureConfigured(job: ScheduledJob): boolean {
+  const m = job.metadata ?? {};
+  return job.configurable !== undefined || job.inputs !== undefined || job.featureId !== undefined
+    || m.assistantLoop !== undefined || m.purpose !== undefined || m.tool !== undefined
+    || isFeatureReservedJobId(job.jobId);
+}
+
+/**
  * Ids a service derives for jobs whose owner still manages them on the generic
  * scheduler route (an assistant loop, an imported or a personal schedule). The route
  * will not CREATE a job under a caller-chosen id of this shape; edits to one that

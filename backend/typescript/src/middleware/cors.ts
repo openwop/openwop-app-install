@@ -25,6 +25,11 @@ import { VERSION_RESPONSE_HEADER } from './protocolVersion.js';
 import { SPEC_REQUEST_HEADERS } from './corsRequestHeaders.generated.js';
 import { sessionCookieIsCrossSite } from './cookieSession.js';
 
+/** Set to `true` on a run diff whose payloads were left out because the caller may not read
+ *  them (#4543). The v2 diff body is closed, so the body cannot say it, and an empty diff would
+ *  read as "the results are identical". Decided by access alone, never by what the runs hold. */
+export const RESULTS_WITHHELD_HEADER = 'X-Run-Results-Withheld';
+
 /** Returns the origin matcher + whether it is an EXPLICIT allowlist
  *  (explicit ⇒ credentialed CORS is allowed; reflect-any ⇒ it is not). */
 function loadAllowedOrigins(): { match: (origin: string) => boolean; explicit: boolean } {
@@ -250,7 +255,7 @@ export function corsMiddleware(): RequestHandler {
         // preflight, which is exactly why this class hides.
         res.set('Access-Control-Allow-Headers', ALLOWED_REQUEST_HEADERS.join(', '));
         res.set('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-        res.set('Access-Control-Expose-Headers', 'ETag, Content-Disposition'); // ADR 0992 D9 — the export download's name
+        res.set('Access-Control-Expose-Headers', `ETag, Content-Disposition, ${RESULTS_WITHHELD_HEADER}`); // Content-Disposition: ADR 0992 D9 — the export download's name
         res.set('Access-Control-Max-Age', '600');
       }
     }

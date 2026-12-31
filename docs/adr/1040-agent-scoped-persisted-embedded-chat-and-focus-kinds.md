@@ -449,5 +449,12 @@ no wire change and no RFC are needed.
   tab, so following it doesn't throw away the unsaved conversation.
 - D7: a "Declined" completion state for expected declines, so they don't read as failures.
 - F2: run-result renderers that match on chain origin, not only on output artifact type.
+
+> **Added 2026-12-28 (issue 5793): next steps on a finished run.** F2 gives one feature the
+> result area, by output type. A feature that only wants a button there ("send this to
+> the client") declares `runResultActions` in its lazy extensions: `match(run)` and a
+> component. Every matching action shows, after the host's links, on a completed run
+> that reached a final step, while its feature is visible and not plan-locked. It grants
+> nothing: the route it calls decides. Matching on chain origin is still open here too.
 - D4/D6 implementation notes were not written. The D6 steward rows `RESBY-VOTER-1` and
   `RESBY-CAP-1` are in `docs/steward/TODO.md` and ADR 1059.

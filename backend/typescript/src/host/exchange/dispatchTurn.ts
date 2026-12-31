@@ -16,6 +16,7 @@ import { resolveConversationModelTarget, unchosenModelTarget, type ConversationM
 // One rate-limit vocabulary across both dispatch seams (grade-pass RESIL-1/2);
 // import direction is safe — conversationToolLoop never imports this module.
 import { isProviderRateLimited, isTransientProviderFailure, providerFailureFields, rateLimitBackoffMs } from '../conversationToolLoop.js';
+import { noteProviderWait } from '../../providers/providerWaits.js';
 import { recordUsage } from '../usageRollup.js';
 import { dispatchManagedChat, isManagedCredentialRef, managedProviderIdFromRef } from '../../providers/managedProvider.js';
 import { OpenwopError, type RunRecord } from '../../types.js';
@@ -76,8 +77,8 @@ function recordTurnUsage(tenantId: string, provider: string, model: string, usag
 }
 
 /** ADR 0148 A2 — record the Anthropic prompt-cache token split on the active
- *  dispatch span (integer counts only; `cacheHit` is the wire-legal signal, set
- *  on `provider.usage` at the workflow emit site). No-op when caching is off
+ *  dispatch span (integer counts only; `cachedReadTokens` is the reuse signal, the
+ *  same one `provider.usage` reports as `cacheReadTokens`). No-op when caching is off
  *  (counts absent) or no span is active. */
 function annotateCacheUsage(usage: { cachedReadTokens?: number; cacheWriteTokens?: number } | undefined): void {
   if (!usage) return;
@@ -86,7 +87,6 @@ function annotateCacheUsage(usage: { cachedReadTokens?: number; cacheWriteTokens
   annotateActiveLlmSpan({
     cachedReadTokens,
     cacheWriteTokens: usage.cacheWriteTokens ?? 0,
-    cacheHit: cachedReadTokens > 0,
   });
 }
 
@@ -432,6 +432,7 @@ export async function dispatchReply(run: RunRecord, messages: ChatMessage[], onD
       if (backoffMs === 0 || !isTransientProviderFailure(err)) throw err;
       logger.warn(isProviderRateLimited(err) ? 'single_completion_rate_limited_retrying_once' : 'single_completion_unavailable_retrying_once',
         { provider, model: m, backoffMs, ...providerFailureFields(err) });
+      noteProviderWait(backoffMs);
       await new Promise((resolve) => setTimeout(resolve, backoffMs));
       return attempt(m);
     }

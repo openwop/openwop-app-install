@@ -9,9 +9,9 @@
  * `managed_by_experiments` or `stale_review` mapping, or the 409 fallthrough each
  * turns one case red.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import type { TFunction } from 'i18next';
-import { FunnelsError } from '../funnelsClient.js';
+import { FunnelsError, getFunnelStats } from '../funnelsClient.js';
 import { funnelsErrorText, isNotFound, isStaleEdit } from '../funnelsErrors.js';
 
 const t = ((k: string) => k) as unknown as TFunction;
@@ -27,11 +27,25 @@ describe('funnelsErrorText', () => {
     [err(409, 'managed_by_experiments'), 'write', 'funnels:errManagedByExperiments'],
     [err(409, 'stale_review'), 'write', 'funnels:errStaleReview'],
     [err(409, 'something_new'), 'write', 'funnels:errConflict'],
+    [err(400, 'first_step_no_fallback'), 'write', 'funnels:errFirstStepFallback'],
+    [err(400, 'checkout_not_skippable'), 'write', 'funnels:errCheckoutFallback'],
     [err(400, undefined, 'Step page not found in this workspace.'), 'write', 'Step page not found in this workspace.'],
     [err(500), 'write', 'updateFailed'],
     [new Error('network'), 'write', 'updateFailed'],
   ] as const)('%# → %s', (e, mode, want) => {
     expect(funnelsErrorText(e, t, 'updateFailed', mode)).toBe(want);
+  });
+
+  it.each([
+    ['answer_field_missing', 'funnels:errAnswerMissing'],
+    ['answer_takes_several', 'funnels:errAnswerSeveral'],
+  ])('%s names the question the server refused, in the reader language', async (reason, key) => {
+    const named = ((k: string, o?: { question?: string }) => `${k} ${o?.question}`) as unknown as TFunction;
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ message: 'server English', details: { field: 'steps', reason, key: 'budget' } }), { status: 400 })));
+    try {
+      const refused = await getFunnelStats('org', 'funnel').catch((e: unknown) => e);
+      expect(funnelsErrorText(refused, named, 'updateFailed')).toBe(`${key} budget`);
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it('isNotFound / isStaleEdit read the typed fields, not the message', () => {

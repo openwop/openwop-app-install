@@ -29,13 +29,24 @@ export type ResourceType =
 export const ALL_RESOURCE_TYPES: readonly ResourceType[] = [
   'cms_page', 'kb_collection', 'chat_message', 'canvas_document', 'priority_idea', 'creative_brief', 'canvas_slides', 'media_asset',
 ];
-/** Issue 7215 — a type a feature registered on the backend, `<featureId>.<name>`. A
- *  `CommentsPanel` on that feature's own page takes one; the Comments page does not. */
+/** ADR-1307 D1 — the types this app's own features register on the backend whose threads
+ *  open on the Comments page. `backend/typescript/test/comments-adr0881.test.ts` pins this
+ *  list to what the backend registers. */
+export type FeatureResourceType =
+  | 'campaign-orchestration.campaign' | 'campaign-orchestration.channel' | 'email.template' | 'funnels.funnel';
+export const FEATURE_RESOURCE_TYPES: readonly FeatureResourceType[] = [
+  'campaign-orchestration.campaign', 'campaign-orchestration.channel', 'email.template', 'funnels.funnel',
+];
+/** Every type the Comments page can show. */
+export type PageResourceType = ResourceType | FeatureResourceType;
+/** Issue 7215 — any type a feature registered on the backend, `<featureId>.<name>`. A
+ *  `CommentsPanel` on that feature's own page takes one; the Comments page takes only
+ *  the ones listed above. */
 export type CommentableType = ResourceType | `${string}.${string}`;
-export function isResourceType(v: unknown): v is ResourceType {
-  return typeof v === 'string' && (ALL_RESOURCE_TYPES as readonly string[]).includes(v);
+export function isPageResourceType(v: unknown): v is PageResourceType {
+  return typeof v === 'string' && ([...ALL_RESOURCE_TYPES, ...FEATURE_RESOURCE_TYPES] as readonly string[]).includes(v);
 }
-// The subset that has a resource *picker* on `/comments`. The other four are
+// The subset that has a resource *picker* on `/comments`. The others are
 // anchored inline or reached by deep-link (there is no list to choose from), so
 // they stay out of the selector — but they are first-class thread targets and
 // the page renders them when a link names one.

@@ -20,7 +20,7 @@ export const messages = {
   notEnabledTitle: 'El descubrimiento no está activado',
   notEnabledBody: 'Pide a un administrador que active la función Descubrimiento en Admin → Interruptores de función.',
   noCollectionsTitle: 'Aún no hay colecciones',
-  noCollectionsBody: 'Añade una colección arriba: una dinámica se completa por categoría, una manual se cura a mano.',
+  noCollectionsBody: 'Añade una colección: una dinámica se completa por categoría, una manual se cura a mano.',
 
   captionCollections: 'Colecciones',
   captionRules: 'Reglas de comercialización',

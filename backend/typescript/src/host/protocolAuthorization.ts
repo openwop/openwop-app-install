@@ -39,6 +39,7 @@ import {
   hasDistinctScopeHolder,
   isMultiMemberWorkspace,
   isSamlTenant,
+  subjectHasMemberRow,
   BUILT_IN_ROLE_IDS,
   BUILT_IN_ROLES,
   type Scope,
@@ -212,7 +213,7 @@ export type CredentialAuthority =
   | { source: 'tenant-owner' }
   | { source: 'subject'; subject: string | undefined; declaredScopes?: readonly string[] };
 
-export function credentialAuthority(principal: Principal, fallbackSubject: string | undefined): CredentialAuthority {
+export function credentialAuthority(principal: Pick<Principal, 'auth'>, fallbackSubject: string | undefined): CredentialAuthority {
   const auth = principal.auth;
   if (auth?.kind === 'env-key') return { source: 'tenant-owner' };
   if (auth?.kind === 'api-key') return { source: 'subject', subject: auth.issuer, declaredScopes: auth.scopes };
@@ -255,6 +256,28 @@ export async function credentialScopesIn(
   return declared ? scopes.filter((s) => keyDeclarationPermits(declared, s)) : scopes;
 }
 
+/**
+ * RFC 0049 — does this caller hold `scope` in `tenantId`? The ONE decision behind
+ * the enforced gate, its non-throwing twin, the census and the voice re-check.
+ * An operator key (`credentialAuthority`: `tenant-owner`) with no member row holds
+ * the owner's scopes in the tenant its configuration names, and only there. A row for
+ * the key in that tenant decides instead, whatever its role and whichever org it is in.
+ * When the rows cannot be read, the key counts as having one. In any other
+ * tenant the key is a plain subject, and every other caller is resolved by membership.
+ */
+export async function decideCallerScope(
+  credential: Pick<Principal, 'auth' | 'tenants'> | undefined,
+  tenantId: string,
+  subject: string | undefined,
+  scope: EnforcedProtocolScope,
+): Promise<{ allowed: boolean; basis: 'tenant-owner' | 'member' | 'none' }> {
+  if (subject && credential?.tenants?.includes(tenantId) && credentialAuthority(credential, subject).source === 'tenant-owner'
+    && !(await subjectHasMemberRow(tenantId, subject).catch(() => true))) {
+    return { allowed: (await tenantOwnerScopes(tenantId)).includes(scope), basis: 'tenant-owner' };
+  }
+  return decideProtocolAuthorization(tenantId, subject, scope);
+}
+
 /** The key-lane refusal: true when the request carries an `owk_` key whose declared scopes exclude `scope`. */
 function keyNarrowingRefuses(req: Request, scope: string): boolean {
   const auth = req.principal?.auth;
@@ -292,7 +315,12 @@ export function isScopeRefusal(err: unknown): err is OpenwopError {
  * the scope out was narrowed on purpose by its owner, and no grant widens a key.
  */
 export function grantMayStandIn(req: Request, err: unknown, scope: string): boolean {
-  return isScopeRefusal(err) && !keyNarrowingRefuses(req, scope);
+  return isScopeRefusal(err) && grantAllowedFor(req, scope);
+}
+
+/** May a run-scoped grant stand in for `scope` here? Never past a key's own narrowing. */
+export function grantAllowedFor(req: Request, scope: string): boolean {
+  return !keyNarrowingRefuses(req, scope);
 }
 
 /** ADR 0975 D8 — a grant that admits a request `refuseScope` already refused must
@@ -320,7 +348,7 @@ export async function holdsProtocolScope(req: Request, scope: EnforcedProtocolSc
   if (!isAuthorizationEnforced()) return true;
   if (req.principal?.tenants?.includes('*')) return true;
   if (isOwnPersonalWorkspace(req)) return true;
-  return (await decideProtocolAuthorization(tenantOf(req), callerSubject(req), scope)).allowed;
+  return (await decideCallerScope(req.principal, tenantOf(req), callerSubject(req), scope)).allowed;
 }
 
 /**
@@ -335,7 +363,7 @@ function noteMembershipCensus(req: Request, tenantId: string, scope: EnforcedPro
   if (tenantId === tenantOf(req) && isOwnPersonalWorkspace(req)) return;
   const subject = callerSubject(req);
   if (!shouldSampleMembership(tenantId, subject, scope)) return;
-  recordMembershipShadow(tenantId, subject, scope, decideProtocolAuthorization(tenantId, subject, scope));
+  recordMembershipShadow(tenantId, subject, scope, decideCallerScope(req.principal, tenantId, subject, scope));
 }
 
 /**
@@ -374,7 +402,18 @@ export async function requireProtocolScope(req: Request, scope: EnforcedProtocol
  */
 export async function requireProtocolScopeIn(req: Request, tenantId: string, scope: EnforcedProtocolScope): Promise<void> {
   const refusal = await scopeRefusalIn(req, tenantId, scope);
-  if (refusal) refuseScope(req, scope, refusal.basis, refusal.subject, await unadministeredHint(tenantId, scope, refusal));
+  if (refusal) refuseScope(req, scope, refusal.basis, refusal.subject, await limitedKeyHint(req, tenantId, refusal) || await unadministeredHint(tenantId, scope, refusal));
+}
+
+/**
+ * An operator key whose only member rows in its own workspace are in organizations
+ * below the root: they decide, and give nothing workspace-wide. Say so, because the
+ * same key without a row would be the owner.
+ */
+async function limitedKeyHint(req: Request, tenantId: string, refusal: ScopeRefusal): Promise<string> {
+  if (refusal.basis !== 'none' || !refusal.subject || req.principal?.auth?.kind !== 'env-key' || !req.principal.tenants?.includes(tenantId)) return '';
+  if (!(await subjectHasMemberRow(tenantId, refusal.subject).catch(() => false))) return '';
+  return '. This key has a member row in one organization, which limits it. Give it a role in the workspace itself to lift that.';
 }
 
 /**
@@ -400,8 +439,8 @@ export async function mayManageWebhooksIn(req: Request, tenantId: string): Promi
  * ADR 0755 correction (2026-12-23) — a webhook sends the workspace's events to an
  * address of the registrant's choice, so in a shared workspace `webhooks:manage` is
  * decided by membership whether or not RFC 0049 enforcement is on. An operator key
- * from the host's own environment keeps the posture it has today: it holds no
- * membership row by design (ADR 0601).
+ * from the host's own environment is not asked here: it holds no membership row
+ * by design (ADR 0601).
  */
 function membershipAlwaysDecides(req: Request, tenantId: string, scope: EnforcedProtocolScope): boolean {
   return scope === 'webhooks:manage' && isMultiMemberWorkspace(tenantId) && req.principal?.auth?.kind !== 'env-key';
@@ -431,7 +470,7 @@ async function scopeRefusalIn(req: Request, tenantId: string, scope: EnforcedPro
   // workspaces stay strictly membership-derived (fail-closed) below.
   if (tenantId === tenantOf(req) && isOwnPersonalWorkspace(req)) return null;
   const subject = callerSubject(req);
-  const decision = await decideProtocolAuthorization(tenantId, subject, scope);
+  const decision = await decideCallerScope(req.principal, tenantId, subject, scope);
   // Observable, auditable denial (auth.md §"Decision event" — the SHOULD that
   // feeds the audit log). `subject` is an opaque RFC 0048 id, no PII.
   return decision.allowed ? null : { basis: decision.basis, subject };

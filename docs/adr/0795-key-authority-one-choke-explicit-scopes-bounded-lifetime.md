@@ -306,3 +306,8 @@ Recorded, not fixed here: `cdp/routes.ts` `requireAdmin` passes `{}` to
       the principal, then delete the `apikey:` branch in the resolvers.
 - [ ] Should demo mode's owner fallback exist for ANY non-human principal? Out
       of scope here (LEAK-9 owns it); D1 only stops keys reaching it.
+
+> **CORRECTED 2026-12-25 (ADR 0508 correction):** D1 resolved every key in a personal
+> workspace as its owner. A personal workspace can have members, so a key there now
+> resolves through its maker like any other: the owner's key as the owner, a member's key
+> as that member.

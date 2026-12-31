@@ -149,6 +149,13 @@ describe('slides editor routes (ADR 0310 Phase B)', () => {
     const second = await c.post<CanvasBody>(`${SL(orgId)}/canvases/from-artifact`, { artifactKey });
     expect(second.status).toBe(201);
     expect(second.body.canvasId).toBe(first.body.canvasId);
+    // #4543 — a draft waiting at a gate opens only for whoever may read that gate (here: no run, so nobody).
+    const gateKey = `run-${Date.now()}-${n}:gate`;
+    await persistRunArtifact({
+      tenantId, runId: gateKey.split(':')[0]!, nodeId: 'gate', role: 'gate-preview', now: new Date().toISOString(),
+      output: { artifact: { artifactTypeId: 'canvas.slides', payload: artifactDeck, title: 'Seed' } },
+    });
+    expect((await c.post(`${SL(orgId)}/canvases/from-artifact`, { artifactKey: gateKey })).status).toBe(404);
   });
 
   it('pins the canvas type: an app-builder canvas is a uniform 404 on slides routes', async () => {

@@ -1,6 +1,6 @@
 # ADR 1219 — Media bytes follow-ups: measurement, expiry, ranged reads, a bytes table, Azure
 
-Status: Accepted (P1, P3 implemented; P6a implemented 2026-12-23 (the indexed sweep; the list sweep's removal is P6b); P4 implemented 2026-12-25 (the table and its reader; writes unchanged); P2 recorded (rows only); P5, P7–P9 open)
+Status: Accepted (P1, P3 implemented; P6a implemented 2026-12-23 (the indexed sweep); P6b implemented 2026-12-29 (the list sweep deleted, see "P6b, as built"); P4 implemented 2026-12-25 (the table and its reader; writes unchanged); P5 implemented 2026-12-29 (writes to the table under `auto` and `table`; the default flipped to `auto` with the user's approval on 2026-12-29, see "Default flip"); P2 recorded (rows only); P7–P9 open)
 Date: 2026-12-03
 Plan tasks: BLOB-1, BLOB-3 (rejected), BLOB-6, BLOB-7, BLOB-8 (recorded), BLOB-9, BLOB-10, BLOB-11
 
@@ -137,6 +137,65 @@ bytes in `host_ext_kv` for good. That is the common case, not the edge case.
 The bytes still sit in the database backup. The table removes them from every
 scan, list and JSONB copy of the feature store, which is the measured harm.
 
+> **P5, as built (2026-12-29, branch `feat/adr1219-p5-media-bytes-table`).**
+> Release N was 0.28.0 (27 Dec), the first release carrying the `'table'`
+> reader; this ships in the release after it.
+>
+> - **`auto` now resolves to `blob` with a durable backend, else `table`;**
+>   `table` is a new explicit value.
+> - **The default stays `inline` (decision taken without the user, recorded
+>   here).** ADR 1168's review H1 deferred the flip to `auto` "to the next
+>   release", and nothing did it. D6 needs it: with `inline` as the default,
+>   "no media write stores bytes in a row unless the operator set `inline`" is
+>   false on every install that set nothing. But the flip is a production data
+>   move: a 2026 data assessment found `OPENWOP_MEDIA_BYTES` unset on five
+>   production white-label backends (openwop-dev was switched to `auto` by hand,
+>   with the user's approval, on 2026-12-10). On their next deploy the flip
+>   would start moving their media to object storage or the table. Production
+>   data writes need the user's yes, so the flip is a one-line follow-up,
+>   parked for that decision, and D6 stays open until it lands.
+> - **`table` and `auto` fall back to inline when the storage has no
+>   `mediaBytesPut`/`mediaBytesGet`** (a custom adapter), rather than lose a
+>   write. Both shipped adapters have them.
+> - **Write order:** object, else table, then the row that points at it. A
+>   failed or refused object write goes to the table (the D3 fallback), and a
+>   failed table write goes inline with `media_table_put_failed` logged.
+> - **`media-bytes-to-table`** (registered on every host, applies only while the
+>   target is `table`): write the table row, read it back and compare bytes,
+>   then compare-and-swap the pointer. A row that lost the swap and no longer
+>   points at the table has the table row just written deleted, so a raced
+>   delete leaves nothing behind. Listed in `releases.next.json`.
+> - **`media-bytes-to-object-storage` moves `'table'` rows too,** reading the
+>   bytes from the table, and deletes the table row after the swap. Its
+>   `remaining` counts inline and table rows.
+> - **Data Health:** `media-bytes` gains `moving-to-table` (deep) and
+>   `target-table` (shallow), both `info`, in four locales.
+> - **Release notes:** `releases.next.json` carries the operator line: set
+>   `auto` or `table` only on an install that will not roll back past 0.28.0.
+> - **Tests:** `adr1168-media-bytes-in-blob.test.ts` cases 6 (the default stays
+>   inline; `auto` with no object store means the table), 13 (a table row moves to object storage and its table row is
+>   deleted), 14 (a failed object write goes to the table) and 15 (the table
+>   conversion: a read-back mismatch keeps the inline copy; a raced row keeps
+>   its bytes and leaves no table row; expired rows go; idempotent). Sabotage:
+>   skip the read-back comparison, and case 15 goes red.
+
+> **CORRECTED 2026-12-29 — Default flip: `OPENWOP_MEDIA_BYTES` now defaults to
+> `auto` (branch `feat/adr1219-media-default-auto`).** The user approved the
+> flip the bullet above parked, knowing the five production white-labels that
+> never set the variable will start moving their media on their next deploy.
+> - **What changes:** an unset variable behaves as `auto`: object storage where
+>   a durable backend is selected, else the `media_bytes` table, and the two
+>   conversions move older rows there. `inline` is still honoured when set.
+> - **Rollback floor:** an install that upgrades past this change must not roll
+>   back past 0.28.0 (the first release that reads `'table'` rows). The operator
+>   line in `releases.next.json` says so, and says how to keep the old
+>   behaviour (`OPENWOP_MEDIA_BYTES=inline` before upgrading).
+> - **D6 closes:** no media write stores bytes in a row unless the operator set
+>   `inline`.
+> - **Test:** `adr1168-media-bytes-in-blob.test.ts` case 6 now pins the default
+>   to `auto` and an unset variable to the `auto` target. Sabotage: set the
+>   default back to `inline`, and case 6 goes red.
+
 ### D4 — BLOB-6: indexed row expiry replaces the list-every-row sweep; bucket lifecycle rules are a backstop only
 
 Bucket lifecycle rules cannot be the expiry mechanism:
@@ -166,6 +225,28 @@ Decision:
 4. **Optional backstop, documented, not required:** a lifecycle rule that
    deletes objects under `__openwop_media_bytes__/` only when **noncurrent** or
    after an aborted multipart upload. It never deletes a current object.
+
+> **P6b, as built (2026-12-29, branch `feat/adr1219-p6b-drop-list-sweep`).**
+> `sweepExpiredMediaAssets`, its 10-minute throttle and the call in
+> `storeMediaAsset` are deleted. P6a shipped in 0.27.0 and ran through 0.28.0,
+> which is D4 step 3's "one release".
+>
+> - **No `requiresBackfills` gate, by decision.** Gating on `kv-expiry-stamp`
+>   would need a required stop at or after 0.27.0, and neither 0.27.0 nor
+>   0.28.0 is one. It is not needed for safety: a row the stamp has not reached
+>   yet leaves when the stamp reaches it (an expired stamp is swept within the
+>   hour) or when it is read after expiry. The cost of an unfinished stamp is
+>   delay, never a lost or wrongly kept file.
+> - **Behaviour change, in `releases.next.json`:** with
+>   `OPENWOP_ROW_EXPIRY_SWEEP=off` or `report`, media now expires only on read.
+>   Before, the list sweep removed it regardless.
+> - **Hold:** the list sweep ignored legal holds (its census row was `exempt`).
+>   The indexed handler keeps a held tenant's rows, so removing the list sweep
+>   also removes the one media delete path that did not check a hold.
+> - **Ratchets:** `adr1180-durable-list-ratchet` loses one `list()` site
+>   (`inMemorySurfaces.ts` 4 → 3, ceiling 330 → 329), and the lane's row leaves
+>   `destructive-lane-census`. Coverage of the remaining path is
+>   `adr1219-media-fold.test.ts` 8–9.
 
 ### D5 — BLOB-7: a host-internal ranged read
 
@@ -332,7 +413,7 @@ does to stay under the cap:
 | P2 | D1: record the production reading in this ADR | none (a reading). **Blocked on production access** | n/a |
 | P3 | D5: `getRange` on memory, S3, GCS; `readHead` uses it | unit test counts bytes fetched for a 4 MB asset (≤ the prefix); sabotage: `readHead` calls `get` | revert; fallback path is the old one |
 | P4 | D3 release N: migration, storage methods, `'table'` reader, Data Health codes | shared spec on SQLite and pg-mem, plus `-postgres-live`: put, get, range, fold, teardown. Sabotage: drop `tenant_id` from the table and teardown leaves rows | revert before N+1; no row points at the table yet |
-| P5 | D3 release N+1: `auto` → `table`, fallback to table, `media-bytes-to-table` | conversion test (read-back, raced row, resume); sabotage: skip the read-back | `OPENWOP_MEDIA_BYTES=inline`; moved rows stay readable |
+| P5 | D3 release N+1: `auto` → `table`, fallback to table, `media-bytes-to-table` (**implemented 2026-12-29**) | conversion test (read-back, raced row, resume); sabotage: skip the read-back | `OPENWOP_MEDIA_BYTES=inline`; moved rows stay readable |
 | P6 | D4: `expiresOf` on `media:bytes`, expiry handler, then delete the list sweep. **Needs ADR 1220 D4 and ADR 1221 D1** | expired asset removed with its object by the indexed sweep; sabotage: handler deletes the row only, object remains | re-enable `sweepExpiredMediaAssets` |
 | P7 | D6: remove `media:bytes`, then `media:asset`, from the exempt list | `adr1180-value-cap.test.ts` shrink-only pin; a 1 MB inline put under `enforce` is a 413 | re-add the entry |
 | P8 | D8: Azure adapter and pack switches | unit tests on signing vectors; opt-in live test against Azurite (Docker). **Real Azure run deferred to an install with budget** | unregister the adapter |

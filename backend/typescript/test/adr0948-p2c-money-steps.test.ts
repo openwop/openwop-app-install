@@ -44,6 +44,7 @@ import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { setSecret } from '../src/byok/secretResolver.js';
+import { setServeDefaults } from '../src/host/experiments/serveDefaults.js';
 import { getOrder, markAsPaid, captureSavedPmFromPaidIntent, listChildOrders } from '../src/features/commerce/commerceService.js';
 import { mintOneClickToken } from '../src/features/commerce/oneClickToken.js';
 import { mintFunnelOfferToken, offerParentValid, getOfferDecision, claimOfferDecision, FUNNEL_OFFER_WINDOW_MS } from '../src/features/funnels/offerDecisions.js';
@@ -169,7 +170,7 @@ async function shop() {
     expect(pub?.status, JSON.stringify(pub)).toBe('published');
     return f;
   };
-  return { tenantId, orgId, p, funnel: await mk('A'), other: await mk('B') };
+  return { owner, tenantId, orgId, p, funnel: await mk('A'), other: await mk('B') };
 }
 
 /** A paid funnel parent with the saved card captured the way the webhook does. */
@@ -240,7 +241,8 @@ describe('ADR 0948 P2c — post-purchase offers: once per step, on the reached s
     expect(intentCalls(), 'a replay must not charge again').toBe(1);
     // Accepted routes to thank-you: the downsell is not the reached step.
     expect((await accept(guest, s, orderId, { productId: s.p.down, funnel: { funnelId: s.funnel.funnelId, stepId: 'downsell' }, ft })).status).toBe(404);
-    expect((await decline(guest, s, orderId, { funnel: up, ft })).status, 'no decline after an accept').toBe(404);
+    const late = await decline(guest, s, orderId, { funnel: up, ft });
+    expect([late.status, late.body.details?.code], 'no decline after an accept, and never "nothing was charged"').toEqual([404, 'offer_decided']);
   });
 
   it('a UTM rule on the checkout picks the offer the buyer may take, from the tags the order recorded', async () => {
@@ -255,6 +257,44 @@ describe('ADR 0948 P2c — post-purchase offers: once per step, on the reached s
     // An untagged buyer is on the default path: that same offer is not theirs yet.
     const plain = await paidParent(tagged);
     expect((await accept(plain.guest, tagged, plain.orderId, { productId: s.p.down, funnel: down, ft: plain.ft })).status).toBe(404);
+  });
+
+  // ADR-1326 D1 — the offer walk is told what the public route is told. Sabotage (run,
+  // red): the walk without the device, without the fallback, or without the switch.
+  it('a device rule and an unpublished offer lead the buyer and the offer check to the same step', async () => {
+    const s = await shop(); intentOutcome = 'succeeded'; intentDelayMs = 0;
+    const steps = s.funnel.steps.map((st): FunnelStep => {
+      if (st.stepId === 'checkout') return { ...st, routing: [{ when: { device: ['mobile'] }, goto: 'downsell' }] };
+      return st.stepId === 'upsell' ? { ...st, whenUnavailable: 'downsell' } : st;
+    });
+    const f = await createFunnel({ tenantId: s.tenantId, orgId: s.orgId, createdBy: 'test', name: `Device ${n++}`, steps });
+    await publishFunnel(s.tenantId, s.orgId, f.funnelId);
+    const by = { ...s, funnel: f };
+    const phone = client({ 'user-agent': 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 Mobile Safari/537.36' });
+    const open = async (g: ReturnType<typeof client>, o: { orderId: string; ft: string }, stepId: string) =>
+      (await g.post<Body & { open?: boolean }>(store(s.orgId, `/orders/${encodeURIComponent(o.orderId)}/funnel-offer`), { funnel: { funnelId: f.funnelId, stepId }, ft: o.ft })).body.open;
+    const next = async (g: ReturnType<typeof client>) => (await g.get<{ step?: { stepId: string } }>(`/host/openwop-app/public/${encodeURIComponent(s.orgId)}/funnels/${encodeURIComponent(f.slug)}/next?from=checkout`)).body.step?.stepId;
+    const a = await paidParent(by);
+    expect([await next(phone), await open(phone, a, 'downsell'), await open(phone, a, 'upsell')]).toEqual(['downsell', true, false]);
+    expect([await next(client()), await open(client(), a, 'downsell'), await open(client(), a, 'upsell')]).toEqual(['upsell', false, true]);
+    // On defaults the device rule is off for both.
+    await setServeDefaults(s.tenantId, s.orgId, true, 'test');
+    expect([await next(phone), await open(phone, a, 'upsell')]).toEqual(['upsell', true]);
+    await setServeDefaults(s.tenantId, s.orgId, false, 'test');
+    // The upsell's page goes dark: its fallback is the offer, for both.
+    const upsellPage = f.steps.find((st) => st.stepId === 'upsell')!.pageId;
+    expect((await s.owner.post(`/host/openwop-app/cms/orgs/${encodeURIComponent(s.orgId)}/pages/${upsellPage}/unpublish`)).status).toBe(200);
+    expect([await next(client()), await open(client(), a, 'downsell')]).toEqual(['downsell', true]);
+    // A buyer still looking at the upsell is told so, whichever button they press.
+    stripeCalls = [];
+    const gone = { funnel: { funnelId: f.funnelId, stepId: 'upsell' }, ft: a.ft };
+    for (const r of [await accept(a.guest, by, a.orderId, { productId: s.p.up, ...gone }), await decline(a.guest, by, a.orderId, gone)]) {
+      expect([r.status, r.body.details?.code, r.body.message]).toEqual([404, 'offer_closed', 'This offer is not available now. Nothing was charged for it.']);
+    }
+    expect([intentCalls(), (await listChildOrders(s.tenantId, s.orgId, a.orderId)).length], 'and it is true').toEqual([0, 0]);
+    // Without the order's own capability the answer still tells nothing.
+    expect((await accept(a.guest, by, a.orderId, { productId: s.p.up, ...gone, ft: 'nope' })).body.message).toBe('Order not found.');
+    expect((await accept(a.guest, by, a.orderId, { productId: s.p.down, funnel: { funnelId: f.funnelId, stepId: 'downsell' }, ft: a.ft })).status).toBe(201);
   });
 
   it('decline then accept is refused; the downsell opens; concurrent accepts charge once', async () => {
@@ -325,6 +365,9 @@ describe('ADR 0948 P2c — post-purchase offers: once per step, on the reached s
     expect((await getOfferDecision(s.tenantId, orderId, s.funnel.funnelId, 'upsell'))?.decision).toBe('charging');
     const child = await getOrder(s.tenantId, s.orgId, r.body.orderId!);
     expect(child?.status, 'the child stays for the webhook').toBe('pending');
+    // The charge may have gone through, so a retry must not say that nothing was charged.
+    const retry = await accept(guest, s, orderId, { productId: s.p.up, funnel: up, ft });
+    expect([retry.status, retry.body.details?.code, retry.body.message]).toEqual([404, 'offer_decided', 'This offer was already answered for this order.']);
     // Never a downsell after a possible charge.
     expect((await accept(guest, s, orderId, { productId: s.p.down, funnel: { funnelId: s.funnel.funnelId, stepId: 'downsell' }, ft })).status).toBe(404);
     const h = { 'x-openwop-funnel-order': orderId, 'x-openwop-funnel-offer': ft };

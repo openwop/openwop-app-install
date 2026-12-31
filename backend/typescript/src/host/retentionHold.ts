@@ -91,6 +91,24 @@ export async function listHeldTenantsFrom(storage: Storage): Promise<Set<string>
 }
 
 /**
+ * ADR 1328 D7 — what became of the person's running charges when a hold refused their
+ * erasure. Worst first: `unclear` (the match was not certain, nothing was cancelled),
+ * `failed` (not recorded, ask again), `ask-operator`, `retrying`, `stopped`, `none`.
+ */
+export const HELD_CHARGE_OUTCOMES = ['unclear', 'failed', 'ask-operator', 'retrying', 'stopped', 'none'] as const;
+export type HeldChargeOutcome = (typeof HELD_CHARGE_OUTCOMES)[number];
+
+/** The sentence a refusal adds for each outcome. Only `stopped` says that a charge stopped. */
+export const HELD_CHARGE_TEXT: Record<HeldChargeOutcome, string> = {
+  unclear: 'We could not tell for certain which subscriptions are theirs, so none was cancelled and they may still be charged. Cancel the right one by hand.',
+  failed: 'We could not stop their subscription charges, so they may still be charged. Send the request again.',
+  'ask-operator': 'They have a subscription in a Stripe account this host cannot reach, so they may still be charged. Ask the operator of this host to check it in Stripe.',
+  retrying: 'Their subscription charge could not be stopped yet, so they may still be charged. We keep trying.',
+  stopped: 'Their subscription charges have stopped.',
+  none: 'We found no running subscription for them.',
+};
+
+/**
  * Thrown by a destructive lane that refused because the tenant is under legal
  * hold. A TYPED refusal, not a silent skip: the caller must be able to tell
  * "nothing was deleted because a hold forbids it" from "nothing was deleted
@@ -101,12 +119,15 @@ export class RetentionHoldError extends Error {
   readonly tenantId: string;
   readonly reason: string;
   readonly createdAt: string;
-  constructor(hold: RetentionHoldRecord) {
+  /** Set only when a person's erasure was refused: what happened to their charges. */
+  readonly charges?: HeldChargeOutcome;
+  constructor(hold: RetentionHoldRecord, charges?: HeldChargeOutcome) {
     super(`Tenant ${hold.tenantId} is under legal hold: ${hold.reason}`);
     this.name = 'RetentionHoldError';
     this.tenantId = hold.tenantId;
     this.reason = hold.reason;
     this.createdAt = hold.createdAt;
+    if (charges) this.charges = charges;
   }
 }
 

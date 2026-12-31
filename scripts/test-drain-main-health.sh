@@ -37,6 +37,14 @@ G clone -q "$TMP/origin.git" "$TMP/repo" 2>/dev/null
   cat > scripts/merge-train.sh <<EOF
 #!/usr/bin/env bash
 echo "TRAIN \$*" >> "$TMP/train-called"
+echo "\${OPENWOP_REMOTE_GATE:-unset}" >> "$TMP/train-remote"
+# With $TMP/train-remote-red present and the remote gate on, it is RED on the remote
+# gate for its whole batch, as merge-train.sh is (ADR 0863 D9 P6); locally it is green.
+if [ -e "$TMP/train-remote-red" ] && [ "\${OPENWOP_REMOTE_GATE:-0}" = 1 ]; then
+  echo "merge-train: the train is RED on the remote gate for #\$*. Nothing of it was merged."
+  echo "merge-train: RED, left open: \$(for a in "\$@"; do case "\$a" in [0-9]*) printf '#%s ' "\$a" ;; esac; done)"
+  exit 1
+fi
 # With $TMP/train-whole-red present it leaves its WHOLE batch open and prints the
 # failing files, as merge-train.sh does on a red main (ADR 1253 D6).
 if [ -e "$TMP/train-whole-red" ]; then
@@ -90,7 +98,8 @@ EOF
 chmod +x "$TMP/bin/"*
 export PATH="$TMP/bin:$PATH"
 # A passthrough heavy slot (the real one queues on the machine's live slot).
-printf '#!/usr/bin/env bash\nshift\n[ "$1" = -- ] && shift\nexec "$@"\n' > "$TMP/heavy"
+# It records each owner and the class it was asked for.
+printf '#!/usr/bin/env bash\necho "$1 ${OPENWOP_HEAVY_CLASS:-}" >> "%s/heavy-calls"\nshift\n[ "$1" = -- ] && shift\nexec "$@"\n' "$TMP" > "$TMP/heavy"
 chmod +x "$TMP/heavy"
 
 export HOME="$TMP/home"
@@ -146,6 +155,10 @@ drain
 [ "$(count "$TMP/npm-calls")" = 2 ] && grep -qx "$SHA2" "$TMP/npm-calls" && ok "new main tip → re-checked" || bad "new main tip → re-checked ($(cat "$TMP/npm-calls"))"
 [ "$(count "$TMP/train-called")" = 1 ] && ok "green main → the train is launched ($(cat "$TMP/train-called"))" || bad "green main → train launched; out: $(tail -5 "$TMP/out")"
 [ "$(parked)" = 0 ] && ok "green train → nothing parked" || bad "green train → nothing parked"
+# The check queues as a train, not as `health` (the slot's last class): as `health` it
+# waited up to 1 h 36 m before each train, and once 4 h (2026-12-28).
+grep -q 'main-health train$' "$TMP/heavy-calls" && ! grep -q 'main-health $' "$TMP/heavy-calls" \
+  && ok "the main-health check queues in the slot as a train" || bad "main-health class (calls: $(grep main-health "$TMP/heavy-calls" | sort -u))"
 
 # 4. Same green sha: cached, the train launches without a second check.
 drain
@@ -273,6 +286,27 @@ drain
 OPENWOP_DRAIN_FIXERS=off drain
 [ "$(fixnotes)" = 1 ] && ok "OPENWOP_DRAIN_FIXERS=off → no note" || bad "OPENWOP_DRAIN_FIXERS=off → no note (got $(fixnotes))"
 rm -f "$TMP/train-whole-red"
+
+# 10. ADR 0863 D9 P6 — a several-PR train RED on the remote gate VM (which does not
+# bisect) is re-run once locally, where it can bisect; it is not read as a machine red.
+( cd "$TMP/repo" && echo fz > fz.txt && G add fz.txt && G commit -qm fz && G push -q origin main )
+printf '#!/usr/bin/env bash\necho "$1 ${OPENWOP_HEAVY_CLASS:-}" >> "%s/heavy-calls"\nshift\n[ "$1" = -- ] && shift\nexec "$@"\n' "$TMP" > "$TMP/heavy"
+touch "$TMP/train-remote-red"; : > "$TMP/train-remote"; : > "$TMP/heavy-calls"
+OPENWOP_DRAIN_REMOTE_GATE=demo drain
+[ "$(tr '\n' ' ' < "$TMP/train-remote")" = "1 0 " ] && ok "remote red on a 2-PR train → re-run once with the remote gate off" \
+  || bad "remote red → one local re-run (remote flags per run: $(tr '\n' ' ' < "$TMP/train-remote"); out: $(tail -4 "$TMP/out"))"
+grep -q 're-running the same train locally' "$TMP/out" && ok "...and the log says why" || bad "...the log says why"
+grep -q 'the whole batch was left open' "$TMP/out" && bad "...the remote red was read as a machine red" || ok "...and it is not read as a machine red"
+# The remote attempt does not hold the Mac's slot; the local re-run does (one slot call).
+[ "$(grep -c '^drain:demo ' "$TMP/heavy-calls")" = 1 ] && ok "the remote train ran outside the slot; only the local re-run took it" \
+  || bad "slot calls for the train: $(grep -c '^drain:demo ' "$TMP/heavy-calls") (want 1: $(tr '\n' ';' < "$TMP/heavy-calls"))"
+rm -f "$TMP/train-remote-red"
+# The VM is per repo: a repo not named in OPENWOP_DRAIN_REMOTE_GATE gates locally,
+# even with a machine-wide OPENWOP_REMOTE_GATE=1 in the drain's environment.
+: > "$TMP/train-remote"
+OPENWOP_REMOTE_GATE=1 OPENWOP_DRAIN_REMOTE_GATE=other drain
+[ "$(tr '\n' ' ' < "$TMP/train-remote")" = "0 " ] && ok "a repo not named for the remote gate trains locally" \
+  || bad "unnamed repo → local (flags: $(tr '\n' ' ' < "$TMP/train-remote"))"
 
 echo
 if [ "$fail" -eq 0 ]; then echo "drain main-health: ${pass}/${pass} passed"; else echo "drain main-health: ${pass} passed, ${fail} FAILED"; fi

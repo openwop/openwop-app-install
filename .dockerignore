@@ -72,7 +72,8 @@ test-results
 .vscode
 
 # Local env files — secrets must never enter a build context. No negation here:
-# this Dockerfile builds the BACKEND only, and frontend/react/.env.production is
-# consumed by `vite build` on the host, never inside the image.
-.env
-.env.*
+# the root Dockerfile builds the BACKEND only, and the compose pack's page image writes
+# its own frontend/react/.env.production from build args. `**/`: a bare `.env` matches
+# the context root alone, and the real ones live in deploy/compose/ and backend/typescript/.
+**/.env
+**/.env.*

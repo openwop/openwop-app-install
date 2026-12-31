@@ -24,6 +24,25 @@ this ADR's engine phases), ADR 1253 (prove-once pipeline; R5 waits for it).
 > The phase plan is Revision 1's R0–R8. The original P0–P6 table is kept below for the
 > reasoning trail.
 
+> **CORRECTED 2026-12-28 (user decision: "port this ASAP"): the remote gate goes to
+> tracegate-ci, ahead of the factory.** The user asked for a GCP build server as a
+> tracegate-ci option. The factory (R5) waits on ADR 1253, so the remote gate no longer
+> waits for it. It is split along the line the Remote gate row below already drew:
+>
+> - **Engine (tracegate-ci):** the generic half: job frames and journal, source bundles,
+>   payload pinning, the SSH transport with its pinned host key and forced command, the
+>   worker, supervisor and result validation, and a train option to gate remote-first
+>   with a bounded fallback to local. It makes no cloud call. This keeps the engine's
+>   "never talks to a cloud" promise.
+> - **Provider plugin:** GCE start/stop, the IAP tunnel and the budget-disabled flag,
+>   loaded only when configured. It is the second tracegate-ci PR, outside the engine
+>   core.
+> - **Kit (openwop-app):** the install and gate commands (three `npm ci`s, `npm run ci`)
+>   as config, then thin wrappers in place of `scripts/remote-gate*` once a released
+>   tracegate-ci carries both halves.
+>
+> `gate-pool.*` (ADR 1233, never enabled) is not part of this move.
+
 ## Decision (summary)
 
 The tooling that gates, merges and deploys our six repos is one tangle inside

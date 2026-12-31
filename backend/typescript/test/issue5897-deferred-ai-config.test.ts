@@ -150,6 +150,12 @@ describe('issue #5897 — resolveNodeConfig', () => {
     expect('model' in out).toBe(false);
   });
 
+  it('passes null for an unbound key the node asked to keep, and only for that key', () => {
+    const config = { approvers: { type: 'variable', variableName: 'who' }, model: { type: 'variable', variableName: 'm' } };
+    expect(resolveNodeConfig(config, {}, ['approvers', 'quorum'])).toEqual({ approvers: null });
+    expect(resolveNodeConfig(config, { who: ['user:a'] }, ['approvers'])).toEqual({ approvers: ['user:a'] });
+  });
+
   it('returns the same object when nothing needs resolving, and still interpolates {{inputs.X}}', () => {
     const plain = { provider: 'anthropic', n: 2 };
     expect(resolveNodeConfig(plain, { a: 1 })).toBe(plain);

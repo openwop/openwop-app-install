@@ -398,3 +398,13 @@ export async function deleteClientContextRows(tenantId: string, orgId: string): 
   const sources = (await sourcesStore.delete(`${tenantId}::${orgId}`)) ? 1 : 0;
   return { snapshots: n, sources };
 }
+
+/** ADR 1227 P5 (PRV-7) — the client context snapshots and their sources, through each store's tenant index with the tenant
+ *  re-checked on every row. Read only. */
+export async function exportClientContextRows(tenantId: string): Promise<{ clientContextSnapshots: ClientContextSnapshot[]; clientContextSources: ClientContextSources[] }> {
+  if (!tenantId) return { clientContextSnapshots: [], clientContextSources: [] };
+  return {
+    clientContextSnapshots: (await snapshots.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId),
+    clientContextSources: (await sourcesStore.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId),
+  };
+}

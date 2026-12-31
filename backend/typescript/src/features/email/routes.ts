@@ -17,7 +17,8 @@ import { VENDOR_ROOT } from '../../middleware/protocolVersion.js';
 import { checkEntitlement } from '../../host/entitlementSeam.js';
 import { CONTACT_STAGES, getContact, resolveContactSurvivor, type ContactStage } from '../crm/contactsService.js';
 import { dropHeld, sendHeldAgain } from './unconfirmedSends.js';
-import { getConsent, mergeConsentCategories, fullMarketingOptOut, isErasureTombstoned, assertNotErased } from '../consent/consentService.js';
+import { getConsent, mergeConsentCategories, fullMarketingOptOut, isErasureTombstoned, assertNotErased, recordOwnYes } from '../consent/consentService.js';
+import { endEveryOwnYes, endOwnYes } from '../consent/clientChannelConsent.js';
 
 /** The channels the EMAIL preference-center page manages. Deliberately NOT the
  *  full `MARKETING_CHANNELS`: `marketing.whatsapp` (ADR 0394) is strict
@@ -25,7 +26,9 @@ import { getConsent, mergeConsentCategories, fullMarketingOptOut, isErasureTombs
  *  umbrella-prefilled checkbox here would misstate the gate. */
 const PREFERENCE_CHANNELS = ['email', 'sms', 'push'] as const;
 type PreferenceChannel = (typeof PREFERENCE_CHANNELS)[number];
-import { addSuppression, suppressionBlocksSend } from '../crm/suppressionService.js';
+import { addSuppression } from '../crm/suppressionService.js';
+import { contactAddresses, keepRefusalFor, liftKeptRefusals, standingRefusal } from '../crm/refusalsOnDelete.js';
+import { campaignClientOf } from '../../host/campaignClients.js';
 import {
   listTemplates, getTemplate, createTemplate, updateTemplate, deleteTemplate, type EmailBodyFormat,
   listTemplateVersions, getTemplateVersion, restoreTemplateVersion, templateVersionOf, emailApprovalGateOn, emailWarmupOn, setEmailApprovers, assertSendAllowed,
@@ -40,7 +43,7 @@ import { diffText } from '../../host/textDiff.js';
 import { resolveEligibleApprovers } from '../../host/approverResolution.js';
 import { refuseLastingAccess } from '../../host/recentAuth.js';
 import { submitForReview, withdrawReview } from './sendApproval.js';
-import { setTopicOptOut, listTopicOptOuts, deleteTopicOptOutsForTopic } from '../consent/topicOptOuts.js';
+import { setTopicOptOut, clearAddressTopicOptOut, listTopicOptOuts, deleteTopicOptOutsForTopic } from '../consent/topicOptOuts.js';
 
 /** ADR 0256 — narrow an untrusted body field to a known body format (else undefined). */
 const parseFormat = (v: unknown): EmailBodyFormat | undefined => (v === 'markdown' ? 'markdown' : v === 'text' ? 'text' : v === 'sms' ? 'sms' : undefined);
@@ -834,11 +837,9 @@ export function registerEmailRoutes(deps: RouteDeps): void {
       const locale = resolvePublicLocale(req.headers['accept-language']);
       const row = await resolvePreferencesToken(req.params.token);
       if (!row) { log.info('public token refused', { kind: 'preferences' }); sendPublicError(res, 404, 'unknownPreferencesLink', locale); return; }
-      // Prefill: the per-channel specific when the record carries one, else the
-      // `marketing` umbrella (exactly the `isAllowed` record-resolution rule).
-      const rec = await getConsent(row.tenantId, row.contactId);
+      const { effective } = await channelViewFor(row);
       const current = {} as Record<PreferenceChannel, boolean>;
-      for (const ch of PREFERENCE_CHANNELS) current[ch] = (rec?.categories[`marketing.${ch}`] ?? rec?.categories.marketing) === true;
+      for (const ch of PREFERENCE_CHANNELS) current[ch] = effective(ch);
       const topicView = await topicViewFor(row);
       res.status(200).type('html').send(renderPreferencesPage(req.params.token, current, 'form', publicPageBundle(locale), locale, topicView));
     } catch (err) { next(err); }
@@ -850,6 +851,7 @@ export function registerEmailRoutes(deps: RouteDeps): void {
       if (!sameOriginOrAbsent(req)) { sendPublicError(res, 403, 'crossOriginRejected', locale); return; }
       const row = await resolvePreferencesToken(req.params.token);
       if (!row) { log.info('public token refused', { kind: 'preferences' }); sendPublicError(res, 404, 'unknownPreferencesLink', locale); return; }
+      const saidAt = new Date().toISOString();
       const body = (req.body ?? {}) as Record<string, unknown>;
       const on = (k: string): boolean => { const v = body[k]; return v === 'on' || v === 'true' || v === '1'; };
       const choice = { email: on('email'), sms: on('sms'), push: on('push') };
@@ -867,16 +869,16 @@ export function registerEmailRoutes(deps: RouteDeps): void {
       // opt-out), so a forwarded newsletter or a years-old archive used to re-grant
       // marketing consent AND clear the erasure tombstone. "Effective" is the
       // `isAllowed` rule: the channel specific, else the umbrella, else off.
-      const stored = await getConsent(row.tenantId, row.contactId);
-      const effective = (ch: PreferenceChannel): boolean =>
-        (stored?.categories[`marketing.${ch}`] ?? stored?.categories.marketing ?? false) === true;
+      const { effective, clientOrgId, elsewhere, addresses, standing } = await channelViewFor(row);
       const widening = PREFERENCE_CHANNELS.some((ch) => choice[ch] && !effective(ch)) || topicWidening;
+      const ageMs = Date.now() - Date.parse(row.createdAt);
+      const fresh = Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= preferenceWidenMs();
       if (widening) {
-        const ageMs = Date.now() - Date.parse(row.createdAt);
-        const fresh = Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= preferenceWidenMs();
         let refused: 'refused-stale' | 'refused-suppressed' | 'refused-erased' | null = fresh ? null : 'refused-stale';
         if (!refused && !row.email) refused = 'refused-suppressed'; // no address on the row ⇒ the suppression leg cannot run
-        if (!refused && row.email && (await suppressionBlocksSend(row.tenantId, row.email)) !== 'clear') refused = 'refused-suppressed';
+        if (!refused && row.email && (await standingRefusal(row.tenantId, undefined, 'email', [row.email])) === 'blocked') refused = 'refused-suppressed';
+        // The same for one client's row: only the copy of an earlier no ends with this yes.
+        if (!refused && ((topicWidening && standing.email === 'blocked') || PREFERENCE_CHANNELS.some((ch) => choice[ch] && !effective(ch) && standing[ch] === 'blocked'))) refused = 'refused-suppressed';
         if (!refused && ((await isErasureTombstoned(row.tenantId, row.contactId)) || (row.email ? await isErasureTombstoned(row.tenantId, row.email) : false))) refused = 'refused-erased'; // ADR 0657 D7 — the truth, and no instruction nobody can honour
         if (refused) {
           log.info('preference-center re-grant refused', { tenantId: row.tenantId, reason: refused, fresh });
@@ -912,7 +914,10 @@ export function registerEmailRoutes(deps: RouteDeps): void {
       // (`isAllowed` prefers the specific), i.e. an opt-out that does not opt
       // out.
       try {
-        await mergeConsentCategories({
+        // ADR 0905 (correction 2026-12-23) — the contact is with another client, whose consent this
+        // is now. This link speaks for its own sender only, which keeps the no below.
+        if (elsewhere) await assertNotErased(row.tenantId, row.contactId);
+        else await mergeConsentCategories({
           tenantId: row.tenantId,
           subjectKey: row.contactId,
           categories: anyOn
@@ -946,8 +951,47 @@ export function registerEmailRoutes(deps: RouteDeps): void {
           await setTokenTopicOptOut(row, topicView.orgId, t.topicId, !want);
         }
       }
+      // ADR 0905 — email on, from a fresh link, is the person's own yes to this link's sender: the
+      // link reached this address. It is recorded for that sender, and ends the kept copy of their
+      // earlier no: the client's own, or the workspace-wide one when the sender is no client and
+      // the contact is with none. A text yes is not theirs to prove here (START does). Whatever
+      // still stops a channel they turned on is read back: the page never says saved over it.
+      let stillStopped = false;
+      if (choice.email && fresh && row.email) {
+        try {
+          await recordOwnYes({ tenantId: row.tenantId, orgId: row.orgId, channel: 'email', address: row.email, source: `preference-center:${row.campaignId}`, at: saidAt });
+          if (clientOrgId || !elsewhere) await liftKeptRefusals(row.tenantId, clientOrgId, 'email', addresses.email, saidAt);
+        } catch (e) { log.warn('preference-center own yes not recorded', { error: e instanceof Error ? e.message : String(e) }); }
+      }
+      if (ADDRESSED_CHANNELS.some((ch) => choice[ch])) {
+        const { standing: after } = await channelViewFor(row);
+        stillStopped = ADDRESSED_CHANNELS.some((ch) => choice[ch] && after[ch] !== 'clear');
+      }
       let overlayFailed = false;
-      if (!anyOn && row.email) {
+      // Left off here, even if it already showed as off: their yes to this sender ends. All off
+      // on the workspace's own link is a no to every sender, by text too (the row written below
+      // ends the email ones).
+      try {
+        for (const ch of ADDRESSED_CHANNELS) if (!choice[ch]) for (const address of addresses[ch]) await endOwnYes(row.tenantId, row.orgId, ch, address);
+        if (!anyOn && !clientOrgId && !elsewhere) for (const number of addresses.sms) await endEveryOwnYes(row.tenantId, 'sms', number);
+      } catch (e) {
+        overlayFailed = true;
+        log.warn('preference-center own yes not ended', { error: e instanceof Error ? e.message : String(e) });
+      }
+      if (elsewhere && row.orgId) {
+        for (const ch of ADDRESSED_CHANNELS) {
+          // Only what this person turned off here; with everything off, every channel.
+          if (choice[ch] || (anyOn && !effective(ch))) continue;
+          try { await keepRefusalFor(row.tenantId, row.orgId, ch, addresses[ch]); }
+          catch (e) {
+            overlayFailed = true;
+            log.warn('preference-center client refusal not kept', { error: e instanceof Error ? e.message : String(e) });
+          }
+        }
+        // A channel ticked here that this sender still may not use is not "saved".
+        const now = await channelViewFor(row);
+        if (PREFERENCE_CHANNELS.some((ch) => choice[ch] && !now.effective(ch))) stillStopped = true;
+      } else if (!anyOn && row.email) {
         // All channels off = an unsubscribe: mirror `recordUnsubscribe`'s
         // operational overlay (idempotent upsert; removal is an operator act
         // via the authed suppression API — consent alone doesn't un-suppress).
@@ -966,7 +1010,7 @@ export function registerEmailRoutes(deps: RouteDeps): void {
       // durable write that did not land is not a 2xx. (NOT a machine-caller
       // argument: nothing but a human browser ever posts here. See /u above.)
       res.status(overlayFailed ? 503 : 200).type('html')
-        .send(renderPreferencesPage(req.params.token, choice, overlayFailed ? 'partial' : 'saved', publicPageBundle(locale), locale, await topicViewFor(row)));
+        .send(renderPreferencesPage(req.params.token, choice, overlayFailed ? 'partial' : stillStopped ? 'stopped' : 'saved', publicPageBundle(locale), locale, await topicViewFor(row)));
     } catch (err) { next(err); }
   });
 }
@@ -1138,7 +1182,43 @@ function preferenceWidenMs(): number { const n = Number(process.env.OPENWOP_EMAI
 
 /** ADR 0905 D7 — the token's org topics + the recipient's opt-outs among them. */
 interface TopicView { orgId: string | null; topics: { topicId: string; name: string; description?: string }[]; optedOut: Set<string> }
-interface PreferenceTopicOwner { tenantId: string; campaignId: string; contactId: string; orgId?: string }
+interface PreferenceTopicOwner { tenantId: string; campaignId: string; contactId: string; orgId?: string; email?: string }
+/** The channels a suppression row can stop, and so the ones the page has to check. */
+const ADDRESSED_CHANNELS = ['email', 'sms'] as const;
+
+/**
+ * What the page shows and what a submit is compared with. A channel is on when consent says so
+ * (the channel's own answer, else the `marketing` umbrella, the `isAllowed` rule) and no copy of
+ * an earlier no still stops this link's client: shown as off, ticking it is a real yes.
+ * `elsewhere`: the contact is with another client than the org this link names, or with none
+ * while that org is one. The page then says what THIS link's sender may still send: nothing by
+ * push (no address to keep), and nothing it has any stop for.
+ */
+async function channelViewFor(row: { tenantId: string; contactId: string; orgId?: string; email?: string }): Promise<{
+  effective: (ch: PreferenceChannel) => boolean;
+  clientOrgId: string | undefined;
+  elsewhere: boolean;
+  addresses: Record<(typeof ADDRESSED_CHANNELS)[number], string[]>;
+  standing: Record<PreferenceChannel, 'clear' | 'kept' | 'blocked'>;
+}> {
+  const stored = await getConsent(row.tenantId, row.contactId);
+  const clientOrgId = row.orgId && (await campaignClientOf(row.tenantId, row.orgId)) ? row.orgId : undefined;
+  const contact = await resolveContactSurvivor(row.tenantId, row.contactId);
+  const addresses = { email: row.email ? [row.email] : [], sms: contact ? contactAddresses(contact, 'sms') : [] };
+  const standing = {
+    email: await standingRefusal(row.tenantId, clientOrgId, 'email', addresses.email),
+    sms: await standingRefusal(row.tenantId, row.orgId, 'sms', addresses.sms), // a text's sender is always one org
+    push: 'clear' as const,
+  };
+  const holder = contact?.orgId && (await campaignClientOf(row.tenantId, contact.orgId)) ? contact.orgId : undefined;
+  // A link from before links named an org says nothing about who sent it: it stays the workspace's.
+  const elsewhere = !!row.orgId && !!contact && holder !== clientOrgId;
+  const stops = (ch: PreferenceChannel): boolean => (elsewhere ? ch === 'push' || standing[ch] !== 'clear' : standing[ch] === 'kept');
+  const effective = (ch: PreferenceChannel): boolean =>
+    (stored?.categories[`marketing.${ch}`] ?? stored?.categories.marketing ?? false) === true && !stops(ch);
+  return { effective, clientOrgId, elsewhere, addresses, standing };
+}
+
 async function topicViewFor(row: PreferenceTopicOwner): Promise<TopicView> {
   // A legacy token has channel authority only. Never borrow topic authority from
   // a campaign id that can be deleted and recreated in a different workspace.
@@ -1162,12 +1242,16 @@ async function setTokenTopicOptOut(row: PreferenceTopicOwner, orgId: string, top
     // A merge may finish between resolution and the topic write, after its own
     // fold already ran. Follow the current owner again before reporting saved.
     const after = await resolveContactSurvivor(row.tenantId, row.contactId);
-    if (after?.contactId === recipient.contactId) return;
+    if (after?.contactId === recipient.contactId) {
+      // Opting back in also ends the refusal an earlier, deleted contact left under the address.
+      if (!optedOut) await clearAddressTopicOptOut(row.tenantId, orgId, topicId, [...contactAddresses(recipient, 'email'), ...(row.email ? [row.email] : [])]);
+      return;
+    }
   }
   throw new OpenwopError('conflict', 'The recipient changed concurrently; retry the preference update.', 409);
 }
 
-function renderPreferencesPage(token: string, current: Record<PreferenceChannel, boolean>, state: 'form' | 'saved' | 'partial' | 'refused-stale' | 'refused-suppressed' | 'refused-erased', t: PublicPageT, locale: string, topicView?: TopicView): string {
+function renderPreferencesPage(token: string, current: Record<PreferenceChannel, boolean>, state: 'form' | 'saved' | 'partial' | 'stopped' | 'refused-stale' | 'refused-suppressed' | 'refused-erased', t: PublicPageT, locale: string, topicView?: TopicView): string {
   const action = `${VENDOR_ROOT}/public-email/p/${escapeHtml(encodeURIComponent(token))}`;
   const topicRows = (topicView?.topics ?? []).map((tp) => `
       <label style="display:flex;align-items:flex-start;gap:10px;padding:10px 12px;border:1px solid #d5d5d5;border-radius:8px;cursor:pointer">
@@ -1201,6 +1285,7 @@ ${PUBLIC_PAGE_STYLE}
     <p style="margin:0 0 18px;color:#555;font-size:0.925rem">${escapeHtml(t('preferencesLede'))}</p>
     ${state === 'saved' ? `<p role="status" style="margin:0 0 16px;padding:10px 12px;border-radius:8px;background:#eef6ee;border:1px solid #bcd9bc;color:#1e4620;font-size:0.925rem">${escapeHtml(t('preferencesSaved'))}</p>` : ''}
     ${state === 'refused-stale' || state === 'refused-suppressed' || state === 'refused-erased' ? `<p role="alert" style="margin:0 0 16px;padding:10px 12px;border-radius:8px;background:#fdecea;border:1px solid #f2b8b5;color:#7a1c17;font-size:0.925rem">${escapeHtml(t(state === 'refused-stale' ? 'preferencesRefusedStale' : state === 'refused-erased' ? 'preferencesRefusedErased' : 'preferencesRefusedSuppressed'))}${state === 'refused-erased' ? '' : ` ${escapeHtml(t('preferencesRefusedNextStep'))}`}</p>` : ''}
+    ${state === 'stopped' ? `<p role="alert" style="margin:0 0 16px;padding:10px 12px;border-radius:8px;background:#fdecea;border:1px solid #f2b8b5;color:#7a1c17;font-size:0.925rem">${escapeHtml(t('preferencesStopped'))} ${escapeHtml(t('preferencesRefusedNextStep'))}</p>` : ''}
     ${state === 'partial' ? `<p role="alert" style="margin:0 0 16px;padding:10px 12px;border-radius:8px;background:#fdecea;border:1px solid #f2b8b5;color:#7a1c17;font-size:0.925rem">${escapeHtml(t('preferencesPartial'))}</p>` : ''}
     <form method="post" action="${action}" style="display:flex;flex-direction:column;gap:10px">
       <fieldset style="border:0;padding:0;margin:0;display:flex;flex-direction:column;gap:10px">

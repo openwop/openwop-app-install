@@ -20,6 +20,20 @@ declare module '*vendor.myndhyve.ads-image-generate/index.mjs' {
 }
 // UX_UPGRADE-cad R2 (CAD2-B1) — the render node's normalizer silently dropped
 // three editable solid fields; this is the declaration its regression test uses.
+// ADR 1251 — the twin3d render node (cases in artifact-created-emission.test.ts).
+declare module '*feature.twin3d.nodes/index.mjs' {
+  export function render(ctx: { inputs: Record<string, unknown> }): Promise<{
+    status: string;
+    outputs: { artifact: { artifactTypeId: string; title: string; payload: { view: unknown; scenario: unknown } } };
+  }>;
+}
+// ADR 1251 — node facts derived from the vendored openflow3d twin schema.
+declare module '*feature.twin3d.nodes/twinSchemaFacts.mjs' {
+  export const OPENFLOW3D: { version: string; commit: string };
+  export const NODE_KINDS: readonly string[];
+  export const VIEW_KEYS: readonly string[];
+  export const ARTIFACT_TYPES: readonly string[];
+}
 declare module '*feature.cad.nodes/index.mjs' {
   export function render(ctx: unknown): Promise<{
     status: string;

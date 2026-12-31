@@ -642,3 +642,10 @@ export async function exportSubjectBounceCount(tenantId: string, address: string
   const row = await softCounts.get(softKey(tenantId, address.toLowerCase())).catch(() => null);
   return row ? [row] : [];
 }
+
+/** ADR 1227 P5 (PRV-7) — the bounce webhook registrations (the signing secret lives in the secret store and is not here). Through the tenant index, tenant re-checked on
+ *  every row. Read only. */
+export async function exportEmailWebhookConfigs(tenantId: string): Promise<EmailWebhookConfig[]> {
+  if (!tenantId) return [];
+  return (await store.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
+}

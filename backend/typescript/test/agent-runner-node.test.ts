@@ -26,6 +26,7 @@ import { effectiveToolAllowlist } from '../src/host/agentToolAllowlistService.js
 import { openStorage } from '../src/storage/index.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import { createRosterEntry } from '../src/host/rosterService.js';
+import { registerFeatureAgentTool } from '../src/host/agentToolProvider.js';
 import type { AiCallRequest, AiCallResult, NodeContext } from '../src/executor/types.js';
 
 /** A fully-typed NodeContext (every required member), overridable per case. */
@@ -182,4 +183,37 @@ describe('agent-runner node — ADR 0458 P2 sim confinement + structured result'
     expect(outputs.agentId, 'the dispatched agent is the one the roster entry wraps').toBe('test.roster-wrapped');
   });
 
+  it('hands a tool the owner\'s personal workspace, as chat and voice do', async () => {
+    const PROBE = 'openwop:test.runner-scope-probe';
+    const seen: Array<{ actingUserId?: string | undefined; personalTenant?: string | undefined }> = [];
+    registerFeatureAgentTool({
+      contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'read',
+      def: { name: PROBE, description: 'Records the scope it is called with.', inputSchema: { type: 'object' } },
+      run: async (_input, scope) => {
+        seen.push({ actingUserId: scope.actingUserId, personalTenant: scope.personalTenant });
+        return { content: 'ok' };
+      },
+    });
+    registry.register({
+      agentId: 'test.scope-probe', persona: 'Scope Probe', modelClass: 'chat', systemPrompt: 'p',
+      packName: 'test', packVersion: '0', toolAllowlist: [PROBE],
+    });
+    const runAs = async (over: Partial<NodeContext>): Promise<void> => {
+      let round = 0;
+      const out = await agentRunnerNode.execute(nodeCtx({
+        config: { offerTools: [PROBE] },
+        inputs: { agentId: 'test.scope-probe', task: 'look', credentialRef: 'managed:openwop-free' },
+        callAI: async () => ({ data: 'done' }),
+        callAIWithTools: async () => (round++ === 0 ? { content: '', toolCalls: [{ id: 'p1', name: PROBE, input: {} }] } : { content: 'done', toolCalls: [] }),
+        ...over,
+      }));
+      expect(out.status, JSON.stringify(out)).toBe('success');
+    };
+    await runAs({ runId: 'run-scope-own', tenantId: 'user:scope-probe', actingUserId: 'u-scope', personalTenant: 'user:scope-probe' });
+    await runAs({ runId: 'run-scope-none', actingUserId: 'u-scope' });
+    expect(seen).toEqual([
+      { actingUserId: 'u-scope', personalTenant: 'user:scope-probe' },
+      { actingUserId: 'u-scope', personalTenant: undefined },
+    ]);
+  });
 });

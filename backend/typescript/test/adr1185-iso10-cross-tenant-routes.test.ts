@@ -79,12 +79,27 @@ import { seedWorkforceEntities } from '../src/host/workforceService.js';
 import { issueApiKey } from '../src/features/developer-keys/apiKeyService.js';
 import { upsertCommitmentBySource, contentHashOf, recordMeeting } from '../src/features/assistant/assistantService.js';
 import { enqueueActionWithApproval } from '../src/host/actionQueue/approval.js';
+import { deterministicHookId, emitCandidateHooks } from '../src/features/campaign-brief/hookBankService.js';
+import { orders as connectOrders } from '../src/features/commerce-connect/stores.js';
+import { generateInvoice } from '../src/features/billing/billingService.js';
+import { createEpisode, createEpisodeProfile, createSpeakerProfile } from '../src/features/podcasts/podcastsService.js';
+import { registerJob } from '../src/host/schedulingService.js';
+import { personSubject } from '../src/host/subject.js';
+import { upsertA2aTask } from '../src/host/a2aTaskStore.js';
+import { putCompatEndpoint } from '../src/host/compatEndpoints.js';
+import { createSyncSource } from '../src/features/knowledge-sync/knowledgeSyncService.js';
+import { putSuggestion } from '../src/features/builder-pair/pairStores.js';
+import { createCap } from '../src/features/campaign-intel/spendCaps.js';
+import { decidePairing, pollPairing, startPairing } from '../src/features/claude-code/pairingService.js';
+import { consentHash, consentTextFor } from '../src/features/claude-code/constants.js';
+import { createTerminalSession } from '../src/features/claude-code/terminalStore.js';
 import { writeMemoryEntry } from '../src/host/inMemorySurfaces.js';
 import { recordRelayOwner } from '../src/messaging/relayOwner.js';
 import { putProposal, getProposal } from '../src/features/proposals/proposalsService.js';
 import { createLink } from '../src/features/sharing/sharingService.js';
 import { getUser } from '../src/features/users/usersService.js';
 import { __readAttachmentForTests } from '../src/host/collabAttachments.js';
+import { createCollabProposalApproval } from '../src/host/approvalService.js';
 import { PROJECTS_CLIENT_PORTAL_TOGGLE } from '../src/features/projects/clientPortal.js';
 import { readDesignPolicy } from '../src/host/designPolicy.js';
 import { createEntity, createEntityType, updateEntityType } from '../src/host/contentKernel/entitiesService.js';
@@ -168,6 +183,18 @@ let grantee: Call;
 
 /** Bravo's seeded ids. */
 const ids = {
+  mktPack: '', // ISO-10 — a listed marketplace pack (global catalog)
+  pushSub: '', // ISO-10 — bravo's Web Push subscription
+  device: '', // ISO-10 — bravo's paired Claude Code device
+  podCast: '', podProfile: '', podEpisode: '', // ISO-10 — bravo's podcast cast, profile, episode
+  syncSource: '', // ISO-10 — bravo's knowledge-sync source
+  rollout: '', // ISO-10 — bravo's playbook rollout
+  bWorkspace: '', // ISO-10 — a shared workspace bravo's user owns
+  invoice: '', // ISO-10 — bravo's billing invoice
+  hook: '', // ISO-10 — a hook in bravo's copy bank
+  delegation: '', // ISO-10 — bravo's approval delegation
+  cap: '', // ISO-10 — bravo's campaign-intel spend cap
+  terminal: '', // ISO-10 — bravo's Claude Code terminal session
   approval: '', // ISO-10 — the approval bravo's pending action waits on
   hostBinding: '', // ISO-10 — bravo's host-event binding
   persona: '', // ISO-10 — bravo's campaign-brief persona
@@ -220,6 +247,7 @@ const ids = {
   brief: '', // bravo's campaign brief (ADR 1246 D7 draft routes)
   grant: '', // a grant bravo gave an outside collaborator on a bravo project (ADR 1197)
   attachment: '', // a file that collaborator attached under it
+  collabApproval: '', // that collaborator's message, waiting for a bravo member (ADR 1099 D13)
   asset: '', // ADR 1211 P0 — bravo's uploaded asset token
   org: '', // bravo's own org (ADR 0391 blog door: it holds bravo's published post)
   page: '', // PAG-07 (ADR 1280) — bravo's published post and its one stored version, for the rollback route
@@ -522,6 +550,10 @@ beforeAll(async () => {
     { name: `plan-${SECRET}.pdf`, contentType: 'application/pdf', contentBase64: Buffer.from('%PDF-1.4\n% iso10\n%%EOF\n').toString('base64') });
   expect(att.status, att.text).toBe(201);
   ids.attachment = String((att.json?.attachment as { attachmentId?: string } | undefined)?.attachmentId);
+  ids.collabApproval = (await createCollabProposalApproval({ tenantId: T_B, orgId: bOrgId, proposal: {
+    grantId: ids.grant, collaboratorId: invite.collaborator.collaboratorId, resource: { kind: 'project', id: String(bProject.json?.id) },
+    toolId: 'openwop:client.project.message-send', groupKey: 'iso10', idempotencyKey: 'iso10', summary: `message ${SECRET}`, payload: { text: `message ${SECRET}` },
+  } })).approval.approvalId;
 
   // Alpha's own run (the `:diff` probe pairs it with bravo's).
   const ar = await alpha('POST', '/runs', { workflowId: 'openwop-app.uppercase', inputs: { text: 'alpha' } });
@@ -554,6 +586,8 @@ beforeAll(async () => {
   // ADR 1365 — a component of bravo's, published once.
   const assistantOn = getToggleDefault('cms-page-assistant');
   if (assistantOn) await saveConfig({ ...assistantOn, status: 'on' }, 'test');
+  const visitorsOn = getToggleDefault('cms-simulated-visitors');
+  if (visitorsOn) await saveConfig({ ...visitorsOn, status: 'on' }, 'test');
   const componentsOn = getToggleDefault('cms-components');
   if (componentsOn) await saveConfig({ ...componentsOn, status: 'on' }, 'test');
   // ISO-10 CMS org routes — the localization routes check this toggle BEFORE the org scope,
@@ -667,6 +701,179 @@ beforeAll(async () => {
   const csma = await bravo('POST', '/host/openwop-app/csm/accounts', { name: `account ${SECRET}` });
   expect(csma.status, csma.text).toBe(201);
   ids.csmAccount = String(csma.json?.accountId);
+  // A candidate hook in bravo's copy bank.
+  await emitCandidateHooks(T_B, ids.org, 'iso10-angle', [{ text: 'iso10 hook line', format: 'headline' }], ids.bUser);
+  ids.hook = deterministicHookId(T_B, ids.org, 'iso10 hook line');
+  for (const id of ['realtime-collab', 'workflow-collab']) {
+    const d = getToggleDefault(id);
+    if (!d) throw new Error(`no toggle ${id}`);
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  // A Commerce Connect order bravo bought (from a third seller tenant), and a bravo invoice.
+  {
+    const now = new Date().toISOString();
+    await connectOrders.put({ orderId: 'iso10-order', buyerTenantId: T_B, sellerTenantId: 'org:iso10-seller', packName: 'iso10.pack', amountMajorUnits: 5, currency: 'USD',
+      applicationFeeMajorUnits: 0, status: 'paid', mode: 'demo', createdAt: now, updatedAt: now });
+    const d = getToggleDefault('billing');
+    if (!d) throw new Error('no toggle billing');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+    ids.invoice = (await generateInvoice(T_B, 100, 'USD')).invoiceId;
+  }
+  // A shared workspace bravo's user owns.
+  const bws = await bravo('POST', '/host/openwop-app/workspaces', { name: `iso10 ws ${SECRET}` });
+  expect(bws.status, bws.text).toBe(201);
+  ids.bWorkspace = String(bws.json?.workspaceId);
+  // Bravo's agency playbook: a draft and its published 1.0.0.
+  for (const id of ['campaign-playbooks', 'campaign-ops']) {
+    const d = getToggleDefault(id);
+    if (!d) throw new Error(`no toggle ${id}`);
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  const pbd = await bravo('PUT', '/host/openwop-app/campaign-playbooks/playbooks/iso10pb/draft', PB_BODY());
+  expect(pbd.status, pbd.text).toBe(200);
+  const pbv = await bravo('POST', '/host/openwop-app/campaign-playbooks/playbooks/iso10pb/versions', { version: '1.0.0' });
+  expect(pbv.status, pbv.text).toBe(201);
+  // Installed on bravo's client at 1.0.0, then a rollout of 1.1.0 to that client.
+  const pbi = await bravo('POST', `/host/openwop-app/campaign-playbooks/clients/${enc(ids.org)}/installs`, { playbookId: 'iso10pb', version: '1.0.0' });
+  expect(pbi.status, pbi.text).toBe(201);
+  const pbv2 = await bravo('POST', '/host/openwop-app/campaign-playbooks/playbooks/iso10pb/versions', { version: '1.1.0' });
+  expect(pbv2.status, pbv2.text).toBe(201);
+  const pbr = await bravo('POST', '/host/openwop-app/campaign-playbooks/playbooks/iso10pb/rollouts', { toVersion: '1.1.0', orgIds: [ids.org] });
+  expect(pbr.status, pbr.text).toBe(201);
+  ids.rollout = String((pbr.json?.rollout as { rolloutId?: string } | undefined)?.rolloutId ?? pbr.json?.rolloutId);
+  expect(ids.rollout, pbr.text.slice(0, 300)).not.toBe('undefined');
+  // A recurring chat-tool schedule owned by bravo's user (written through the scheduler:
+  // the chat tool that creates one needs a live model turn).
+  {
+    const d = getToggleDefault('scheduled-agent-chats');
+    if (!d) throw new Error('no toggle scheduled-agent-chats');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+    const reg = await registerJob({ jobId: 'recurring:iso10-mine', tenantId: T_B, cronExpr: '0 9 * * 1', ownerSubject: personSubject(ids.bUser),
+      featureId: 'scheduled-agent-chats', enabled: true, metadata: { title: `mine ${SECRET}` } });
+    if (!reg.ok) throw new Error(reg.error.message);
+  }
+  // A podcast cast, an episode profile and an episode in bravo's client org (written through
+  // the service: generating one through the route needs a provider).
+  {
+    const d = getToggleDefault('podcasts');
+    if (!d) throw new Error('no toggle podcasts');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+    const cast = await createSpeakerProfile(T_B, ids.org, { name: `cast ${SECRET}`, speakers: [{ name: 'Ann', voiceId: 'v1' }, { name: 'Bo', voiceId: 'v2' }] });
+    ids.podCast = cast.id;
+    ids.podProfile = (await createEpisodeProfile(T_B, ids.org, { name: `profile ${SECRET}`, speakerProfileId: cast.id })).id;
+    ids.podEpisode = (await createEpisode(T_B, ids.org, { notebookId: ids.notebook, episodeProfileId: ids.podProfile, title: `episode ${SECRET}` })).id;
+  }
+  // Bravo's CDP event schema: a strict one whose required field names the secret.
+  {
+    const d = getToggleDefault('cdp');
+    if (!d) throw new Error('no toggle cdp');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+    const r = await bravo('POST', '/host/openwop-app/cdp/event-schemas', { eventType: 'iso10.evt', schema: { type: 'object', required: [`f${SECRET}`] } });
+    expect(r.status, r.text).toBe(201);
+  }
+  // Bravo's deploy environment, a compat model endpoint (written to the store: the create
+  // route is env-gated) and a Web Push subscription.
+  {
+    const d = getToggleDefault('environments');
+    if (!d) throw new Error('no toggle environments');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+    const env = await bravo('POST', '/host/openwop-app/environments', { name: 'iso10env', protection: 'protected' });
+    expect(env.status, env.text).toBe(201);
+    const at = new Date().toISOString();
+    await putCompatEndpoint({ id: 'compat-iso10', tenantId: T_B, orgId: ids.org, label: `compat ${SECRET}`, baseUrl: 'https://compat.example.com/v1',
+      capabilities: { vision: false, tools: false, longContext: false }, createdAt: at, updatedAt: at });
+    const push = await bravo('POST', '/host/openwop-app/notifications/push/subscribe', { endpoint: 'https://fcm.googleapis.com/fcm/send/iso10-device',
+      keys: { p256dh: 'iso10-p256dh', auth: 'iso10-auth' }, userAgent: `ua ${SECRET}` });
+    expect(push.status, push.text).toBe(201);
+    ids.pushSub = String(push.json?.subscriptionId);
+  }
+  // Bravo's durable A2A task (written to the store: a task is minted by a live A2A send).
+  await upsertA2aTask({ taskId: 'iso10-a2a-task', runId: 'iso10-a2a-task', contextId: `a2a:ctx_${SECRET}`, state: 'working', tenantId: T_B });
+  { const d = getToggleDefault('work-selection'); if (!d) throw new Error('no toggle work-selection'); await saveConfig({ ...d, status: 'on' }, 'test'); }
+  // Bravo's published protocol content page (RFC content routes).
+  // The content family is advertised only with host i18n on (ADR 0781).
+  {
+    const prior = process.env.OPENWOP_I18N_LOCALES;
+    process.env.OPENWOP_I18N_LOCALES = 'en,es';
+    try {
+      const r = await bravo('POST', '/content/pages', { pageId: 'iso10page', slug: 'iso10-page', name: `page ${SECRET}`, sectionOrder: ['hero'], status: 'published' });
+      expect(r.status, r.text).toBe(201);
+    } finally { restore('OPENWOP_I18N_LOCALES', prior); }
+  }
+  // A listed marketplace pack, for the per-workspace pack switch.
+  {
+    const d = getToggleDefault('marketplace');
+    if (!d) throw new Error('no toggle marketplace');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+    const r = await bravo('GET', '/host/openwop-app/marketplace/listings');
+    expect(r.status, r.text.slice(0, 300)).toBe(200);
+    const listings = (r.json?.listings ?? []) as Array<{ packName: string }>;
+    ids.mktPack = listings.find((l) => l.packName.startsWith('feature.'))?.packName ?? '';
+    expect(ids.mktPack, 'a listed feature pack').not.toBe('');
+  }
+  // Bravo's org chart: one department, no members.
+  {
+    const r = await bravo('PUT', '/host/openwop-app/org-chart', { departments: [{ departmentId: 'iso10dept', name: `dept ${SECRET}`, parentDepartmentId: null, roles: [] }], members: [] });
+    expect(r.status, r.text).toBe(200);
+  }
+  // A knowledge-sync source in bravo's client org (written directly: creating one through the
+  // route needs a live provider connection).
+  {
+    const d = getToggleDefault('knowledge-sync');
+    if (!d) throw new Error('no toggle knowledge-sync');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+    ids.syncSource = (await createSyncSource(T_B, ids.org, { connectionId: 'iso10-conn', provider: 'google', externalFolderId: 'iso10-folder', collectionId: ids.kbCollection,
+      cadence: 'daily', createdBy: ids.bUser, folderName: `folder ${SECRET}` }, new Date().toISOString())).id;
+  }
+  // Bravo's per-user UI state entry and an approval delegation from bravo's user.
+  const uis = await bravo('PUT', '/host/openwop-app/ui-state', { resourceType: 'conversation', resourceId: 'iso10', key: 'k', value: SECRET });
+  expect(uis.status, uis.text).toBeLessThan(300);
+  {
+    const start = new Date(Date.now() + 3_600_000).toISOString();
+    const end = new Date(Date.now() + 7 * 86_400_000).toISOString();
+    const dlg = await bravo('POST', '/host/openwop-app/approval-delegations', { toSubject: 'iso10-delegate', startsAt: start, endsAt: end, reason: `away ${SECRET}` });
+    expect(dlg.status, dlg.text).toBe(201);
+    ids.delegation = String((dlg.json?.delegation as { delegationId?: string; id?: string } | undefined)?.delegationId ?? (dlg.json?.delegation as { id?: string } | undefined)?.id);
+    expect(ids.delegation).not.toBe('undefined');
+  }
+  // Bravo's RFC 0059 workspace file.
+  const wsf = await bravo('PUT', '/host/workspace/files/iso10.txt', { content: `file ${SECRET}` });
+  expect(wsf.status, wsf.text).toBeLessThan(300);
+  // Bravo's free-lane marketplace listing (a claim on a pack name).
+  {
+    const d = getToggleDefault('commerce-connect');
+    if (!d) throw new Error('no toggle commerce-connect');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  const lst = await bravo('PUT', '/host/openwop-app/commerce-connect/listings/iso10.pack', { lane: 'free' });
+  expect(lst.status, lst.text).toBe(200);
+  // Bravo's builder-pair suggestion for one of its conversations.
+  {
+    const d = getToggleDefault('builder-pair');
+    if (!d) throw new Error('no toggle builder-pair');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+    const now = new Date().toISOString();
+    await putSuggestion({ id: 'iso10-sugg', tenantId: T_B, workflowId: 'openwop-app.uppercase', conversationId: 'iso10-pair-conv', requestedBy: ids.bUser,
+      baseRevision: 'r0', summary: `suggestion ${SECRET}`, ops: [], opState: [], visibility: 'private', createdAt: now, updatedAt: now });
+  }
+  // Bravo's client-wide spend cap.
+  ids.cap = (await createCap(T_B, ids.org, { scope: { kind: 'client' }, limitMinor: 1000, currency: 'USD' }, ids.bUser)).capId;
+  // Bravo's Claude Code terminal session (opened by a paired device's relay, not a route).
+  {
+    const d = getToggleDefault('claude-code');
+    if (!d) throw new Error('no toggle claude-code');
+    await saveConfig({ ...d, status: 'on' }, 'test');
+  }
+  // Bravo's paired Claude Code device (the pairing flow through the service: start, approve
+  // as bravo's user with the consent text it shows, then the device's one poll).
+  {
+    const start = await startPairing({ label: `device ${SECRET}`, platform: 'darwin', capability: 'terminal' });
+    await decidePairing(start.userCode, { approve: true, subject: ids.bUser, tenantId: T_B, consentHash: consentHash(consentTextFor('terminal')) });
+    const polled = await pollPairing(start.deviceCode);
+    if (polled?.status !== 'approved') throw new Error(`pairing: ${JSON.stringify(polled)}`);
+    ids.device = polled.deviceId;
+  }
+  ids.terminal = (await createTerminalSession({ deviceId: 'iso10-device', tenantId: T_B, subject: ids.bUser, title: `terminal ${SECRET}` })).sessionId;
   // Bravo's manual-test run for one suite (its note carries the secret).
   {
     const d = getToggleDefault('manual-tests');
@@ -779,6 +986,11 @@ beforeAll(async () => {
   const etype = await bravo('POST', '/host/openwop-app/entities/types', { name: 'iso10btype', fields: [{ key: 'title', label: 'Title', type: 'string' }] });
   expect(etype.status, etype.text).toBe(201);
   const erec = await bravo('POST', '/host/openwop-app/entities/types/iso10btype/entities', { values: { title: `entity ${SECRET}` }, entityId: 'ISO10E1' });
+  // A second type and a relationship between bravo's two types.
+  const etype2 = await bravo('POST', '/host/openwop-app/entities/types', { name: 'iso10btype2', fields: [{ key: 'title', label: 'Title', type: 'string' }] });
+  expect(etype2.status, etype2.text).toBeLessThan(300);
+  const erel = await bravo('POST', '/host/openwop-app/entities/relationships', { fromTypeName: 'iso10btype', toTypeName: 'iso10btype2' });
+  expect(erel.status, erel.text).toBeLessThan(300);
   expect(erec.status, erec.text).toBe(201);
   const etax = await bravo('POST', '/host/openwop-app/entities/taxonomies', { name: 'iso10btax' });
   expect(etax.status, etax.text).toBe(201);
@@ -1004,6 +1216,10 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await new Promise<void>((r) => server.close(() => r()));
+  // Close the app's storage before the replay file drops its database: an open
+  // pool there gets its connections cut, which surfaced as an unhandled error.
+  await appStorage?.close().catch(() => undefined);
+  appStorage = null;
   restore('OPENWOP_STORAGE_DSN', saved.dsn);
   restore('OPENWOP_SESSION_SECRET', saved.secret);
   restore('OPENWOP_TEST_AUTH_ENABLED', saved.auth);
@@ -1305,6 +1521,12 @@ const CAMPAIGN_CASES: Case[] = [
       expect(r.status, r.text).toBe(200);
       expect(r.text).toContain(SECRET);
     } },
+  // Promote reads the hook by (caller tenant, org, id) before any scope check, so bravo's
+  // hook is the same 404 as a missing one; bravo's bank reads identical afterwards.
+  { routes: ['POST /host/openwop-app/campaign-brief/hooks/:hookId/promote'], method: 'POST',
+    path: () => `${H}/campaign-brief/hooks/${enc(ids.hook)}/promote`, body: () => ({ orgId: ids.org, status: 'proven' }), refuse: NF,
+    snapshot: async () => (await bravo('GET', `${H}/campaign-brief/hooks?orgId=${enc(ids.org)}`)).text,
+    control: async () => { const b = await bravo('GET', `${H}/campaign-brief/hooks?orgId=${enc(ids.org)}`); expect(b.text, b.text.slice(0, 300)).toContain(ids.hook); } },
   // ADR-1347 D2 — a verdict on another workspace's copy: refused, and no line lands in bravo's bank.
   { routes: ['POST /host/openwop-app/scene-composer/orgs/:orgId/compose'], method: 'POST', path: () => `${H}/scene-composer/orgs/${enc(ids.org)}/compose`, body: () => ({ scene: { assetId: 'masset:any' }, items: [{ assetId: 'masset:any' }] }), refuse: NF },
   { routes: ['POST /host/openwop-app/campaign-brief/orgs/:orgId/hooks/verdicts'], method: 'POST', path: () => `${H}/campaign-brief/orgs/${enc(ids.org)}/hooks/verdicts`,
@@ -1340,6 +1562,8 @@ const CAMPAIGN_CASES: Case[] = [
   { routes: ['GET /host/openwop-app/campaign-orchestration/campaigns/:campaignId/personas'], method: 'GET', path: () => `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}/personas`, refuse: NF, ownerOk: true },
   // GEN-05 — a channel draft's recorded checks: the same refusal as the campaign.
   // LIF-02 (ADR 1257) — the email schedule routes: bravo's client org and campaign.
+  // ADR 1296 (CRM-13): won, lost and open deals per campaign of the org.
+  { routes: ['GET /host/openwop-app/campaign-intel/orgs/:orgId/revenue'], method: 'GET', path: () => `${H}/campaign-intel/orgs/${enc(ids.org)}/revenue`, refuse: [403], note: 'campaign-intel guard: 403 for any org without workspace:read, existing or not (no existence oracle)', ownerOk: true },
   // ADR 1343 D3/D4 (ANL-12): customer cohorts read the org's orders, contacts and touches.
   { routes: ['GET /host/openwop-app/campaign-intel/orgs/:orgId/cohorts'], method: 'GET', path: () => `${H}/campaign-intel/orgs/${enc(ids.org)}/cohorts`, refuse: [403], note: 'campaign-intel guard: 403 for any org without workspace:read, existing or not (no existence oracle)', ownerOk: true },
   { routes: ['GET /host/openwop-app/email/orgs/:orgId/campaigns/:campaignId/schedule'], method: 'GET', path: () => `${H}/email/orgs/${enc(ids.org)}/campaigns/${enc(ids.emailCampaign)}/schedule`, refuse: NF, ownerOk: true },
@@ -1361,6 +1585,11 @@ const CAMPAIGN_CASES: Case[] = [
   // CMP-01 — a campaign's owner: the same refusal as the campaign.
   { routes: ['GET /host/openwop-app/campaign-orchestration/campaigns/:campaignId/owner'], method: 'GET', path: () => `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}/owner`, refuse: NF, ownerOk: true },
   { routes: ['GET /host/openwop-app/campaign-autopilot/campaigns/:campaignId/launch-plan'], method: 'GET', path: () => `${CAMPAIGN_AP()}/launch-plan`, refuse: NF, ownerOk: true },
+  { routes: ['GET /host/openwop-app/campaign-autopilot/campaigns/:campaignId/preflight'], method: 'GET', path: () => `${CAMPAIGN_AP()}/preflight`, refuse: NF, ownerOk: true },
+  // Launch loads the campaign in the caller's tenant (`loadCampaignScoped`) before it plans
+  // or starts anything; bravo's campaign and launch plan read identical afterwards.
+  { routes: ['POST /host/openwop-app/campaign-autopilot/campaigns/:campaignId/launch'], method: 'POST', path: () => `${CAMPAIGN_AP()}/launch`, body: () => ({}), refuse: NF,
+    snapshot: async () => [(await bravo('GET', `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}`)).text, (await bravo('GET', `${CAMPAIGN_AP()}/launch-plan`)).text].join('\n') },
   { routes: ['POST /host/openwop-app/campaign-autopilot/campaigns/:campaignId/go-live'], method: 'POST', path: () => `${CAMPAIGN_AP()}/go-live`, body: () => ({}), refuse: NF,
     intact: async () => {
       const r = await bravo('GET', `${H}/campaign-orchestration/campaigns/${enc(ids.campaign)}`);
@@ -1745,6 +1974,8 @@ const CMS_ROLLBACK_CASES: Case[] = [
       return JSON.stringify({ version: pg?.version, status: pg?.status, sections: pg?.sections });
     } },
   // ADR 1368 — what the assistant suggested for bravo's page, and deciding on it.
+  { routes: ['GET /host/openwop-app/cms/orgs/:orgId/pages/:pageId/simulated-visits'], method: 'GET',
+    path: () => `${H}/cms/orgs/${enc(ids.org)}/pages/${enc(ids.page)}/simulated-visits`, refuse: NF, ownerOk: true },
   { routes: ['GET /host/openwop-app/cms/orgs/:orgId/pages/:pageId/proposals'], method: 'GET',
     path: () => `${H}/cms/orgs/${enc(ids.org)}/pages/${enc(ids.page)}/proposals`, refuse: NF, ownerOk: true },
   { routes: ['POST /host/openwop-app/cms/orgs/:orgId/pages/:pageId/proposals/:proposalId/decide'], method: 'POST',
@@ -1857,6 +2088,7 @@ const redirectState = async (): Promise<string> => {
 const CMS_REDIRECT_CASES: Case[] = [
   { routes: ['GET /host/openwop-app/cms/orgs/:orgId/redirects'], method: 'GET', path: REDIRECTS, refuse: NF, ownerOk: true },
   { routes: ['POST /host/openwop-app/cms/orgs/:orgId/redirects'], method: 'POST', path: REDIRECTS, body: () => ({ fromPath: '/alpha', target: { path: '/x' } }), refuse: NF, snapshot: redirectState },
+  { routes: ['POST /host/openwop-app/cms/orgs/:orgId/redirects/import'], method: 'POST', path: () => `${REDIRECTS()}/import`, body: () => ({ csv: 'from,to\n/alpha,/x\n' }), refuse: NF, snapshot: redirectState },
   { routes: ['PATCH /host/openwop-app/cms/orgs/:orgId/redirects/:redirectId'], method: 'PATCH', path: () => `${REDIRECTS()}/${enc(ids.redirect)}`, body: () => ({ target: { url: 'https://alpha.example/' } }), refuse: NF, snapshot: redirectState },
   { routes: ['DELETE /host/openwop-app/cms/orgs/:orgId/redirects/:redirectId'], method: 'DELETE', path: () => `${REDIRECTS()}/${enc(ids.redirect)}`, refuse: NF, snapshot: redirectState },
 ];
@@ -1886,6 +2118,9 @@ const SIGN_CASES: Case[] = [
 const COUPON_CASES: Case[] = [
   { routes: ['PATCH /host/openwop-app/commerce/orgs/:orgId/coupons/:couponId'], method: 'PATCH', path: () => `${COUPONS()}/${enc(ids.coupon)}`, body: () => ({ active: false }), refuse: NF,
     intact: async () => { const r = await bravo('GET', COUPONS()); expect((r.json?.coupons as Array<{ couponId: string; active: boolean }>).find((c) => c.couponId === ids.coupon)?.active, r.text).toBe(true); } },
+  // ADR 1328 D7 — stopping the charges of a person in bravo's workspace.
+  { routes: ['POST /host/openwop-app/consent/orgs/:orgId/subjects/:subjectKey/stop-charges'], method: 'POST', path: () => `${H}/consent/orgs/${enc(ids.org)}/subjects/alpha-was-here/stop-charges`, body: () => ({}), refuse: NF,
+    intact: async () => { expect((await getProductSubscription(T_B, ids.org, ids.productSub))?.status).toBe('active'); } },
   // COM-06 (ADR-1328 D7) — confirming that bravo's subscription ended in Stripe.
   { routes: ['POST /host/openwop-app/commerce/orgs/:orgId/subscriptions/:subscriptionId/confirm-ended'], method: 'POST', path: () => `${H}/commerce/orgs/${enc(ids.org)}/subscriptions/${enc(ids.productSub)}/confirm-ended`, body: () => ({ reason: 'alpha was here', endedInStripe: true }), refuse: NF,
     intact: async () => { const s = await getProductSubscription(T_B, ids.org, ids.productSub); expect(s?.status).toBe('active'); expect(s).not.toHaveProperty('endConfirmedAt'); } },
@@ -1894,6 +2129,8 @@ const COUPON_CASES: Case[] = [
 // ANL-13 — the live visitor count names an org; alpha naming bravo's is refused
 // before any event is read, and bravo's own read answers.
 const LIVE_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/analytics/orgs/:orgId/page-speed'], method: 'GET', path: () => `${H}/analytics/orgs/${enc(ids.org)}/page-speed`, refuse: NF, ownerOk: true },
+  { routes: ['GET /host/openwop-app/analytics/orgs/:orgId/ai-visits'], method: 'GET', path: () => `${H}/analytics/orgs/${enc(ids.org)}/ai-visits`, refuse: NF, ownerOk: true },
   { routes: ['GET /host/openwop-app/analytics/orgs/:orgId/live'], method: 'GET', path: () => `${H}/analytics/orgs/${enc(ids.org)}/live`, refuse: NF, ownerOk: true },
   // ADR 1276 (ANL-03) — one page's breakdowns.
   { routes: ['GET /host/openwop-app/analytics/orgs/:orgId/pages/breakdown'], method: 'GET', path: () => `${H}/analytics/orgs/${enc(ids.org)}/pages/breakdown?path=%2F`, refuse: NF, ownerOk: true,
@@ -2262,6 +2499,7 @@ const EXPERIMENT_ORG_CASES: Case[] = [
   EX_WRITE('PATCH', '/experiments/:experimentId', () => EXPERIMENT(), { name: 'stolen' }),
   EX_WRITE('DELETE', '/experiments/:experimentId', () => EXPERIMENT()),
   EX_WRITE('POST', '/experiments/:experimentId/abandon', () => EXPERIMENT('/abandon'), {}),
+  EX_WRITE('POST', '/experiments/:experimentId/dismiss-rollback-note', () => EXPERIMENT('/dismiss-rollback-note'), {}),
   EX_WRITE('POST', '/experiments/:experimentId/epoch', () => EXPERIMENT('/epoch'), {}),
   EX_WRITE('POST', '/experiments/:experimentId/launch', () => EXPERIMENT('/launch'), {}),
   EX_WRITE('POST', '/experiments/:experimentId/lock', () => EXPERIMENT('/lock'), {}),
@@ -4013,7 +4251,7 @@ const TSUB_CASES: Case[] = [
 // ISO-10 superadmin-only host-global routes: feature-toggle configs, marketplace pack
 // uninstall, restore and revocation, agent tool allowlists, Commerce Connect listing and
 // refund administration, workflow-proposal auto-approval policies, and the operations
-// delivery-retry and outbox-redrive levers. None is a tenant record: `requireSuperadmin` refuses
+// delivery-retry and outbox-redrive levers, and the secrets vault. None is a tenant record: `requireSuperadmin` refuses
 // any workspace member (403, "requires a superadmin principal") before the id is read, so
 // alpha naming a toggle or a pack is refused by role, as bravo would be. The snapshot shows
 // the toggle config alpha named did not move.
@@ -4040,6 +4278,13 @@ const SUPER_CASES: Case[] = [
   SUPER_CASE('DELETE', '/workflow-proposals/admin/policies/:tenantId/:agentProfileId', `/workflow-proposals/admin/policies/${enc(T_B)}/iso10-profile`),
   SUPER_CASE('POST', '/operations/webhooks/deliveries/:deliveryId/retry', '/operations/webhooks/deliveries/iso10-delivery/retry', {}),
   SUPER_CASE('POST', '/operations/dispatch-outbox/:runId/redrive', '/operations/dispatch-outbox/iso10-run/redrive', { reason: 'alpha-was-here' }),
+  SUPER_CASE('POST', '/vault/secrets/:credentialRef/reveal', '/vault/secrets/iso10-ref/reveal', {}),
+  SUPER_CASE('POST', '/vault/secrets/:credentialRef/rotate', '/vault/secrets/iso10-ref/rotate', { value: 'alpha-was-here' }),
+  SUPER_CASE('DELETE', '/vault/secrets/:credentialRef', '/vault/secrets/iso10-ref'),
+  SUPER_CASE('PUT', '/connections-oauth-clients/:provider', '/connections-oauth-clients/github', { clientId: 'alpha-was-here', clientSecret: 'x' }),
+  SUPER_CASE('DELETE', '/connections-oauth-clients/:provider', '/connections-oauth-clients/github'),
+  SUPER_CASE('POST', '/commerce-connect/approvals/:approvalId', '/commerce-connect/approvals/iso10-approval', { decision: 'approved' }),
+  SUPER_CASE('DELETE', '/priority-matrix/peers/:peerId', '/priority-matrix/peers/iso10-peer'),
 ];
 
 // ISO-10 messaging relay routes (`routes/messaging.ts`). `getConnectorOr404`,
@@ -4241,6 +4486,8 @@ const PROPV_CASES: Case[] = [
   { routes: ['GET /proposals/:proposalId'], method: 'GET', path: () => PROPV, refuse: NF, ownerOk: true, env: PROPV_ENV },
   { routes: ['PATCH /proposals/:proposalId'], method: 'PATCH', path: () => PROPV, body: () => ({ title: 'alpha-was-here' }), refuse: NF, snapshot: PROPV_SNAP, env: PROPV_ENV },
   { routes: ['DELETE /proposals/:proposalId'], method: 'DELETE', path: () => PROPV, refuse: NF, snapshot: PROPV_SNAP, env: PROPV_ENV },
+  { routes: ['POST ^\\/proposals\\/([^/]+):apply$'], method: 'POST', path: () => `${PROPV}:apply`, body: () => ({ artifactDigest: 'x' }), refuse: NF, snapshot: PROPV_SNAP, env: PROPV_ENV },
+  { routes: ['POST ^\\/proposals\\/([^/]+):reject$'], method: 'POST', path: () => `${PROPV}:reject`, body: () => ({}), refuse: NF, snapshot: PROPV_SNAP, env: PROPV_ENV },
 ];
 
 // ISO-10 protocol prompt-template routes (`routes/prompts.ts`): templates resolve, update and
@@ -4310,6 +4557,398 @@ const PRF_CASES: Case[] = [
   { routes: ['DELETE /host/openwop-app/profiles/:userId/skills/:skill/endorse'], method: 'DELETE', path: () => PRF('/skills/iso10skill/endorse'), refuse: NF, snapshot: PRF_SNAP },
 ];
 
+// ISO-10 Claude Code terminal routes (`features/claude-code/routes.ts`): a terminal is
+// refused unless its tenant AND its opener are the caller's (the same 404 as a missing one),
+// so alpha gets no viewer ticket and cannot stop bravo's session. Bravo's terminal list is
+// the control and reads identical afterwards.
+// The surface is operator-gated by env; without it every route 404s for bravo too.
+const TRM_ENV = { OPENWOP_CLAUDE_CODE_AT_OWN_RISK: 'true' };
+const TRM = (suffix = ''): string => `${H}/claude-code/terminals/${enc(ids.terminal)}${suffix}`;
+const TRM_SNAP = async (): Promise<string> => (await bravo('GET', `${H}/claude-code/terminals`)).text;
+const TRM_CASES: Case[] = [
+  { routes: ['POST /host/openwop-app/claude-code/terminals/:sessionId/ticket'], method: 'POST', path: () => TRM('/ticket'), body: () => ({}), refuse: NF, snapshot: TRM_SNAP, env: TRM_ENV,
+    control: async () => { const r = await bravo('GET', `${H}/claude-code/terminals`); expect(r.text, r.text.slice(0, 300)).toContain(ids.terminal); } },
+  { routes: ['DELETE /host/openwop-app/claude-code/terminals/:sessionId'], method: 'DELETE', path: () => TRM(), refuse: NF, snapshot: TRM_SNAP, env: TRM_ENV },
+];
+
+// ISO-10 Claude Code devices: `revokeDevice` / `setWorkflowTasks` read the device by id and
+// refuse it unless its tenant AND its owner are the caller's (the same 404 as a missing one).
+// Bravo's device list still shows the device, not revoked, and reads identical.
+const DEV = (suffix = ''): string => `${H}/claude-code/devices/${enc(ids.device)}${suffix}`;
+const DEV_SNAP = async (): Promise<string> => (await bravo('GET', `${H}/claude-code/devices`)).text;
+const DEV_CONTROL = async (): Promise<void> => {
+  const r = await bravo('GET', `${H}/claude-code/devices`);
+  expect(r.status, r.text).toBe(200);
+  expect(r.text).toContain(ids.device);
+};
+const DEV_CASES: Case[] = [
+  { routes: ['PUT /host/openwop-app/claude-code/devices/:deviceId/workflow-tasks'], method: 'PUT', path: () => DEV('/workflow-tasks'), body: () => ({ enabled: true }), refuse: NF, snapshot: DEV_SNAP, env: TRM_ENV, control: DEV_CONTROL },
+  { routes: ['DELETE /host/openwop-app/claude-code/devices/:deviceId'], method: 'DELETE', path: () => DEV(), refuse: NF, snapshot: DEV_SNAP, env: TRM_ENV, control: DEV_CONTROL },
+];
+
+// ISO-10 campaign-intel spend caps and reallocation plans. Each goes through
+// `requireOrgScopeFor` in the CALLER's tenant first, which answers 403 for bravo's org and
+// for a missing one alike (the control), and the cap itself is keyed by tenant + org.
+// Bravo's cap list reads identical after each refused write.
+const CAP = (suffix = ''): string => `${H}/campaign-intel/caps/${enc(ids.cap)}${suffix}`;
+const CAP_SNAP = async (): Promise<string> => (await bravo('GET', `${H}/campaign-intel/caps?orgId=${enc(ids.org)}`)).text;
+const CAP_MISSING_ORG = (method: string, path: string, body?: unknown) => async (): Promise<void> => {
+  const r = await alpha(method, path, body);
+  expect(r.status, `a missing org: ${r.text.slice(0, 200)}`).toBe(403);
+};
+const CAP_CASES: Case[] = [
+  { routes: ['PATCH /host/openwop-app/campaign-intel/caps/:capId'], method: 'PATCH', path: () => CAP(), body: () => ({ orgId: ids.org, limitMinor: 1 }), refuse: [403], snapshot: CAP_SNAP,
+    control: async () => CAP_MISSING_ORG('PATCH', CAP(), { orgId: 'org-iso10-none', limitMinor: 1 })() },
+  { routes: ['DELETE /host/openwop-app/campaign-intel/caps/:capId'], method: 'DELETE', path: () => CAP(`?orgId=${enc(ids.org)}`), refuse: [403], snapshot: CAP_SNAP,
+    control: async () => CAP_MISSING_ORG('DELETE', CAP('?orgId=org-iso10-none'))() },
+  { routes: ['POST /host/openwop-app/campaign-intel/reallocations/:planId/apply'], method: 'POST', path: () => `${H}/campaign-intel/reallocations/iso10-plan/apply`, body: () => ({ orgId: ids.org }), refuse: [403], snapshot: CAP_SNAP,
+    control: async () => CAP_MISSING_ORG('POST', `${H}/campaign-intel/reallocations/iso10-plan/apply`, { orgId: 'org-iso10-none' })() },
+];
+
+// ISO-10 builder-pair suggestion routes (`features/builder-pair`): a suggestion is keyed by
+// (tenant, requesting user, conversation), so alpha naming bravo's conversation finds
+// nothing (the same 404 as a missing one). Bravo's own read is the control and is
+// unchanged after alpha's patch.
+const PAIRS = `${H}/builder-pair/suggestions/iso10-pair-conv`;
+const PAIRS_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/builder-pair/suggestions/:conversationId'], method: 'GET', path: () => PAIRS, refuse: NF, ownerOk: true },
+  { routes: ['PATCH /host/openwop-app/builder-pair/suggestions/:conversationId'], method: 'PATCH', path: () => PAIRS, body: () => ({ visibility: 'room' }), refuse: NF,
+    snapshot: async () => (await bravo('GET', PAIRS)).text },
+];
+
+// ISO-10 Commerce Connect seller listings. A listing is a claim on a pack name in ONE
+// marketplace namespace, so these are refused by the listing's seller: alpha releasing
+// bravo's listing is the same 404 as releasing a name alpha never listed, and alpha
+// claiming bravo's name is refused 409 ("already listed by another seller"). That 409
+// names no seller, and the marketplace lists the pack publicly anyway. Bravo's listings
+// read identical afterwards.
+const CCL = `${H}/commerce-connect/listings/iso10.pack`;
+const CCL_SNAP = async (): Promise<string> => (await bravo('GET', `${H}/commerce-connect/listings`)).text;
+const CCL_CASES: Case[] = [
+  { routes: ['PUT /host/openwop-app/commerce-connect/listings/:packName'], note: 'name claimed by bravo', method: 'PUT', path: () => CCL, body: () => ({ lane: 'free' }), refuse: [409], snapshot: CCL_SNAP },
+  { routes: ['DELETE /host/openwop-app/commerce-connect/listings/:packName'], method: 'DELETE', path: () => CCL, refuse: NF, snapshot: CCL_SNAP },
+];
+
+// ISO-10 RFC 0059 workspace files (`routes/workspace.ts`): every op is keyed by the
+// caller's own (tenant, workspace), so bravo's path is the same 404 in alpha's workspace,
+// and alpha's PUT writes ALPHA's own file of that name. Bravo's file reads identical
+// afterwards, secret included.
+const WSF = '/host/workspace/files/iso10.txt';
+const WSF_SNAP = async (): Promise<string> => (await bravo('GET', WSF)).text;
+const WSF_CASES: Case[] = [
+  { routes: ['GET /host/workspace/files/:path'], method: 'GET', path: () => WSF, refuse: NF, ownerOk: true },
+  // DELETE runs before PUT: the PUT creates alpha's own file of that name.
+  { routes: ['DELETE /host/workspace/files/:path'], method: 'DELETE', path: () => WSF, refuse: NF, snapshot: WSF_SNAP },
+  { routes: ['PUT /host/workspace/files/:path'], note: "writes alpha's own file", method: 'PUT', path: () => WSF, body: () => ({ content: 'alpha-was-here' }), refuse: [200, 201], snapshot: WSF_SNAP,
+    control: async () => { const b = await bravo('GET', WSF); expect(b.text, b.text.slice(0, 300)).toContain(SECRET); } },
+];
+
+// ISO-10 per-user records keyed by the caller's tenant: UI state (`routes/uiState.ts`, keyed
+// by tenant + subject) and approval delegations (`routes/approvalDelegations.ts`, read by
+// `getDelegation(tenantOf(req), id)`). Bravo's entry or delegation is the same 404 in alpha's
+// workspace as a missing one, and reads identical afterwards.
+const UIS_SNAP = async (): Promise<string> => (await bravo('GET', `${H}/ui-state?resourceType=conversation&resourceId=iso10`)).text;
+const DLG_SNAP = async (): Promise<string> => (await bravo('GET', `${H}/approval-delegations`)).text;
+const UREC_CASES: Case[] = [
+  { routes: ['DELETE /host/openwop-app/ui-state/:resourceType/:resourceId/:key'], method: 'DELETE', path: () => `${H}/ui-state/conversation/iso10/k`, refuse: NF, snapshot: UIS_SNAP,
+    control: async () => { const b = await bravo('GET', `${H}/ui-state?resourceType=conversation&resourceId=iso10`); expect(b.text, b.text.slice(0, 300)).toContain(SECRET); } },
+  { routes: ['POST /host/openwop-app/approval-delegations/:delegationId/revoke'], method: 'POST', path: () => `${H}/approval-delegations/${enc(ids.delegation)}/revoke`, body: () => ({}), refuse: NF, snapshot: DLG_SNAP,
+    control: async () => { const b = await bravo('GET', `${H}/approval-delegations`); expect(b.text, b.text.slice(0, 300)).toContain(ids.delegation); } },
+];
+
+// ISO-10 workflow collaboration rooms (`host/collab/workflowCollabResource.ts`): a room
+// ticket or seed claim needs the workflow in the caller's tenant ownership index
+// (`getOwned(tenantOf(req), id)`), so bravo's workflow is the same 404 in alpha's workspace
+// as a missing one. Bravo's own ticket and seed claim succeed (the owner control).
+const WFC = (verb: string): string => `${H}/workflow-collab/${enc(WF_B)}/${verb}`;
+const WFC_CASES: Case[] = [
+  { routes: ['POST /host/openwop-app/workflow-collab/:workflowId/ticket'], method: 'POST', path: () => WFC('ticket'), body: () => ({}), refuse: NF, ownerOk: true },
+  { routes: ['POST /host/openwop-app/workflow-collab/:workflowId/claim-seed'], method: 'POST', path: () => WFC('claim-seed'), body: () => ({}), refuse: NF, ownerOk: true },
+];
+
+// ISO-10 canvas collaboration rooms (`host/collab/collabServer.ts`): the canvas is read by
+// `getCanvasForTenant(tenantOf(req), id)`, so bravo's drawing is the same 404 in alpha's
+// workspace as a missing one. Bravo's own ticket and seed claim succeed (the owner control).
+const CVC = (verb: string): string => `${H}/canvas-collab/${enc(ids.canvasBy.drawings ?? 'missing')}/${verb}`;
+const CVC_CASES: Case[] = [
+  { routes: ['POST /host/openwop-app/canvas-collab/:canvasId/ticket'], method: 'POST', path: () => CVC('ticket'), body: () => ({}), refuse: NF, ownerOk: true },
+  { routes: ['POST /host/openwop-app/canvas-collab/:canvasId/claim-seed'], method: 'POST', path: () => CVC('claim-seed'), body: () => ({}), refuse: NF, ownerOk: true },
+];
+
+// ISO-10 entity relationship delete (`features/entities/routes.ts`): the relationship is
+// deleted by (caller tenant, project, from type, to type), so bravo's relationship is the
+// same 404 in alpha's workspace as a missing one. Bravo's relationship list reads
+// identical afterwards.
+const EREL_CASES: Case[] = [
+  { routes: ['DELETE /host/openwop-app/entities/relationships/:fromTypeName/:toTypeName'], method: 'DELETE', path: () => `${H}/entities/relationships/iso10btype/iso10btype2`, refuse: NF,
+    snapshot: async () => (await bravo('GET', `${H}/entities/relationships`)).text,
+    control: async () => { const b = await bravo('GET', `${H}/entities/relationships`); expect(b.text, b.text.slice(0, 300)).toContain('iso10btype2'); } },
+];
+
+// ISO-10 records with a GLOBAL id and an owner check: a Commerce Connect order is readable
+// only by its buyer or seller tenant, and an invoice only by its tenant. Bravo's order and
+// invoice are the same 404 in alpha's workspace as missing ones; bravo reads both (the owner
+// control).
+const GOWN_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/commerce-connect/orders/:orderId'], method: 'GET', path: () => `${H}/commerce-connect/orders/iso10-order`, refuse: NF, ownerOk: true },
+  { routes: ['GET /host/openwop-app/billing/invoices/:invoiceId'], method: 'GET', path: () => `${H}/billing/invoices/${enc(ids.invoice)}`, refuse: NF, ownerOk: true },
+];
+
+// ISO-10 workspace switch (`routes/workspaces.ts`): switching to a shared workspace needs
+// membership, checked before the workspace is even looked up, so bravo's workspace is the
+// same 403 for alpha as a missing one (the control). Alpha's session is not moved: alpha
+// still reads its own tenant afterwards. Bravo is NOT switched here (that would move
+// bravo's session for every later case); bravo's workspace list is the snapshot.
+const WSW_CASES: Case[] = [
+  { routes: ['POST /host/openwop-app/workspaces/:id/switch'], method: 'POST', path: () => `${H}/workspaces/${enc(ids.bWorkspace)}/switch`, body: () => ({}), refuse: [403],
+    snapshot: async () => (await bravo('GET', `${H}/me/workspaces`)).text,
+    control: async () => {
+      const r = await alpha('POST', `${H}/workspaces/org-iso10-none/switch`, {});
+      expect(r.status, `a missing workspace: ${r.text.slice(0, 200)}`).toBe(403);
+      const b = await bravo('GET', `${H}/me/workspaces`);
+      expect(b.text, b.text.slice(0, 300)).toContain(ids.bWorkspace);
+    } },
+];
+
+// ISO-10 campaign-playbooks (`features/campaign-playbooks/routes.ts`): every store is keyed
+// by the caller's tenant, so alpha naming bravo's playbook id reads and writes ALPHA's own
+// playbook of that id: a missing draft is the same 404, lists come back empty, and a write
+// lands in alpha's tenant. Bravo's draft, versions and agency layer read identical
+// afterwards. Alpha's draft PUT runs last, so every earlier case sees no alpha draft.
+const PB_BODY = () => ({
+  title: `bravo playbook ${SECRET}`,
+  chains: [{
+    chainId: 'iso10.pb-chain', version: '1.0.0', label: 'iso10', description: 'iso10',
+    parameters: { type: 'object', required: ['region'], properties: { region: { type: 'string', minLength: 1 } }, additionalProperties: false },
+    dag: { nodes: [{ id: 'start', typeId: 'core.flow.noop@1.0.0', config: {}, inputs: { region: '{{params.region}}' } }], edges: [] },
+  }],
+  entryChainId: 'iso10.pb-chain',
+  defaults: { params: { region: 'north' } },
+});
+const PB = (suffix = ''): string => `${H}/campaign-playbooks/playbooks/iso10pb${suffix}`;
+const PB_SNAP = async (): Promise<string> => (await Promise.all(['/draft', '/versions', '/agency-layer'].map(async (x) => (await bravo('GET', PB(x))).text))).join('\n');
+const PBR = (suffix = ''): string => `${H}/campaign-playbooks/rollouts/${enc(ids.rollout)}${suffix}`;
+const PB_INST_SNAP = async (): Promise<string> => [(await bravo('GET', `${H}/campaign-playbooks/clients/${enc(ids.org)}/installs`)).text, (await bravo('GET', PBR())).text].join('\n');
+const PB_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/campaign-playbooks/playbooks/:playbookId/draft'], method: 'GET', path: () => PB('/draft'), refuse: NF, ownerOk: true },
+  { routes: ['POST /host/openwop-app/campaign-playbooks/playbooks/:playbookId/versions'], method: 'POST', path: () => PB('/versions'), body: () => ({ version: '2.0.0' }), refuse: NF, snapshot: PB_SNAP },
+  { routes: ['GET /host/openwop-app/campaign-playbooks/playbooks/:playbookId/versions'], note: "alpha's own (empty) list", method: 'GET', path: () => PB('/versions'), refuse: [200],
+    control: async () => { const b = await bravo('GET', PB('/versions')); expect(b.text, b.text.slice(0, 300)).toContain('1.0.0'); } },
+  { routes: ['GET /host/openwop-app/campaign-playbooks/playbooks/:playbookId/installations'], note: "alpha's own (empty) list", method: 'GET', path: () => PB('/installations'), refuse: [200],
+    control: async () => { const b = await bravo('GET', PB('/installations')); expect(b.text, b.text.slice(0, 300)).toContain(ids.org); } },
+  { routes: ['GET /host/openwop-app/campaign-playbooks/playbooks/:playbookId/rollouts'], note: "alpha's own (empty) list", method: 'GET', path: () => PB('/rollouts'), refuse: [200],
+    control: async () => { const b = await bravo('GET', PB('/rollouts')); expect(b.text, b.text.slice(0, 300)).toContain(ids.rollout); } },
+  { routes: ['GET /host/openwop-app/campaign-playbooks/playbooks/:playbookId/agency-layer'], note: "alpha's own layer", method: 'GET', path: () => PB('/agency-layer'), refuse: [200] },
+  // Setting a layer needs a published version in the caller's tenant; alpha has none.
+  { routes: ['PUT /host/openwop-app/campaign-playbooks/playbooks/:playbookId/agency-layer'], method: 'PUT', path: () => PB('/agency-layer'), body: () => ({ params: {} }), refuse: NF, snapshot: PB_SNAP },
+  { routes: ['POST /host/openwop-app/campaign-playbooks/playbooks/:playbookId/rollouts/plan'], method: 'POST', path: () => PB('/rollouts/plan'), body: () => ({ toVersion: '1.0.0', orgIds: [] }), refuse: NF, snapshot: PB_SNAP },
+  { routes: ['POST /host/openwop-app/campaign-playbooks/playbooks/:playbookId/rollouts'], method: 'POST', path: () => PB('/rollouts'), body: () => ({ toVersion: '1.0.0', orgIds: [] }), refuse: NF, snapshot: PB_SNAP },
+  // Client installs and rollouts: bravo's client org and rollout id resolve in the caller's
+  // tenant (`getClient`, `getRollout`, `getInstallation`, `authorizeClient`), so each is the
+  // same 404 for alpha as a missing one.
+  { routes: ['GET /host/openwop-app/campaign-playbooks/clients/:orgId/installs'], method: 'GET', path: () => `${H}/campaign-playbooks/clients/${enc(ids.org)}/installs`, refuse: NF, ownerOk: true },
+  { routes: ['POST /host/openwop-app/campaign-playbooks/clients/:orgId/installs'], method: 'POST', path: () => `${H}/campaign-playbooks/clients/${enc(ids.org)}/installs`, body: () => ({ playbookId: 'iso10pb', version: '1.0.0' }), refuse: NF, snapshot: PB_INST_SNAP },
+  { routes: ['POST /host/openwop-app/campaign-playbooks/clients/:orgId/installs/:playbookId/content'], method: 'POST', path: () => `${H}/campaign-playbooks/clients/${enc(ids.org)}/installs/iso10pb/content`, body: () => ({}), refuse: NF, snapshot: PB_INST_SNAP },
+  { routes: ['PUT /host/openwop-app/campaign-playbooks/clients/:orgId/installs/:playbookId/ring'], method: 'PUT', path: () => `${H}/campaign-playbooks/clients/${enc(ids.org)}/installs/iso10pb/ring`, body: () => ({ ring: 'canary' }), refuse: NF, snapshot: PB_INST_SNAP },
+  { routes: ['GET /host/openwop-app/campaign-playbooks/rollouts/:rolloutId'], method: 'GET', path: () => PBR(), refuse: NF, ownerOk: true },
+  { routes: ['POST /host/openwop-app/campaign-playbooks/rollouts/:rolloutId/advance'], method: 'POST', path: () => PBR('/advance'), body: () => ({}), refuse: NF, snapshot: PB_INST_SNAP },
+  { routes: ['POST /host/openwop-app/campaign-playbooks/rollouts/:rolloutId/apply-ring'], method: 'POST', path: () => PBR('/apply-ring'), body: () => ({}), refuse: NF, snapshot: PB_INST_SNAP },
+  { routes: ['POST /host/openwop-app/campaign-playbooks/rollouts/:rolloutId/targets/:orgId/apply'], method: 'POST', path: () => PBR(`/targets/${enc(ids.org)}/apply`), body: () => ({}), refuse: NF, snapshot: PB_INST_SNAP },
+  { routes: ['POST /host/openwop-app/campaign-playbooks/rollouts/:rolloutId/targets/:orgId/rollback'], method: 'POST', path: () => PBR(`/targets/${enc(ids.org)}/rollback`), body: () => ({}), refuse: NF, snapshot: PB_INST_SNAP },
+  { routes: ['PUT /host/openwop-app/campaign-playbooks/playbooks/:playbookId/draft'], note: "writes alpha's own draft", method: 'PUT', path: () => PB('/draft'), body: () => ({ ...PB_BODY(), title: 'alpha-was-here' }), refuse: [200], snapshot: PB_SNAP },
+];
+
+// ISO-10 knowledge-sync sources (`features/knowledge-sync/routes.ts`): every by-id route reads
+// the source by `getSyncSource(tenantOf(req), id)` before any org scope check, so bravo's
+// source is the same 404 in alpha's workspace as a missing one. Bravo reads its source (the
+// owner control), and it reads identical after alpha's writes.
+const KSY = (suffix = ''): string => `${H}/knowledge-sync/${enc(ids.syncSource)}${suffix}`;
+const KSY_SNAP = async (): Promise<string> => (await bravo('GET', KSY())).text;
+const KSY_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/knowledge-sync/:id'], method: 'GET', path: () => KSY(), refuse: NF, ownerOk: true },
+  { routes: ['PATCH /host/openwop-app/knowledge-sync/:id'], method: 'PATCH', path: () => KSY(), body: () => ({ cadence: 'hourly' }), refuse: NF, snapshot: KSY_SNAP },
+  { routes: ['POST /host/openwop-app/knowledge-sync/:id/pause'], method: 'POST', path: () => KSY('/pause'), body: () => ({}), refuse: NF, snapshot: KSY_SNAP },
+  { routes: ['POST /host/openwop-app/knowledge-sync/:id/resume'], method: 'POST', path: () => KSY('/resume'), body: () => ({}), refuse: NF, snapshot: KSY_SNAP },
+  { routes: ['POST /host/openwop-app/knowledge-sync/:id/sync'], method: 'POST', path: () => KSY('/sync'), body: () => ({}), refuse: NF, snapshot: KSY_SNAP },
+  { routes: ['DELETE /host/openwop-app/knowledge-sync/:id'], method: 'DELETE', path: () => KSY(), refuse: NF, snapshot: KSY_SNAP },
+];
+
+// ISO-10 podcasts (`features/podcasts/routes.ts`): an episode is read by
+// `getEpisode(tenantOf(req), id)` and a profile by `get*Profile(tenantOf(req), id)` before
+// any org check, so bravo's is the same 404 in alpha's workspace as a missing one. Bravo
+// reads its episode (the owner control); its episode and both profile lists read
+// identical after alpha's writes.
+const POD = `${H}/podcasts`;
+const POD_SNAP = async (): Promise<string> => [
+  (await bravo('GET', `${POD}/episodes/${enc(ids.podEpisode)}`)).text,
+  (await bravo('GET', `${POD}/speaker-profiles?orgId=${enc(ids.org)}`)).text,
+  (await bravo('GET', `${POD}/episode-profiles?orgId=${enc(ids.org)}`)).text,
+].join('\n');
+const POD_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/podcasts/episodes/:id'], method: 'GET', path: () => `${POD}/episodes/${enc(ids.podEpisode)}`, refuse: NF, ownerOk: true },
+  { routes: ['POST /host/openwop-app/podcasts/episodes/:id/retry'], method: 'POST', path: () => `${POD}/episodes/${enc(ids.podEpisode)}/retry`, body: () => ({}), refuse: NF, snapshot: POD_SNAP },
+  { routes: ['POST /host/openwop-app/podcasts/episodes/:id/publish'], method: 'POST', path: () => `${POD}/episodes/${enc(ids.podEpisode)}/publish`, body: () => ({}), refuse: NF, snapshot: POD_SNAP },
+  { routes: ['POST /host/openwop-app/podcasts/episodes/:id/unpublish'], method: 'POST', path: () => `${POD}/episodes/${enc(ids.podEpisode)}/unpublish`, body: () => ({}), refuse: NF, snapshot: POD_SNAP },
+  { routes: ['DELETE /host/openwop-app/podcasts/episodes/:id'], method: 'DELETE', path: () => `${POD}/episodes/${enc(ids.podEpisode)}`, refuse: NF, snapshot: POD_SNAP },
+  { routes: ['DELETE /host/openwop-app/podcasts/episode-profiles/:id'], method: 'DELETE', path: () => `${POD}/episode-profiles/${enc(ids.podProfile)}`, refuse: NF, snapshot: POD_SNAP },
+  { routes: ['DELETE /host/openwop-app/podcasts/speaker-profiles/:id'], method: 'DELETE', path: () => `${POD}/speaker-profiles/${enc(ids.podCast)}`, refuse: NF, snapshot: POD_SNAP },
+];
+
+// ISO-10 the caller's own chat schedules (`scheduled-agent-chats/chatToolSchedules.ts` myJob):
+// a job is the caller's only when its tenant is the caller's and its owner subject is the
+// caller, else the same 404 as a missing one. Bravo's list still holds the job, unchanged.
+const SCH_MINE = `${H}/scheduled-chats/mine`;
+const SCH_SNAP = async (): Promise<string> => (await bravo('GET', SCH_MINE)).text;
+const SCH_CONTROL = async (): Promise<void> => {
+  const r = await bravo('GET', SCH_MINE);
+  expect(r.status, r.text).toBe(200);
+  expect(r.text).toContain('recurring:iso10-mine');
+};
+const SCH_CASES: Case[] = [
+  { routes: ['POST /host/openwop-app/scheduled-chats/mine/:jobId/pause'], method: 'POST', path: () => `${SCH_MINE}/${enc('recurring:iso10-mine')}/pause`, body: () => ({ enabled: false }), refuse: NF, snapshot: SCH_SNAP, control: SCH_CONTROL },
+  { routes: ['DELETE /host/openwop-app/scheduled-chats/mine/:jobId'], method: 'DELETE', path: () => `${SCH_MINE}/${enc('recurring:iso10-mine')}`, refuse: NF, snapshot: SCH_SNAP, control: SCH_CONTROL },
+];
+
+// ISO-10 CDP event validation (`cdp/eventSchemaService.ts` validateEvent): the schema is
+// read by (caller's tenant, eventType), so alpha validating bravo's event type sees no
+// schema at all, and bravo's strict schema (its required field names the secret) is never
+// applied or echoed. The control: bravo's own call is refused by that schema.
+const CDP_VALIDATE = `${H}/cdp/event-schemas/iso10.evt/validate`;
+const CDPV_CASES: Case[] = [
+  { routes: ['POST /host/openwop-app/cdp/event-schemas/:eventType/validate'], method: 'POST', path: () => CDP_VALIDATE, body: () => ({ payload: {} }), refuse: [200],
+    refusedBy: (r) => { expect(r.json?.hasSchema, r.text).toBe(false); },
+    control: async () => {
+      const r = await bravo('POST', CDP_VALIDATE, { payload: {} });
+      expect(r.status, r.text).toBe(422);
+      expect(r.json?.hasSchema, r.text).toBe(true);
+    } },
+];
+
+// ISO-10 deploy environments (`features/environments/routes.ts`): an environment is keyed by
+// (caller's tenant, name), so alpha naming bravo's environment finds none (404) and bravo's
+// protection is unchanged.
+const ENVP_SNAP = async (): Promise<string> => (await bravo('GET', `${H}/environments`)).text;
+const ENVP_CASES: Case[] = [
+  { routes: ['PATCH /host/openwop-app/environments/:name/protection'], method: 'PATCH', path: () => `${H}/environments/iso10env/protection`, body: () => ({ protection: 'open' }), refuse: NF, snapshot: ENVP_SNAP,
+    control: async () => { const r = await bravo('GET', `${H}/environments`); expect(r.text).toContain('iso10env'); expect(r.text).toContain('protected'); } },
+];
+
+// ISO-10 compat model endpoints (`routes/compatEndpoints.ts`): the delete reads the endpoint
+// by (caller's tenant, id) first, so bravo's is the same 404 as a missing one and its stored
+// key stays. The surface is operator-gated by env; without it every route 404s for bravo too.
+const COMPAT_ENV = { OPENWOP_COMPAT_PROVIDER_ENABLED: 'true' };
+const COMPAT_SNAP = async (): Promise<string> => (await bravo('GET', `${H}/compat-endpoints?orgId=${enc(ids.org)}`)).text;
+const COMPAT_CASES: Case[] = [
+  { routes: ['DELETE /host/openwop-app/compat-endpoints/:id'], method: 'DELETE', path: () => `${H}/compat-endpoints/compat-iso10`, refuse: NF, snapshot: COMPAT_SNAP, env: COMPAT_ENV,
+    control: async () => { const r = await bravo('GET', `${H}/compat-endpoints?orgId=${enc(ids.org)}`); expect(r.status, r.text).toBe(200); expect(r.text).toContain('compat-iso10'); } },
+];
+
+// ISO-10 Web Push subscriptions (`routes/pushSubscriptions.ts`): the delete looks the id up
+// among the caller's tenant's subscriptions and checks the owner, else 404. Bravo's list still
+// holds the subscription.
+const PUSHS_SNAP = async (): Promise<string> => (await bravo('GET', `${H}/notifications/push/subscriptions`)).text;
+const PUSHS_CASES: Case[] = [
+  { routes: ['DELETE /host/openwop-app/notifications/push/subscriptions/:id'], method: 'DELETE', path: () => `${H}/notifications/push/subscriptions/${enc(ids.pushSub)}`, refuse: NF, snapshot: PUSHS_SNAP,
+    control: async () => { const r = await bravo('GET', `${H}/notifications/push/subscriptions`); expect(r.status, r.text).toBe(200); expect(r.text).toContain(ids.pushSub); } },
+];
+
+// ISO-10 durable A2A tasks (`routes/agents.ts` a2aTasksGetSeam, ADR 1045 D4): the read is
+// bound to the caller's tenant ('strict'), so bravo's task is the same 404 as a missing one
+// on both mounts. Bravo reads it (the owner control). The durable-task store is env-gated.
+const A2A_ENV = { OPENWOP_A2A_SERVER_ENABLED: 'true', OPENWOP_A2A_DURABLE_TASKS: 'true' };
+const A2AT_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/a2a/tasks/:taskId'], method: 'GET', path: () => `${H}/a2a/tasks/iso10-a2a-task`, refuse: NF, ownerOk: true, env: A2A_ENV },
+  { routes: ['GET /host/sample/a2a/tasks/:taskId'], method: 'GET', path: () => '/host/sample/a2a/tasks/iso10-a2a-task', refuse: NF, ownerOk: true, env: A2A_ENV },
+];
+
+// ISO-10 ranked work selection (`features/work-selection/agentTools.ts` readBoardRanking):
+// the board must be in the caller's tenant, else the ranking is EMPTY (the door's
+// fail-closed posture, no existence oracle) rather than a 404. Alpha gets an empty ranking
+// for bravo's board; bravo's own ranking holds its card (the control).
+const WSEL = (): string => `${H}/work-selection/boards/${enc(ids.kanbanBoard)}/ranking`;
+const WSEL_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/work-selection/boards/:boardId/ranking'], method: 'GET', path: WSEL, refuse: [200],
+    refusedBy: (r) => { expect(r.json?.ranked, r.text).toEqual([]); expect(r.json?.held, r.text).toEqual([]); },
+    control: async () => {
+      const r = await bravo('GET', WSEL());
+      expect(r.status, r.text).toBe(200);
+      expect(r.text).toContain(ids.kanbanCard);
+    } },
+];
+
+// ISO-10 protocol content pages (`features/cms/contentProtocolRoutes.ts`): pages are keyed by
+// (caller's tenant, org), so bravo's published page is the same 404 for alpha as a page that
+// does not exist, for the slug read and the by-id writes alike. Bravo reads it (the owner
+// control) and it reads identical after alpha's writes.
+const CPG_ENV = { OPENWOP_I18N_LOCALES: 'en,es' };
+// The read stamps `generatedAt` per call; everything else must match.
+const CPG_SNAP = async (): Promise<string> => {
+  const r = await bravo('GET', '/content/pages/iso10-page');
+  expect(r.status, r.text).toBe(200);
+  const { generatedAt: _at, ...rest } = r.json ?? {};
+  return JSON.stringify(rest);
+};
+const CPG_CASES: Case[] = [
+  { routes: ['GET /content/pages/:slug'], method: 'GET', path: () => '/content/pages/iso10-page', refuse: NF, ownerOk: true, env: CPG_ENV },
+  { routes: ['PUT /content/pages/:pageId/sections/:sectionId'], method: 'PUT', path: () => '/content/pages/iso10page/sections/hero', body: () => ({ locale: 'en', data: { heading: 'alpha-was-here' } }), refuse: NF, snapshot: CPG_SNAP, env: CPG_ENV },
+  { routes: ['DELETE /content/pages/:pageId'], method: 'DELETE', path: () => '/content/pages/iso10page', refuse: NF, snapshot: CPG_SNAP, env: CPG_ENV },
+];
+
+// ISO-10 a run's connection authorization (`features/connections/routes.ts`): the run must be
+// in the caller's tenant AND started by the caller, else one 403 for "not your run" and "no
+// such run" alike (the control). Bravo passes that wall and stops at the missing credential
+// step (404), which shows the 403 alpha gets is the owner check.
+const CCON = (runId: string): string => `${H}/connections/connect/${enc(runId)}/n-1`;
+const CCON_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/connections/connect/:runId/:nodeId'], method: 'GET', path: () => CCON(ids.run), refuse: [403],
+    refusedBy: (r) => { expect(r.text).toContain('Only the user who started this run'); },
+    control: async () => {
+      const missing = await alpha('GET', CCON('iso10-no-such-run'));
+      expect(missing.status, missing.text).toBe(403);
+      const own = await bravo('GET', CCON(ids.run));
+      expect(own.status, own.text).toBe(404);
+    } },
+];
+
+// ISO-10 per-feature data export (`features/portability/routes.ts`): each exporter reads the
+// caller's tenant only. Alpha's export of a feature where bravo holds rows carries none of
+// bravo's (the no-bravo-data check), and bravo's own export of it does (the control), so
+// the exporter is not merely empty.
+const FEXP = (featureId: string): string => `${H}/export/features/${enc(featureId)}`;
+const FEXP_CASE = (featureId: string): Case => ({
+  routes: ['GET /host/openwop-app/export/features/:featureId'], note: featureId, method: 'GET', path: () => FEXP(featureId), refuse: [200],
+  control: async () => { const r = await bravo('GET', FEXP(featureId)); expect(r.status, r.text.slice(0, 300)).toBe(200); expect(r.text).toContain(SECRET); },
+});
+const FEXP_CASES: Case[] = [FEXP_CASE('creative-briefs')];
+
+// ISO-10 workspace settings keyed by the CALLER's tenant, with no bravo id in the path: the
+// messaging relay channel switch (`routes/messaging.ts`) and the marketplace pack switch
+// (`features/marketplace/routes.ts`). Alpha's write lands on alpha (refusedBy reads it
+// back), bravo's settings read identical, and the control puts alpha's setting back.
+const RELAYCH = `${H}/messaging/relay/channels/discord`;
+const MKTPE = (): string => `${H}/marketplace/pack-enablement/${enc(ids.mktPack)}`;
+const WSET_CASES: Case[] = [
+  { routes: ['PUT /host/openwop-app/messaging/relay/channels/:channel'], method: 'PUT', path: () => RELAYCH, body: () => ({ enabled: false }), refuse: [200],
+    refusedBy: (r) => { expect(r.text).toContain('{"channel":"discord","enabled":false}'); },
+    snapshot: async () => (await bravo('GET', `${H}/messaging/relay/channels`)).text,
+    control: async () => {
+      const b = await bravo('GET', `${H}/messaging/relay/channels`);
+      expect(b.text).toContain('{"channel":"discord","enabled":true}');
+      const back = await alpha('PUT', RELAYCH, { enabled: true });
+      expect(back.status, back.text).toBe(200);
+    } },
+  { routes: ['PUT /host/openwop-app/marketplace/pack-enablement/:packName'], method: 'PUT', path: MKTPE, body: () => ({ enabled: false }), refuse: [200],
+    snapshot: async () => (await bravo('GET', `${H}/marketplace/pack-enablement`)).text,
+    control: async () => {
+      const a = await alpha('GET', `${H}/marketplace/pack-enablement`);
+      expect(a.json?.disabled, a.text).toContain(ids.mktPack);
+      const b = await bravo('GET', `${H}/marketplace/pack-enablement`);
+      expect(b.json?.disabled, b.text).not.toContain(ids.mktPack);
+      const back = await alpha('PUT', MKTPE(), { enabled: true });
+      expect(back.status, back.text).toBe(200);
+    } },
+];
+
 // ISO-10 collab grant routes. A grant is read through `checkGrantUse({ grantId, via:
 // { userId } })`, which answers only the GRANTEE (the outsider bravo invited): anyone
 // else, alpha included, gets the same uniform 404 as a grant that does not exist. The
@@ -4363,6 +5002,18 @@ const WFORCE_CASES: Case[] = [
     snapshot: async () => (await bravo('GET', WFORCEO())).text },
   { routes: [`PATCH ${WFORCER}/migration`], method: 'PATCH', path: () => WFORCEO('/migration'), body: () => ({ dataManifest: { dataSources: 'alpha-was-here', sensitivity: 'internal', approvalModel: 'manual' } }), refuse: [200],
     snapshot: async () => (await bravo('GET', WFORCEO('/migration'))).text },
+  // The live shadow eval runs against the CALLER's tenant (`runWorkforceLiveShadowEval(storage,
+  // tenantOf(req), …)`): alpha's eval is alpha's, and bravo's shadow and metrics read identical.
+  { routes: [`POST ${WFORCER}/eval`], method: 'POST', path: () => WFORCEO('/eval'), body: () => ({}), refuse: [200], env: { OPENWOP_AGENT_EVAL_SUITE_ENABLED: 'true' },
+    snapshot: async () => [(await bravo('GET', WFORCEO('/shadow'))).text, (await bravo('GET', WFORCEO('/metrics'))).text].join('\n') },
+];
+
+// ISO-10 org-chart departments (`host/orgChartService.ts` responsibilityView): the chart is
+// read by the caller's tenant, so bravo's department is the same 404 in alpha's workspace as
+// a missing one, on both mounts. Bravo reads it (the owner control).
+const ORGC_CASES: Case[] = [
+  { routes: ['GET /host/openwop-app/org-chart/:departmentId'], method: 'GET', path: () => `${H}/org-chart/iso10dept`, refuse: NF, ownerOk: true },
+  { routes: ['GET /agents/org-chart/:departmentId'], method: 'GET', path: () => '/agents/org-chart/iso10dept', refuse: NF, ownerOk: true },
 ];
 
 const ILEDGO = (suffix = ''): string => `${H}/intent-ledger/conversations/${enc(ids.session)}${suffix}`;
@@ -4517,6 +5168,8 @@ const REVW_WRITE = (method: string, route: string, read: string): Case =>
 const REVW_CASES: Case[] = [
   REVW_READ('', true),
   REVW_READ('/handoff', true),
+  // ADR 1099 D13 — only a client's message has items to choose from, so this names one.
+  { ...REVW_READ('/about-options', true), path: () => `${H}/reviews/${enc(`approval:${ids.collabApproval}`)}/about-options` },
   REVW_WRITE('POST', '/actions/:action', ''),
   REVW_WRITE('POST', '/handoff', ''),
 ];
@@ -4917,6 +5570,33 @@ const FAMILIES: Array<[string, Case[]]> = [
   ['operations compensation', CMP_CASES],
   ['manual-test runs', MTR_CASES],
   ['team-directory profiles', PRF_CASES],
+  ['Claude Code terminals', TRM_CASES],
+  ['campaign-intel spend caps', CAP_CASES],
+  ['builder-pair suggestions', PAIRS_CASES],
+  ['Commerce Connect seller listings', CCL_CASES],
+  ['RFC 0059 workspace files', WSF_CASES],
+  ['UI state and approval delegations', UREC_CASES],
+  ['workflow collaboration rooms', WFC_CASES],
+  ['entity relationships', EREL_CASES],
+  ['orders and invoices (global id, owner check)', GOWN_CASES],
+  ['workspace switch', WSW_CASES],
+  ['campaign playbooks (by playbook id)', PB_CASES],
+  ['knowledge-sync sources', KSY_CASES],
+  ['podcasts (episodes and profiles)', POD_CASES],
+  ['chat schedules (mine)', SCH_CASES],
+  ['Claude Code devices', DEV_CASES],
+  ['CDP event validation', CDPV_CASES],
+  ['deploy environments', ENVP_CASES],
+  ['compat model endpoints', COMPAT_CASES],
+  ['Web Push subscriptions', PUSHS_CASES],
+  ['durable A2A tasks', A2AT_CASES],
+  ['canvas collaboration rooms', CVC_CASES],
+  ['org-chart departments', ORGC_CASES],
+  ['ranked work selection', WSEL_CASES],
+  ['protocol content pages', CPG_CASES],
+  ['run connection authorization', CCON_CASES],
+  ['per-feature data export', FEXP_CASES],
+  ['workspace settings (relay channel, pack switch)', WSET_CASES],
   ['campaign-brief personas', CBPER_CASES],
   ['reviews (interrupt)', REVW_CASES],
   ['proposals (proposal)', PROPR_CASES],
@@ -4991,7 +5671,7 @@ async function probe(c: Case): Promise<void> {
 /** The allowlist's length when this suite landed. It may only go DOWN: lower it
  *  in the same PR that covers a route. A route added to the list (instead of
  *  covered) fails here even though the "new route" check would pass. */
-const MAX_UNCOVERED = 216;
+const MAX_UNCOVERED = 129;
 
 describe('ADR 1185 ISO-10 — every by-id route is covered or allowlisted (shrink-only)', () => {
   const allow: string[] = (JSON.parse(readFileSync(ALLOWLIST_FILE, 'utf8')) as { uncovered: string[] }).uncovered;

@@ -33,6 +33,7 @@
  */
 import { createHash } from 'node:crypto';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { registerKvAgeOut } from '../../host/kvAgeOut.js';
 import { sanitizeFreeText } from '../../byok/textRedaction.js';
@@ -211,4 +212,10 @@ export async function deleteWidgetThreads(widget: Pick<WidgetConfig, 'tenantId' 
     if (await threads.delete(key)) removed += 1;
   }
   return removed;
+}
+
+/** ADR 1227 P5 — the workspace's stored visitor threads (7-day retention). The
+ *  summaries are derived from them and not exported. */
+export async function exportChatWidgetThreads(tenantId: string): Promise<FeatureDataSections> {
+  return { visitorThreads: (await threads.listByPrefix(`${tenantId}:`)).filter((t) => t.tenantId === tenantId) };
 }

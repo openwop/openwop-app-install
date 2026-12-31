@@ -146,6 +146,42 @@ describe('funnel viewer — money steps (ADR 0948 P2c)', () => {
     expect(await screen.findByText('Thank you')).toBeTruthy();
   });
 
+  it('an accept whose answer is lost never says nothing was charged, and neither does a failed No thanks', async () => {
+    window.sessionStorage.setItem('funnel-purchase:org:1:launch', JSON.stringify({ orderId: 'o1', ft: 'tok' }));
+    const base = {
+      [`GET ${PUBLIC}/funnels/launch/steps/1`]: () => json({ funnel: FUNNEL, stepCount: 4, step: upsellStep }),
+      [`GET ${PUBLIC}/pages/pu`]: () => json(page('Add coaching?')),
+      [`GET ${STORE}/products/up`]: () => product('up', 'Coaching', 50),
+      [`POST ${STORE}/orders/o1/funnel-decline`]: () => json({}, 500),
+    };
+    const press = async (name: string): Promise<void> => { fireEvent.click(await screen.findByRole('button', { name })); };
+    const unsure = "We couldn't confirm this. Try again; you won't be charged twice.";
+    const dropped = (): Response => { throw new TypeError('network'); };
+    for (const lost of [dropped, () => json({}, 503)]) {
+      let answer: () => Response = lost;
+      const calls = mock({ ...base, [`POST ${STORE}/orders/o1/one-click`]: () => answer() });
+      const v = renderAt('/fn/org:1/launch?step=1');
+      await press('Yes, add it');
+      expect(await screen.findByText(unsure)).toBeTruthy();
+      // The accept is still unknown, so a No thanks that fails may not deny a charge either.
+      await press('No thanks');
+      await waitFor(() => expect(calls.some((c) => c.url.endsWith('/funnel-decline'))).toBe(true));
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Yes, add it' })).toHaveProperty('disabled', false));
+      expect(screen.getByText(unsure)).toBeTruthy();
+      expect(screen.queryByText(/Nothing was charged/)).toBeNull();
+      // Trying again finds the step already claimed: the first try may be a charge.
+      answer = () => json({ error: 'not_found', message: 'x', details: { code: 'offer_decided' } }, 404);
+      await press('Yes, add it');
+      expect(await screen.findByText(/We are confirming this payment/)).toBeTruthy();
+      v.unmount();
+    }
+    mock(base);
+    renderAt('/fn/org:1/launch?step=1');
+    await press('No thanks');
+    // An accept from before a reload, or in another tab, may have been charged.
+    expect(await screen.findByText('Something went wrong. Try again.')).toBeTruthy();
+  });
+
   it('an upsell without a purchase is plain content with Continue', async () => {
     mock({
       [`GET ${PUBLIC}/funnels/launch/steps/1`]: () => json({ funnel: FUNNEL, stepCount: 4, step: upsellStep }),
@@ -192,6 +228,22 @@ describe('funnel viewer — money steps (ADR 0948 P2c)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     expect(await screen.findByText('Thank you')).toBeTruthy();
     c.unmount();
+
+    // The offer closed while the buyer was looking: the server's record says no charge
+    // was made, so the page says it too, on either button.
+    for (const [button, path] of [['Yes, add it', 'one-click'], ['No thanks', 'funnel-decline']] as const) {
+      mock({
+        ...after,
+        [`GET ${PUBLIC}/funnels/launch/steps/1`]: () => json({ funnel: FUNNEL, stepCount: 4, step: upsellStep }),
+        [`GET ${STORE}/products/up`]: () => product('up', 'Coaching', 50),
+        [`POST ${STORE}/orders/o1/${path}`]: () => json({ error: 'not_found', message: 'x', details: { code: 'offer_closed' } }, 404),
+      });
+      const d = renderAt('/fn/org:1/launch?step=1');
+      fireEvent.click(await screen.findByRole('button', { name: button }));
+      expect(await screen.findByText('This offer is not available now. Nothing was charged for it.')).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Continue' })).toBeTruthy();
+      d.unmount();
+    }
 
     // `?paid=1` with no purchase in this tab: no endless spinner.
     window.sessionStorage.clear();

@@ -125,7 +125,18 @@ afterAll(async () => {
     const c = new pg.Client({ connectionString: dsn });
     await c.connect();
     try {
-      if (ownDb) await c.query(`DROP DATABASE IF EXISTS ${ownDb} WITH (FORCE)`);
+      if (ownDb) {
+        // The app's pools may still hold idle connections here. FORCE cuts them,
+        // and pg then raises a second error on a client its pool has already let
+        // go of, with no listener: an unhandled error after every test passed.
+        // Wait for the pools' 30 s idle timeout to close them first (45 s at most).
+        for (let i = 0; i < 90; i++) {
+          const open = await c.query<{ n: number }>('SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = $1', [ownDb]);
+          if ((open.rows[0]?.n ?? 0) === 0) break;
+          await new Promise((r) => setTimeout(r, 500));
+        }
+        await c.query(`DROP DATABASE IF EXISTS ${ownDb} WITH (FORCE)`);
+      }
       await c.query(`DROP ROLE IF EXISTS ${OWNER}`);
     } catch { /* still owns objects elsewhere: reported by the next run */ } finally { await c.end(); }
   }

@@ -22,9 +22,9 @@ import { OpenwopError } from '../../types.js';
 import { getProduct, getOrder, createOrder, markAsPaid, quantizeMoney, type Order, type SubscriptionInterval, SUBSCRIPTION_INTERVALS } from './commerceService.js';
 import { resolvePrice } from './pricing.js';
 import { setSubscriptionInvoiceHook, setSubscriptionStatusHook, type SubscriptionStateChanged } from '../billing/subscriptionInvoiceHook.js';
-import { currentErasureRequest, type SubjectEraserRowGuard } from '../../host/subjectErasure.js';
+import { currentErasureRequest, type HeldErasureRequest, type SubjectEraserRowGuard } from '../../host/subjectErasure.js';
 import { dsarSubjectHash } from '../../host/dsarSubjectHash.js';
-import { assertNoRetentionHold, getRetentionHold } from '../../host/retentionHold.js';
+import { assertNoRetentionHold, getRetentionHold, HELD_CHARGE_OUTCOMES, type HeldChargeOutcome } from '../../host/retentionHold.js';
 import { onProductDeleted } from './productLifecycleSeam.js';
 import { createStripeSubscription, cancelStripeSubscription, getStripeSubscription, isPermanentStripeReadError, type StorefrontCharge } from '../../host/stripe/stripeApi.js';
 import { getContact } from '../crm/contactsService.js';
@@ -83,6 +83,10 @@ export interface ProductSubscription {
    *  charge stopped. Holds the hashes of the keys the request named (never the key), so a
    *  repeat of the SAME request finds the row even after CRM has forgotten the address. */
   erasureOwed?: string[];
+  /** ADR 1328 D7 — when an erasure of this buyer was refused by a legal hold and Stripe has not
+   *  yet confirmed the charge stopped. Only the charge is owed: finishing it never clears
+   *  `contactId`, whether or not the hold is lifted meanwhile. */
+  chargeStopOwedSince?: string;
   /** ADR-1328 D7 — the host's operator looked in Stripe and confirmed that it has ended, for a
    *  subscription our key cannot see. Who and why are in the audit log. Believed only while
    *  Stripe still answers that it does not know it. */
@@ -364,11 +368,13 @@ export async function cancelSubscription(tenantId: string, orgId: string, subscr
   return (await mutateSub(subscriptionId, (cur) => ended(cur, endedAt))) ?? sub;
 }
 
-/** ADR-1328 D7 — stop the charge of one row, whatever the row says. Before this ADR a row
- *  could say `canceled` while Stripe went on charging, so only an end we have a time for
- *  (`canceledAt`: Stripe confirmed or reported it) is taken as over without asking. */
+/** Before ADR 1328 a row could say `canceled` while Stripe went on charging, so only an end we
+ *  have a time for (`canceledAt`: Stripe confirmed or reported it) is over without asking. */
+const isOver = (sub: ProductSubscription): boolean => sub.status === 'canceled' && !!(sub.canceledAt || !sub.stripeSubscriptionId);
+
+/** ADR-1328 D7 — stop the charge of one row, whatever the row says. */
 async function stopCharge(sub: ProductSubscription): Promise<void> {
-  if (sub.status === 'canceled' && (sub.canceledAt || !sub.stripeSubscriptionId)) return;
+  if (isOver(sub)) return;
   let endedAt: string | undefined = nowIso();
   if (sub.stripeSubscriptionId) {
     const stripeKey = await resolveSecret(STRIPE_KEY_REF);
@@ -393,7 +399,7 @@ export const END_CONFIRMATION_WARNING = 'If this is wrong, the person may still 
 export async function confirmSubscriptionEnded(tenantId: string, orgId: string, subscriptionId: string, by: { actor: string; reason: string }): Promise<{ outcome: 'confirmed' | 'already_confirmed' | 'ended_at_stripe' } | null> {
   const sub = await getProductSubscription(tenantId, orgId, subscriptionId);
   if (!sub) return null;
-  if (!sub.erasureOwed?.length) throw new OpenwopError('conflict', 'No erasure is waiting for this subscription, so there is nothing to confirm.', 409, { subscriptionId, code: 'erasure_not_owed' });
+  if (!sub.erasureOwed?.length && !sub.chargeStopOwedSince) throw new OpenwopError('conflict', 'No erasure is waiting for this subscription, so there is nothing to confirm.', 409, { subscriptionId, code: 'erasure_not_owed' });
   if (sub.endConfirmedAt) return { outcome: 'already_confirmed' };
   try {
     await stopCharge(sub);
@@ -408,7 +414,7 @@ export async function confirmSubscriptionEnded(tenantId: string, orgId: string, 
     timestamp: at, principalId: by.actor, action: 'commerce.subscription.end-confirmed', resource: subscriptionId, outcome: 'success',
     payload: { tenantId, orgId, actor: by.actor, at, subscriptionId, stripeSubscriptionId: sub.stripeSubscriptionId, provider: 'stripe', reason: by.reason, warning: END_CONFIRMATION_WARNING },
   });
-  await mutateSub(subscriptionId, (cur) => (cur.erasureOwed?.length ? { ...cur, endConfirmedAt: at, updatedAt: at } : null));
+  await mutateSub(subscriptionId, (cur) => (cur.erasureOwed?.length || cur.chargeStopOwedSince ? { ...cur, endConfirmedAt: at, updatedAt: at } : null));
   return { outcome: 'confirmed' };
 }
 
@@ -417,7 +423,8 @@ export async function confirmSubscriptionEnded(tenantId: string, orgId: string, 
 async function forgetBuyer(sub: ProductSubscription): Promise<void> {
   await assertNoRetentionHold(sub.tenantId);
   await mutateSub(sub.subscriptionId, (cur) => {
-    const { contactId: _buyer, erasureOwed: _owed, ...rest } = cur;
+    // The charge was stopped for the erasure, so a stop still owed under an earlier hold is done too.
+    const { contactId: _buyer, erasureOwed: _owed, chargeStopOwedSince: _stop, ...rest } = cur;
     return { ...rest, updatedAt: nowIso() };
   });
 }
@@ -461,18 +468,96 @@ export async function eraseSubscriptionsForContact(tenantId: string, subjectKey:
   return { atStripe, needsOperator };
 }
 
+const providerOf = (row: ProductSubscription): Record<string, string> =>
+  (row.stripeSubscriptionId ? { provider: 'stripe', stripeSubscriptionId: row.stripeSubscriptionId } : { provider: 'none' });
+
+/** Stop one owed charge and clear the marker. The buyer's link and the rest of the row stay. */
+async function finishChargeStop(row: ProductSubscription, actor: string): Promise<void> {
+  await stopCharge(row);
+  const settled = await mutateSub(row.subscriptionId, (cur) => {
+    const { chargeStopOwedSince, ...rest } = cur;
+    return chargeStopOwedSince ? { ...rest, updatedAt: nowIso() } : null;
+  });
+  if (settled) recordCommerceAction('subscription.stopped-under-hold', row, actor, { subscriptionId: row.subscriptionId, ...providerOf(row), askedAt: row.chargeStopOwedSince });
+}
+
+/** ADR 1328 D7 — a legal hold refused this person's erasure: stop their charges and keep every
+ *  record. The rows are the ones `eraseSubscriptionsForContact` would match, listed ONCE: a
+ *  subscription bought later is not part of this request.
+ *
+ *  Per row, in this order: the audit entry (who asked; without it nothing is done and the
+ *  answer is `failed`), the marker the retry sweep finds, and only then Stripe. */
+export async function stopChargesUnderHold(tenantId: string, keys: ReadonlySet<string>, request: HeldErasureRequest): Promise<HeldChargeOutcome> {
+  if (!tenantId) return 'none';
+  const hashes = new Set([...keys].flatMap((k) => owedHashes(tenantId, k)));
+  const theirs = (await subs.listForTenantIndexed(tenantId)).filter((s) => !isOver(s)
+    && ((!!s.contactId && keys.has(s.contactId)) || !!s.erasureOwed?.some((h) => hashes.has(h))));
+  const seen = new Set<HeldChargeOutcome>();
+  const owed: ProductSubscription[] = [];
+  // Every row is marked before the first call to Stripe: a slow answer must not lose the rest.
+  for (const row of theirs) {
+    try {
+      const at = nowIso();
+      await hostExtStorage().appendAudit({
+        timestamp: at, principalId: request.actor, action: 'commerce.subscription.stop-asked-under-hold', resource: row.subscriptionId, outcome: 'success',
+        payload: { tenantId, orgId: row.orgId, actor: request.actor, at, subscriptionId: row.subscriptionId, ...providerOf(row), holdSince: request.holdSince, refund: 'none' },
+      });
+      const marked = await mutateSub(row.subscriptionId, (cur) => (isOver(cur) ? null : { ...cur, chargeStopOwedSince: cur.chargeStopOwedSince ?? at, updatedAt: at }));
+      if (marked) owed.push(marked);
+    } catch (err) {
+      seen.add('failed');
+      log.error('a charge stop under a legal hold could not be recorded: the buyer may still be charged', { tenantId, subscriptionId: row.subscriptionId, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  if (!seen.has('failed')) request.recorded();
+  for (const row of owed) {
+    try {
+      await finishChargeStop(row, request.actor);
+      seen.add('stopped');
+    } catch (err) {
+      seen.add(isUnknownToKey(err) ? 'ask-operator' : 'retrying');
+      log.error('a charge under a legal hold is not stopped yet — will retry', { tenantId, subscriptionId: row.subscriptionId, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return HELD_CHARGE_OUTCOMES.find((o) => seen.has(o)) ?? 'none';
+}
+
 const UNKNOWN_LOG_MS = 24 * 60 * 60 * 1000;
 /** When each row Stripe does not know was last logged, in this process. Only a person can
  *  change that answer, so it is said once a day, not on every retry. */
 const unknownLoggedAt = new Map<string, number>();
 
+function logOwedFailure(row: ProductSubscription, err: unknown): void {
+  if (isUnknownToKey(err)) {
+    const last = unknownLoggedAt.get(row.subscriptionId);
+    if (last !== undefined && Date.now() - last < UNKNOWN_LOG_MS) return;
+    unknownLoggedAt.set(row.subscriptionId, Date.now());
+  } else unknownLoggedAt.delete(row.subscriptionId);
+  log.error('an erasure is not finished: the buyer may still be charged by Stripe — will retry', { tenantId: row.tenantId, subscriptionId: row.subscriptionId, error: err instanceof Error ? err.message : String(err) });
+}
+
 /** ADR-1328 D7 — finish erasures Stripe refused, without waiting for someone to ask again.
  *  Called on the commerce sweep. Under a legal hold the charge is still stopped (that
- *  destroys no evidence), but the link to the person stays until the hold is lifted. */
+ *  destroys no evidence), but the link to the person stays until the hold is lifted.
+ *
+ *  First the charges owed by an erasure the hold REFUSED (`stopChargesUnderHold`). Those
+ *  rows owe no erasure: nobody's link is cleared for them, now or after the hold. */
 export async function retryOwedSubscriptionErasures(): Promise<{ finished: number; owed: number }> {
   let finished = 0; let owed = 0;
+  const failed = new Set<string>();
+  for (const row of await subs.listContainingText('chargeStopOwedSince', (r) => !!r.chargeStopOwedSince)) {
+    try {
+      await finishChargeStop(row, 'system:erasure-retry');
+      unknownLoggedAt.delete(row.subscriptionId);
+    } catch (err) {
+      owed += 1;
+      failed.add(row.subscriptionId);
+      logOwedFailure(row, err);
+    }
+  }
   // Every tenant's rows, but only those that carry the marker: a sweep must not read the whole store.
   for (const row of await subs.listContainingText('erasureOwed', (r) => !!r.erasureOwed?.length)) {
+    if (failed.has(row.subscriptionId)) continue; // Stripe was asked a moment ago
     try {
       await stopCharge(row);
       if (await getRetentionHold(row.tenantId)) { owed += 1; continue; }
@@ -483,12 +568,7 @@ export async function retryOwedSubscriptionErasures(): Promise<{ finished: numbe
       if (row.stripeSubscriptionId) recordCommerceAction('subscription.erased-customer-kept-at-stripe', row, 'system:erasure-retry', { subscriptionId: row.subscriptionId, stripeSubscriptionId: row.stripeSubscriptionId, provider: 'stripe', todo: 'The erasure is finished here. Stripe still holds the customer of this subscription and their past invoices: delete the customer in Stripe.' });
     } catch (err) {
       owed += 1;
-      if (isUnknownToKey(err)) {
-        const last = unknownLoggedAt.get(row.subscriptionId);
-        if (last !== undefined && Date.now() - last < UNKNOWN_LOG_MS) continue;
-        unknownLoggedAt.set(row.subscriptionId, Date.now());
-      } else unknownLoggedAt.delete(row.subscriptionId);
-      log.error('an erasure is not finished: the buyer may still be charged by Stripe — will retry', { tenantId: row.tenantId, subscriptionId: row.subscriptionId, error: err instanceof Error ? err.message : String(err) });
+      logOwedFailure(row, err);
     }
   }
   return { finished, owed };
@@ -496,11 +576,11 @@ export async function retryOwedSubscriptionErasures(): Promise<{ finished: numbe
 
 /** ADR 1170 — the access-export mirror of the subscription leg: the person's
  *  subscriptions as buyer or as the creating user, without the provider id. */
-export async function exportCommerceSubscriptions(tenantId: string, subjectKey: string): Promise<{ subscriptions?: Array<Omit<ProductSubscription, 'stripeSubscriptionId' | 'erasureOwed'>> }> {
+export async function exportCommerceSubscriptions(tenantId: string, subjectKey: string): Promise<{ subscriptions?: Array<Omit<ProductSubscription, 'stripeSubscriptionId' | 'erasureOwed' | 'chargeStopOwedSince'>> }> {
   if (!tenantId || !subjectKey) return {};
   const rows = (await subs.listForTenantIndexed(tenantId))
     .filter((s) => s.contactId === subjectKey || s.createdBy === subjectKey)
-    .map(({ stripeSubscriptionId: _s, erasureOwed: _o, ...rest }) => rest);
+    .map(({ stripeSubscriptionId: _s, erasureOwed: _o, chargeStopOwedSince: _c, ...rest }) => rest);
   return rows.length ? { subscriptions: rows } : {};
 }
 

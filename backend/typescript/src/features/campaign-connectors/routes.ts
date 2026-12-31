@@ -32,7 +32,7 @@ import { makeAdsAdapter } from '../../host/adsAdapter.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
 import { randomUUID } from 'node:crypto';
 import { AD_PLATFORMS, type AdPlatform } from './types.js';
-import type { ColumnMapping } from './csvImport.js';
+import { parseColumnMapping } from './csvImport.js';
 
 // The consent gate for both public lanes lives in pixelService (ADR 0907 D7
 // hoisted it there so the send-time re-check calls the same function).
@@ -395,7 +395,7 @@ export function registerCampaignConnectorsRoutes(deps: RouteDeps): void {
       await requireOrgScopeFor(req, orgId, 'workspace:write');
       const defaultPlatform = typeof body.defaultPlatform === 'string' && (AD_PLATFORMS as readonly string[]).includes(body.defaultPlatform)
         ? (body.defaultPlatform as AdPlatform) : undefined;
-      const mapping = body.mapping && typeof body.mapping === 'object' ? (body.mapping as ColumnMapping) : undefined;
+      const mapping = parseColumnMapping(body.mapping, csv);
       const campaignId = typeof body.campaignId === 'string' && body.campaignId.length > 0 ? body.campaignId : undefined;
       const preset = typeof body.preset === 'string' && body.preset ? body.preset : undefined; // ADR 0357 P5
       // Campaign Studio INT-01 — `dryRun: true` checks the file and saves nothing. It needs

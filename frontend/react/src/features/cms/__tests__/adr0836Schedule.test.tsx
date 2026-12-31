@@ -55,8 +55,8 @@ vi.mock('../cmsClient.js', () => ({
   PAGE_STATUSES: ['draft', 'in_review', 'published', 'archived'],
   SYSTEM_SITE_ORG: 'host-site',
   assetUrl: (token: string) => `/asset/${token}`,
-  cmsErrorInfo: () => null,
-  CmsApiError: class extends Error {},
+  cmsErrorInfo: (e: { details?: { blockers?: Array<{ name: string }> } }) => (e.details?.blockers ? { key: 'errPublishBlockedAt', options: { places: e.details.blockers.map((b) => b.name).join(', ') } } : null),
+  CmsApiError: class extends Error { constructor(m: string, readonly code: string | null, readonly status: number, readonly details?: unknown) { super(m); } },
   listOrgs: vi.fn(async () => [{ orgId: 'o1', name: 'Org One' }]),
   listPages: vi.fn(async () => [ui.page]),
   getDesignPolicy: async () => ({ designersOnly: false, lockStructure: false, mayDesign: true, mayManage: true }),
@@ -85,6 +85,8 @@ vi.mock('../../publishing/publishingClient.js', () => seoApi);
 vi.mock('../../site/siteConfigClient.js', () => ({ getSiteConfig: vi.fn(async () => { throw new Error('forbidden'); }), putSiteConfig: vi.fn(), invalidateFrontPage: vi.fn() }));
 
 import { CmsPage } from '../CmsPage.js';
+import * as api from '../cmsClient.js';
+import { toast } from '../../../ui/toast.js';
 
 afterEach(() => { vi.useRealTimers(); cleanup(); ui.savePage.mockClear(); ui.confirm.mockClear(); ui.scopes = ['workspace:read', 'workspace:write']; });
 
@@ -141,5 +143,38 @@ describe('a scheduled draft, edited by an admin', () => {
     await edit();
     await waitFor(() => expect(ui.savePage).toHaveBeenCalledTimes(1), { timeout: 3000 });
     expect(ui.confirm).not.toHaveBeenCalled();
+  });
+});
+
+// ADR 1377. Sabotage: always say "Publish scheduled"; drop the length check in `saveShared`.
+describe('what the server would refuse is said here first', () => {
+  it('setting a time for a page that is not finished keeps the time and names what stops it', async () => {
+    ui.scopes = ['workspace:read', 'workspace:write', 'host:members:manage', 'host:content:publish'];
+    const { scheduledPublishAt: at, scheduledPublishVersion: _v, ...unset } = ui.page;
+    vi.mocked(api.getPage).mockResolvedValue(unset as api.Page);
+    vi.mocked(api.schedulePublish).mockResolvedValue({ ...ui.page, blockers: [{ rule: 'todo', name: 'Prices' }] } as api.Page);
+    try {
+      renderDetail();
+      fireEvent.click(await screen.findByRole('tab', { name: 'Page' }, { timeout: 3000 }));
+      fireEvent.change(await screen.findByLabelText(/^Publish at/), { target: { value: at.slice(0, 16) } });
+      fireEvent.click(screen.getByRole('button', { name: 'Schedule publish' }));
+      await waitFor(() => expect(toast.warning).toHaveBeenCalledWith(expect.stringMatching(/^The time is set for .+ cannot go live as it is\. .*Prices/), 0));
+      expect(toast.success).not.toHaveBeenCalled();
+    } finally { vi.mocked(api.getPage).mockResolvedValue(ui.page as api.Page); }
+  });
+
+  it('a shared section with a text over its limit is not sent, and the message is ours', async () => {
+    ui.scopes = ['workspace:read', 'workspace:write', 'host:members:manage', 'host:content:publish'];
+    const shared: api.SharedSection = { sharedSectionId: 'ss1', name: 'Footer', type: 'richText', data: { heading: 'Hi', text: 'T' }, version: 1, updatedAt: '2026-01-01T00:00:00Z' };
+    vi.mocked(api.listSharedSections).mockResolvedValue([shared]);
+    try {
+      render(<MemoryRouter initialEntries={['/cms']}><Routes><Route path="/cms" element={<CmsPage />} /></Routes></MemoryRouter>);
+      fireEvent.click(await screen.findByRole('button', { name: 'Edit shared section Footer', hidden: true }, { timeout: 5000 }));
+      const box = await screen.findByRole('dialog', { name: 'Shared section — Footer' });
+      fireEvent.change(within(box).getByDisplayValue('Hi'), { target: { value: 'h'.repeat(201) } });
+      fireEvent.click(within(box).getByRole('button', { name: /save/i }));
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/in “Footer” is too long/)));
+      expect(api.updateSharedSection).not.toHaveBeenCalled();
+    } finally { vi.mocked(api.listSharedSections).mockResolvedValue([]); }
   });
 });

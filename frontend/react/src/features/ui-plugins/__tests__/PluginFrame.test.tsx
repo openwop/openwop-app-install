@@ -8,8 +8,11 @@
  *    one with method_not_allowed BEFORE the host seam is ever contacted.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, cleanup, waitFor, fireEvent, act } from '@testing-library/react';
-import { PluginFrame, PLUGIN_SANDBOX, makePluginMessageHandler } from '../PluginFrame.js';
+import { render, cleanup, waitFor, fireEvent, act, screen } from '@testing-library/react';
+import { PluginFrame, PLUGIN_SANDBOX, makePluginMessageHandler, localArtifactResponder } from '../PluginFrame.js';
+import { approvedViewerFor, isApprovedViewerType, primeArtifactViewers, resetArtifactViewers } from '../artifactViewerIndex.js';
+import { PluginArtifactRenderer } from '../PluginArtifactRenderer.js';
+import type { ArtifactProjection } from '../../../chat/artifacts/artifactClient.js';
 import { frameUrl } from '../pluginClient.js';
 import type { ServedPlugin } from '../pluginClient.js';
 import { resolveColorScheme, themeChangedEvent, themeTokensEvent, readThemeTokens, isSafeColor, isSafeLength, THEME_TOKEN_ROLES, THEME_TOKENS_EVENT } from '../pluginTheme.js';
@@ -272,3 +275,95 @@ describe('x-openwop-app.themeTokens (host extension, ADR 1267)', () => {
   });
 });
 }
+
+// ADR 1251 — an approved artifact-viewer plugin in the chat workbench. The frame reads
+// only the artifact the chat already shows, answered in the page, and no request for it
+// reaches the host. With no approved viewer the artifact shows as its text.
+describe('ADR 1251 — artifact viewer in chat', () => {
+  const TYPE = 'community.openflow3d.canvas.twin3d';
+  const TWIN: ServedPlugin = {
+    packName: 'vendor.openwop.openflow3d-twin3d-viewer',
+    packVersion: '0.1.0',
+    pluginId: 'twin3d-viewer',
+    surface: 'artifact-viewer',
+    hostApi: ['artifact.read'],
+    artifactTypes: [TYPE],
+    entryPath: '/x/entry',
+    framePath: '/host/ui-plugins/vendor.openwop.openflow3d-twin3d-viewer/twin3d-viewer/frame',
+    rpcPath: '/host/ui-plugins/vendor.openwop.openflow3d-twin3d-viewer/twin3d-viewer/rpc',
+  };
+  const req = (id: number, method: string, params?: unknown) => ({ openwop: 'ui-plugin/1', id, type: 'request' as const, method, params });
+  const ARTIFACT = { artifactId: 'art-1', artifactTypeId: TYPE, title: 'Line 4', latestRevisionId: 'rev-2' } as ArtifactProjection;
+  const SCENARIO = { version: 1, nodes: [{ type: 'source', id: 'in' }] };
+
+  afterEach(() => { cleanup(); vi.unstubAllGlobals(); resetArtifactViewers(); });
+
+  describe('localArtifactResponder', () => {
+    const respond = localArtifactResponder('art-1', { payload: SCENARIO, version: 'rev-2' });
+    it('answers a read of the shown artifact with its payload', async () => {
+      expect(await respond(req(1, 'artifact.read', { artifactId: 'art-1' }))).toMatchObject({ id: 1, ok: true, result: { payload: SCENARIO, version: 'rev-2' } });
+    });
+    it('refuses any other artifact as not found, and every other method', async () => {
+      expect(await respond(req(2, 'artifact.read', { artifactId: 'someone-elses' }))).toMatchObject({ id: 2, ok: false, error: { code: 'artifact_not_found' } });
+      expect(await respond(req(3, 'artifact.write', { artifactId: 'art-1', payload: {} }))).toMatchObject({ id: 3, ok: false, error: { code: 'method_not_allowed' } });
+    });
+    it('still sits behind the declared-hostApi gate', async () => {
+      const posted: unknown[] = [];
+      const forward = vi.fn(respond);
+      await makePluginMessageHandler(TWIN, (m) => posted.push(m), forward)(req(4, 'artifact.write', {}));
+      expect(forward).not.toHaveBeenCalled();
+      expect(posted[0]).toMatchObject({ ok: false, error: { code: 'method_not_allowed' } });
+    });
+  });
+
+  describe('PluginFrame with a local artifact', () => {
+    it('answers the frame in the page: the only request is the frame document', async () => {
+      const fetchSpy = vi.fn(() => Promise.resolve(new Response('<p>ok</p>', { status: 200 })));
+      vi.stubGlobal('fetch', fetchSpy);
+      const { container } = render(<PluginFrame plugin={TWIN} artifactId="art-1" title="t" loadingLabel="l" errorLabel="e" localArtifact={{ payload: SCENARIO, version: 'rev-2' }} />);
+      const iframe = await waitFor(() => { const f = container.querySelector('iframe'); if (!f) throw new Error('no frame'); return f; });
+      const win = iframe.contentWindow!;
+      const posted: unknown[] = [];
+      vi.spyOn(win, 'postMessage').mockImplementation((m: unknown) => { posted.push(m); });
+      await act(async () => { window.dispatchEvent(new MessageEvent('message', { data: req(7, 'artifact.read', { artifactId: 'art-1' }), source: win })); });
+      await waitFor(() => expect(posted).toContainEqual(expect.objectContaining({ id: 7, ok: true, result: { payload: SCENARIO, version: 'rev-2' } })));
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(String((fetchSpy.mock.calls[0] as unknown[])[0])).toContain('/frame');
+    });
+  });
+
+  describe('artifactViewerIndex', () => {
+    it('maps only artifact-viewer plugins that hold artifact.read, by their approved types', async () => {
+      const noRead: ServedPlugin = { ...TWIN, pluginId: 'no-read', hostApi: [], artifactTypes: ['community.x.no-read'] };
+      const route: ServedPlugin = { ...TWIN, pluginId: 'route', surface: 'route', artifactTypes: ['community.x.route'] };
+      await primeArtifactViewers(() => Promise.resolve({ plugins: [noRead, route, TWIN] }));
+      expect(isApprovedViewerType(TYPE)).toBe(true);
+      expect(approvedViewerFor(TYPE)?.pluginId).toBe('twin3d-viewer');
+      expect(isApprovedViewerType('community.x.no-read')).toBe(false);
+      expect(isApprovedViewerType('community.x.route')).toBe(false);
+    });
+    it('a list that cannot load leaves nothing approved', async () => {
+      await primeArtifactViewers(() => Promise.reject(new Error('403')));
+      expect(isApprovedViewerType(TYPE)).toBe(false);
+    });
+  });
+
+  describe('PluginArtifactRenderer', () => {
+    it('with no approved viewer, shows the artifact as its text', async () => {
+      const { artifactTypes: _approved, ...unlisted } = TWIN;
+      await primeArtifactViewers(() => Promise.resolve({ plugins: [unlisted] }));
+      const { container } = render(<PluginArtifactRenderer artifact={ARTIFACT} content={JSON.stringify(SCENARIO)} />);
+      await waitFor(() => expect(container.querySelector('pre code')?.textContent).toBe(JSON.stringify(SCENARIO)));
+      expect(container.querySelector('iframe')).toBeNull();
+    });
+    it('with an approved viewer, mounts it sandboxed; content that is not JSON gets a notice instead', async () => {
+      vi.stubGlobal('fetch', () => Promise.resolve(new Response('<p>ok</p>', { status: 200 })));
+      await primeArtifactViewers(() => Promise.resolve({ plugins: [TWIN] }));
+      const { container, rerender } = render(<PluginArtifactRenderer artifact={ARTIFACT} content={JSON.stringify(SCENARIO)} />);
+      await waitFor(() => expect(container.querySelector('iframe')).not.toBeNull());
+      expect(container.querySelector('iframe')!.getAttribute('sandbox')).not.toContain('allow-same-origin');
+      rerender(<PluginArtifactRenderer artifact={ARTIFACT} content="not json {" />);
+      expect(await screen.findByText(/not valid JSON/)).toBeTruthy();
+    });
+  });
+});

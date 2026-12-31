@@ -12,6 +12,8 @@
  */
 
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportPublishingData } from './publishingService.js';
 import { registerPublishingRoutes } from './routes.js';
 import { registerReleasePreviewRoutes } from './releasePreviewRoutes.js';
 import { registerSeoAssetGrantProvider } from './assetGrantProvider.js';
@@ -22,10 +24,13 @@ import { registerSiteStateOrgDeletedHook } from './siteStateOrgDelete.js';
 import { registerDraftPageDescriptionWriter, registerDraftPageSeoWriter } from '../../host/draftPageDescription.js';
 import { registerPageCheckRunner } from '../../host/pageCheckPort.js';
 import { runPageChecks } from './pageChecks.js';
+import { registerVisitorReader } from '../../host/visitorReadingPort.js';
+import { visitorReading } from './visitorReading.js';
 
 export const publishingFeature: BackendFeature = {
   id: 'publishing',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('publishing', exportPublishingData); // ADR 1227 P5
     registerPublishingRoutes(deps);
     registerReleasePreviewRoutes(deps); // ADR 1366 D4
     registerSeoAssetGrantProvider(); // ADR 1122 P1 — a published page's SEO image is public
@@ -38,6 +43,7 @@ export const publishingFeature: BackendFeature = {
     registerSiteStateOrgDeletedHook();
     // ADR-1316 P1 — the checks both cms submit lanes report.
     registerPageCheckRunner(runPageChecks);
+    registerVisitorReader(visitorReading); // ADR 1377 item 20
     // GEN-02 — a workflow-created draft page's generated search description (cms asks, publishing writes).
     registerDraftPageDescriptionWriter((i) => seedDraftPageDescription(i.tenantId, i.orgId, i.pageId, i.actor, i.description));
     registerDraftPageSeoWriter(writeDraftSeoFields); // ADR 1369 D1

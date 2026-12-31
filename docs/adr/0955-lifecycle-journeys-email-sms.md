@@ -671,6 +671,23 @@ message-segment-calculator (`SegmentedMessage`, `EncodedChar`, `textUtils`,
 New real-helper/parity, mounted HTTP and store/node-admission tests are authored in
 proposal1426; **none has executed**. No local build, test or provider call was made.
 
+### Correction — client-bound re-engagement and segment winback (2026-12-23)
+
+The rules for `re-engage-contact` (1.1.1) and `segment-winback` (1.1.2), pack 1.4.3:
+
+- Every step that takes a client gets the chain's `orgId` (`{{params.orgId}}`), including the
+  first one: `enroll` and `segment-members`. The client does not depend on the run's inputs.
+- In a workspace with clients, a contact is enrolled under that client, and a sweep reaches only
+  that client's contacts and starts each child for the same client.
+- In a workspace with clients, a copy with no client is refused `client_required` at its first
+  step. The message names `orgId`, and says to make an older copy again from its template.
+- The older `checkEligibility` verb takes no client. In a workspace with clients it is refused
+  `client_required` like every other verb, so a missing client is never reported as a contact
+  who cannot receive the journey.
+- In a workspace with no clients, `orgId` only says where the follow-up task lands. A sweep
+  naming the workspace root reaches the root's own and the not-assigned contacts (ADR 1256 Q2).
+- A copy keeps the definition it was made from. A new pack version applies to new copies only.
+
 ---
 
 ## Addition 2026-12-22 — broadcast tests, provider choice and the domain guide

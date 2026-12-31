@@ -209,3 +209,15 @@ say "a few seconds" with `retryAfterMs: 2000`, whatever the provider asked for.
 - [ ] Server-side abort through a host-extension route (D5).
 - [ ] Should the deadline also bound the synchronous path? Today the
   synchronous path is bounded by the HTTP request and the CDN ceiling.
+
+> **Added 2026-12-28 (issue 7729): the chat says it is waiting.** A wait of 2 s or more
+> before a provider call is sent again is told to the live turn: the 429 wait in
+> `providers/dispatch.ts`, and the one retry in `conversationToolLoop.ts` and
+> `exchange/dispatchTurn.ts`. The exchange appends
+> `openwop-app.conversation.provider-wait` `{conversationId, waitMs, speakerId?}`, a host
+> event with a number only. The waiting bubble shows "The AI provider is busy. Trying again
+> in N seconds." until the wait is over. It is a side channel (`providers/providerWaits.ts`,
+> like `servedModelReports`), so a recorded result is unchanged and a replayed call reports
+> nothing. Workflow runs do not show it. The chat loop runs every tool outside the scope,
+> so a workflow or an agent evaluation a tool starts cannot report its waits to that chat,
+> and the scope ends with the turn.

@@ -38,6 +38,17 @@ import { changedFields, crmMutated, emitOptsOf, type CrmEmitOptions } from '../e
 export type DealStatus = 'open' | 'won' | 'lost';
 export const DEAL_STATUSES: readonly DealStatus[] = ['open', 'won', 'lost'];
 
+/** ADR 1296 D4 — why a deal was lost. A closed list: countable per campaign,
+ *  translatable, and it holds no free text about a person. */
+export const DEAL_LOSS_REASONS = ['price', 'timing', 'competitor', 'no_budget', 'no_response', 'not_a_fit', 'other'] as const;
+export type DealLossReason = (typeof DEAL_LOSS_REASONS)[number];
+
+/** The id prefix of the deal the storefront opens for a paid order (ADR 0240). */
+const ORDER_DEAL_PREFIX = 'deal:commerce-order-';
+export const orderDealId = (orderId: string): string => `${ORDER_DEAL_PREFIX}${orderId.replace(/^ord:/, '')}`;
+/** True when the deal only mirrors a paid order, so its money is the order's (ADR 1296 D3). */
+export const isOrderDeal = (d: Pick<Deal, 'dealId'>): boolean => d.dealId.startsWith(ORDER_DEAL_PREFIX);
+
 export interface Deal {
   dealId: string;
   tenantId: string;
@@ -60,6 +71,8 @@ export interface Deal {
    *  move doesn't set it (the stage's own outcome, CRM-05; read from the stage's
    *  English name only when nobody set one — an explicit value always wins); projected `?? 'open'` at read for pre-amendment rows. */
   status?: DealStatus;
+  /** ADR 1296 D4 — present only while `status` is `lost`; cleared when it leaves. */
+  lossReason?: DealLossReason;
   customFields: Record<string, string | number | boolean>;
   createdBy: string;
   createdAt: string;
@@ -265,6 +278,13 @@ function parseDealStatus(value: unknown): DealStatus {
   throw new OpenwopError('validation_error', `status must be one of: ${DEAL_STATUSES.join(', ')}.`, 400, { status: value });
 }
 
+function parseLossReason(value: unknown, status: DealStatus): DealLossReason {
+  const reason = DEAL_LOSS_REASONS.find((r) => r === value);
+  if (!reason) throw new OpenwopError('validation_error', `lossReason must be one of: ${DEAL_LOSS_REASONS.join(', ')}.`, 400, { field: 'lossReason' });
+  if (status !== 'lost') throw new OpenwopError('validation_error', 'A loss reason can only be set on a lost deal.', 400, { field: 'lossReason', status });
+  return reason;
+}
+
 function parseCloseDate(value: unknown): string {
   if (typeof value === 'string' && isStrictDate(value)) return value;
   throw new OpenwopError('validation_error', 'closeDate must be a YYYY-MM-DD date.', 400, { closeDate: value });
@@ -332,6 +352,7 @@ export async function createDeal(input: {
   owner?: string;
   closeDate?: unknown;
   status?: unknown;
+  lossReason?: unknown;
   customFields?: Record<string, string | number | boolean>;
   createdBy: string;
   /** Best-effort actor for the initial stage-history row — falls back to
@@ -358,6 +379,7 @@ export async function createDeal(input: {
   const { pipelineId, stageId, stageOutcome, stageIndex } = await resolveStage(input.tenantId, input.orgId, input.pipelineId, input.stageId);
   const status: DealStatus = input.status !== undefined ? parseDealStatus(input.status) : stageOutcome;
   const closeDate = input.closeDate !== undefined ? parseCloseDate(input.closeDate) : undefined;
+  const lossReason = input.lossReason !== undefined && input.lossReason !== null ? parseLossReason(input.lossReason, status) : undefined;
   if (input.companyId && !(await input.validateCompany(input.companyId))) {
     throw new OpenwopError('not_found', 'Linked company not found in this org.', 404, { companyId: input.companyId });
   }
@@ -380,6 +402,7 @@ export async function createDeal(input: {
     ...(optStr(input.owner, MAX.name) ? { owner: optStr(input.owner, MAX.name) } : {}),
     ...(closeDate ? { closeDate } : {}),
     status,
+    ...(lossReason ? { lossReason } : {}),
     customFields: input.customFields ?? {},
     createdBy: input.createdBy,
     createdAt: ts,
@@ -429,7 +452,7 @@ export async function updateDeal(
   tenantId: string,
   orgId: string,
   dealId: string,
-  patch: { title?: string; stageId?: string; pipelineId?: string; amount?: number | null; currency?: string | null; companyId?: string | null; contactId?: string | null; owner?: string | null; closeDate?: unknown | null; status?: unknown; customFields?: Record<string, string | number | boolean> },
+  patch: { title?: string; stageId?: string; pipelineId?: string; amount?: number | null; currency?: string | null; companyId?: string | null; contactId?: string | null; owner?: string | null; closeDate?: unknown | null; status?: unknown; lossReason?: unknown; customFields?: Record<string, string | number | boolean> },
   validators: { validateCompany: (id: string) => Promise<boolean>; validateContact: (id: string) => Promise<boolean> },
   actor: string,
   opts: Omit<CrmEmitOptions, 'actor'> = {},
@@ -456,6 +479,10 @@ export async function updateDeal(
       if (patch.status === undefined) next.status = stageOutcome;
     }
     if (patch.status !== undefined) next.status = parseDealStatus(patch.status);
+    // ADR 1296 D4 — decided on the LANDED status: a deal that leaves `lost` (a
+    // reopen, a win, a stage move) drops its reason.
+    if (patch.lossReason !== undefined && patch.lossReason !== null) next.lossReason = parseLossReason(patch.lossReason, next.status ?? 'open');
+    else if (patch.lossReason === null || next.status !== 'lost') delete next.lossReason;
     if (patch.owner !== undefined) {
       if (patch.owner === null || patch.owner === '') delete next.owner;
       else next.owner = cleanStr(patch.owner, MAX.name, '');
@@ -690,6 +717,37 @@ export async function relinkDealsForCompany(tenantId: string, orgId: string, sou
 export async function __clearDeals(): Promise<void> {
   await deals.__clear();
   await stageHistory.__clear();
+}
+
+/** ADR 1170 P2 — the read half of `clearDealOwner`, for the access export: the deals
+ *  this member owns. Never the title, which can name the contact. Read only. */
+export async function dealsOwnedBy(tenantId: string, matches: (id: string) => boolean): Promise<Array<{ dealId: string; orgId: string; createdAt: string }>> {
+  return (await deals.listForTenant(tenantId))
+    .filter((d) => d.tenantId === tenantId && typeof d.owner === 'string' && matches(d.owner))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.dealId.localeCompare(b.dealId))
+    .map((d) => ({ dealId: d.dealId, orgId: d.orgId, createdAt: d.createdAt }));
+}
+
+/** ADR 0464 §11 — an erased member stops being the owner of a deal; the deal is kept,
+ *  with no owner and its `updatedAt` as it was (nobody worked on it). One row that
+ *  fails does not stop the others; the call then throws. */
+export async function clearDealOwner(tenantId: string, matches: (id: string) => boolean): Promise<number> {
+  let n = 0;
+  const errors: Error[] = [];
+  for (const listed of await deals.listForTenant(tenantId)) {
+    try {
+      let d: Deal | null = listed;
+      for (let attempt = 0; ; attempt += 1) {
+        if (!d || d.tenantId !== tenantId || typeof d.owner !== 'string' || !matches(d.owner)) break;
+        if (attempt === 8) throw new Error('the deal kept changing');
+        const { owner: _owner, ...rest }: Deal = d;
+        if (await deals.cas(d, rest)) { n += 1; break; }
+        d = await deals.get(tenantId, listed.dealId);
+      }
+    } catch (err) { errors.push(new Error(`${listed.dealId}: ${err instanceof Error ? err.message : String(err)}`, { cause: err })); }
+  }
+  if (errors.length > 0) throw new AggregateError(errors, `the owner of ${errors.length} deal(s) could not be erased; first: ${errors[0]!.message}`);
+  return n;
 }
 
 /** ADR 1170 P2 — the read half of `scrubStageHistoryActor`: each deal stage move

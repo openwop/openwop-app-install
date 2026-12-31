@@ -22,10 +22,12 @@ import { runUnderWorkerContract } from '../../storage/eventEraAdapter.js';
 import { createLogger } from '../../observability/logger.js';
 import { OpenwopError } from '../../types.js';
 import { rejectPendingApprovalForPage } from '../../host/approvalService.js';
-import { clearScheduledPublish, clearScheduledUnpublish, listScheduledDuePages, listScheduledDueUnpublishPages, transitionPage } from './cmsService.js';
+import { clearScheduledPublish, clearScheduledUnpublish, listScheduledDuePages, listScheduledDueUnpublishPages, transitionPage, type Page } from './cmsService.js';
 import { isApprovalGateOn } from './contentApproval.js';
 import { processReleases } from './releaseService.js';
 import { dropExpiredProposals } from './proposalStore.js';
+import { tellPublishers } from './publisherNotice.js';
+import { continueHeldRollbacks } from './pageExperimentsService.js';
 
 const log = createLogger('feature.cms.publishSweep');
 
@@ -36,6 +38,13 @@ const POLL_INTERVAL_MS = Math.max(10_000, Number(process.env.OPENWOP_CMS_PUBLISH
 const CLAIM_KEY_PREFIX = 'cms-scheduled-publish:';
 /** The sweep actor — audit rows + `updatedBy` stamps carry it. */
 export const SCHEDULED_PUBLISH_ACTOR = 'system:cms-scheduler';
+export const TIME_STOPPED_NOTICE = 'cms.schedule-stopped';
+
+/** ADR 1377 — a time that could not be kept, told once. */
+const tellNotPublished = (page: Page, why: string): Promise<boolean> => tellPublishers(page, page.scheduledPublishBy, {
+  once: `time-stopped-publish-${page.pageId}-${page.scheduledPublishAt ?? ''}`, type: TIME_STOPPED_NOTICE,
+  title: `Not published: ${page.title}`, message: `${why} The time set for it is cleared. Open the page to publish it, or to set a new time.`,
+});
 
 export async function processScheduledPublishes(nowMs: number = Date.now()): Promise<void> {
   const storage = hostExtStorage();
@@ -56,6 +65,7 @@ export async function processScheduledPublishes(nowMs: number = Date.now()): Pro
       if (page.scheduledUnpublishAt && page.scheduledUnpublishAt <= new Date(nowMs).toISOString() && page.scheduledPublishAt && page.scheduledUnpublishAt > page.scheduledPublishAt) {
         await clearScheduledPublish(page.tenantId, page.orgId, page.pageId, SCHEDULED_PUBLISH_ACTOR, 'window-elapsed');
         await clearScheduledUnpublish(page.tenantId, page.orgId, page.pageId, SCHEDULED_PUBLISH_ACTOR, 'window-elapsed');
+        await tellNotPublished(page, 'The time it was set to come off your site had passed as well.');
         continue;
       }
       // ADR 0593 (CMSA-D1) — the ONE gate predicate, shared with the routes and
@@ -64,6 +74,7 @@ export async function processScheduledPublishes(nowMs: number = Date.now()): Pro
         // Gate turned ON after scheduling — fail closed: never publish around
         // the inbox. Clear the schedule and audit the skip.
         await clearScheduledPublish(page.tenantId, page.orgId, page.pageId, SCHEDULED_PUBLISH_ACTOR, 'approval-gate-on');
+        await tellNotPublished(page, 'Pages now need an approval before they go live.');
         continue;
       }
       // ADR 0836 D3 — publish ONLY the version the schedule was set against. Edits
@@ -110,6 +121,8 @@ export async function processScheduledPublishes(nowMs: number = Date.now()): Pro
           : 'publish-failed';
       log.warn('scheduled publish failed', { pageId: page.pageId, reason, error: err instanceof Error ? err.message : String(err) });
       await clearScheduledPublish(page.tenantId, page.orgId, page.pageId, SCHEDULED_PUBLISH_ACTOR, reason).catch(() => undefined);
+      await tellNotPublished(page, reason === 'publish-blocked' && err instanceof Error ? err.message
+        : reason === 'content-changed' ? 'The page was changed after its time was set.' : 'It could not be published at its time.');
     }
   }
 }
@@ -162,6 +175,7 @@ export function startCmsPublishSweep(): CmsPublishSweepDaemon {
       // before the unpublish lane could misread the pre-publish status.
       await processScheduledPublishes();
       await processScheduledUnpublishes();
+      await continueHeldRollbacks(); // ADR 1377 — a rollback that waited for somebody's draft
       await processReleases(); // ADR 1366 — whatever the toggle says: a launch that began is finished
       if (Date.now() - expiredAt > 3_600_000) { expiredAt = Date.now(); await dropExpiredProposals(); } // ADR 1368 D3
     } catch (err) {

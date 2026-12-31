@@ -12,8 +12,11 @@
 import { registerCmsExperimentSurface } from './experimentSurface.js';
 import { startLegacyCmsExperimentContract } from './pageExperimentsService.js';
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportCmsData } from './exportData.js';
 import { registerCmsExperimentStampResolver, registerLegacyMigrationOrgDeletedHook } from './pageExperimentsService.js';
 import { registerCmsRoutes } from './routes.js';
+import { registerPageScheduleCalendar } from './calendarSource.js';
 import { pagesShowingType } from './cmsService.js';
 import { registerEntityUseFinder } from '../../host/entityUsagePort.js';
 import { registerComponentRoutes } from './componentRoutes.js';
@@ -27,6 +30,8 @@ import { registerPageExperimentRoutes } from './pageExperimentsRoutes.js';
 import { registerPageImportRoutes } from './pageImportRoutes.js';
 import { registerRedirectRoutes } from './redirectRoutes.js';
 import { siteRedirectOf } from './redirectService.js';
+import { pagesAtAddressesOf } from './pageAddresses.js';
+import { registerPageAddressResolver } from '../../host/pageAddressPort.js';
 import { registerSiteRedirectResolver } from '../../host/siteRedirects.js';
 import { registerToggleDefault } from '../../host/featureToggles/registry.js';
 import { buildCmsSurface } from './surface.js';
@@ -39,6 +44,8 @@ import { registerCmsPlaybookContent } from './playbookContent.js';
 import { registerCmsAssetGrantProvider } from './assetGrantProvider.js';
 import { registerCmsShareResolvers } from './shareResolver.js';
 import { ASSISTANT_TOGGLE, registerProposalOrgDeletedHook, registerProposalRoutes } from './proposalRoutes.js';
+import { registerSimulatedVisitOrgDeletedHook, registerSimulatedVisitRoutes } from './simulatedVisitRoutes.js';
+import { SIMULATED_VISITORS_TOGGLE } from './simulatedVisitStore.js';
 import { registerReleaseShareResolver } from './releasePreview.js';
 
 export const cmsFeature: BackendFeature = {
@@ -52,7 +59,7 @@ export const cmsFeature: BackendFeature = {
   surface: {
     id: 'cms',
     build: buildCmsSurface,
-    orgPolicy: { methodScopes: { createDraftPage: 'workspace:write', updateSectionDraft: 'workspace:write', submitPage: 'workspace:write', openLiveDraft: 'workspace:write', applyPageEdit: 'workspace:write', addSection: 'workspace:write', setPageSeo: 'workspace:write', createRelease: 'workspace:write', addToRelease: 'workspace:write', submitRelease: 'workspace:write' } },
+    orgPolicy: { methodScopes: { createDraftPage: 'workspace:write', updateSectionDraft: 'workspace:write', submitPage: 'workspace:write', openLiveDraft: 'workspace:write', applyPageEdit: 'workspace:write', addSection: 'workspace:write', setPageSeo: 'workspace:write', createRelease: 'workspace:write', addToRelease: 'workspace:write', submitRelease: 'workspace:write', keepSimulatedVisit: 'workspace:write', visitorGuide: 'workspace:write', startSimulatedVisit: 'workspace:write', readAsVisitor: 'workspace:write' } },
   },
   // ADR 0064 Phase 3 + ADR 0204 C6 — the node pack over ctx.features.cms (reads
   // + the governed draft/submit write verbs) and the localizer/content-editor
@@ -63,6 +70,7 @@ export const cmsFeature: BackendFeature = {
     'vendor.openwop-app.cms.agents',
   ],
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('cms', exportCmsData); // ADR 1227 P5
     registerReleaseShareResolver(); // ADR 1366 D4
     registerCmsShareResolvers(); // core-shrink S2 — this feature owns its share-link resolver(s)
     registerEntityUseFinder('cms', pagesShowingType); // ADR 1367 D4 — a type's editor asks which pages show it
@@ -73,6 +81,7 @@ export const cmsFeature: BackendFeature = {
     // RI-13 (ADR 1161) — the org's legacy-experiment migration marker carries no `orgId`.
     registerLegacyMigrationOrgDeletedHook();
     registerCmsRoutes(deps);
+    registerPageScheduleCalendar(); // ADR-1302 P1 — page schedules on the campaign calendar
     // ADR 1366 — site releases: routes, the review of one, and its rows when the org goes.
     registerReleaseRoutes(deps);
     registerReleaseApprovals();
@@ -84,6 +93,9 @@ export const cmsFeature: BackendFeature = {
     // ADR 1368 — the assistant on the open page: what it may be about, and its suggestions.
     registerProposalRoutes(deps);
     registerProposalOrgDeletedHook();
+    // ADR 1377 item 20 — what simulated visitors did on a page.
+    registerSimulatedVisitRoutes(deps);
+    registerSimulatedVisitOrgDeletedHook();
     // ADR 0748 — RFC 0103 §D `/v1/content/*` (delivery + admin ops) over the
     // same kernel rows; the one owner of that path space.
     registerContentProtocolRoutes(deps.app);
@@ -100,6 +112,7 @@ export const cmsFeature: BackendFeature = {
     registerPageImportRoutes(deps); // ADR-1320 P1 — bring in a page by address
     registerRedirectRoutes(deps); // ADR-1315 P1 — path redirects
     registerSiteRedirectResolver(siteRedirectOf); // ADR-1315 P2 — and what serves them on a customer site
+    registerPageAddressResolver(pagesAtAddressesOf); // ADR 1377 item 7 — the page behind a slow address
     registerCmsExperimentStampResolver(); // ANLWF-3 / ADR 0651 D3
     registerCmsHeatSectionResolver(); // ADR 0951 P1 — names the sections a heat map counted
     registerCmsExperimentSurface(); // ADR 0949 P2a — the `cms.page` experiment adapter
@@ -188,6 +201,16 @@ export const cmsFeature: BackendFeature = {
       status: 'off',
       bucketUnit: 'tenant',
       salt: 'cms-page-assistant-v1',
+    });
+    // ADR 1377 item 20 — off, no run can start or store one, and the results are not shown.
+    registerToggleDefault({
+      id: SIMULATED_VISITORS_TOGGLE,
+      label: 'Simulated visitors',
+      description: 'Before a page goes live, let AI play a few kinds of visitor who each try a task on it and say where they stop. Results are marked as simulated and are never part of the visitor figures. Uses the workspace\'s AI provider.',
+      category: 'Content',
+      status: 'off',
+      bucketUnit: 'tenant',
+      salt: 'cms-simulated-visitors-v1',
     });
     // ADR 1365 — turned off, no component can be made or changed; pages keep drawing theirs.
     registerToggleDefault({

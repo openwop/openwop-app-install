@@ -66,6 +66,7 @@ const getEffectiveAccess = vi.hoisted(() => vi.fn<typeof AccessClient.getEffecti
 vi.mock('../../../client/accessClient.js', () => ({ getEffectiveAccess }));
 vi.mock('../crmOrgClient.js', () => ({
   DEAL_STATUSES: ['open', 'won', 'lost'],
+  DEAL_LOSS_REASONS: ['price', 'timing', 'competitor', 'no_budget', 'no_response', 'not_a_fit', 'other'],
   ACTIVITY_KINDS: ['note', 'call', 'email', 'meeting'],
   ...api,
 }));
@@ -102,6 +103,24 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe('DealDetailPage', () => {
+  it('asks why only once the deal is lost, and saves or clears the reason (ADR 1296)', async () => {
+    const name = i18n.t('crm:lossReasonLabel');
+    const { unmount } = renderAt('/crm/deals/d1?org=o1');
+    await screen.findByRole('combobox', { name: i18n.t('crm:colStatus') });
+    expect(screen.queryByRole('combobox', { name })).toBeNull();
+    unmount();
+    api.getDeal.mockResolvedValue({ ...DEAL, status: 'lost' });
+    api.updateDeal.mockImplementation(async (_o, _d, patch) => ({ ...DEAL, status: 'lost', ...(patch.lossReason ? { lossReason: patch.lossReason } : {}) }));
+    renderAt('/crm/deals/d1?org=o1');
+    const select = await screen.findByRole<HTMLSelectElement>('combobox', { name });
+    expect(select.value).toBe('');
+    fireEvent.change(select, { target: { value: 'price' } });
+    await waitFor(() => expect(api.updateDeal).toHaveBeenLastCalledWith('o1', 'd1', { lossReason: 'price' }));
+    await waitFor(() => expect(select.value).toBe('price'));
+    fireEvent.change(select, { target: { value: '' } });
+    await waitFor(() => expect(api.updateDeal).toHaveBeenLastCalledWith('o1', 'd1', { lossReason: null }));
+  });
+
   it('guards a link without org context (designed state, no fetch)', () => {
     renderAt('/crm/deals/d1');
     expect(screen.getByText(/no organization in the link/i)).toBeTruthy();

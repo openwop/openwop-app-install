@@ -36,6 +36,7 @@ import { loadOwnedRun } from '../host/runAccess.js';
 import { resolveRunDefinition } from '../host/resolveRunDefinition.js';
 import { isAgentEvalRun } from '../host/evals/agentEvalRun.js';
 import { inheritedRunMetadata } from '../host/inheritedRunMetadata.js';
+import { runPerson, STARTED_BY_OTHER_KEY } from '../host/runOwnerActor.js';
 import { chargedAdmission, insertRunWithStartContext } from '../host/runInsert.js';
 import { launchSubjectOf } from '../features/featureRoute.js';
 import { assertWorkflowFeatureLaunchable } from '../host/workflowFeatureGate.js';
@@ -476,6 +477,9 @@ export function registerWorkflowDebugRoutes(app: Express, deps: { storage: Stora
           for (const [k, v] of Object.entries(inheritedRunMetadata(source.metadata as Record<string, unknown> | undefined))) {
             if (!(k in run.metadata)) run.metadata[k] = v;
           }
+          // As on `:fork`: somebody else's redrive acts as them, so it is their own run.
+          const redriver = runPerson(run.metadata);
+          if (redriver !== undefined && redriver !== runPerson(source.metadata as Record<string, unknown> | undefined)) delete run.metadata[STARTED_BY_OTHER_KEY];
           // ADR 0551 P1 — `enqueueDispatch`: a redrive resolves its definition
           // from the catalog/pinned revision, so the durable worker can too.
           // (The debug-run lane above deliberately does NOT enqueue — it

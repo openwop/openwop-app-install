@@ -15,12 +15,15 @@
  * declares production, or its backup override stops raising it to small-team (4);
  * the pack preflight (ADR 1217 D1, WL-9) loses a pack's line for a requirement,
  * drifts from the app's tier rules, or stops checking the key's shape (5–7), or
- * AWS, Azure or GCP stops handing the app its local BYOK key (2c).
+ * AWS, Azure or GCP stops handing the app its local BYOK key (2c); the Compose
+ * page image stops copying a file the page imports from outside `frontend/react/`,
+ * so `docker compose up --build` stops at "Could not resolve" (no other test reads
+ * that image's COPY list), or loses its patches, Host header or surface defaults (8).
  */
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { loadRequirements, preflight, recoveryTierErrors, parseEnvFile, TIERS as PREFLIGHT_TIERS } from '../../../scripts/pack-preflight.mjs';
@@ -298,5 +301,56 @@ describe('ADR 1217 D1 (WL-9) — one preflight for six packs', () => {
     const clash = preflight({ pack: 'fly', tier: 'production', env: { OPENWOP_STORAGE_DSN: 'postgres://h/db', OPENWOP_BYOK_ENCRYPTION_KEY: KEY } });
     expect(clash.rows.find((r) => r.id === 'recovery-tier')!.message).toContain('declares OPENWOP_RECOVERY_TIER=small-team');
     expect(parseEnvFile('# c\nexport A="x y"\nB=z # note\n')).toEqual({ A: 'x y', B: 'z' });
+  });
+});
+
+// (8) The Compose pack's page image (`deploy/compose/`). Static on purpose: a real
+// build takes minutes and gigabytes. It reads the imports, so a new outside file
+// goes red here, by name.
+const PAGE = join(ROOT, 'frontend', 'react');
+
+function sources(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) return e.name === '__tests__' || e.name === 'node_modules' ? [] : sources(p);
+    return /\.(ts|tsx)$/.test(e.name) && !/\.test\./.test(e.name) ? [p] : [];
+  });
+}
+
+/** Repo-root-relative paths the page's code imports from outside `frontend/react/`. */
+function outsideImports(): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const file of [...sources(join(PAGE, 'src')), join(PAGE, 'vite.config.ts')]) {
+    for (const m of readFileSync(file, 'utf8').matchAll(/(?:from|import)\s*\(?\s*['"](\.\.?\/[^'"]+)['"]/g)) {
+      const target = join(dirname(file), m[1]!);
+      if (relative(PAGE, target).startsWith('..')) out.set(relative(ROOT, target), relative(ROOT, file));
+    }
+  }
+  return out;
+}
+
+describe('compose pack: the page image', () => {
+  const dockerfile = read('deploy/compose/frontend.Dockerfile');
+  const copied = [...dockerfile.matchAll(/^COPY (?!--from)(.+) \S+$/gm)].flatMap((m) => m[1]!.split(/\s+/));
+
+  it('copies every file the page imports from outside its own folder', () => {
+    const imports = outsideImports();
+    expect(imports.size).toBeGreaterThan(3); // the scan still finds the ones we know of
+    const missing = [...imports].filter(([path]) => !copied.some((c) => path === c || path.startsWith(c.endsWith('/') ? c : `${c}/`)));
+    expect(missing).toEqual([]);
+  });
+
+  it('has the patches in place before the install that applies them', () => {
+    expect(dockerfile.indexOf('COPY frontend/react/patches/')).toBeGreaterThan(-1);
+    expect(dockerfile.indexOf('COPY frontend/react/patches/')).toBeLessThan(dockerfile.indexOf('RUN npm ci'));
+  });
+
+  it('nginx passes Host with its port, which the cross-site guard compares with Origin', () => {
+    expect(read('deploy/compose/nginx.conf')).toMatch(/proxy_set_header Host\s+\$http_host;/);
+  });
+
+  it('the surfaces `durable` has no adapter for default to memory, so the stack starts', () => {
+    const compose = read('deploy/compose/docker-compose.yml');
+    for (const key of ['BLOB', 'OBSERVABILITY']) expect(compose).toContain(`OPENWOP_SURFACE_${key}: \${OPENWOP_SURFACE_${key}:-memory}`);
   });
 });

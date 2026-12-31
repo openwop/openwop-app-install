@@ -107,3 +107,16 @@ export function registerPlanLinkHooks(): void {
     }
   });
 }
+
+/** ADR 1227 P5 (PRV-7) — the campaign-studio business export: each plan canvas's
+ *  link to its campaign, cleared ones included (with when). The reverse index is
+ *  derived and stays out, and so does `writeId` (a write-race token). Keys begin
+ *  with the tenant id and each row's tenant is re-checked. Read only. */
+export async function exportCampaignStudioData(tenantId: string): Promise<{ planLinks: Array<PlanLink & { clearedAt?: string }> }> {
+  if (!tenantId) return { planLinks: [] };
+  return {
+    planLinks: (await links.listByPrefix(`${tenantId}::`))
+      .filter((l) => l.tenantId === tenantId)
+      .map((l) => { const out: StoredPlanLink = { ...l }; delete out.writeId; return out; }),
+  };
+}

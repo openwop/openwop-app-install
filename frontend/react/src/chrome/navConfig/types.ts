@@ -79,6 +79,10 @@ export interface AdopterItemOverride extends Omit<ItemOverride, 'tier'> {
   /** Issue 7256 — pages that must NOT light this entry, added to its own `notUnder`.
    *  `notUnder` wins over `activeFor`. */
   notUnder?: string[];
+  /** ADR 1236 O2 — show this entry to host superadmins only. It can add the
+   *  restriction and never lift a declared one, so the only value is `true`.
+   *  Presentation: the page and its routes keep their own checks. */
+  superadminOnly?: true;
 }
 
 /** ADR 1106 D2 — an adopter-layer header. Adds a catalog key for the header's

@@ -27,7 +27,7 @@ const h = vi.hoisted(() => ({
   uploadPortalAttachment: vi.fn<typeof C.uploadPortalAttachment>(),
 }));
 vi.mock('../collabClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), ...h }));
-vi.mock('../../featureExtensions.js', () => ({ featurePortalSections: () => [] }));
+vi.mock('../../featureExtensions.js', () => ({ featurePortalSections: () => [], featureRunResultActions: () => [] }));
 
 import { CollabGrantPage } from '../CollabPages.js';
 import { CollabError } from '../collabClient.js';
@@ -86,7 +86,7 @@ describe('attaching files on the portal chat (ADR 1197 P4)', () => {
   it('stores each file, then sends the turn naming them', async () => {
     h.getGrant.mockResolvedValue(grant(true));
     h.uploadPortalAttachment.mockImplementation(async (_g, f) => ({ attachmentId: `catt_${f.name}`, name: f.name, mime: f.type, bytes: f.size }));
-    h.sendPortalTurn.mockResolvedValue('Thanks, I have the schedule.');
+    h.sendPortalTurn.mockResolvedValue({ reply: 'Thanks, I have the schedule.' });
     at();
     const chat = await screen.findByRole('region', { name: 'Ask about your project' });
     await within(chat).findByRole('button', { name: 'Attach a file' }); // the input renders once the grant has loaded
@@ -95,7 +95,7 @@ describe('attaching files on the portal chat (ADR 1197 P4)', () => {
     fireEvent.keyDown(within(chat).getByRole('combobox'), { key: 'Enter' });
     expect(await within(chat).findByText('Thanks, I have the schedule.')).toBeTruthy();
     expect(h.uploadPortalAttachment).toHaveBeenCalledTimes(1);
-    expect(h.sendPortalTurn).toHaveBeenCalledWith('cgr_p', 'Here it is', ['catt_schedule.pdf']);
+    expect(h.sendPortalTurn).toHaveBeenCalledWith('cgr_p', 'Here it is', { attachmentIds: ['catt_schedule.pdf'] });
   });
 
   it('a file the server refuses shows its reason, and no turn is sent', async () => {

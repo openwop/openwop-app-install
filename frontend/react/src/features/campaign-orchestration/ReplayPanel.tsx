@@ -5,7 +5,8 @@
  * from the invocation log and side-effect steps reproducing the source outcome,
  * so it spends, sends and publishes nothing. When the replay ends, the panel
  * reads `:diff` against the source and says whether every step matched — the
- * only expected difference is who started each run (`run.started`).
+ * only expected difference is who started each run (`run.started`). A reader who
+ * may not see the results is told the steps match, never that the results do (#4543).
  *
  * A branch fork RE-EXECUTES effects. ADR 0960 D4 required ADR 0942's fork
  * posture (every external effect held for approval on a branch fork) before the
@@ -23,19 +24,23 @@ import type { RunDiffResponse } from '@openwop/openwop';
 import { Button } from '../../ui/Button.js';
 import { Notice } from '../../ui/Notice.js';
 import { InlineState } from '../../ui/InlineState.js';
-import { bound, client, forkRun, getRun, pollEvents } from '../../client/runsClient.js';
+import { bound, clientObserving, forkRun, getRun, pollEvents } from '../../client/runsClient.js';
 import { confirm } from '../../ui/confirm.js';
 
 /** RFC 0054 `GET /v1/runs/{runId}:diff?against=`. Kept here, not in the eagerly
- *  loaded runs client, so the entry chunk does not carry it. */
-export async function diffRuns(runId: string, against: string): Promise<RunDiffResponse | null> {
-  return client.runs.diff(await bound(runId), await bound(against));
+ *  loaded runs client, so the entry chunk does not carry it. `resultsWithheld`: the host
+ *  left the results out of the comparison (it says so in a header, the body is closed). */
+export async function diffRuns(runId: string, against: string): Promise<{ diff: RunDiffResponse; resultsWithheld: boolean } | null> {
+  let resultsWithheld = false;
+  const observed = clientObserving((res) => { resultsWithheld = res.headers.get('X-Run-Results-Withheld') === 'true'; });
+  const diff = await observed.runs.diff(await bound(runId), await bound(against));
+  return diff ? { diff, resultsWithheld } : null;
 }
 
 type Replay =
   | { kind: 'idle' }
   | { kind: 'running'; forkId?: string }
-  | { kind: 'done'; forkId: string; matched: boolean; divergedAtSeq: number | null }
+  | { kind: 'done'; forkId: string; matched: boolean; resultsWithheld: boolean; divergedAtSeq: number | null }
   | { kind: 'failed'; forkId?: string };
 
 const TERMINAL = ['completed', 'failed', 'cancelled'];
@@ -153,10 +158,11 @@ function ReplayForRun({ runId, runStatus }: { runId: string; runStatus?: string 
       }
       if (!TERMINAL.includes(status)) throw new Error('replay still running');
       if (!alive.current) return;
-      const diff = await diffRuns(runId, forkId);
-      if (!diff) throw new Error('no diff');
+      const compared = await diffRuns(runId, forkId);
+      if (!compared) throw new Error('no diff');
       if (!alive.current) return;
-      setReplay({ kind: 'done', forkId, matched: replayMatched(diff), divergedAtSeq: diff.divergedAtSeq });
+      const { diff, resultsWithheld } = compared;
+      setReplay({ kind: 'done', forkId, matched: replayMatched(diff), resultsWithheld, divergedAtSeq: diff.divergedAtSeq });
     } catch {
       if (!alive.current) return;
       setReplay({ kind: 'failed', ...(forkId ? { forkId } : {}) });
@@ -208,7 +214,10 @@ function ReplayForRun({ runId, runStatus }: { runId: string; runStatus?: string 
       </div>
       {!finished ? <p className="muted u-fs-13">{t('replayNeedsFinished')}</p> : null}
       {replay.kind === 'running' ? <InlineState kind="loading" message={t('replayRunning')} /> : null}
-      {replay.kind === 'done' && replay.matched ? (
+      {replay.kind === 'done' && replay.matched && replay.resultsWithheld ? (
+        <Notice variant="info" announce={t('replayStepsMatched')}>{t('replayStepsMatched')} {forkLink(replay.forkId)}</Notice>
+      ) : null}
+      {replay.kind === 'done' && replay.matched && !replay.resultsWithheld ? (
         <Notice variant="success" announce={t('replayMatched')}>{t('replayMatched')} {forkLink(replay.forkId)}</Notice>
       ) : null}
       {replay.kind === 'done' && !replay.matched ? (

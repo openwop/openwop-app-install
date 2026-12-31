@@ -734,3 +734,12 @@ export function registerChangeSetApproval(): void {
     acceptsClientVotes: true,
   });
 }
+
+/** ADR 1227 P5 (PRV-7) — the client approval decisions, through each store's tenant index with the tenant
+ *  re-checked on every row. Read only. */
+export async function exportClientDecisionRows(tenantId: string): Promise<{ clientDecisions: ClientDecision[] }> {
+  if (!tenantId) return { clientDecisions: [] };
+  return {
+    clientDecisions: (await clientDecisions.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId),
+  };
+}

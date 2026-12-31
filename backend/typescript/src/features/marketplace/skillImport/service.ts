@@ -214,3 +214,10 @@ export async function listImportedSkills(tenantId: string, storage: Storage): Pr
   }
   return live.sort((a, b) => b.importedAt.localeCompare(a.importedAt));
 }
+
+/** ADR 1227 P5 (PRV-7) — the provenance of each imported SKILL.md agent, through
+ *  the tenant index with the tenant re-checked on every row. Read only. */
+export async function exportImportedSkills(tenantId: string): Promise<ImportedSkillRow[]> {
+  if (!tenantId) return [];
+  return (await imported.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
+}

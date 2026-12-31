@@ -47,6 +47,8 @@ import { runStatusTool } from '../src/features/campaign-orchestration/agentTools
 import type { MarketingCampaign } from '../src/features/campaign-orchestration/types.js';
 import { insertRunWithStartContext } from '../src/host/runInsert.js';
 import type { InterruptRecord, RunRecord } from '../src/types.js';
+import { registerCampaignAttention } from '../src/host/campaignAttention.js';
+import { hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { createClient } from '../src/features/campaign-ops/clientService.js';
 import { addAsset } from '../src/features/campaign-ops/assetService.js';
 import { createRequest, recordInterpretation } from '../src/features/campaign-ops/requestService.js';
@@ -161,6 +163,11 @@ describe('ADR 1154 D1 — the fold', () => {
     expect(p).toMatchObject({ current: 'brief', next: 'complete-brief' });
     expect(p.steps[0]).toMatchObject({ state: 'in-progress' });
     expect(p.steps[0]!.missing).toContain('message');
+    // Setup is advice: named apart from what the step needs, never as missing.
+    const bare = foldProgress({ campaign, brief: { ...brief, brandId: undefined, kbCollectionId: undefined } as unknown as CampaignBrief, waiting: 0 }).steps[0]!;
+    expect(bare.recommended).toEqual(expect.arrayContaining(['brand', 'kb']));
+    expect(bare.missing).not.toContain('brand');
+    expect(bare.missing).not.toContain('kb');
 
     // Brief done; no goal and no plan.
     const done = finished(brief);
@@ -215,6 +222,24 @@ describe('ADR 1154 D1 — the fold', () => {
     // Unknown is never out of date: no record of the core, or no readable brief.
     expect(ch(withState(), { ...done, kernelStale: true })).not.toHaveProperty('outOfDate');
     expect(ch(withState('2026-01-01T00:00:00.000Z'), 'unknown')).not.toHaveProperty('outOfDate');
+  });
+
+  // ADR 1274 D3 correction 2026-12-28 — "Next" never says launch over an approved draft
+  // made from an earlier core message.
+  it('CMP-06: an approved, out-of-date draft holds the Create step open until it is drafted again', async () => {
+    const { campaign, brief } = await campaignIn(orgA);
+    const done = finished(brief);
+    const at = (kernelAt: string, over: Partial<MarketingCampaign> = {}, state: 'approved' | 'published' = 'approved'): MarketingCampaign => ({ ...campaign, goal: GOAL, productionPlanId: 'plan-1',
+      channelState: { email_sequence: { runId: 'r-1', state, at: '2026-11-21T00:00:00.000Z', kernelAt } }, ...over });
+    const old = '2026-01-01T00:00:00.000Z';
+    const stale = foldProgress({ campaign: at(old), brief: done, waiting: 0 });
+    expect(stale).toMatchObject({ current: 'create', next: 'redraft-out-of-date' });
+    expect(stale.steps[2]).toMatchObject({ state: 'in-progress', reason: 'create_out_of_date' });
+    expect(stateOf(stale, 'review')).toBe('in-progress');
+    expect(foldProgress({ campaign: at(done.kernel!.generatedAt), brief: done, waiting: 0 })).toMatchObject({ current: 'launch', next: 'launch' });
+    // Work already out, or a live campaign, is not sent back.
+    expect(stateOf(foldProgress({ campaign: at(old, {}, 'published'), brief: done, waiting: 0 }), 'create')).toBe('done');
+    expect(stateOf(foldProgress({ campaign: at(old, { status: 'active' }), brief: done, waiting: 0 }), 'create')).toBe('done');
   });
 
   it('CMP-06: a run records the core at its first record and keeps it for its later ones', async () => {
@@ -737,9 +762,13 @@ describe('ADR 1154 D10 — the status tool returns the same read', () => {
   });
 });
 
+declare module '../src/host/campaignAttention.js' {
+  interface CampaignAttentionMap { testProbe: { n: number } }
+}
+
 describe('ADR 1154 P6 — client requests in Needs you and the Review step', () => {
   interface Item { orgId: string; clientName: string; requestId: string; campaignId?: string; reason: string; text: string }
-  type Section = { status: 'ok'; items: Item[] } | { status: string; reason?: string };
+  type Section = { status: 'ok'; items: Item[]; truncated?: true } | { status: string; reason?: string };
   const itemsOf = (s: Section | undefined): Item[] => (s && s.status === 'ok' && 'items' in s ? s.items : []);
   const getAs = async <T,>(cookie: string, path: string): Promise<{ status: number; body: T }> => {
     const res = await fetch(`${BASE}${path}`, { headers: { cookie } });
@@ -747,7 +776,7 @@ describe('ADR 1154 P6 — client requests in Needs you and the Review step', () 
   };
   let editorCookie = '';
   let cA: MarketingCampaign;
-  const ids = { needsFacts: '', ready: '', other: '', readyCs: '' };
+  const ids = { needsFacts: '', ready: '', other: '', readyCs: '', assetB: '' };
 
   beforeAll(async () => {
     await setToggle('campaign-ops', true);
@@ -788,7 +817,7 @@ describe('ADR 1154 P6 — client requests in Needs you and the Review step', () 
     // Client B, no campaign: a question too.
     const b = await createRequest({ tenantId: TENANT, orgId: orgB, text: 'Swap the hero image', assetIds: [b0.assetId], createdBy: adminUser });
     await recordInterpretation(TENANT, orgB, b.requestId, 1, { intents: [], questions: [{ id: 'q1', slot: 'image', prompt: 'Which one?' }] });
-    ids.other = b.requestId;
+    ids.other = b.requestId; ids.assetB = b0.assetId;
   });
 
   it('the home lists every request waiting on the agency, for an agency admin', async () => {
@@ -817,6 +846,23 @@ describe('ADR 1154 P6 — client requests in Needs you and the Review step', () 
     expect(none).toEqual({ status: 'ok', items: [] });
   });
 
+  // ADR-1307 D6 — the inbox reads the same section on its own.
+  it('GET …/attention gives the home\'s section to the same person, each request once, and 404s with the studio off', async () => {
+    type Attention = { attention: { clientRequests: Section } };
+    for (const cookie of [adminCookie, editorCookie]) {
+      const home = (await getAs<{ home: Attention }>(cookie, `${ORCH}/home`)).body.home.attention;
+      const own = await getAs<Attention>(cookie, `${ORCH}/attention`);
+      expect(own.status).toBe(200);
+      expect(own.body.attention).toEqual(home);
+      const seen = itemsOf(own.body.attention.clientRequests).map((i) => i.requestId);
+      expect(seen).toContain(ids.ready);
+      expect(new Set(seen).size).toBe(seen.length);
+      expect(seen.includes(ids.other)).toBe(cookie === adminCookie);
+    }
+    await setToggle('campaign-orchestration', false);
+    try { expect((await get(`${ORCH}/attention`)).status).toBe(404); } finally { await setToggle('campaign-orchestration', true); }
+  });
+
   it('with campaign-ops off the source is unavailable, never an empty list', async () => {
     await setToggle('campaign-ops', false);
     try {
@@ -837,5 +883,51 @@ describe('ADR 1154 P6 — client requests in Needs you and the Review step', () 
     const after = (await get<{ progress: CampaignProgress; attention: { clientRequests: Section } }>(`${ORCH}/campaigns/${cA.id}/progress`)).body;
     expect(after.progress.steps.find((s) => s.step === 'review')?.waiting).toBe(waitingBefore + 1);
     expect(itemsOf(after.attention.clientRequests).map((i) => i.requestId)).toEqual([ids.needsFacts]);
+  });
+
+  it('a toggle that could not be read is a failed section, never "off"', async () => {
+    const st = hostExtStorage();
+    const real = st.kvGet;
+    let failures = 0;
+    st.kvGet = (key, onVersion) => {
+      if (!key.endsWith('feature-toggle:campaign-ops')) return real.call(st, key, onVersion);
+      failures += 1;
+      return Promise.reject(new Error('storage down'));
+    };
+    try {
+      for (const path of ['/attention?source=clientRequests', '/home']) {
+        const { body } = await get<{ attention?: { clientRequests: Section }; home?: { attention: { clientRequests: Section } } }>(`${ORCH}${path}`);
+        expect({ path, section: (body.attention ?? body.home?.attention)?.clientRequests }).toEqual({ path, section: { status: 'failed', error: 'read_failed' } });
+      }
+      expect(failures).toBeGreaterThan(0);
+    } finally { st.kvGet = real; }
+  });
+
+  // ADR-1307 D6 — the last two cases leave state behind (a source, 50 requests), so they stay last.
+  it('GET …/attention?source= runs only that source, and refuses a name that is none', async () => {
+    let reads = 0;
+    registerCampaignAttention('testProbe', { featureId: 'campaign-ops', read: async () => { reads += 1; return [{ n: 1 }]; } });
+    const all = (await get<{ attention: Record<string, Section> }>(`${ORCH}/attention`)).body.attention;
+    expect(Object.keys(all).sort()).toEqual(['clientRequests', 'testProbe']);
+    expect(reads).toBe(1);
+    const one = (await get<{ attention: Record<string, Section> }>(`${ORCH}/attention?source=clientRequests`)).body.attention;
+    expect(one).toEqual({ clientRequests: all.clientRequests });
+    expect(reads).toBe(1);
+    expect((await get(`${ORCH}/attention?source=nope`)).status).toBe(400);
+  });
+
+  it('a list cut at 50 says so; a whole list does not', async () => {
+    const read = async (cookie: string): Promise<Section | undefined> =>
+      (await getAs<{ attention: { clientRequests: Section } }>(cookie, `${ORCH}/attention?source=clientRequests`)).body.attention.clientRequests;
+    expect(await read(adminCookie)).not.toHaveProperty('truncated');
+    for (let i = 0; i < 50; i += 1) {
+      const r = await createRequest({ tenantId: TENANT, orgId: orgB, text: `Swap image ${i}`, assetIds: [ids.assetB], createdBy: adminUser });
+      await recordInterpretation(TENANT, orgB, r.requestId, 1, { intents: [], questions: [{ id: 'q1', slot: 'image', prompt: 'Which one?' }] });
+    }
+    const cut = await read(adminCookie);
+    expect(itemsOf(cut)).toHaveLength(50);
+    expect(cut).toMatchObject({ status: 'ok', truncated: true });
+    // The editor cannot act on client B: their list is whole, and says nothing about the rest.
+    expect(await read(editorCookie)).not.toHaveProperty('truncated');
   });
 });

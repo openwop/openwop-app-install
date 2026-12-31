@@ -15,9 +15,15 @@
  * Choosing one reads only those visits and draws the map over that version's own
  * sections (HeatLayout, its own chunk), with section names and places from it. A
  * layout the page no longer stores is still listed, and its map is the plain grid.
+ *
+ * ADR 0951 P5 — scroll depth and attention are drawn on the page too (HeatOverlays), the
+ * filters live in the page address (heatLink), and the map on screen can be saved as CSV
+ * or PNG (HeatActions). A withheld map has no export.
  */
-import { Fragment, Suspense, lazy, useEffect, useId, useMemo, useState } from 'react';
+import { Fragment, Suspense, lazy, useEffect, useId, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useSearchParams } from 'react-router-dom';
+import { DeepLinkMissNotice, isDeepLinkMiss } from '../../ui/DeepLinkMissNotice.js';
 import { InlineState } from '../../ui/InlineState.js';
 import { Tabs, TabPanel } from '../../ui/Tabs.js';
 import { formatDate, formatNumber } from '../../i18n/format.js';
@@ -26,12 +32,12 @@ import { getHeatPages, getHeatmap, type HeatDevice, type HeatLayoutRef, type Hea
 
 // ADR 1279 — the section renderer is large; only the layout view loads it.
 const HeatLayout = lazy(() => import('./HeatLayout.js').then((m) => ({ default: m.HeatLayout })));
-import { ATTENTION_CHIP, attentionRows } from './heatAttention.js';
-import { HeatCompare, compareChoices, compareSelection, type HeatSelection } from './HeatCompare.js';
-
-const GRID = 50;
-type Mode = 'clicks' | 'scroll' | 'attention';
-type Window = 7 | 30 | 90;
+import { ATTENTION_CHIP, PATTERN_MIN_SECTIONS, PATTERN_MIN_VIEWS, attentionRows, readingPattern } from './heatAttention.js';
+import { HeatActions } from './HeatActions.js';
+import { HeatCompare, compareChoices, compareSelection, type HeatSelection, type HeatWindow } from './HeatCompare.js';
+import type { MetaLine } from './heatExport.js';
+import { heatFiltersForAnother, readHeatFilters, withHeatFilters, withoutHeatFilters, type HeatFilters, type HeatMode } from './heatLink.js';
+import { GRID, ScrollBands, SectionTints } from './HeatOverlays.js';
 
 const DEVICE_LABEL = { mobile: 'heatDeviceMobile', tablet: 'heatDeviceTablet', desktop: 'heatDeviceDesktop' } as const;
 
@@ -50,21 +56,33 @@ export function HeatmapPanel({ orgId }: { orgId: string }): JSX.Element {
   const { t } = useTranslation(['analytics', 'cms']); // `cms` names the section types
   const ids = useId();
   const [pages, setPages] = useState<HeatPageRef[] | 'error' | null>(null);
-  const [page, setPage] = useState('');
-  const [device, setDevice] = useState<HeatDevice>('all');
-  const [days, setDays] = useState<Window>(30);
-  const [mode, setMode] = useState<Mode>('clicks');
+  // ADR 0951 P5 — the filters are the page address, so the view can be sent to a colleague.
+  const [params, setParams] = useSearchParams();
+  const linked = readHeatFilters(params, orgId);
+  const listed = Array.isArray(pages) ? pages : [];
+  const matched = listed.find((p) => p.pageKey === linked.page);
+  const page = matched?.pageKey ?? listed[0]?.pageKey ?? '';
+  const { device, days, mode, source } = linked;
+  // BEH-08 — one experiment version, and a second selection to set beside this one. ADR
+  // 1279 — one page layout (version), or every visit. They belong to the page they were
+  // chosen on: a link to a page that is not measured here carries none of them.
+  const { arm, compare, layout } = matched ? linked : { arm: '', compare: '', layout: undefined };
+  const filters: HeatFilters = { page, device, days, mode, arm, source, compare, ...(layout !== undefined ? { layout } : {}) };
+  const update = (patch: Partial<HeatFilters>): void => { setParams(withHeatFilters(params, orgId, { ...filters, ...patch }), { replace: true }); };
   // The read is kept with the selection it answered: until the answer for the selection on
   // screen arrives there is no view, so nothing (a version list, a comparison) is taken from
   // the previous selection's answer.
   const [loaded, setLoaded] = useState<{ key: string; value: HeatmapView | 'error' } | null>(null);
-  // BEH-08 — one experiment version, and a second selection to set beside this one.
-  const [arm, setArm] = useState('');
-  const [compare, setCompare] = useState('');
-  // BEH-01 (ADR 1288) — where the visits came from ('' = every source).
-  const [source, setSource] = useState<HeatSource | ''>('');
-  // ADR 1279 — one page layout (version), or every visit.
-  const [layout, setLayout] = useState<number | undefined>(undefined);
+  // Filters left from another client are not this one's: take them out of the address.
+  useEffect(() => { if (heatFiltersForAnother(params, orgId)) setParams(withoutHeatFilters(params), { replace: true }); }, [params, orgId, setParams]);
+  // The maps are far down the page: someone who opened a link to one is taken to it.
+  const root = useRef<HTMLDivElement>(null);
+  const opened = useRef(linked.page !== '');
+  useEffect(() => {
+    if (!opened.current || !root.current) return;
+    opened.current = false;
+    root.current.scrollIntoView?.({ block: 'start' });
+  }, [pages]);
 
   const viewKey = JSON.stringify([orgId, page, device, days, arm, source, layout ?? null]);
   const view = loaded && loaded.key === viewKey ? loaded.value : null;
@@ -72,7 +90,7 @@ export function HeatmapPanel({ orgId }: { orgId: string }): JSX.Element {
   useEffect(() => {
     let live = true;
     setPages(null);
-    getHeatPages(orgId).then((p) => { if (!live) return; setPages(p); setPage((cur) => (p.some((x) => x.pageKey === cur) ? cur : p[0]?.pageKey ?? '')); })
+    getHeatPages(orgId).then((p) => { if (live) setPages(p); })
       .catch(() => { if (live) setPages('error'); });
     return () => { live = false; };
   }, [orgId]);
@@ -83,8 +101,6 @@ export function HeatmapPanel({ orgId }: { orgId: string }): JSX.Element {
     getHeatmap(orgId, { page, device, days, ...(arm ? { arm } : {}), ...(source ? { source } : {}), ...(layout !== undefined ? { version: layout } : {}) }).then((v) => { if (live) setLoaded({ key: viewKey, value: v }); }).catch(() => { if (live) setLoaded({ key: viewKey, value: 'error' }); });
     return () => { live = false; };
   }, [orgId, page, device, days, arm, source, layout, viewKey]);
-  // A version belongs to one page: a new page starts from all versions, uncompared.
-  useEffect(() => { setArm(''); setCompare(''); setLayout(undefined); }, [orgId, page]);
   // The layouts measured, kept across reads that narrow to one (that answer lists the
   // same layouts), so the picker does not empty itself when one is chosen.
   const [layouts, setLayouts] = useState<HeatLayoutRef[]>([]);
@@ -147,53 +163,87 @@ export function HeatmapPanel({ orgId }: { orgId: string }): JSX.Element {
   const secs = (ms: number): string => formatNumber(ms / 1000, { maximumFractionDigits: 1 });
   const share = (n: number, total: number): string => (total > 0 ? pct(n / total) : pct(0));
 
+  const foldLine = view && view !== 'error' && view.fold ? (
+    <line data-testid="heat-fold-line" x1={0} x2={GRID} y1={view.fold.avg * GRID} y2={view.fold.avg * GRID} stroke="var(--ink)" strokeWidth={1.5} strokeDasharray="4 3" vectorEffect="non-scaling-stroke">
+      <title>{t('heatFoldRow', { depth: pct(view.fold.avg) })}</title>
+    </line>
+  ) : null;
+  const openPage = <a href={page === '/' ? '/' : `/p/${encodeURIComponent(page.replace(/^\//, ''))}`} target="_blank" rel="noreferrer">{t('heatOpenPage')}</a>;
+  /** The figure for one tab: over the chosen layout when the page still stores it (ADR
+   *  1279), else the plain figure, with a note when a chosen layout is gone. */
+  const drawn = (v: HeatmapView, overlay: ComponentProps<typeof HeatLayout>['overlay'], plain: ReactNode): JSX.Element => {
+    if (layoutRef?.versionId && v.cmsPageId) {
+      return (
+        <Suspense fallback={plain}>
+          <HeatLayout orgId={orgId} cmsPageId={v.cmsPageId} versionId={layoutRef.versionId} device={device} mode={mode} overlay={overlay} plain={plain} />
+        </Suspense>
+      );
+    }
+    if (layout === undefined) return <>{plain}</>;
+    const gone = mode === 'clicks' ? 'heatLayoutGone' : mode === 'scroll' ? 'heatLayoutGoneScroll' : 'heatLayoutGoneTable';
+    return <div className="u-flex u-flex-col u-gap-1"><p className="u-m-0 u-fs-12 muted" data-testid="heat-layout-gone">{t(gone)}</p>{plain}</div>;
+  };
+  // What an exported file says it was drawn from.
+  const meta: MetaLine[] = view && view !== 'error' ? [
+    [t('heatPageLabel'), page],
+    [t('heatLayoutLabel'), layout === undefined ? t('heatLayoutAll') : layoutName(layout)],
+    [t('heatVersionLabel'), arm ? t('heatVersion', { arm }) : t('heatVersionAll')],
+    [t('heatDeviceLabel'), deviceName(device)],
+    [t('windowPickerLabel'), t(`window${days}`)],
+    [t('heatSourceLabel'), source ? t(`heatSource_${source}`) : t('heatSourceAll')],
+    [t('heatColViews'), formatNumber(view.views)],
+    ...(mode === 'scroll' && view.fold ? [[t('heatExportFold'), pct(view.fold.avg)] as const] : []),
+  ] : [];
+  const nameOf = (id: string): string => sectionName(id) ?? id;
+
   return (
-    <div className="u-flex u-flex-col u-gap-3">
+    <div ref={root} className="u-flex u-flex-col u-gap-3">
+      <DeepLinkMissNotice show={isDeepLinkMiss(linked.page, true, matched)} onClear={() => setParams(withoutHeatFilters(params), { replace: true })} />
       <div className="action-bar u-gap-2 u-items-center">
-        <select value={page} onChange={(e) => setPage(e.target.value)} className="u-w-auto" aria-label={t('heatPageLabel')}>
+        <select value={page} onChange={(e) => update({ page: e.target.value, arm: '', compare: '', layout: undefined })} className="u-w-auto" aria-label={t('heatPageLabel')}>
           {pages.map((p) => <option key={p.pageKey} value={p.pageKey}>{p.pageKey}</option>)}
         </select>
-        <select value={device} onChange={(e) => setDevice(e.target.value as HeatDevice)} className="u-w-auto" aria-label={t('heatDeviceLabel')}>
+        <select value={device} onChange={(e) => update({ device: e.target.value as HeatDevice })} className="u-w-auto" aria-label={t('heatDeviceLabel')}>
           <option value="all">{t('heatDeviceAll')}</option>
           <option value="desktop">{t('heatDeviceDesktop')}</option>
           <option value="tablet">{t('heatDeviceTablet')}</option>
           <option value="mobile">{t('heatDeviceMobile')}</option>
         </select>
-        <select value={String(days)} onChange={(e) => setDays(Number(e.target.value) as Window)} className="u-w-auto" aria-label={t('windowPickerLabel')}>
+        <select value={String(days)} onChange={(e) => update({ days: Number(e.target.value) as HeatWindow })} className="u-w-auto" aria-label={t('windowPickerLabel')}>
           <option value="7">{t('window7')}</option>
           <option value="30">{t('window30')}</option>
           <option value="90">{t('window90')}</option>
         </select>
         {arms.length > 0 || arm ? (
-          <select value={arm} onChange={(e) => setArm(e.target.value)} className="u-w-auto" aria-label={t('heatVersionLabel')}>
+          <select value={arm} onChange={(e) => update({ arm: e.target.value })} className="u-w-auto" aria-label={t('heatVersionLabel')}>
             <option value="">{t('heatVersionAll')}</option>
             {[...new Set([...(arm ? [arm] : []), ...arms])].map((a) => <option key={a} value={a}>{t('heatVersion', { arm: a })}</option>)}
           </select>
         ) : null}
         {sources.length > 0 || source ? (
-          <select value={source} onChange={(e) => setSource(e.target.value as HeatSource | '')} className="u-w-auto" aria-label={t('heatSourceLabel')}>
+          <select value={source} onChange={(e) => update({ source: e.target.value as HeatSource | '' })} className="u-w-auto" aria-label={t('heatSourceLabel')}>
             <option value="">{t('heatSourceAll')}</option>
             {[...new Set([...(source ? [source] : []), ...sources])].map((s) => <option key={s} value={s}>{t(`heatSource_${s}`)}</option>)}
           </select>
         ) : null}
         {layouts.length > 0 || layout !== undefined ? (
-          <select value={layout === undefined ? '' : String(layout)} onChange={(e) => setLayout(e.target.value ? Number(e.target.value) : undefined)} className="u-w-auto" aria-label={t('heatLayoutLabel')}>
+          <select value={layout === undefined ? '' : String(layout)} onChange={(e) => update({ layout: e.target.value ? Number(e.target.value) : undefined })} className="u-w-auto" aria-label={t('heatLayoutLabel')}>
             <option value="">{t('heatLayoutAll')}</option>
             {(layout !== undefined && !layouts.some((l) => l.version === layout) ? [{ version: layout, views: 0 }, ...layouts] : layouts).map((l) => (
               <option key={l.version} value={String(l.version)}>{layoutName(l)}</option>
             ))}
           </select>
         ) : null}
-        <select value={other ? compare : ''} onChange={(e) => setCompare(e.target.value)} className="u-w-auto" aria-label={t('heatCompareLabel')}>
+        <select value={other ? compare : ''} onChange={(e) => update({ compare: e.target.value })} className="u-w-auto" aria-label={t('heatCompareLabel')}>
           <option value="">{t('heatCompareNone')}</option>
           {choices.map((c) => <option key={c} value={c}>{t('heatCompareWith', { what: choiceLabel(c) })}</option>)}
         </select>
       </div>
-      <Tabs<Mode>
+      <Tabs<HeatMode>
         idBase={`${ids}-heat`}
         label={t('heatModeLabel')}
         value={mode}
-        onChange={setMode}
+        onChange={(m) => update({ mode: m })}
         items={[{ id: 'clicks', label: t('heatModeClicks') }, { id: 'scroll', label: t('heatModeScroll') }, { id: 'attention', label: t('heatModeAttention') }]}
       />
       <TabPanel idBase={`${ids}-heat`} tabId={mode}>
@@ -232,11 +282,7 @@ export function HeatmapPanel({ orgId }: { orgId: string }): JSX.Element {
                       {grid.cells.map((c) => (
                         <rect key={`${c.x}.${c.y}`} x={c.x} y={c.y} width={1} height={1} fill="var(--clay)" fillOpacity={grid.max > 0 ? 0.15 + 0.85 * (c.count / grid.max) : 0} />
                       ))}
-                      {view.fold ? (
-                        <line data-testid="heat-fold-line" x1={0} x2={GRID} y1={view.fold.avg * GRID} y2={view.fold.avg * GRID} stroke="var(--ink)" strokeWidth={1.5} strokeDasharray="4 3" vectorEffect="non-scaling-stroke">
-                          <title>{t('heatFoldRow', { depth: pct(view.fold.avg) })}</title>
-                        </line>
-                      ) : null}
+                      {foldLine}
                     </svg>
                   );
                   const plain = (
@@ -245,21 +291,11 @@ export function HeatmapPanel({ orgId }: { orgId: string }): JSX.Element {
                       <figcaption className="u-fs-12 muted">
                         {view.fold ? <>{t('heatFoldLine', { depth: pct(view.fold.avg) })}{' '}</> : null}
                         {t('heatGridCaption')}{' '}
-                        <a href={page === '/' ? '/' : `/p/${encodeURIComponent(page.replace(/^\//, ''))}`} target="_blank" rel="noreferrer">{t('heatOpenPage')}</a>
+                        {openPage}
                       </figcaption>
                     </figure>
                   );
-                  // ADR 1279 — one stored layout: the map over that version's own sections.
-                  if (layoutRef?.versionId && view.cmsPageId) {
-                    return (
-                      <Suspense fallback={plain}>
-                        <HeatLayout orgId={orgId} cmsPageId={view.cmsPageId} versionId={layoutRef.versionId} device={device} overlay={gridSvg} plain={plain} />
-                      </Suspense>
-                    );
-                  }
-                  return layout !== undefined
-                    ? <div className="u-flex u-flex-col u-gap-1"><p className="u-m-0 u-fs-12 muted" data-testid="heat-layout-gone">{t('heatLayoutGone')}</p>{plain}</div>
-                    : plain;
+                  return drawn(view, gridSvg, plain);
                 })()}
                 {grid.unplaced > 0 ? <p className="u-m-0 u-fs-12 muted">{t('heatUnplaced', { n: formatNumber(grid.unplaced) })}</p> : null}
                 {grid.named.length > 0 ? (
@@ -306,6 +342,19 @@ export function HeatmapPanel({ orgId }: { orgId: string }): JSX.Element {
               ) : (
                 <p className="u-m-0 u-fs-12 muted" data-testid="heat-fold-none">{t('heatFoldNone')}</p>
               )}
+              {(() => {
+                if (view.scrollReach.length === 0) return null;
+                const bands = <ScrollBands scrollReach={view.scrollReach} foldLine={foldLine} />;
+                return drawn(view, bands, (
+                  <figure className="u-m-0 u-flex u-flex-col u-gap-1">
+                    {bands}
+                    <figcaption className="u-fs-12 muted">
+                      {view.fold ? <>{t('heatFoldLine', { depth: pct(view.fold.avg) })}{' '}</> : null}
+                      {t('heatScrollFigure')}{' '}{openPage}
+                    </figcaption>
+                  </figure>
+                ));
+              })()}
               <table className="u-w-full">
                 <caption className="u-text-left u-fs-12 muted">{t('heatScrollCaption')}</caption>
                 <thead><tr><th className="u-text-left">{t('heatColDepth')}</th><th className="u-text-left">{t('heatColReached')}</th></tr></thead>
@@ -332,6 +381,18 @@ export function HeatmapPanel({ orgId }: { orgId: string }): JSX.Element {
             ) : view.attention.length === 0 ? (
               <InlineState kind="empty" message={t('heatNoSections')} />
             ) : (
+              <div className="u-flex u-flex-col u-gap-3">
+              {(() => {
+                // The order of the sections is one layout's: over several there is no one pattern.
+                if (layout === undefined && layouts.length > 1) return <p className="u-m-0 u-fs-12 muted" data-testid="heat-pattern-pick">{t('heatPatternPickLayout')}</p>;
+                const pattern = readingPattern(view.attention, view.sections, view.views);
+                return pattern === null
+                  ? <p className="u-m-0 u-fs-12 muted" data-testid="heat-pattern-none">{t('heatPatternNotEnough', { views: formatNumber(PATTERN_MIN_VIEWS), sections: formatNumber(PATTERN_MIN_SECTIONS) })}</p>
+                  : <p className="u-m-0" data-testid="heat-pattern">{t(`heatPattern_${pattern}`)}</p>;
+              })()}
+              {layout === undefined && view.cmsPageId && layouts.some((l) => l.versionId)
+                ? <p className="u-m-0 u-fs-12 muted" data-testid="heat-attention-pick">{t('heatAttentionPickLayout')}</p>
+                : drawn(view, (boxes) => <SectionTints rows={attentionRows(view.attention, view.sections)} boxes={boxes} />, null)}
               <table className="u-w-full">
                 <caption className="u-text-left u-fs-12 muted">{t('heatAttentionCaption')}</caption>
                 <thead><tr><th className="u-text-left">{t('heatColSection')}</th><th className="u-text-left">{t('heatColAttention')}</th><th className="u-text-right">{t('heatColAvgSeconds')}</th><th className="u-text-right">{t('heatColViews')}</th></tr></thead>
@@ -349,9 +410,16 @@ export function HeatmapPanel({ orgId }: { orgId: string }): JSX.Element {
                   })}
                 </tbody>
               </table>
+              </div>
             )}
           </div>
         )}
+        <HeatActions
+          key={`${mode}:${viewKey}`}
+          view={view && view !== 'error' && !other ? view : null}
+          mode={mode} page={page} meta={meta} nameOf={nameOf}
+          link={() => `${window.location.origin}${window.location.pathname}?${withHeatFilters(params, orgId, filters).toString()}`}
+        />
       </TabPanel>
     </div>
   );

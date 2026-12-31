@@ -706,3 +706,12 @@ export async function audit(tenant: string, kind: string, payload: Record<string
     log.error('agent_deployment_audit_failed', { kind, error: err instanceof Error ? err.message : String(err) });
   }
 }
+
+/** ADR 1227 P5 (PRV-7) — the workspace's agent deployment records, every version.
+ *  Keys begin with the tenant id and tenant ids can contain colons, so each row's
+ *  tenant is re-checked. The pending-approval claims are not exported: each is a
+ *  pointer from a version to an open run, operational state. Read only. */
+export async function exportDeploymentRows(tenant: string): Promise<StoredDeployment[]> {
+  if (!tenant) return [];
+  return (await rows.listByPrefix(`${tenant}::`)).filter((r) => r.tenant === tenant);
+}

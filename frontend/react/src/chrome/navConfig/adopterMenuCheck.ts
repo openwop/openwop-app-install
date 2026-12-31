@@ -5,7 +5,7 @@
  * refuses nothing at runtime (the ADR 0916 D3 posture, as `withFeatureNavGroups`).
  * This check runs as a TEST over the real file (`adopterMenu.test.ts` globs it), so
  * in an adopter repo a missing `ADOPTER_MENU` export, a wrong type, an unknown field
- * (a stored-only `tier`, or `superadminOnly` before ADR 1236 PR 2) or a duplicate
+ * (a stored-only `tier`), a `superadminOnly` other than `true` or a duplicate
  * header id reds the adopter's own suite instead of being silently ignored.
  */
 import type { FeatureTier } from '../featureTypes.js';
@@ -13,7 +13,7 @@ import { EMPTY_ADOPTER_MENU, type AdopterHeaderDef, type AdopterItemOverride, ty
 
 const ITEM_STRING_FIELDS = ['group', 'label', 'labelKey', 'hint', 'hintKey'] as const;
 const ITEM_PATH_FIELDS = ['activeFor', 'notUnder'] as const;
-const ITEM_FIELDS: ReadonlySet<string> = new Set([...ITEM_STRING_FIELDS, ...ITEM_PATH_FIELDS, 'order', 'hidden']);
+const ITEM_FIELDS: ReadonlySet<string> = new Set([...ITEM_STRING_FIELDS, ...ITEM_PATH_FIELDS, 'order', 'hidden', 'superadminOnly']);
 const HEADER_FIELDS: ReadonlySet<string> = new Set(['id', 'tier', 'label', 'labelKey', 'order', 'custom']);
 const TIERS: readonly FeatureTier[] = ['workspace', 'admin', 'site', 'public'];
 const isTier = (v: unknown): v is FeatureTier => TIERS.some((t) => t === v);
@@ -48,6 +48,10 @@ function readItem(path: string, raw: unknown): AdopterItemOverride {
   if (raw.hidden !== undefined) {
     if (typeof raw.hidden !== 'boolean') fail(`items["${path}"].hidden must be a boolean`);
     out.hidden = raw.hidden;
+  }
+  if (raw.superadminOnly !== undefined) {
+    if (raw.superadminOnly !== true) fail(`items["${path}"].superadminOnly can only be true: it narrows who sees an entry and never widens it`);
+    out.superadminOnly = true;
   }
   for (const f of ITEM_PATH_FIELDS) {
     const v = raw[f];

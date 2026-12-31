@@ -152,3 +152,10 @@ export async function deleteReview(
 export async function __resetMarketplaceReviews(): Promise<void> {
   await store.__clear();
 }
+
+/** ADR 1227 P5 (PRV-7) — the workspace's pack reviews, through the tenant index
+ *  with the tenant re-checked on every row. Read only. */
+export async function exportMarketplaceReviews(tenantId: string): Promise<Review[]> {
+  if (!tenantId) return [];
+  return (await store.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
+}

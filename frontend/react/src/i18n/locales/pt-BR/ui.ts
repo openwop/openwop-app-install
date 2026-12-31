@@ -19,6 +19,10 @@ export const messages = {
   orgStateInlineSentence: '{{title}}. {{body}}',
   orgStateRetry: 'Tentar novamente',
   orgPickerLabel: 'Organização',
+  siteNoAccessTitle: "Você não tem acesso a este site",
+  siteNoAccessBody: "Peça a alguém que o administra para dar a você um papel nele.",
+  siteNoAccessToSites: "Abrir seus sites",
+  siteNoAccessHome: "Ir para a página inicial",
   orgPickerGroupLabel: 'Organizações',
   orgPickerLoading: 'Carregando organizações…',
   // CommandPalette
@@ -124,6 +128,8 @@ export const messages = {
   // ADR-1346: a plan limit was reached (Refusal)
   planLimitClients: 'Limite de clientes atingido: este espaço de trabalho usa {{used}} dos {{limit}} do seu plano. Mude de plano para adicionar outro.',
   planLimitCampaigns: 'Limite de campanhas ativas atingido: este espaço de trabalho usa {{used}} das {{limit}} do seu plano. Conclua ou arquive uma campanha, ou mude de plano.',
+  planLimitContacts: 'Limite de contatos atingido: este espaço de trabalho usa {{used}} dos {{limit}} do seu plano. Exclua ou mescle contatos, ou mude de plano.',
+  planOverContacts: 'Este espaço de trabalho tem {{used}} contatos e seu plano inclui {{limit}}. Os contatos de formulários, chat e reservas continuam sendo salvos, mas nem pessoas nem fluxos de trabalho podem adicionar ou importar mais.',
   planLimitOther: 'Limite do plano atingido: este espaço de trabalho usa {{used}} de {{limit}}. Mude de plano para adicionar mais.',
   planLimitLink: 'Ver seu plano',
 } as const;

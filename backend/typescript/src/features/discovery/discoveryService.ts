@@ -65,6 +65,7 @@ import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subje
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/subjectActorReattribution.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 
 const log = createLogger('discovery');
 
@@ -333,6 +334,18 @@ const merchRules = new DurableCollection<MerchRule>('discovery:merch-rule', (r) 
 declareCollection('discovery:merch-rule', { // ADR 1169 P2
   owner: 'discovery', description: 'A merchandising rule of an org: name, scope, pin, boost, bury and hide actions, holdout, active and proposed flags and the creating user or agent', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseDiscoverySubject', retention: { kind: 'permanent', reason: 'merchant configuration kept until a user deletes the rule; a rule whose pinned products are all deleted is deactivated, not deleted' }, references: [{ field: 'actions.productId', target: 'commerce:product', onDelete: 'unlink' }, { field: 'scope', target: 'discovery:collection', onDelete: 'keep' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' }],
 });
+
+/** ADR 1227 P5 batch seven (PRV-7) — the workspace's discovery configuration for
+ *  its business export: every org's collections and merchandising rules. The
+ *  stores are tenant-indexed; each row's tenant is re-checked. The embedding
+ *  stale queue is derived state and is left out. */
+export async function exportDiscoveryConfig(tenantId: string): Promise<FeatureDataSections> {
+  const own = <T extends { tenantId: string }>(rows: T[]): T[] => rows.filter((r) => r.tenantId === tenantId);
+  return {
+    collections: own(await collections.listForTenantIndexed(tenantId)),
+    merchRules: own(await merchRules.listForTenantIndexed(tenantId)),
+  };
+}
 
 export async function listMerchRules(tenantId: string, orgId: string): Promise<MerchRule[]> {
   return (await merchRules.listForTenantIndexed(tenantId)).filter((r) => r.orgId === orgId).sort((a, b) => a.createdAt.localeCompare(b.createdAt));

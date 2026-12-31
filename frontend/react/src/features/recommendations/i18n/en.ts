@@ -19,7 +19,7 @@ export const messages = {
   notEnabledTitle: 'Recommendations are not enabled',
   notEnabledBody: 'Ask an administrator to turn on the Recommendations feature in Admin → Feature toggles.',
   noPlacementsTitle: 'No placements yet',
-  noPlacementsBody: 'Add a placement above to bind a storefront slot (PDP, cart, post-purchase…) to a recommendation source.',
+  noPlacementsBody: 'Add a placement to bind a storefront slot (PDP, cart, post-purchase…) to a recommendation source.',
 
   captionPlacements: 'Placements',
   colSlot: 'Slot',
@@ -85,7 +85,7 @@ export const messages = {
   deleteFailed: 'Failed to delete the placement.',
   rebuildFailed: 'Failed to rebuild affinity.',
   previewFailed: 'Failed to preview recommendations.',
-  previewNoPlacement: "No active placement matches the {{slot}} slot, so this slot shows nothing on the storefront. Add a placement above.",
+  previewNoPlacement: "No active placement matches the {{slot}} slot, so this slot shows nothing on the storefront. Add a placement.",
   previewServedBy: "Served by {{source}}",
   previewVariant: "variant {{variant}}",
   fieldHoldoutHelp: "Share of shoppers who see NO recommendations here, so lift can be measured against them.",

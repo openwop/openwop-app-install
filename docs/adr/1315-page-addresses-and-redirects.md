@@ -173,3 +173,43 @@ Choices made while building:
 - A rule changed in the editor is seen by visitors within a minute on each server.
 
 Still open in P2: the Addresses panel, and the offer to redirect when a live page is deleted or unpublished.
+
+## Record: P2, the screen half (2026-12-25, ADR 1377 item 6)
+
+Built: a Redirects screen at `/cms/redirects` (list, search, add, change, remove, download, load from a file) over
+the same stored rules, and the offer to redirect when a live page is deleted or unpublished. The code is
+`redirectService.ts`, `redirectImport.ts`, `redirectRoutes.ts` and `RedirectsPage.tsx`.
+
+- A file is loaded in two steps. The first answers what each line would do and a `plan`; the second applies it only
+  with that `plan`, so a list that changed in between is refused instead of half applied.
+- Loops are refused when a rule is saved. A rule that leads to another rule is saved straight to the end of the chain.
+- *Correction of the known limit above:* two rules that lead to each other after a domain is added here later are now
+  shown on the screen as a loop. They are not removed by themselves.
+- *Correction (2026-12-26):* a saved redirect from an address the shared pages host does not serve (`/team`,
+  `/prices.html`) answered 404 there, while a custom domain sent the visitor on. A run in the real app found it.
+  `pagesHostRedirect` in `middleware/customDomain.ts` now answers it.
+- *Added (2026-12-27):* there it spends the page limit of that one organization, as on a custom domain, before the page
+  it leads to is read. Over the limit the visitor gets the short "very busy" page (ADR 0295).
+- *Decided (2026-12-27):* on the shared address only a page address (`/p/x`, `/blog/x`) may lead to another website, as
+  before `pagesHostRedirect`. From any path, a free workspace could send visitors anywhere under the operator's name.
+  Leading to the organization's own live domain is allowed. The guard decides (`leavesSharedHost`); saving and the file
+  preview refuse it with a reason when the site has no live domain of its own, and a stored one is marked in the list.
+  With a domain that is still being set up they are saved and marked: a site that moves loads its old addresses first.
+- *Correction (2026-12-26, second review):* a site also serves `/p/x` at `/es/p/x`, so a redirect between the two went
+  round for ever. Saving and serving now ask one lookup (`ruleAt`): the address as written, then without its language,
+  then either whatever its capital letters. Two rules two people save at the same moment are both kept, shown as a loop
+  and not served.
+- A file's first line that names columns is shown as skipped, and a quote that is never closed is refused by its line.
+- *Added (2026-12-26, third review):* "Works" is said only while an address serves the site (`siteServing.ts`: a live
+  domain with its certificate, or the shared pages host). Otherwise the screen names the missing step.
+- An address of a live page in another language of the site (`/es/p/about`) is refused like the page's own, and a saved
+  one is marked as not used. Without that language, or for a page that holds it back, it can be redirected.
+- In a file, a blank type keeps what a saved redirect has. The preview shows each type and what changes. The separator
+  is the one that fits most lines. A file that is not UTF-8 is read as Windows-1252, or by its UTF-16 mark, and one
+  with lost letters (U+FFFD) is refused by its line.
+- `/Old` and `/old` are one address, so only one can be saved, by two people at once too.
+- Capital letters do not matter in a saved old address. They still do in the old address of a renamed page, which the
+  page lookup answers.
+- *Added (2026-12-26, fifth review):* a whole address pasted into the form is cut to its path only when it is one of
+  this site's own addresses, in use or not. Any other is named and left as pasted, and as a target the form offers
+  "Another website". A file already worked this way for old addresses.

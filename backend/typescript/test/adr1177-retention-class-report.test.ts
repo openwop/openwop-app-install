@@ -30,7 +30,11 @@ import { classRetentionCheck } from '../src/features/data-health/service.js';
 import { reportRetentionDryRun } from '../src/host/retentionSweepDaemon.js';
 import { setRetentionHold } from '../src/host/retentionHold.js';
 import { classSweepMode, declarePlainClassExpiry, foldAgeOutIntoClassSweep, runRetentionClassSweepOnce, EXPIRY_STAMP_CONVERSION_ID } from '../src/host/retentionClassSweep.js';
+import { AI_CRAWLERS, flushAiCrawlerHits, noteAiCrawlerHit } from '../src/host/traffic/aiCrawlers.js';
+import { keepSimulatedVisit } from '../src/features/cms/simulatedVisitStore.js';
+import { createOrg } from '../src/host/accessControlService.js';
 import { __runKvAgeOutOnce, registerKvAgeOut } from '../src/host/kvAgeOut.js';
+import { registerToggleDefault } from '../src/host/featureToggles/registry.js';
 import { stateKey } from '../src/host/backfill/backfillRunner.js';
 import { CLASS_REPORT_FIRST_KEY, CLASS_REPORT_LATEST_KEY } from '../src/host/retentionClassReport.js';
 import { classCoverage, classWouldDelete, confirmClass, declareFoldedAgeOut, readNamespaceRetentionState, revokeClass, setClassSweepPaused, setNamespaceKeep } from '../src/host/retentionClassConfirm.js';
@@ -222,6 +226,26 @@ describe('ADR 1177 — retention class report (SQLite)', () => {
       expect(await storage.kvGet('hostext:t1177:perm:p')).not.toBeNull();
       // Another instance in the same hour holds no lease.
       expect((await runRetentionClassSweepOnce({ storage, now: now + 60_000, env, covered: all })).ran).toBe(false);
+    });
+
+    // ADR 1377 items 19 and 20. Sabotage: drop either store's `declarePlainClassExpiry` → red.
+    it('8b2. AI crawler counts and simulated visits go when their time is up, and not before', async () => {
+      const storage = await openStorage('memory://');
+      initHostExtPersistence(storage);
+      await stampsDone(storage);
+      // The report is Analytics's: with it off nothing is counted.
+      registerToggleDefault({ id: 'analytics', label: 'Analytics', status: 'on', bucketUnit: 'tenant', salt: 'analytics' });
+      const { orgId } = await createOrg({ tenantId: 't-exp', createdBy: 'u', name: 'O' });
+      noteAiCrawlerHit({ tenantId: 't-exp', orgId, crawler: AI_CRAWLERS[0]!, path: '/', ip: '10.0.0.1' });
+      await flushAiCrawlerHits({ load: false });
+      await keepSimulatedVisit({ visitId: 'sim-exp', tenantId: 't-exp', orgId: 'o', pageId: 'p', version: 1, task: 'x', tries: [] });
+      const left = async (days: number): Promise<number[]> => {
+        await runRetentionClassSweepOnce({ storage, now: Date.now() + days * DAY, env, covered: all, ignoreLease: true });
+        return Promise.all(['traffic:ai-crawler-daily', 'cms:simulated-visit'].map(async (x) => (await storage.kvList(`hostext:${x}:`)).length));
+      };
+      expect(await left(170)).toEqual([1, 1]);
+      expect(await left(190)).toEqual([1, 0]);
+      expect(await left(400)).toEqual([0, 0]);
     });
 
     it('8c. a failed hold read deletes nothing', async () => {

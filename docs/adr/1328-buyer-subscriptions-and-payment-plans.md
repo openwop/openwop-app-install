@@ -142,6 +142,32 @@ operator, and only the operator, may confirm that it has ended. Stripe must answ
 that moment, a reason is required, and the audit entry is written first. A legal hold still
 keeps the link.
 
+**A legal hold never keeps a charge running (owner decision, 2026-12-25).** When someone asks
+to be deleted and a hold is on, the app stops charging them and keeps their records, whichever
+came first. A request the hold refuses stays refused and erases nothing. It cancels the
+person's subscriptions at Stripe now and keeps every row and the link to them.
+
+- Only the hold's refusal does this, after the erasure's own permission checks.
+- The person is matched as the erasure matches them, but read only, so a merged contact stays
+  merged. If the match is not certain, nothing is cancelled and the answer says so. An email
+  that two unmerged contacts of one client list is not certain, and neither is a phone number
+  that two unmerged contacts anywhere in the workspace list. (The erasure itself still follows
+  the contact saved last in each client.) A request by contact id or by the person's own email
+  then stops only that person. *Cost:* someone who is in two clients with the same phone but
+  different emails is stopped only in the client named; the other needs its own request.
+- "Stop their charges" on the Consent page is a request of its own (`POST
+  …/subjects/:subjectKey/stop-charges`). It checks the hold when it runs. With no hold it
+  answers 409 and does nothing. It can never erase, whatever happens to the hold meanwhile.
+- The audit entry (who asked, held since when) and the owed cancellation are written before
+  Stripe is called. The erasure sweep retries it. It never finishes the erasure: that needs a
+  new request after the hold.
+- The answer says both things: the deletion waits for the hold, and the charge has stopped or
+  has not.
+- No refund. That is a separate decision.
+
+Not covered: deleting your own account under a hold is refused before its billing step, so the
+workspace's own plan keeps renewing.
+
 ## Feature matrix
 
 | # | Row | Verdict |

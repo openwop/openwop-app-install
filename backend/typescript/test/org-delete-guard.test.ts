@@ -22,6 +22,8 @@ import { createCompany, deleteCompany } from '../src/features/crm/crmEntitiesSer
 import { onCrmRecordDeleted } from '../src/host/crmRecordLifecycle.js';
 import { registerProposalOrgDeletedHook } from '../src/features/cms/proposalRoutes.js';
 import { openProposals, proposals } from '../src/features/cms/proposalStore.js';
+import { registerSimulatedVisitOrgDeletedHook } from '../src/features/cms/simulatedVisitRoutes.js';
+import { keepSimulatedVisit, listSimulatedVisits } from '../src/features/cms/simulatedVisitStore.js';
 import { createAccount, getAccount, scrubCrmRefsForDeletedCompany } from '../src/features/csm/accountsService.js';
 
 const T = 'org-guard-t1';
@@ -68,6 +70,16 @@ describe('what a site keeps beside its pages does not hold its organisation', ()
     expect(await openProposals(T, org.orgId, 'p1', 'u1')).toHaveLength(1);
     expect(await deleteOrg(org.orgId)).toMatchObject({ org: true });
     expect(await proposals.get('prop-guard')).toBeNull();
+  });
+
+  // Sabotage: take 'cms:simulated-visit' out of `SITE_RECORDS`.
+  it('a kept simulated visit goes with the organisation', async () => {
+    registerSimulatedVisitOrgDeletedHook();
+    const org = await createOrg({ tenantId: T, createdBy: 'test', name: 'Visited Org' });
+    await keepSimulatedVisit({ visitId: 'sim-guard', tenantId: T, orgId: org.orgId, pageId: 'p1', version: 1, task: 'T', tries: [] });
+    expect(await listSimulatedVisits(T, org.orgId, 'p1')).toHaveLength(1);
+    expect(await deleteOrg(org.orgId)).toMatchObject({ org: true });
+    expect(await listSimulatedVisits(T, org.orgId, 'p1')).toEqual([]);
   });
 });
 

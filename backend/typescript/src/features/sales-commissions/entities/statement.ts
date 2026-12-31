@@ -27,7 +27,8 @@ import { validateCommissionStatement } from './rowGuards.js';
 import { toMinor, minorToMajorNumber, lineCommissionMinor, allocateCap } from './money.js';
 import { claimDeals, listPlanClaims, repointClaims, releaseStatementClaims, eraseClaimSubjects, releaseClaim, type DealClaim } from './dealClaims.js';
 import { repointCommissionStatementApprovals } from '../../../host/approvalService.js';
-import { sameSubject } from './subject.js';
+import { isPayee, sameSubject } from './subject.js';
+import type { DeciderIdentity } from '../../../host/approvalIdentity.js';
 import { randomUUID } from 'node:crypto';
 import { createLogger } from '../../../observability/logger.js';
 
@@ -518,8 +519,11 @@ export function dealAlreadyCommitted(statementId: string, deals: readonly Exclud
 }
 
 /** Mark an APPROVED statement paid (payout itself is external/demo — ADR 0280 §8).
- *  Idempotent on paid; refuses to skip approval (draft → paid). */
-export async function markStatementPaid(tenantId: string, orgId: string, statementId: string, actor: string): Promise<CommissionStatement> {
+ *  Idempotent on paid; refuses to skip approval (draft → paid).
+ *  ADR 1355 D6 — `payer` is who is asking, under every id they are known by. It is
+ *  checked here, against the row the swap below compares, so an approval that lands
+ *  meanwhile cannot skip it. The seeder has no person and passes none. */
+export async function markStatementPaid(tenantId: string, orgId: string, statementId: string, actor: string, payer?: DeciderIdentity): Promise<CommissionStatement> {
   const s = await getStatementRaw(tenantId, orgId, statementId);
   if (!s) throw new OpenwopError('not_found', 'Statement not found.', 404, { statementId });
   if (s.status === 'paid') return s; // idempotent
@@ -527,7 +531,7 @@ export async function markStatementPaid(tenantId: string, orgId: string, stateme
   // R2 COM2-M4 — the person who is PAID must not be the person who releases the payment.
   // Nothing checked it, and the same rule is enforced verbatim two files over for
   // challenge publication ("the resolver MUST differ from submittedBy").
-  if (sameSubject(actor, s.subjectId)) {
+  if (sameSubject(actor, s.subjectId) || (payer && await isPayee(tenantId, payer, s.subjectId))) {
     throw new OpenwopError('forbidden_scope', 'You cannot mark your own commission statement paid.', 403, { statementId });
   }
   // ADR 1034 D4 (grade-code H1) — the PAY gate holds the claims, not only the approval.

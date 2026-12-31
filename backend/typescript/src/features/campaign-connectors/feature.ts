@@ -11,6 +11,8 @@
  */
 
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportCampaignConnectorsData } from './exportData.js';
 import { registerCampaignConnectorsRoutes } from './routes.js';
 import { registerCampaignConnectorsPreflightChecks } from './preflightChecks.js';
 import { registerCampaignConnectorsResultsSections } from './resultsSections.js';
@@ -26,6 +28,7 @@ import { noticeRevokedAdConnection } from './revokedConnectionNotice.js';
 export const campaignConnectorsFeature: BackendFeature = {
   id: 'campaign-connectors',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('campaign-connectors', exportCampaignConnectorsData); // ADR 1227 P5
     // ADR 0907 D8 — the relay-queue DSAR eraser, registered unconditionally.
     registerCampaignConnectorsErasure();
     registerCampaignConnectorsRoutes(deps);

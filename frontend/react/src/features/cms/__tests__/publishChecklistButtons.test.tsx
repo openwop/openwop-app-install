@@ -40,4 +40,27 @@ describe('PAG-12 — the pre-publish dialog', () => {
 
     expect(checks.filter((c) => c.level === 'block')).toEqual([]);
   });
+
+  // ADR 0836 D9, corrected: the dialog reads what readers get. Sabotage: read the page's own
+  // sections, or their base text only; leave the language or the shared section out of the name.
+  it('names a note in a translation and in a shared section, and leads to the right one', () => {
+    const onFix = vi.fn();
+    const page: Page = { ...PAGE, sections: [
+      { sectionId: 'own', type: 'hero', data: { heading: 'Spring sale' }, localizations: { es: { heading: '[TODO: título]' }, fr: { heading: 'Soldes' } } },
+      { sectionId: 'ref', type: 'form', data: {}, ref: { sharedSectionId: 'sh1' } },
+    ] };
+    const resolvedSections = [page.sections[0]!, { sectionId: 'ref', type: 'form' as const, data: { formId: 'form:1', note: '[TODO: when you will answer]' } }];
+    const checks = publishChecks(page, null, { baseLocale: 'en', locales: ['en', 'es', 'fr'], resolvedSections, livePictures: new Set<string>() });
+    // Before it is known what readers see already, a note in a translation is a suggestion.
+    expect(publishChecks(page, null, { baseLocale: 'en', locales: ['en', 'es', 'fr'], resolvedSections }).find((c) => c.id === 'todo:own:es')?.level).toBe('warn');
+    expect(checks.filter((c) => c.level === 'block').map((c) => c.id)).toEqual(['todo:own:es', 'todo:ref']);
+    render(<PublishChecklist page={page} sharedName={(id) => (id === 'sh1' ? 'Sign up' : undefined)} action="publish" checks={checks} busy={false} onConfirm={() => undefined} onFix={onFix} onClose={() => undefined} />);
+    const inSpanish = screen.getByText(/Spring sale · español/);
+    fireEvent.click(inSpanish.closest('li')!.querySelector('button')!);
+    expect(onFix).toHaveBeenLastCalledWith(expect.objectContaining({ sectionId: 'own', locale: 'es' }));
+    const shared = screen.getByText(/Sign up \(shared section\)/);
+    fireEvent.click(shared.closest('li')!.querySelector('button')!);
+    expect(onFix).toHaveBeenLastCalledWith(expect.objectContaining({ sharedSectionId: 'sh1' }));
+    expect(screen.getByRole('button', { name: /Fix 2/ }).hasAttribute('disabled')).toBe(true);
+  });
 });

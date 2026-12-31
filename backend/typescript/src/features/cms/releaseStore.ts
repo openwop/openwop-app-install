@@ -225,6 +225,7 @@ export function pageAfter(page: Page, item: Pick<FrozenItem, 'kind' | 'content' 
   delete next.release;
   delete next.scheduledPublishAt;
   delete next.scheduledPublishVersion;
+  delete next.scheduledPublishBy;
   if (item.kind === 'unpublish') {
     delete next.scheduledUnpublishAt;
     return { ...next, status: 'draft' };

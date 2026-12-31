@@ -29,7 +29,8 @@ import {
   acceptInvite, CollabError, getGrant, INTAKE_ACCEPT, INTAKE_LICENSES, INTAKE_MAX_BYTES, INTAKE_MAX_FILES, listIntakes, listShared, readInvite,
   sendIntake, withdrawIntake, type GrantView, type IntakeLicense, type IntakeView, type InviteView, type SharedItem,
 } from './collabClient.js';
-import { PortalChat, PortalSections } from './ProjectPortal.js';
+import { PortalChat, PortalSections, type PortalQuestion } from './ProjectPortal.js';
+import type { PortalAbout } from '../registry.js';
 
 type TFn = ReturnType<typeof useTranslation>['t'];
 const KIND_KEYS: Record<string, string> = { 'creative-brief': 'kindCreativeBrief', campaign: 'kindCampaign', project: 'kindProject' };
@@ -108,8 +109,12 @@ export function CollabGrantPage(): JSX.Element {
   const { grantId = '' } = useParams();
   const [view, setView] = useState<GrantView | null>(null);
   const [state, setState] = useState<'loading' | 'gone' | 'failed' | 'ok'>('loading');
+  // A section's question goes to the chat below, once its composer is there.
+  const [chatReady, setChatReady] = useState(false);
+  const [question, setQuestion] = useState<PortalQuestion | undefined>(undefined);
   const load = useCallback(() => {
     setState('loading');
+    setChatReady(false); setQuestion(undefined); // another grant is another chat
     void getGrant(grantId)
       .then((v) => { setView(v); setState('ok'); })
       .catch((e: unknown) => setState(e instanceof CollabError && e.status === 404 ? 'gone' : 'failed'));
@@ -118,6 +123,11 @@ export function CollabGrantPage(): JSX.Element {
   // ADR 1099 D10 — an answered turn can change what a section shows: re-read them.
   const [sectionNonce, setSectionNonce] = useState(0);
   const onAnswered = useCallback(() => setSectionNonce((n) => n + 1), []);
+  const onChatReady = useCallback(() => setChatReady(true), []);
+  const ask = useCallback((text: string, opts?: { about?: PortalAbout }) => {
+    const q = text.trim();
+    if (q) setQuestion((prev) => ({ text: q, nonce: (prev?.nonce ?? 0) + 1, ...(opts?.about ? { about: opts.about } : {}) }));
+  }, []);
 
   const back = <Link to="/collab" className="btn btn-ghost btn-sm">{t('backToShared')}</Link>;
   if (state === 'loading') return <StateCard loading title={t('loading')} />;
@@ -135,8 +145,8 @@ export function CollabGrantPage(): JSX.Element {
         <ResourceBody view={view} t={t} />
       </section>
       {view.grant.resourceKind === 'campaign' && view.grant.actions.includes('upload') ? <IntakeSection grantId={view.grant.grantId} /> : null}
-      <PortalSections grantId={view.grant.grantId} kind={view.grant.resourceKind} nonce={sectionNonce} />
-      {view.chat ? <PortalChat grantId={view.grant.grantId} onAnswered={onAnswered} chatFiles={view.chatFiles === true} /> : null}
+      <PortalSections grantId={view.grant.grantId} kind={view.grant.resourceKind} nonce={sectionNonce} {...(view.chat && chatReady ? { ask } : {})} />
+      {view.chat ? <PortalChat grantId={view.grant.grantId} onAnswered={onAnswered} chatFiles={view.chatFiles === true} question={question} onReady={onChatReady} /> : null}
     </div>
   );
 }

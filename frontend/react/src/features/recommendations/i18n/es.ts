@@ -16,7 +16,7 @@ export const messages = {
   notEnabledTitle: 'Las recomendaciones no están activadas',
   notEnabledBody: 'Pide a un administrador que active la función Recomendaciones en Admin → Interruptores de función.',
   noPlacementsTitle: 'Aún no hay ubicaciones',
-  noPlacementsBody: 'Añade una ubicación arriba para vincular un espacio de la tienda (página de producto, carrito, posventa…) a una fuente de recomendación.',
+  noPlacementsBody: 'Añade una ubicación para vincular un espacio de la tienda (página de producto, carrito, posventa…) a una fuente de recomendación.',
 
   captionPlacements: 'Ubicaciones',
   colSlot: 'Espacio',
@@ -82,7 +82,7 @@ export const messages = {
   deleteFailed: 'No se pudo eliminar la ubicación.',
   rebuildFailed: 'No se pudo recalcular la afinidad.',
   previewFailed: 'No se pudieron previsualizar las recomendaciones.',
-  previewNoPlacement: "Ninguna ubicación activa coincide con el espacio {{slot}}, así que ese espacio no muestra nada en la tienda. Añade una ubicación arriba.",
+  previewNoPlacement: "Ninguna ubicación activa coincide con el espacio {{slot}}, así que ese espacio no muestra nada en la tienda. Añade una ubicación.",
   previewServedBy: "Servido por {{source}}",
   previewVariant: "variante {{variant}}",
   fieldHoldoutHelp: "Porcentaje de compradores que NO ven recomendaciones aquí, para poder medir el incremento frente a ellos.",

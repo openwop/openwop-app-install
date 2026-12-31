@@ -20,6 +20,7 @@ import {
   ACT_AS_HEADER,
   resolveEffectiveAccess,
   resolveTenantLevelScopes,
+  type AccessRows,
   type EffectiveAccess,
 } from './accessControlService.js';
 import { callerSubject, isOwnPersonalWorkspace, tenantOf } from './requestSubject.js';
@@ -38,11 +39,11 @@ export function actingMemberId(req: Request): string | undefined {
  * implicit owner of their own personal workspace; otherwise authority is their
  * explicit membership in the org (ADR 0006 Phase 2), fail-closed.
  */
-export async function callerOrgAccess(req: Request, orgId?: string): Promise<EffectiveAccess> {
+export async function callerOrgAccess(req: Request, orgId?: string, rows?: AccessRows): Promise<EffectiveAccess> {
   if (isOwnPersonalWorkspace(req)) return resolveEffectiveAccess(tenantOf(req));
   const subject = callerSubject(req);
   if (!subject) return NONE;
-  return resolveEffectiveAccess(tenantOf(req), { subject, ...(orgId !== undefined ? { orgId } : {}) });
+  return resolveEffectiveAccess(tenantOf(req), { subject, ...(orgId !== undefined ? { orgId } : {}), ...(rows ? { rows } : {}) });
 }
 
 /**
@@ -78,10 +79,10 @@ export function narrowToCaller(own: EffectiveAccess, acted: EffectiveAccess): Ef
  * the named member's access narrowed to `own`. A member id from another tenant
  * or org resolves to nothing, as before.
  */
-export async function actingAccess(req: Request, own: EffectiveAccess, orgId?: string): Promise<EffectiveAccess> {
+export async function actingAccess(req: Request, own: EffectiveAccess, orgId?: string, rows?: AccessRows): Promise<EffectiveAccess> {
   const memberId = actingMemberId(req);
   if (memberId === undefined) return own;
-  const acted = await resolveEffectiveAccess(tenantOf(req), { memberId, ...(orgId !== undefined ? { orgId } : {}) });
+  const acted = await resolveEffectiveAccess(tenantOf(req), { memberId, ...(orgId !== undefined ? { orgId } : {}), ...(rows ? { rows } : {}) });
   return narrowToCaller(own, acted);
 }
 

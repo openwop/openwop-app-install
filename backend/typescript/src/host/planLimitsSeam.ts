@@ -10,8 +10,8 @@
  *   - `aiCreditsMonthly` → `providers/managedProvider.ts` (`host/managedCredits.ts`);
  *   - feature-declared keys (`BackendFeature.hostContributions.enforcedPlanLimitKeys`)
  *     (KickTodo's enrollment cap; it reads billing directly because it is itself a feature;
- *     `clients` in campaign-ops and `activeCampaigns` in campaign-orchestration go
- *     through `assertPlanRoom`, ADR-1346).
+ *     `clients` in campaign-ops, `activeCampaigns` in campaign-orchestration and
+ *     `contacts` in crm go through `assertPlanRoom`, ADR-1346).
  *
  * `ENFORCED_PLAN_LIMIT_KEYS` is the list of keys that HAVE an enforcement site.
  * The public pricing page and the entitlements route filter limits through
@@ -104,20 +104,39 @@ export function isBillingExemptTenant(tenantId: string): boolean {
 /** Where a person sees and changes the plan. */
 const PLAN_PATH = '/billing';
 
+/** ADR-1346 — a limit with what the workspace has in use toward it. */
+export interface PlanUse { limitKey: string; limit: number; count: number }
+
+/** The limit that applies to this workspace and its use, or `null` when none applies (no
+ *  number set, or an exempt workspace); then no count is read. */
+export async function readPlanUse(tenantId: string, key: string, count: () => Promise<number>): Promise<PlanUse | null> {
+  if (isBillingExemptTenant(tenantId)) return null;
+  const limit = await resolvePlanLimit(tenantId, key);
+  return limit === null ? null : { limitKey: key, limit, count: await count() };
+}
+
 /**
  * ADR-1346 D1 — is there room under a plan's limit for ONE more? The owner of the rows
  * calls this before it writes a new one or brings one back, and says what counts. No number set for the
  * plan means no limit and no count is read. Checked, not locked: several creates at the
  * same moment can go a few over, which is accepted. Rows in use are never touched.
+ *
+ * `batch` is how many rows one action would add: all of them must fit, and the refusal
+ * says how many would (`fits`). A batch that adds nothing is never refused. `freeUp` is
+ * what a person can do to make room.
  */
-export async function assertPlanRoom(tenantId: string, key: string, words: string, count: () => Promise<number>): Promise<void> {
-  if (isBillingExemptTenant(tenantId)) return;
-  const limit = await resolvePlanLimit(tenantId, key);
-  if (limit === null) return;
-  const used = await count();
-  if (used < limit) return;
-  throw new OpenwopError('forbidden', `Your plan's limit for ${words} is ${limit}, and this workspace has ${used}. Archive one or change your plan to make room.`, 403,
-    { reason: 'plan_limit_reached', limitKey: key, limit, count: used, planPath: PLAN_PATH });
+export async function assertPlanRoom(tenantId: string, key: string, words: string, count: () => Promise<number>, more: { batch?: number; freeUp?: string } = {}): Promise<void> {
+  const { batch, freeUp = 'Archive one' } = more;
+  if (batch === 0) return;
+  const use = await readPlanUse(tenantId, key, count);
+  if (!use || use.count + (batch ?? 1) <= use.limit) return;
+  const { limit, count: used } = use;
+  const fits = Math.max(0, limit - used);
+  const what = batch === undefined
+    ? `Your plan's limit for ${words} is ${limit}, and this workspace has ${used}.`
+    : `This would add ${batch} ${words}. Your plan's limit is ${limit}, and this workspace has ${used}, so ${fits} would fit. Nothing was added.`;
+  throw new OpenwopError('forbidden', `${what} ${freeUp} or change your plan to make room.`, 403,
+    { reason: 'plan_limit_reached', ...use, ...(batch === undefined ? {} : { batch, fits }), planPath: PLAN_PATH });
 }
 
 /** Only the limit keys that have an enforcement site (ADR 0821 D6 display rule). */

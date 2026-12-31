@@ -464,6 +464,10 @@ describe('ADR 0850 D7 — conditional visibility is authorable', () => {
     expect(whenProblem([...base, { key: 'x', type: 'text', when: { type: 'equals', left: 'fields.ok', right: 'yes' } }], 2)).toBe('operator');
     // A pack template's checkbox `equals true` matches the boolean a checkbox submits.
     expect(whenProblem([...base, { key: 'x', type: 'text', when: { type: 'equals', left: 'fields.ok', right: true } }], 2)).toBeNull();
+    // A multiple choice is a list: only "contains" one of its options can be met.
+    const tools = { key: 'tools', type: 'multiselect' as const, options: ['CRM', 'Email'] };
+    const onTools = (type: 'equals' | 'contains', right: string) => whenProblem([tools, { key: 'x', type: 'text', when: { type, left: 'fields.tools', right } }], 1);
+    expect([onTools('equals', 'CRM'), onTools('contains', 'CRM'), onTools('contains', 'gone')]).toEqual(['operator', null, 'option']);
     expect(whenProblem([{ key: 'x', type: 'text', when: { type: 'truthy', left: 'fields.later' } }, { key: 'later', type: 'text' }], 0)).toBe('controller');
   });
 });

@@ -13,9 +13,12 @@
  */
 
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportProductionData } from './productionService.js';
 import { productionBuiltinWorkflows } from './builtinWorkflows.js';
 import { registerWorkflowsFeature } from '../../host/workflowFeatureGate.js';
 import { registerProductionRoutes } from './routes.js';
+import { registerProductionCalendar } from './calendarSource.js';
 import { buildProductionSurface } from './surface.js';
 import { registerProductionArtifactType } from './artifactTypes.js';
 import { registerProductionAgentTools } from './agentTools.js';
@@ -25,10 +28,12 @@ export const productionFeature: BackendFeature = {
   id: 'production',
   demo: productionDemo, // ADR 1241 S4 — this feature's example-data seeders
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('production', exportProductionData); // ADR 1227 P5
     // ADR 0820 §7 / G6 — this feature OWNS its chain-backed workflows (registered
     // in `features/index.ts`): every launch resolves 'production' (toggle + plan).
     registerWorkflowsFeature(productionBuiltinWorkflows.map((w) => w.workflowId), 'production');
     registerProductionRoutes(deps);
+    registerProductionCalendar(); // ADR-1302 P1 — deliverables on the campaign calendar
     // Install the `production.plan` artifact type so a generated plan validates and
     // its schema is served at /schemas/artifacts/production.plan.schema.json.
     registerProductionArtifactType();

@@ -14,7 +14,7 @@ import { isSellableBundleFeature } from '../host/featureBundles.js';
 import { checkEntitlement } from '../host/entitlementSeam.js';
 import type { ResolvedAssignment, ToggleSubject } from '../host/featureToggles/types.js';
 import { assertOrgScope, assertTenantScope, type Scope } from '../host/accessControlService.js';
-import { callerSubject, isOwnPersonalWorkspace, personalTenantOf } from '../host/requestSubject.js';
+import { callerSubject, isOwnPersonalWorkspace, isPersonalTenantId, personalTenantOf } from '../host/requestSubject.js';
 import { credentialScopesIn, keyDeclarationPermits } from '../host/protocolAuthorization.js';
 import { resolveCallerUser } from './users/usersGuards.js';
 import { getUser, ownOidcIdOf, type User } from './users/usersService.js';
@@ -186,6 +186,38 @@ export async function requireOrgScope(
   return { user, orgId, tenantId: activeTenant };
 }
 
+/** An access check that answered "no" (no such org here, or no scope), as opposed to one
+ *  that could not be read. */
+export function isOrgScopeRefusal(err: unknown): boolean {
+  return err instanceof OpenwopError && [403, 404].includes(err.httpStatus);
+}
+
+/**
+ * ADR-1302 — `requireOrgScope`'s question for a read over MANY orgs, answered instead of
+ * thrown, once per org and scope, for a person already resolved (`resolveCallerUser` on a
+ * route), so a chat tool can ask it too. No account is `false` for every org, and so is a
+ * refusal (no such org here, no scope); a storage fault still throws, so a failed check never reads as "no rows".
+ */
+export function orgScopeChecker(tenantId: string, userId: string | undefined): (orgId: string, scope: Scope) => Promise<boolean> {
+  const answers = new Map<string, Promise<boolean>>();
+  const ask = async (orgId: string, scope: Scope): Promise<boolean> => {
+    if (!userId) return false;
+    try {
+      await assertOrgScope(tenantId, userId, orgId, scope);
+      return true;
+    } catch (err) {
+      if (isOrgScopeRefusal(err)) return false;
+      throw err;
+    }
+  };
+  return (orgId, scope) => {
+    const key = `${scope}::${orgId}`;
+    let answer = answers.get(key);
+    if (!answer) { answer = ask(orgId, scope); answers.set(key, answer); }
+    return answer;
+  };
+}
+
 /**
  * The toggle-gated org-scoped RBAC gate (the common case): assert the feature
  * toggle is on for the caller, THEN apply `requireOrgScope`. Composed from the
@@ -348,6 +380,18 @@ export async function actingDeciderIdentity(tenantId: string, actingUserId: stri
   const own = actingUserId.startsWith('user:') ? oidcIdOf(await getUser(actingUserId)) : [];
   if (isDelegatedSubject(actingUserId)) return recordedIdentity(tenantId, actingUserId);
   return mintDeciderIdentity({ ref: actingUserId, grantIds: [actingUserId], alsoKnownAs: own });
+}
+
+/**
+ * ADR 0787 D5 — the spellings that answer "is this caller the person a run or schedule in
+ * `tenantId` acts as?". In the caller's own personal workspace that is every spelling
+ * above. Anywhere else it is only the identity this request acts as: an older spelling
+ * names no provider, so in a shared workspace it may be a different person's.
+ */
+export async function callerSpellingsIn(req: Request, tenantId: string): Promise<string[]> {
+  if (isPersonalTenantId(tenantId) && tenantId === personalTenantOf(req)) return callerOwnerSpellings(req);
+  const subject = callerSubject(req);
+  return subject === undefined ? [] : [subject];
 }
 
 /**

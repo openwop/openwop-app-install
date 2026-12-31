@@ -6,7 +6,7 @@
  * superadmin-only AND gated on the `heartbeat-admin` toggle (`nav.featureId`).
  */
 import { lazy } from 'react';
-import { ActivityIcon } from '../../ui/icons/index.js';
+import { HeartIcon } from '../../ui/icons/index.js';
 import type { FeatureRoute } from '../../chrome/featureTypes.js';
 import type { FrontendFeature } from '../registry.js';
 
@@ -15,7 +15,7 @@ const HeartbeatSettingsPage = lazy(() => import('./HeartbeatSettingsPage.js').th
 const routes: FeatureRoute[] = [
   {
     path: '/heartbeat-settings', element: <HeartbeatSettingsPage />, tier: 'admin', archetype: 'admin', chrome: 'narrow',
-    nav: { group: 'AI & automation', labelKey: 'heartbeatLabel', icon: ActivityIcon, hintKey: 'heartbeatHint', order: 95, superadminOnly: true, featureId: 'heartbeat-admin' },
+    nav: { group: 'AI & automation', labelKey: 'heartbeatLabel', icon: HeartIcon, hintKey: 'heartbeatHint', order: 95, superadminOnly: true, featureId: 'heartbeat-admin' },
   },
 ];
 

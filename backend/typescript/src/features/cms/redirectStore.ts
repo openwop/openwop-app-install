@@ -11,8 +11,9 @@ import { declareCollection } from '../../host/dataCatalog.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { registerTenantIndexAdoption } from '../../host/tenantIndexAdoption.js';
 import { rewriteRowsWithCas } from '../../host/subjectActorReattribution.js';
-import { listDomains, type CustomDomain } from '../../host/customDomains.js';
+import { listDomains } from '../../host/customDomains.js';
 import { pageSlugOfPath } from './pagePath.js';
+import { pathOnSite, sharedAddressOf, type SiteAddresses } from './siteAddress.js';
 
 interface RedirectBase {
   redirectId: string;
@@ -67,23 +68,19 @@ export async function orgRedirects(tenantId: string, orgId: string): Promise<Red
   return (await tenantRedirects(tenantId)).filter((r) => r.orgId === orgId);
 }
 
-/** The org's own domain a url names, or undefined. A port is a different site. */
-export function ownDomain(url: URL, domains: readonly CustomDomain[]): CustomDomain | undefined {
-  const host = url.hostname.toLowerCase().replace(/\.$/, '');
-  return url.port === '' ? domains.find((d) => d.hostname === host) : undefined;
-}
-
 /** `target` once the page at `fromSlug` moved to `toSlug`; null when it does not name that
  *  page by its address. A page id keeps following the page; an address with a query or
  *  fragment stays an address, because a page id cannot hold them. */
-function targetAfterRename(target: RedirectTarget, page: { pageId: string; fromSlug: string; toSlug: string }, domains: readonly CustomDomain[]): RedirectTarget | null {
+function targetAfterRename(target: RedirectTarget, page: { pageId: string; fromSlug: string; toSlug: string }, site: SiteAddresses): RedirectTarget | null {
   if ('page' in target) return null;
   if ('path' in target) return target.path !== '/' && pageSlugOfPath(target.path) === page.fromSlug ? { page: page.pageId } : null;
   const url = new URL(target.url);
-  const path = url.pathname.replace(/(?<=.)\/$/, '');
-  if (!ownDomain(url, domains) || path === '/' || pageSlugOfPath(path) !== page.fromSlug) return null;
+  const here = pathOnSite(url, site);
+  const path = here?.replace(/(?<=.)\/$/, '');
+  if (here === null || path === undefined || path === '/' || pageSlugOfPath(path) !== page.fromSlug) return null;
   if (!url.search && !url.hash) return { page: page.pageId };
-  url.pathname = `${path.startsWith('/blog/') ? '/blog' : '/p'}/${encodeURIComponent(page.toSlug)}`;
+  const before = url.pathname.slice(0, url.pathname.length - here.length); // the organisation, on the shared pages host
+  url.pathname = `${before}${path.startsWith('/blog/') ? '/blog' : '/p'}/${encodeURIComponent(page.toSlug)}`;
   return { url: url.href };
 }
 
@@ -105,9 +102,9 @@ export async function followPageRename(page: { tenantId: string; orgId: string; 
   });
   for (const r of dropped) await redirects.delete(r.redirectId);
   if (!live) return;
-  const domains = rules.some((r) => 'url' in r.target) ? await listDomains(tenantId, orgId) : [];
+  const site: SiteAddresses = rules.some((r) => 'url' in r.target) ? { domains: await listDomains(tenantId, orgId), shared: await sharedAddressOf(tenantId, orgId) } : { domains: [] };
   const follow = (r: Redirect): Redirect | null => {
-    const target = isPathRedirect(r) ? targetAfterRename(r.target, page, domains) : null;
+    const target = isPathRedirect(r) ? targetAfterRename(r.target, page, site) : null;
     return target && isPathRedirect(r) ? { ...r, target } : null;
   };
   await rewriteRowsWithCas<Redirect>(redirects, (r) => r.redirectId, rules.filter((r) => !dropped.includes(r) && follow(r) !== null), follow, 'cms redirect rename');

@@ -23,7 +23,7 @@ import { applyAutoTitle } from '../../lib/applyAutoTitle.js';
 import { followAutoTitle } from '../../lib/followAutoTitle.js';
 import { useFeatureAccess } from '../../../featureToggles/FeatureAccessContext.js';
 import { backendNodeCount } from '../../lib/workflowMentions.js';
-import { openConversationSession, sendConversationTurn, fetchTurns, readRunEvents, turnsToBubbles, seedRunState, streamDeltaFromEvent, exchangeSettleSignal, exchangeErrorPayload, toolActivityFromEvent, titledFromEvent, recallUsedFromEvent, contextDegradedFromEvent, contextBudgetedFromEvent, modelServedFromEvent, type ServedModelReport, CONVERSATION_GATE_NODE_ID, type ConversationBubble, type ConversationLifetime, type ClarificationState } from '../../conversationTransport.js';
+import { openConversationSession, sendConversationTurn, fetchTurns, readRunEvents, turnsToBubbles, seedRunState, streamDeltaFromEvent, exchangeSettleSignal, exchangeErrorPayload, toolActivityFromEvent, titledFromEvent, recallUsedFromEvent, contextDegradedFromEvent, contextBudgetedFromEvent, modelServedFromEvent, providerWaitFromEvent, type ServedModelReport, CONVERSATION_GATE_NODE_ID, type ConversationBubble, type ConversationLifetime, type ClarificationState } from '../../conversationTransport.js';
 import type { ConversationTurn } from '../../conversationClient.js';
 import { WopError, type RunEventDoc } from '@openwop/openwop';
 import type { ChatMessage, ContentPart, SendOptions } from '../../types.js';
@@ -572,6 +572,13 @@ export function useTurnTransport(
           if (omittedTurns) { budgeted.value = omittedTurns; return; }
           const servedReport = modelServedFromEvent(ev, startSeq);
           if (servedReport) { servedModel.value = servedReport; return; }
+          // Issue 7729 — say it on the in-flight bubble, which the settled reply replaces.
+          const waitMs = providerWaitFromEvent(ev, startSeq);
+          if (waitMs !== null) {
+            const providerWaitUntil = Date.now() + waitMs;
+            ownedSetSession((s) => ({ ...s, messages: s.messages.map((m) => (m.id === thinkingId ? { ...m, meta: { ...m.meta, providerWaitUntil } } : m)) }));
+            return;
+          }
           // ADR 0089 Phase 2 — render the agent's live tool progress into the
           // in-flight bubble's existing `agentEvents.toolCalls` cards.
           const activity = toolActivityFromEvent(ev, startSeq);

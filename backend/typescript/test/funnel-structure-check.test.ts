@@ -23,7 +23,7 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { resolveNextStepIx, type RoutingContext, type StepRule } from '../src/features/funnels/funnelRouting.js';
 import { describeStructureProblem, funnelStructureProblems } from '../src/features/funnels/funnelStructure.js';
 
-type S = { stepId: string; routing?: StepRule[] };
+type S = { stepId: string; kind?: string; routing?: StepRule[]; whenUnavailable?: string };
 const kinds = (steps: S[]): string[] => funnelStructureProblems(steps).map((p) => `${p.kind}:${p.stepId}${p.rule ? `#${p.rule}` : ''}`);
 const ALWAYS = (goto: string): StepRule => ({ goto });
 const DECLINED = (goto: string): StepRule => ({ when: { outcome: 'declined' }, goto });
@@ -58,6 +58,30 @@ describe('the funnel structure check', () => {
     expect(problems).toEqual([{ kind: 'rule_never_used', stepId: 'a', position: 1, rule: 2, blocksPublish: false }]);
     // An empty `when` always matches, exactly as the router reads it.
     expect(kinds([{ stepId: 'a', routing: [{ when: {}, goto: 'b' }, DECLINED('b')] }, { stepId: 'b' }])).toEqual(['rule_never_used:a#2']);
+  });
+
+  // ADR-1326 D1. Sabotage (run, red): reading "always" from outcome and tag alone.
+  it('a rule by answer or device is a condition: the step after it stays reachable, and later rules stay used', () => {
+    const answer: StepRule = { when: { answers: [{ type: 'equals', left: 'fields.size', right: 'Large' }] }, goto: 'c' };
+    const device: StepRule = { when: { device: ['mobile'] }, goto: 'c' };
+    for (const rule of [answer, device]) expect(kinds([{ stepId: 'a', routing: [rule, DECLINED('c')] }, { stepId: 'b' }, { stepId: 'c' }])).toEqual([]);
+  });
+
+  it('a step reached only as a fallback is reachable, and a fallback is no way out of a loop', () => {
+    expect(kinds([{ stepId: 'a', routing: [ALWAYS('c')] }, { stepId: 'spare', routing: [ALWAYS('d')] }, { stepId: 'c', whenUnavailable: 'spare', routing: [ALWAYS('d')] }, { stepId: 'd' }])).toEqual([]);
+    expect(kinds([{ stepId: 'a', whenUnavailable: 'b', routing: [ALWAYS('a')] }, { stepId: 'b' }])).toEqual(['no_way_out:a']);
+  });
+
+  it('refuses a rule by answer between a checkout and an offer, and allows it anywhere else', () => {
+    const answer = (goto: string): StepRule[] => [{ when: { answers: [{ type: 'truthy', left: 'fields.vip' }] }, goto }];
+    const path = (at: string): S[] => ['quiz', 'pay', 'survey', 'up', 'end'].map((stepId, ix) => ({
+      stepId, kind: ['optin', 'checkout', 'optin', 'upsell', 'thankyou'][ix]!, ...(stepId === at ? { routing: answer('end') } : {}),
+    }));
+    expect(kinds(path('quiz'))).toEqual([]);
+    expect(kinds(path('pay'))).toEqual(['answer_before_offer:pay']);
+    expect(kinds(path('survey'))).toEqual(['answer_before_offer:survey']);
+    expect(kinds(path('up')), 'no offer follows it').toEqual([]);
+    expect(funnelStructureProblems(path('survey'))[0]?.blocksPublish).toBe(true);
   });
 
   it('skips a rule whose target is unknown, as the router does', () => {

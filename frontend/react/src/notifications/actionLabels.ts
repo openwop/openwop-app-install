@@ -29,6 +29,7 @@ const ACTION_LABEL_KEYS: Record<string, string> = {
   'comment.resolved':          'actionViewComment',
   'task.assigned':             'actionViewCard',
   'chat.channel_post':         'actionOpenChannel',
+  'chat.reply_waiting':        'actionReply',
   'agent.deliverable':         'actionViewDeliverable',
   'agent.escalation':          'actionOpenInbox',
   'assistant.briefing':        'actionViewBriefing',

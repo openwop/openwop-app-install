@@ -544,3 +544,10 @@ export async function eraseRolloutPeople(tenantId: string, forms: ReadonlySet<st
     return next;
   });
 }
+
+/** ADR 1227 P5 (PRV-7) — every playbook version rollout. Read through the tenant index, tenant re-checked
+ *  on every row. Read only. */
+export async function exportPlaybookRollouts(tenantId: string): Promise<PlaybookRollout[]> {
+  if (!tenantId) return [];
+  return (await rollouts.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
+}

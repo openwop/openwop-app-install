@@ -169,6 +169,8 @@ export const messages = {
   reason_newer_human_edit: 'Quelqu’un a modifié ceci après sa préparation',
   reason_readback_mismatch: 'La page n’affichait pas la modification après son écriture',
   reason_publish_blocked: 'La page a refusé la modification',
+  reason_too_long: 'Le nouveau texte est plus long que ce que son champ accepte',
+  reason_too_many: 'La liste contiendrait trop d’éléments',
   reason_creative_blocked: "Une image générée par IA dans cette modification n'est pas autorisée à la publication",
   reason_not_authorized: 'La personne de l’agence derrière cette approbation ne peut pas modifier cette page',
   reason_preview_only: 'Aperçu : non écrit',

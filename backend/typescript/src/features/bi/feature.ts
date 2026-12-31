@@ -5,6 +5,8 @@
  * P2 adds the surface + agent tools; P3 the node pack + dashboard tile.
  */
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportBiData } from './metricStore.js';
 import { registerBiRoutes } from './routes.js';
 import { registerBiAgentTools } from './agentTools.js';
 import { buildBiSurface } from './surface.js';
@@ -16,6 +18,7 @@ export const biFeature: BackendFeature = {
     'feature.bi.nodes',
   ],
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('bi', exportBiData); // ADR 1227 P5
     registerBiRoutes(deps);
     registerBiAgentTools(); // ADR 0308 seam
     registerBiErasure(); // ADR 1052 D13

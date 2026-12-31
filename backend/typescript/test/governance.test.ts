@@ -503,6 +503,17 @@ describe('per-kind action policy at the assistant seams', () => {
     expect(res.body.items.every((i) => i.action.startsWith('assistant.'))).toBe(true);
   });
 
+  it('a workspace admin who is not a superadmin is refused the audit log (ADR 1236 O3)', async () => {
+    const login = await fetch(`${BASE}/host/openwop-app/test/login`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'gov-firm-admin@example.com', tenantId: 'tenant-firm-admin' }),
+    });
+    expect(login.status).toBe(201);
+    const r = await fetch(`${BASE}/host/openwop-app/governance/audit`, { headers: { cookie: sessionCookieOf(login) } });
+    expect(r.status).toBe(403);
+    expect(((await r.json()) as { message?: string }).message).toContain('requires a superadmin principal');
+  });
+
   it('a TENANT-SCOPED superadmin sees only its own tenant\'s audit rows (wildcard sees all)', async () => {
     const storage = __hostExtStorage()!;
     await storage.appendAudit({

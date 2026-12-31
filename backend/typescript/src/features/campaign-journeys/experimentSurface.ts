@@ -73,7 +73,12 @@ export function registerJourneyExperimentSurface(): void {
       // Only this experiment's client: two clients may run journeys with the same
       // id (ADR 0955 D1), and the other's enrollments were never on this split.
       // A workspace with no clients maps every org to `''`, as enrollment does.
-      const enrollOrg = await resolveEnrollmentOrg(e.tenantId, e.orgId).catch(() => null);
+      // Only a typed refusal (the client is gone) means "nobody": a store that failed to
+      // read must fail the look, or a test with thousands of contacts reads as empty.
+      const enrollOrg = await resolveEnrollmentOrg(e.tenantId, e.orgId).catch((err: unknown) => {
+        if (err instanceof OpenwopError && err.httpStatus < 500) return null;
+        throw err;
+      });
       if (enrollOrg === null) return { units: [], coverage: 'complete', sourceRetainedSince: null };
       const enrollments = (await listEnrollments(e.tenantId, e.surface.ref, enrollOrg)).filter((x) => x.runId);
       const engagement = await listEngagement(e.tenantId);

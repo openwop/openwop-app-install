@@ -12,19 +12,25 @@ const jsonHeaders = (): Record<string, string> => authedHeaders({ 'content-type'
 
 /** A refused request: the server's message and its typed reason (`plan_locked`, …). */
 export class ExperimentsRequestError extends Error {
-  constructor(message: string, readonly status: number, readonly reason?: string) { super(message); }
+  constructor(
+    message: string, readonly status: number, readonly reason?: string,
+    /** `unsupported_metric`: the guardrail metrics this page or step cannot count. */
+    readonly metrics: readonly string[] = [],
+  ) { super(message); }
 }
 
 async function parse<T>(res: Response): Promise<T> {
   if (!res.ok) {
     let message = '';
     let reason: string | undefined;
+    let metrics: string[] = [];
     try {
-      const body = (await res.json()) as { message?: string; details?: { reason?: string } };
+      const body = (await res.json()) as { message?: string; details?: { reason?: string; metrics?: unknown } };
       message = body?.message ?? '';
       reason = body?.details?.reason;
+      if (Array.isArray(body?.details?.metrics)) metrics = body.details.metrics.filter((m): m is string => typeof m === 'string');
     } catch { /* not JSON */ }
-    throw new ExperimentsRequestError(message || `Request failed (${res.status})`, res.status, reason);
+    throw new ExperimentsRequestError(message || `Request failed (${res.status})`, res.status, reason, metrics);
   }
   return (await res.json()) as T;
 }
@@ -32,15 +38,26 @@ async function parse<T>(res: Response): Promise<T> {
 export type SurfaceKind = 'cms.page' | 'funnel.step';
 export type ExperimentStatus = 'proposed' | 'draft' | 'running' | 'stopped' | 'concluded' | 'promoting' | 'promoted' | 'rolled_back' | 'abandoned';
 export interface Arm { key: string; ref: string | null; weight: number }
+/** A second metric that must not get worse (at most 5 per plan). Mirrors the server's `PreRegistration['guardrails']`. */
+export interface PlanGuardrail { metric: { kind: string; name: string }; direction: 'up_is_bad' | 'down_is_bad'; niMargin: number }
 export interface PlanInput {
   primaryMetric: { kind: 'conversion'; name: string };
-  guardrails: [];
+  guardrails: PlanGuardrail[];
   baselineRate: number; mde: number; alpha: number; power: number; fdrQ: number;
   minDays: number; maxDays: number;
 }
 export interface LockedPlan extends PlanInput { minSamplePerArm: number; lockedAt: string; planHash: string }
 /** EXP-01 — why the test is run. The server requires evidence, change and audience (and the hypothesis) before a plan locks. */
 export interface ExperimentRationale { evidence: string; change: string; audience: string; expectedEffect?: string }
+/** ADR 0949 D14 (EXP-20) — how an ended Decide test came out, as the server stored it. */
+export interface ExperimentOutcome {
+  kind: 'won' | 'lost' | 'no_clear_difference' | 'invalid' | 'not_enough_data';
+  arm?: string; metric?: string; reason?: string;
+  delta?: number; range?: [number, number];
+  planIntact: boolean; at: string;
+  /** False while late conversions can still change it. */
+  final: boolean;
+}
 export interface Experiment {
   experimentId: string; orgId: string; name: string; hypothesis: string;
   rationale?: ExperimentRationale;
@@ -59,6 +76,11 @@ export interface Experiment {
   autoStop?: { reason: 'sample_ratio_mismatch'; at: string; chiSquare: number; pValue: number; units: Record<string, number> };
   /** EXP-09 — the split was found broken, the client chose notice only, so the test runs on. */
   splitNotice?: { reason: 'sample_ratio_mismatch'; at: string; chiSquare: number; pValue: number; units: Record<string, number> };
+  outcome?: ExperimentOutcome;
+  /** There is an outcome, but this person has no Analytics, where page results come from. */
+  outcomeHidden?: true;
+  /** ADR 1377 — rolled back, but the page has a draft with other changes (`pageId`), so it still shows the version that lost; or (`changed`) the page itself was changed since. */
+  promotion?: { rollbackHeld?: { at: string; pageId: string; changed?: boolean } };
   /** A pre-engine CMS page or funnel step test: read-only here. */
   legacy?: true;
   createdAt: string; updatedAt: string; startedAt?: string; stoppedAt?: string;
@@ -153,7 +175,7 @@ export async function lockPlan(orgId: string, experimentId: string, plan?: PlanI
   return (await parse<{ experiment: Experiment }>(res)).experiment;
 }
 
-export async function transition(orgId: string, experimentId: string, verb: 'launch' | 'stop' | 'abandon'): Promise<Experiment> {
+export async function transition(orgId: string, experimentId: string, verb: 'launch' | 'stop' | 'abandon' | 'dismiss-rollback-note'): Promise<Experiment> {
   const res = await fetch(`${base(orgId)}/experiments/${encodeURIComponent(experimentId)}/${verb}`, { method: 'POST', headers: jsonHeaders(), body: '{}', ...fetchOpts() });
   return (await parse<{ experiment: Experiment }>(res)).experiment;
 }

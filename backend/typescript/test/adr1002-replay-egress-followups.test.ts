@@ -42,6 +42,20 @@ vi.mock('../src/providers/dispatch.js', async (importOriginal) => {
   return { ...original, dispatchChat: dispatchChatMock };
 });
 
+const pageServer = vi.hoisted(() => ({ origin: '' }));
+vi.mock('undici', async (importActual) => {
+  const real = await importActual<typeof import('undici')>();
+  return {
+    ...real,
+    fetch: async (input: Parameters<typeof real.fetch>[0], init?: Parameters<typeof real.fetch>[1]) => {
+      const url = new URL(String(input));
+      if (url.hostname !== 'pages.example') return real.fetch(input, init);
+      const served = await real.fetch(`${pageServer.origin}${url.pathname}`);
+      return new real.Response(await served.text(), { status: served.status, headers: { 'content-type': 'text/html' } });
+    },
+  };
+});
+
 import { openStorage } from '../src/storage/index.js';
 import { createHostAdapterSuite } from '../src/host/index.js';
 import { initHostExtPersistence } from '../src/host/hostExtPersistence.js';
@@ -95,6 +109,7 @@ beforeAll(async () => {
   });
   await new Promise<void>((res) => searchServer.listen(0, '127.0.0.1', res));
   searchUrl = `http://127.0.0.1:${(searchServer.address() as AddressInfo).port}/search`;
+  pageServer.origin = new URL(searchUrl).origin;
 });
 
 afterAll(async () => {
@@ -164,14 +179,14 @@ describe('ai.research.web — a refused egress on replay is a typed refusal, nev
   });
 
   it('a page fetch refused on replay propagates instead of becoming a status-0 page', async () => {
-    // Live control on the local server (OPENWOP_WEBHOOK_ALLOW_PRIVATE is set), so
+    // Live control: the undici mock sends `pages.example` to the local server, so
     // the refusal below is the replay guard, not an unreachable page.
     const hitsBefore = searchHits;
-    const ok = await live(() => wr().fetchBatch({ urls: [searchUrl] }));
+    const ok = await live(() => wr().fetchBatch({ urls: ['https://pages.example/a'] }));
     expect(ok.pages.map((p) => p.status)).toEqual([200]);
     expect(searchHits).toBe(hitsBefore + 1);
 
-    const err = await replaying(() => wr().fetchBatch({ urls: [searchUrl] })).catch((e: unknown) => e);
+    const err = await replaying(() => wr().fetchBatch({ urls: ['https://pages.example/a'] })).catch((e: unknown) => e);
     if (!(err instanceof ReplayEffectError)) throw new Error(`expected ReplayEffectError, got ${JSON.stringify(err)}`);
     expect(err.code).toBe('replay_source_missing');
     expect(searchHits).toBe(hitsBefore + 1);

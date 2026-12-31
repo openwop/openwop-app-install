@@ -167,6 +167,8 @@ export interface ConversationViewProps {
    *  1:1/embed surfaces (behavior unchanged). */
   /** Composer placeholder override (`Message #name` in a channel). */
   composerPlaceholder?: string;
+  /** Text to add to the composer, below what is typed (see ChatInput.append). */
+  composerAppend?: { text: string; nonce: number } | undefined;
   /** ADR 0879 D8 — the viewer may read but not post here (an announcement channel,
    *  or a read-only role): the composer is disabled with this explanation. */
   composerReadOnlyReason?: string;
@@ -234,7 +236,7 @@ export function ConversationView(props: ConversationViewProps): JSX.Element {
     onResolveInterrupt, onAnswerClarification, heldCallHost, onRegenerate, onFeedback, onReconfigureBYOK, onBranchFrom,
     hasOlderMessages, isLoadingEarlier, onLoadEarlier, isHydrating = false, progress, footerSlot,
     renderEmptyState, composerModifiers, voiceAgentId, voiceConversationId, voiceBoardActive, onVoiceSpeakingAgent, draftKey, commentsContext, onLiveTranscript, onReloadConversation,
-    composerPlaceholder, composerReadOnlyReason, mentionEntries, authorDirectory, viewerSubjectRef, messageActions,
+    composerPlaceholder, composerAppend, composerReadOnlyReason, mentionEntries, authorDirectory, viewerSubjectRef, messageActions,
     unreadFromIndex, onSummarize, summarizeBusy, boardId, onOpenArtifact, composerCompact = false, outsider = false, uploadOwner, outsiderFiles,
   } = props;
   const [composerSeed, setComposerSeed] = useState<{ text: string; nonce: number } | undefined>(undefined);
@@ -378,6 +380,7 @@ export function ConversationView(props: ConversationViewProps): JSX.Element {
           {...(mentionEntries ? { mentionEntries } : {})}
           {...(draftKey ? { draftKey } : {})}
           seed={composerSeed}
+          append={composerAppend}
           // Not offered when the plan does not include boards: a button that opens
           // a paywall is a worse invitation than no button (typing `@@` still
           // explains the lock and links to the bundles).

@@ -42,6 +42,7 @@ import { scrubSecretShaped } from '../redactSecrets.js';
 import { ERASED, subjectKeyForms } from '../subjectErasureRedaction.js';
 import { registerSubjectEraser } from '../subjectErasure.js';
 import { registerSubjectExporter, type SubjectExportSections } from '../subjectExport.js';
+import { registerFeatureDataExporter } from '../featureDataExport.js';
 import { registerDefaultWindowSweep, type PurgeOutcome } from '../retentionPurger.js';
 import { getRetentionHold } from '../retentionHold.js';
 import { isKmsConfigured, kmsDecrypt, kmsEncrypt, type KmsAadContext, type KmsEncryptedRecord } from '../../byok/kmsEncryption.js';
@@ -395,9 +396,11 @@ export type RevokeToolApprovalResult = { ok: true } | { ok: false; reason: 'no_a
  *  owner saw; a row re-decided since is refused (`approval_changed`). Compare-and-delete,
  *  so a concurrent re-ask or spend wins.
  *  Takes effect from the NEXT turn: a turn already running read its approvals when it
- *  started. A channel turn that has CLAIMED the row holds it outside the ledger, so a
- *  revoke during that turn finds nothing (`no_approval`) and the turn may hand an unspent
- *  claim back afterwards; the owner revokes it again then. */
+ *  started. A turn that has CLAIMED the row holds it outside the ledger, so a revoke during
+ *  that turn finds nothing (`no_approval`), and the approval may be back afterwards; the
+ *  owner revokes it again then. Two turns hand one back: a channel turn, a claim it did not
+ *  spend; and any other turn posted by somebody else, a one-call approval whose call was
+ *  refused because the item is private to the owner (ADR 0787 D5). */
 export async function revokeToolApproval(
   tenantId: string,
   conversationId: string,
@@ -781,6 +784,27 @@ export async function eraseConversationToolApprovalsSubject(tenantId: string, su
 export function registerConversationToolApprovalsErasure(): void {
   registerSubjectEraser(eraseConversationToolApprovalsSubject);
   registerSubjectExporter(exportConversationToolApprovalsSubject, { mirrors: ['eraseConversationToolApprovalsSubject'] }); // ADR 1170 P2
+  registerFeatureDataExporter('conversation-tools', exportConversationToolApprovals); // ADR 1227 P5: the workspace's business export
+}
+
+/** ADR 1227 P5 (PRV-7) — the workspace's tool approvals, one per conversation and
+ *  tool. `sealedInput` stays out: it is KMS ciphertext bound to this host, useless
+ *  outside it, and the shown input beside it is exported. So do both digests: ADR 0834,
+ *  "the digest never leaves the server". Keys begin with the
+ *  tenant id and tenant ids can contain colons, so each row's tenant is re-checked.
+ *  Read only. */
+export async function exportConversationToolApprovals(tenantId: string): Promise<{ approvals: ToolApprovalRecord[] }> {
+  if (!tenantId) return { approvals: [] };
+  const approvals: ToolApprovalRecord[] = [];
+  for (const r of await ledger.listByPrefix(`${tenantId}:`)) {
+    if (r.tenantId !== tenantId) continue;
+    const out = { ...r };
+    delete out.sealedInput;
+    delete out.inputDigest;
+    delete out.askedTurnDigest;
+    approvals.push(out);
+  }
+  return { approvals };
 }
 
 /**

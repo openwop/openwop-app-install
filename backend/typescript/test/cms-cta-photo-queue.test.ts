@@ -51,8 +51,9 @@ describe('#6150 — a cta with a photo and a queue card', () => {
     expect(cta({ ...base, queue: { title: 'Queue', rows: [{ meta: 'no title' }] } }).data.queue).toBeUndefined();
     expect(cta({ ...base, queue: { rows: [{ title: 'Row' }] } }).data.queue).toBeUndefined();
     expect(cta({ ...base, queue: 'not an object' }).data.queue).toBeUndefined();
-    const many = cta({ ...base, queue: { title: 'Queue', rows: Array.from({ length: 12 }, (_, i) => ({ title: `Row ${i}` })) } }).data;
-    expect(list((many.queue as { rows: unknown }).rows)).toHaveLength(6);
+    const rows = (n: number): Record<string, unknown> => ({ ...base, queue: { title: 'Queue', rows: Array.from({ length: n }, (_, i) => ({ title: `Row ${i}` })) } });
+    expect(list((cta(rows(6)).data.queue as { rows: unknown }).rows)).toHaveLength(6);
+    expect(() => cta(rows(7))).toThrow(/`queue\/rows` has 7 items and holds at most 6/);
   });
 
   it('saves a plain cta exactly as before', () => {

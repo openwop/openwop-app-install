@@ -30,8 +30,9 @@ async function inheritedPreview(run: RunRecord, nodeId: string): Promise<Preview
   if (!row) return null;
   const artifactId = row.linkedArtifactId ?? `run-event:${row.artifactKey}`;
   // Resolves from the FORK's tenant (subject-less = the tenant-owner view the
-  // artifact routes fall back to), or it is not named.
-  const projected = await getArtifact(run.tenantId, undefined, artifactId);
+  // artifact routes fall back to), or it is not named. The host itself asks here;
+  // whoever opens it later is asked as themselves.
+  const projected = await getArtifact(run.tenantId, undefined, artifactId, async () => ({ tenantId: run.tenantId, mayReadPayload: () => true }));
   if (!projected) return null;
   return { artifactId, revisionId: row.linkedArtifactId ? (row.linkedRevisionId ?? '') : `${row.artifactKey}:1` };
 }

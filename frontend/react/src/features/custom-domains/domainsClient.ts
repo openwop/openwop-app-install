@@ -84,10 +84,14 @@ export function dnsRecordsFor(domain: Pick<CustomDomain, 'hostname' | 'verificat
 }
 export interface Org { orgId: string; name: string }
 
-export async function listOrgs(): Promise<Org[]> {
-  const res = await fetch(`${config.baseUrl}/host/openwop-app/orgs`, { headers: authedHeaders(), ...fetchOpts });
+async function readOrgs(query: string): Promise<Org[]> {
+  const res = await fetch(`${config.baseUrl}/host/openwop-app/orgs${query}`, { headers: authedHeaders(), ...fetchOpts });
   return (await parse<{ orgs?: Org[] }>(res)).orgs ?? [];
 }
+
+export async function listOrgs(): Promise<Org[]> { return readOrgs(''); }
+/** Only the organizations whose website this person may look at. */
+export async function listReadableOrgs(): Promise<Org[]> { return readOrgs('?holding=workspace:read'); }
 
 const orgBase = (orgId: string): string => `${base}/orgs/${encodeURIComponent(orgId)}/domains`;
 
@@ -147,7 +151,8 @@ export interface SiteLook { brandId: string | null; theme?: SiteTheme; style: Si
 export interface SiteLookView {
   version: number;
   live: { brandId: string | null; style: SiteStyle };
-  draft: (SiteLook & { baseVersion: number }) | null;
+  /** `savedAt` names this very draft: a publish sends it back. */
+  draft: (SiteLook & { baseVersion: number; savedAt: string }) | null;
   canUndo: boolean;
   /** ADR 1366 — the open release that puts the draft live. It cannot go live alone. */
   release?: { releaseId: string; name: string };
@@ -158,6 +163,8 @@ export interface SiteLookView {
 
 /** Somebody published another look since this one was started (409 `live_moved`). */
 export class SiteLookMovedError extends Error {}
+/** Other choices were saved since the waiting ones were read (409 `draft_moved`). */
+export class SiteLookDraftMovedError extends Error {}
 /** ADR 1366 — an open release puts the look live (409 `in_release`). */
 export class SiteLookInReleaseError extends Error {}
 
@@ -167,6 +174,7 @@ async function look(orgId: string, path: string, init: RequestInit): Promise<Sit
     const refused = await apiErrorFrom(res, '');
     // Only this one means that another look is live. Any other refusal keeps the draft.
     if (refused.reason === 'live_moved') throw new SiteLookMovedError(refused.message);
+    if (refused.reason === 'draft_moved') throw new SiteLookDraftMovedError(refused.message);
     if (refused.reason === 'in_release') throw new SiteLookInReleaseError(refused.message);
     throw refused;
   }
@@ -174,8 +182,9 @@ async function look(orgId: string, path: string, init: RequestInit): Promise<Sit
 }
 export const getSiteLook = (orgId: string): Promise<SiteLookView> => look(orgId, '', { method: 'GET' });
 export const saveSiteLookDraft = (orgId: string, draft: SiteLook, baseVersion: number): Promise<SiteLookView> => look(orgId, '/draft', { method: 'PUT', body: JSON.stringify({ ...draft, baseVersion }) });
-export const discardSiteLookDraft = (orgId: string): Promise<SiteLookView> => look(orgId, '/draft', { method: 'DELETE' });
-export const publishSiteLook = (orgId: string, baseVersion: number): Promise<SiteLookView> => look(orgId, '/publish', { method: 'POST', body: JSON.stringify({ baseVersion }) });
+/** Names the waiting draft that was on screen. */
+export const discardSiteLookDraft = (orgId: string, draftSavedAt?: string): Promise<SiteLookView> => look(orgId, '/draft', { method: 'DELETE', body: JSON.stringify({ draftSavedAt }) });
+export const publishSiteLook = (orgId: string, baseVersion: number, draftSavedAt?: string): Promise<SiteLookView> => look(orgId, '/publish', { method: 'POST', body: JSON.stringify({ baseVersion, draftSavedAt }) });
 export const undoSiteLook = (orgId: string, baseVersion: number): Promise<SiteLookView> => look(orgId, '/undo', { method: 'POST', body: JSON.stringify({ baseVersion }) });
 
 /** "Check again" — re-issues a failed certificate, else refreshes. 429 within a minute. */

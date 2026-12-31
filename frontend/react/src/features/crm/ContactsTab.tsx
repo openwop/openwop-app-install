@@ -20,6 +20,8 @@ import { Modal } from '../../ui/Modal.js';
 import { ContactTouchesModal } from './ContactTouchesModal.js';
 import { ContactFormDetailsModal } from './ContactFormDetailsModal.js';
 import { TextField } from '../../ui/Field.js';
+import { OverContactPlanNotice } from '../../ui/Refusal.js';
+import { planLimitOf, type PlanLimit } from '../../client/planLimit.js';
 import { announce } from '../../ui/announce.js';
 import { UserIcon, SparklesIcon } from '../../ui/icons/index.js';
 import { stageComposerDraft } from '../../chat/composerSeed.js';
@@ -79,6 +81,7 @@ export function ContactsTab(): JSX.Element {
   const [canAssign, setCanAssign] = useState(false);
   const [canAddUnassigned, setCanAddUnassigned] = useState(false);
   const [writableClients, setWritableClients] = useState<readonly string[] | null>(null);
+  const [overPlan, setOverPlan] = useState<PlanLimit | null>(null); // ADR-1346
   const [orgs, setOrgs] = useState<Org[] | null>(null);
   const [newOrgId, setNewOrgId] = useState<string | null>(null);
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
@@ -268,7 +271,7 @@ export function ContactsTab(): JSX.Element {
     let live = true;
     void getContactAccess().then((a) => {
       if (!live) return;
-      setCanAssign(a.canAssign); setCanAddUnassigned(a.canAddUnassigned); setWritableClients(a.writableClients); setOrgs(a.clients);
+      setCanAssign(a.canAssign); setCanAddUnassigned(a.canAddUnassigned); setWritableClients(a.writableClients); setOrgs(a.clients); setOverPlan(a.overPlan ?? null);
     }).catch((e: unknown) => { console.warn('[crm] contact access read failed:', e instanceof Error ? e.message : e); });
     return () => { live = false; };
   }, []);
@@ -321,7 +324,10 @@ export function ContactsTab(): JSX.Element {
         ...(leadSource.trim() ? { leadSource: leadSource.trim() } : {}),
         ...(Object.keys(custom).length > 0 ? { customFields: custom } : {}),
       });
-    } catch (err) { throw new Error(crmActionError(err, 'addFailed')); }
+    } catch (err) {
+      if (planLimitOf(err)) throw err; // ADR-1346: the dialog words it, with the plan link
+      throw new Error(crmActionError(err, 'addFailed'));
+    }
     setName(''); setEmail(''); setCompany(''); setStage('lead'); setTitle(''); setPhone(''); setLeadSource('');
     setCustomDraft(toDraft(defs));
     load();
@@ -588,6 +594,7 @@ export function ContactsTab(): JSX.Element {
           action={<Button variant="secondary" onClick={load}>{tc('retry')}</Button>}
         />
       ) : null}
+      {overPlan ? <OverContactPlanNotice over={overPlan} /> : null}
       <div className="action-bar">
         <Button ref={addButtonRef} variant="primary" size="sm" onClick={() => setAddOpen(true)}>{t('addContact')}</Button>
         <CrmExportButton entity="contacts" />
@@ -778,7 +785,7 @@ export function ContactsTab(): JSX.Element {
             <DataTable rows={visibleContacts ?? []} rowKey={(c) => c.contactId} columns={columns} caption={t('captionContacts')} captionRef={captionRef}
               empty={emptyState} selectable selected={selected} onSelectionChange={setSelected}
               bulkActions={(rows) => (
-                <AssignContactsBar rows={rows} orgs={orgs} onDone={() => { setSelected(new Set()); load(); }} />
+                <AssignContactsBar rows={rows} orgs={orgs} onDone={(left) => { setSelected(new Set(left)); load(); }} />
               )} />
           );
         }

@@ -133,6 +133,9 @@ async function person(email, label) {
 
 const root = await j('POST', `${H}/workspaces/${T}/ensure-root`, { headers: { Authorization: `Bearer ${OP}` }, body: { name: 'Default' } });
 if (root.status !== 201 && root.status !== 200) die(`ensure-root on ${TENANT} answered ${root.status} ${why(root)}`);
+// The real cut runs on a NEW database (cert-side.sh step C). If the root was already
+// there, the revision is still on the old one: stop before any suite row.
+if (process.argv.includes('--expect-fresh-db') && root.json.created !== true) die(`--expect-fresh-db: ${TENANT}'s workspace root already existed, so this revision is NOT on the new database`);
 console.log(`✓ ${TENANT} has a workspace root (${root.json.created ? 'created' : 'already there'})`);
 const approver = await person(EMAILS[0], 'bound approver');
 const second = await person(EMAILS[1], 'second principal');

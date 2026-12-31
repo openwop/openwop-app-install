@@ -70,10 +70,12 @@ export async function enqueueDriftCheck(storage: Storage, runId: string, status:
   return queue.putIfAbsent({ key: `${run.tenantId}:${runId}`, tenantId: run.tenantId, runId, createdAt: new Date().toISOString() });
 }
 
-/** What a run produced, as bounded text: its artifacts, the documents it wrote, its final output. */
+/** What a run produced, as bounded text: its artifacts, the documents it wrote, its final output.
+ *  A gate preview is left out: it is what an approval showed its approvers, not a result, and
+ *  the findings go to the whole project. */
 export async function producedText(storage: Storage, tenantId: string, runId: string): Promise<string> {
   const parts: string[] = [];
-  for (const a of await listRunArtifactsForRun(runId)) if (a.content) parts.push(`# ${a.title}\n${a.content}`);
+  for (const a of await listRunArtifactsForRun(runId)) if (a.content && a.role !== 'gate-preview') parts.push(`# ${a.title}\n${a.content}`);
   for (const d of (await listDocumentsForTenant(tenantId)).filter((x) => x.provenance?.runId === runId)) {
     const versions = await listVersions(tenantId, d.orgId, d.documentId);
     const latest = versions[versions.length - 1] as { content?: unknown } | undefined;

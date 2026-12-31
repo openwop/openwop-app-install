@@ -18,7 +18,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash, verify as verifySig, KeyObject, createPublicKey } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { readNodeDataFields, type NodeModule } from '../executor/types.js';
+import { readKeepUnsetConfig, readNodeDataFields, type NodeModule } from '../executor/types.js';
 import { getNodeRegistry } from '../executor/nodeRegistry.js';
 import { SuspendSignal } from '../executor/suspendSignal.js';
 import { LeaseLostError, hasLostDispatchLease } from '../host/runEffectContext.js';
@@ -180,6 +180,10 @@ export async function loadPackFromManifest(packDir: string): Promise<NodeModule 
         // ADR 0936 — the manifest entry's declared data fields travel with the module.
         const dataFields = readNodeDataFields(manifest.nodes?.find((n) => n.typeId === typeId));
         return dataFields ? { dataFields } : {};
+      })(),
+      ...(() => {
+        const keepUnsetConfig = readKeepUnsetConfig(manifest.nodes?.find((n) => n.typeId === typeId));
+        return keepUnsetConfig ? { keepUnsetConfig } : {};
       })(),
       async execute(ctx) {
         // Forward the spec-defined NodeContext surface to the pack.

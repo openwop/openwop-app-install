@@ -160,12 +160,13 @@ function computed(value: string | undefined, where: Where, brand: Scope = {}, pr
   return got === undefined ? undefined : evaluate(got);
 }
 
-const SHELL = ['page-title-font', 'page-title-weight', 'label-font', 'label-case', 'chip-radius', 'focus-ring-color', 'focus-ring-width', 'focus-ring-offset', 'control-height'];
+const SHELL = ['page-title-font', 'page-title-weight', 'label-font', 'label-case', 'chip-radius', 'focus-ring-color', 'focus-ring-width', 'focus-ring-offset', 'control-height', 'footer-font', 'footer-case'];
 /** A brand that sets every app shell alias, in the extreme. */
 const LOUD = (alias: string): Scope => ({
   [`${alias}page-title-font`]: 'serif', [`${alias}page-title-weight`]: '300', [`${alias}label-font`]: 'serif',
   [`${alias}label-case`]: 'none', [`${alias}chip-radius`]: '0px', [`${alias}focus-ring-color`]: 'red',
   [`${alias}focus-ring-width`]: '0px', [`${alias}focus-ring-offset`]: '9px', [`${alias}control-height`]: '10px',
+  [`${alias}footer-font`]: 'serif', [`${alias}footer-case`]: 'none',
 });
 /** Built, not written out: a literal `var(` + `--app-` prefix in this file reads as a reference to check-css-tokens. */
 const ALIAS = ['-', '-app-'].join('');
@@ -189,6 +190,8 @@ const REPOINTED: Array<[string, string, string, string]> = [
   [globalCss, '.cmdk-item-group {', 'text-transform', 'uppercase'],
   [adminCss, '.admin-nav-group-label {', 'font-family', 'var(--mono)'],
   [adminCss, '.admin-nav-group-label {', 'text-transform', 'uppercase'],
+  [globalCss, '.app-footer {', 'font-family', 'var(--mono)'],
+  [globalCss, '.app-footer {', 'text-transform', 'uppercase'],
   [globalCss, '.chip {', 'border-radius', '999px'],
   [globalCss, '.chathdr-rail-btn {', 'min-height', '36px'],
   [globalCss, '.chathdr-rail-btn {', 'height', '36px'],
@@ -329,7 +332,7 @@ describe('app shell tokens (ADR 1107 D4)', () => {
   });
 
   it('every re-pointed declaration computes to the value it had before, in the app and on the public site', () => {
-    expect(REPOINTED).toHaveLength(44);
+    expect(REPOINTED).toHaveLength(46);
     for (const [css, head, prop, before] of REPOINTED) {
       const after = decls(block(css, head))[prop];
       expect(after, `${head} ${prop}`).not.toBe(before);
@@ -403,7 +406,7 @@ describe('app shell tokens (ADR 1107 D4)', () => {
     // And no .fp-* rule reads an app alias or an app shell token directly.
     const fpRules = globalCss.split('\n').filter((l) => /^\.fp-/.test(l));
     expect(fpRules.length).toBeGreaterThan(100);
-    for (const l of fpRules) expect(l).not.toMatch(/var\(--(app-|page-title-|label-|chip-radius|focus-ring-|control-height)/);
+    for (const l of fpRules) expect(l).not.toMatch(/var\(--(app-|page-title-|label-|chip-radius|focus-ring-|control-height|footer-)/);
   });
 
   it('the documented alias form follows the font-scale pref; a bare px literal does not', () => {

@@ -5,10 +5,12 @@ import { sectionMarkdown } from '../src/features/publishing/sectionMarkdown.js';
 
 describe('ADR 1061 editorial content delivery', () => {
   it('bounds quotes and source labels and drops non-content', () => {
-    const { data } = validateSection({ type: 'richText', data: { text: 'Body', quote: 'q '.repeat(200), sources: ['A', '', 23, ...Array.from({ length: 8 }, () => 's '.repeat(100))] } });
-    expect(data.quote).toHaveLength(240);
+    const { data } = validateSection({ type: 'richText', data: { text: 'Body', quote: 'q', sources: ['A', '', 23, ...Array.from({ length: 3 }, () => 's '.repeat(60))] } });
     expect(data.sourceLabels).toHaveLength(4);
-    expect(Array.isArray(data.sourceLabels) && data.sourceLabels[1]).toHaveLength(120);
+    // Sabotage: cut a list written under its older name.
+    expect(() => validateSection({ type: 'richText', data: { text: 'Body', sources: Array.from({ length: 7 }, () => 'A') } })).toThrow(/`sources` has 7 items and holds at most 6/);
+    expect(() => validateSection({ type: 'richText', data: { text: 'Body', quote: 'q '.repeat(121) } })).toThrow(/at most 240/);
+    expect(() => validateSection({ type: 'richText', data: { text: 'Body', sources: ['s '.repeat(61)] } })).toThrow(/at most 120/);
     expect(data).not.toHaveProperty('sources');
     const withInlinePills = validateSection({
       type: 'richText', data: { text: 'Body', sources: true, sourceLabels: ['Named source'] },
@@ -42,6 +44,7 @@ describe('ADR 1061 editorial content delivery', () => {
     expect(md.indexOf('No obligation.')).toBeGreaterThan(md.indexOf('[Talk](/talk)'));
     // ADR 1062 owns the shared CTA limit after its independent merge.
     const note = 'Note '.repeat(47) + 'Read.'; //240 characters, ordinary content rather than a secret-shaped run
-    expect(validateSection({ type: 'cta', data: { label: 'Talk', url: '/talk', align: 'split', note: note + 'x' } }).data).toMatchObject({ align: 'split', note });
+    expect(validateSection({ type: 'cta', data: { label: 'Talk', url: '/talk', align: 'split', note } }).data).toMatchObject({ align: 'split', note });
+    expect(() => validateSection({ type: 'cta', data: { label: 'Talk', url: '/talk', note: note + 'x' } })).toThrow(/at most 240/);
   });
 });

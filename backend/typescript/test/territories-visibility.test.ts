@@ -28,7 +28,11 @@ import { eraseSubject } from '../src/host/subjectErasure.js';
 import type { Territory } from '../src/features/territories/entities/territories.js';
 import type { TerritoryAttainment } from '../src/features/territories/entities/quota.js';
 import type { Pipeline } from '../src/features/crm/entities/pipelines.js';
-import type { Deal } from '../src/features/crm/entities/deals.js';
+import { createDeal, type Deal } from '../src/features/crm/entities/deals.js';
+import { createContact } from '../src/features/crm/contactsService.js';
+import { linkSession } from '../src/features/analytics/identityLinkService.js';
+import { __putRawEventForTests } from '../src/features/analytics/analyticsService.js';
+import type { CampaignRevenueReport } from '../src/features/campaign-intel/campaignRevenue.js';
 
 let BASE: string;
 let server: http.Server;
@@ -183,6 +187,34 @@ describe('territories P4 — CRM record visibility', () => {
     expect((await s.rep.get<DealsBody>(`${crm(s.orgId)}/deals`)).body.deals.map((d) => d.title).sort()).toEqual(['W']);
     await s.owner.post(`${t(s.orgId)}/reassign`); // invalidates the index
     expect((await s.rep.get<DealsBody>(`${crm(s.orgId)}/deals`)).body.deals.map((d) => d.title).sort()).toEqual(['W']);
+  });
+
+  it('ADR 1296 D5 — campaign revenue tells a rep nothing about a deal outside their territory', async () => {
+    await setTerritories('on');
+    const intel = getToggleDefault('campaign-intel'); if (intel) await saveConfig({ ...intel, status: 'on' }, 'test');
+    const s = await scenario('viewer');
+    const { contactId } = await createContact({ tenantId: s.tenantId, name: 'Ann', email: `ann-${n++}@acme.test` });
+    await __putRawEventForTests({ tenantId: s.tenantId, orgId: s.orgId, type: 'pageview', eventId: `evt:${s.orgId}`, ts: new Date(Date.now() - 86_400_000).toISOString(), sessionKey: `v-${s.orgId}`, utm: { campaign: 'any' } });
+    await linkSession(s.tenantId, `v-${s.orgId}`, contactId, 'email-click');
+    for (const [title, amount] of [['W', 1000], ['E', 9000]] as const) {
+      expect((await s.owner.post<Deal>(`${crm(s.orgId)}/deals`, { title, amount, currency: 'USD', contactId, status: 'won', pipelineId: s.pipe.pipelineId, stageId: s.stageId })).status).toBe(201);
+    }
+    await transitionModelViaReview(s.owner, t(s.orgId), s.modelId);
+    const report = async (c: Client) => (await c.get<CampaignRevenueReport>(`/host/openwop-app/campaign-intel/orgs/${encodeURIComponent(s.orgId)}/revenue`)).body.deals;
+    const seen = (deals: number, minor: number) => ({ status: 'ok', unmapped: { won: { deals, amounts: [{ currency: 'USD', minor }], withoutAmount: 0 } }, coverage: { deals, credited: deals, noContact: 0, noTouch: 0, fromOrders: 0 } });
+    expect(await report(s.owner)).toMatchObject(seen(2, 1_000_000));
+    expect(await report(s.rep)).toMatchObject(seen(1, 100_000));
+  });
+
+  it('ADR 1296 D4 — the deal export puts the loss reason last, so no other column moves', async () => {
+    const s = await scenario('viewer');
+    await createDeal({
+      tenantId: s.tenantId, orgId: s.orgId, title: 'Gone', status: 'lost', lossReason: 'price', customFields: { region: 'north' },
+      createdBy: 'test', validateCompany: async () => true, validateContact: async () => true,
+    });
+    const [header, row] = (await s.owner.getText(`${crm(s.orgId)}/export?entityType=deals`)).text.trim().split('\r\n');
+    expect(header).toBe('dealId,title,pipelineId,stageId,amount,currency,companyId,contactId,owner,closeDate,status,createdBy,createdAt,updatedAt,customFields.region,lossReason');
+    expect(row).toMatch(/,lost,test,.*,north,price$/);
   });
 
   it('R2 review B3 — an erasure cuts the ACL edge NOW, not in five minutes', async () => {

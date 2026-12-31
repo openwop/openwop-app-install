@@ -33,6 +33,7 @@ import { resolveNativeWebSearch } from './headlessAi.js';
 import { resolveSearchVendor } from './searchVendors.js';
 import {
   isDeniedWebhookHost,
+  strictEgressFetch,
   webhookPrivateEgressAllowed,
   webhookEgressDispatcher,
   WebhookEgressDeniedError,
@@ -45,20 +46,21 @@ const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_BODY = 256 * 1024;
 
 /**
- * SSRF-guarded fetch for web-research egress. The `urls`/search-result URLs
- * are RUN-CONTROLLABLE (a workflow node supplies them), so a bare `fetch`
- * here is an SSRF sink — a run could point the host at
- * `http://169.254.169.254/...` or a public URL that 30x-redirects there.
- * We route through the SAME pinned-resolution dispatcher the webhook layer
- * uses (RFC 0093 §A.1): it re-resolves at connect time and rejects ANY
- * resolved address in a denied range, on the initial request AND on every
- * redirect hop (same dispatcher), so there is no DNS-rebind / redirect TOCTOU.
- * A cheap hostname pre-check fails obvious internal targets fast with a clear
- * error before a socket is opened.
+ * SSRF-guarded egress for web research. Both fetches below route through a
+ * pinned-resolution dispatcher (RFC 0093 §A.1): it re-resolves at connect time
+ * and rejects ANY resolved address in a denied range, on the initial request AND
+ * on every redirect hop, so there is no DNS-rebind / redirect TOCTOU. A cheap
+ * hostname pre-check fails obvious internal targets with a clear error before a
+ * socket is opened.
+ *
+ *  - `pageFetch` reads a page whose URL a run or a search result supplied. It is
+ *    always limited to the public web, whatever the operator has set.
+ *  - `searchFetch` calls the search provider. The operator chooses that address
+ *    (`OPENWOP_WEBSEARCH_BASE_URL`), so `OPENWOP_WEBHOOK_ALLOW_PRIVATE` applies.
  */
 type UndiciFetchInit = NonNullable<Parameters<typeof undiciFetch>[1]>;
 
-async function ssrfGuardedFetch(rawUrl: string, init: UndiciFetchInit) {
+function webUrl(rawUrl: string): URL {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -68,6 +70,16 @@ async function ssrfGuardedFetch(rawUrl: string, init: UndiciFetchInit) {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`web-research: refusing non-http(s) URL scheme '${parsed.protocol}'`);
   }
+  return parsed;
+}
+
+async function pageFetch(rawUrl: string, init: UndiciFetchInit) {
+  webUrl(rawUrl); // http(s) only, with this surface's own message
+  return strictEgressFetch(rawUrl, init, { plainHttp: true });
+}
+
+async function searchFetch(rawUrl: string, init: UndiciFetchInit) {
+  const parsed = webUrl(rawUrl);
   if (!webhookPrivateEgressAllowed() && isDeniedWebhookHost(parsed.hostname)) {
     throw new WebhookEgressDeniedError(parsed.hostname, parsed.hostname);
   }
@@ -303,7 +315,7 @@ async function searchLive(query: string, key: string, maxResults: number, siteFi
   const q = siteFilter ? `${query} site:${siteFilter}` : query;
   const count = Math.max(1, Math.min(maxResults, 20));
   const req = vendor.request({ baseUrl, key, query: q, maxResults: count });
-  const res = await ssrfGuardedFetch(req.url, {
+  const res = await searchFetch(req.url, {
     method: req.method,
     headers: req.headers,
     ...(req.body ? { body: req.body } : {}),
@@ -322,7 +334,7 @@ export function createWebResearchSurface(scope: BundleScope): WebResearchSurface
     try {
       // redirect:'follow' is safe here: every hop re-resolves through the
       // guarded dispatcher, so a public→internal redirect is still denied.
-      const res = await ssrfGuardedFetch(url, { redirect: 'follow', signal: AbortSignal.timeout(timeoutMs) });
+      const res = await pageFetch(url, { redirect: 'follow', signal: AbortSignal.timeout(timeoutMs) });
       const contentType = res.headers.get('content-type') ?? undefined;
       const raw = await res.text();
       const truncated = Buffer.byteLength(raw, 'utf8') > maxBody;

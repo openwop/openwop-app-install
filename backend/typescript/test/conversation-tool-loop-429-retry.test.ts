@@ -13,6 +13,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { AiToolCallRequest } from '../src/executor/types.js';
 import { withRateLimitRetry, providerFailureFields } from '../src/host/conversationToolLoop.js';
+import { withProviderWaits } from '../src/providers/providerWaits.js';
 import { AiProviderError } from '../src/aiProviders/aiProvidersHost.js';
 import { ManagedProviderError } from '../src/providers/managedProvider.js';
 
@@ -28,6 +29,21 @@ describe('withRateLimitRetry', () => {
     const result = await withRateLimitRetry(call, 1)(req);
     expect(result).toEqual(ok);
     expect(call).toHaveBeenCalledTimes(2);
+  });
+
+  it('tells the live turn how long it waits, once, and only when it retries (issue 7729)', async () => {
+    vi.useFakeTimers();
+    try {
+      const told: number[] = [];
+      const call = vi.fn().mockRejectedValueOnce(rateLimited()).mockResolvedValueOnce(ok).mockRejectedValue(new AiProviderError('invalid_request', 'Provider rejected request.', { status: 400 }));
+      const retrying = withRateLimitRetry(call, 4_000);
+      const first = withProviderWaits((ms) => { told.push(ms); }, () => retrying(req));
+      await vi.runAllTimersAsync();
+      expect(await first).toEqual(ok);
+      expect(told).toEqual([4_000]);
+      await expect(withProviderWaits((ms) => { told.push(ms); }, () => retrying(req))).rejects.toMatchObject({ code: 'invalid_request' });
+      expect(told).toEqual([4_000]);
+    } finally { vi.useRealTimers(); }
   });
 
   it('propagates the failure when the retry is rate-limited too (bounded to one)', async () => {

@@ -164,7 +164,8 @@ when a lever changed what the model is sent:
 Counts and the lever enum only, plus the plain `tenantId` field in the same form as
 `managed_prompt_cache`. No conversation, message, tool name or retrieved content. Cache tokens
 are NOT added here: BYOK already reports them on the wire-legal `provider.usage`
-(`cacheHit`/`cacheReadTokens`/`cacheWriteTokens`), and the managed tier logs
+(`cacheReadTokens`/`cacheWriteTokens`; `cacheHit` was listed here until ADR 0148's
+2026-12-25 correction), and the managed tier logs
 `managed_prompt_cache`. P2 adds the `windowStep` count when D2 lands.
 
 ## D5 — The user is told when earlier messages were not sent (`CE65U-1`)

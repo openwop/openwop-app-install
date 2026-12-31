@@ -1638,6 +1638,14 @@ BEH-12 (R2), BEH-14 (R4), BEH-16 (R3), BEH-17 (R2), BEH-18 (R1, rest). BEH-01 (#
 same component: a band per 5% of page height, and a tint per section. The table stays as the
 accessible alternative. No server change.
 
+**As built (P5, 2026-12-25).**
+- `HeatOverlays.tsx` holds both drawings. Without a chosen layout, scroll bands are drawn on the
+  page's plain proportions, as the click map is.
+- A section's place is known only on a drawn page, so attention is tinted once a layout is chosen.
+  With all layouts the tab says so and shows the table.
+- The scroll table keeps its row per 10%. A band's shade is the figure for the depth at its top
+  edge, so every second band is a table row.
+
 ### B2 — a sampled pointer map, labelled weak (BEH-04)
 
 - `capture-config` adds `pointerPct` (default 2, range 0 to 5; 0 turns it off). It is an org
@@ -1725,13 +1733,32 @@ third of sections), `even`, `skips_ahead` (a later section gets more attention t
 above it), or `unclear`. It needs 100 views and five sections. The thresholds are constants with
 fixture tests at each edge. It is shown as "Time on this page is mostly near the top".
 
+**As built (P5, 2026-12-25).** The text above left four points open. `readingPattern`
+(`heatAttention.ts`) settles them:
+- A section's time is its total (average × views), not its average. Otherwise one patient reader
+  of the last section would outweigh everyone who left at the top.
+- The first third is rounded up: two sections of five.
+- `even` means the longest section got at most twice the time of the shortest. It is tested before
+  `skips_ahead`, so small differences on an even page are not called skipping.
+- Only sections whose place on the page is known count. One that nobody held counts as zero, but
+  is never called skipped: it may be hidden on the device looked at (ADR 1287), which the read
+  does not say. Such a section still counts toward the five and the first third.
+- The order of the sections is one layout's. When several were measured, no pattern is shown
+  until one is chosen.
+
 ### B7 — export, share, notes (BEH-17)
 
 - **Export.** CSV of the table, and a PNG drawn from the same data on a canvas, both in the
   browser. Each carries page, version, device, period, sample size and date. A withheld map has
   no export. CSV cells that start with `=`, `+`, `-` or `@` are quoted as text.
+  *As built (P5):* the builders in `heatExport.ts` refuse a withheld map themselves, not only the
+  buttons. The CSV scroll table has a row per 5%. The picture holds the data, not the page under
+  it: a browser cannot paint a live page into an image. A comparison has no export yet.
 - **Share inside the team.** The view's filters go in the address. The person who opens it needs
   the same access, so there is no new grant.
+  *As built (P5):* the address also names the client (`org`), which the Analytics page now opens.
+  Filters made for another client are ignored and removed. A client or page the reader cannot see
+  gets the shared "link not found" notice, never another one in its place without a word.
 - **Share with a client.** A `behavior` section kind in the client report registry: the page's
   click, scroll and top findings, frozen in the snapshot like other sections. It uses the
   existing links, expiry and withdrawal. No new public route.
@@ -1780,6 +1807,8 @@ None.
 | P8 | B7 client section and notes | A withdrawn report shows no map; notes need comment access | backend `adr0957-client-reports`; frontend `clientReportsSection` | Read live data in place of the snapshot: red |
 | P9 | B2 | An unsampled session's `move` is ignored; the row holds no order or time | backend `adr0951-p1-heatmaps`; frontend `heatCapture` | Trust the client's sample claim: red |
 | P10 | B8 | The browser test above passes | backend `adr0951-p2-replay-routes`; frontend `replayPanel`; e2e `ce12-smokes` | Unmask one field: red |
+
+P5 is built (2026-12-25): frontend only, independent of #7287. P8 keeps the client section and notes of B7.
 
 P5 and P6 follow #7277 and #7287. P6 uses form findings when that ADR's P1 is in; it works
 without them. P5, P7, P8, P9 and P10 are independent of each other but share `heatStore.ts`,

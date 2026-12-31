@@ -71,6 +71,11 @@ interface Props {
   /** RFC 0130: relay for plugin `host.announce` requests — the host page's
    *  accessibility live region (the sandbox is invisible to page-level AT). */
   onAnnounce?: (message: string, politeness: 'polite' | 'assertive') => void;
+  /** ADR 1251 — a viewer in the chat workbench reads the ONE artifact the chat is already
+   *  showing, from the content it already holds: `artifact.read` for `artifactId` is
+   *  answered here, any other id is `artifact_not_found`, and no request reaches the
+   *  host (so a plugin can never read past what the user is looking at). */
+  localArtifact?: { payload: unknown; version: string };
 }
 
 /** RFC 0130: hosts MUST length-cap announce text (SHOULD ≤ 400 chars, truncating). */
@@ -124,12 +129,29 @@ export function makePluginMessageHandler(
   };
 }
 
+/** ADR 1251 — answer a viewer's requests from the artifact the chat already shows. Only
+ *  `artifact.read` of that one id succeeds; the declared-hostApi gate runs before this
+ *  (`makePluginMessageHandler`), and nothing here contacts the host. */
+export function localArtifactResponder(artifactId: string, artifact: { payload: unknown; version: string }): (message: unknown) => Promise<unknown> {
+  return async (message: unknown) => {
+    const m = message as UiPluginRequest;
+    const p = (m.params ?? {}) as Record<string, unknown>;
+    if (m.method === 'artifact.read') {
+      if (p.artifactId !== artifactId) {
+        return { openwop: UI_PLUGIN_PROTOCOL, id: m.id, type: 'response', ok: false, error: { code: 'artifact_not_found', message: `artifact '${String(p.artifactId)}' not found` } };
+      }
+      return { openwop: UI_PLUGIN_PROTOCOL, id: m.id, type: 'response', ok: true, result: { payload: artifact.payload, version: artifact.version } };
+    }
+    return { openwop: UI_PLUGIN_PROTOCOL, id: m.id, type: 'response', ok: false, error: { code: 'method_not_allowed', message: `method '${m.method}' is not available to a viewer in chat` } };
+  };
+}
+
 /** UPU-1 — how long to wait for a plugin's entry bytes before calling the load failed.
  *  Generous (a plugin bundle may be large on a slow link) but finite: an unbounded wait
  *  is indistinguishable from a working download that never finishes. */
 const ENTRY_FETCH_TIMEOUT_MS = 15_000;
 
-export function PluginFrame({ plugin, artifactId, title, loadingLabel, errorLabel, docContent, selection, onAnnounce }: Props): JSX.Element {
+export function PluginFrame({ plugin, artifactId, title, loadingLabel, errorLabel, docContent, selection, onAnnounce, localArtifact }: Props): JSX.Element {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const announceClock = useRef({ last: 0 });
   const [ready, setReady] = useState(false);
@@ -178,7 +200,8 @@ export function PluginFrame({ plugin, artifactId, title, loadingLabel, errorLabe
   useEffect(() => {
     const frameWin = () => iframeRef.current?.contentWindow ?? null;
     const post = (msg: unknown): void => frameWin()?.postMessage(msg, '*');
-    const handle = makePluginMessageHandler(plugin, post, (m) => callHostRpc(plugin, m), onAnnounce, announceClock.current);
+    const forward = localArtifact ? localArtifactResponder(artifactId, localArtifact) : (m: unknown) => callHostRpc(plugin, m);
+    const handle = makePluginMessageHandler(plugin, post, forward, onAnnounce, announceClock.current);
 
     const onMessage = (ev: MessageEvent): void => {
       // Only accept messages from OUR frame (the opaque-origin child) — ignore the rest.
@@ -195,7 +218,7 @@ export function PluginFrame({ plugin, artifactId, title, loadingLabel, errorLabe
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [plugin, artifactId, onAnnounce, ready]);
+  }, [plugin, artifactId, onAnnounce, ready, localArtifact]);
 
   // A theme switch while mounted posts the new mode. The first value goes on the
   // frame's `load` (for plugins that never send plugin.ready) and after host.init.

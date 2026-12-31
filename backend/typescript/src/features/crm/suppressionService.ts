@@ -18,11 +18,12 @@ import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { OpenwopError } from '../../types.js';
 import { cleanString } from '../../host/boundedStrings.js';
 import { createLogger } from '../../observability/logger.js';
+import { endEveryOwnYes, endOwnYes, ownYesTo } from '../consent/clientChannelConsent.js';
 
 const log = createLogger('features.crm.suppression');
 
 export type SuppressionReason = 'unsubscribed' | 'bounced' | 'complaint' | 'manual';
-const REASONS: readonly SuppressionReason[] = ['unsubscribed', 'bounced', 'complaint', 'manual'];
+export const SUPPRESSION_REASONS: readonly SuppressionReason[] = ['unsubscribed', 'bounced', 'complaint', 'manual'];
 
 /** ADR 0955 D2 (J2) — the channel a suppression row stops. */
 export type SuppressionChannel = 'email' | 'sms';
@@ -48,12 +49,34 @@ export interface SuppressionEntry {
   note?: string;
   actor: string;
   at: string;
+  /** The person's own opt-out, kept beside a stronger reason. One row holds one `reason`, so
+   *  without these a manual hold and an unsubscribe erased each other. Set when an
+   *  `unsubscribed` row takes another reason, or an unsubscribe lands on a held row; absent
+   *  on an `unsubscribed` row (there `at`, `actor` and `note` ARE the opt-out) and on rows
+   *  written before this field. Releasing the other reason turns the row back into it. */
+  unsubscribedAt?: string;
+  unsubscribedBy?: string;
+  unsubscribedNote?: string;
 }
 
 const suppressions = new DurableCollection<SuppressionEntry>('crm:suppression', (s) => s.key);
 declareCollection('crm:suppression', { // ADR 1169 P2
-  owner: 'crm', description: 'A suppressed address (unsubscribe, bounce or complaint) for a channel and sender, with reason, note and actor', tenantKey: 'id-prefix', pii: ['email', 'address', 'note', 'actor'], erasure: 'eraser', eraser: 'eraseCrmSubject', retention: { kind: 'permanent', reason: 'the record that honours a refusal; an erasure keeps the address and removes the note and actor' },
+  owner: 'crm', description: 'A suppressed address (unsubscribe, bounce or complaint) for a channel and sender, with reason, note and actor, and the person\'s own opt-out when a hold sits on top of it', tenantKey: 'id-prefix', pii: ['email', 'address', 'note', 'actor', 'unsubscribedBy', 'unsubscribedNote'], erasure: 'eraser', eraser: 'eraseCrmSubject', retention: { kind: 'permanent', reason: 'the record that honours a refusal; an erasure keeps the address and removes the notes and actors' },
 });
+
+/** The actor on a suppression row copied from a deleted contact's consent (`refusalsOnDelete`). */
+export const CONTACT_DELETED_ACTOR = 'contact-deleted';
+/** The same, from a contact whose address was changed or removed, or that left a client. */
+export const CONTACT_CHANGED_ACTOR = 'contact-changed';
+/** Is this row a copy of a refusal recorded on a contact, not the person's own act? */
+export const isKeptRefusal = (actor: string): boolean => actor === CONTACT_DELETED_ACTOR || actor === CONTACT_CHANGED_ACTOR;
+/** A row that is nothing but such a copy: no hold, bounce or complaint on top of it. */
+export const isKeptCopy = (row: SuppressionEntry): boolean => row.reason === 'unsubscribed' && isKeptRefusal(row.actor);
+
+/** `details.reason` of the refusal to add an address to a full list. */
+export const SUPPRESSION_LIST_FULL = 'suppression_list_full';
+/** `details.reason` of a release refused because the row no longer says what the operator was shown. */
+export const SUPPRESSION_CHANGED = 'suppression_changed';
 
 const DEFAULT_MAX_PER_TENANT = 50_000;
 /** The per-tenant cap (env-overridable for ops tuning + tests). */
@@ -120,7 +143,7 @@ function assertSuppressionIdentity(
   channel: SuppressionChannel = 'email', senderOrgId?: string,
 ): void {
   if (row && (row.key !== rowKeyOf(tenantId, channel, address, senderOrgId)
-      || !rowMatches(row, tenantId, channel, address, senderOrgId) || !REASONS.includes(row.reason))) {
+      || !rowMatches(row, tenantId, channel, address, senderOrgId) || !SUPPRESSION_REASONS.includes(row.reason))) {
     throw new OpenwopError('conflict', 'Suppression identity is inconsistent; delivery remains blocked.', 409);
   }
 }
@@ -229,7 +252,8 @@ export async function suppressionBlocksSend(tenantId: string, email: string, opt
 /**
  * ADR 0955 D2 (J2) — the ONE suppression read for a send on any channel, optionally from one
  * client's sender. A row stops the send when it is tenant-wide for this (channel, address), or
- * scoped to this exact `senderOrgId`. At most two point reads; never a scan.
+ * scoped to this exact `senderOrgId`. At most two point reads; never a scan. (A tenant-wide
+ * kept copy of a no adds the read of the person's own yes to that sender.)
  *
  * `purpose:'transactional'`: an `unsubscribed` row is a marketing opt-out and does not block
  * (ADR 0905 D7, EMWF-18). Bounces, complaints and manual holds block every purpose.
@@ -261,15 +285,7 @@ export async function suppressionCheck(
       }
       return 'clear';
     }
-    const wide = await suppressions.get(rowKeyOf(tenantId, input.channel, address));
-    assertSuppressionIdentity(wide, tenantId, address, input.channel);
-    if (wide && blocks(wide)) return 'suppressed';
-    if (input.senderOrgId) {
-      const scoped = await suppressions.get(scopedKeyOf(tenantId, input.channel, address, input.senderOrgId));
-      assertSuppressionIdentity(scoped, tenantId, address, input.channel, input.senderOrgId);
-      if (scoped && blocks(scoped)) return 'suppressed';
-    }
-    return 'clear';
+    return (await blockingRow(tenantId, input.channel, address, input.senderOrgId, blocks)) ? 'suppressed' : 'clear';
   } catch (err) {
     log.error('suppression_read_failed_refusing_send', {
       tenantId, channel: input.channel, error: err instanceof Error ? err.message : String(err),
@@ -278,7 +294,77 @@ export async function suppressionCheck(
   }
 }
 
-/** Upsert a suppression (idempotent — re-suppressing updates reason/note). */
+/** The row that stops this (channel, address): the workspace-wide one, else this sender's. A
+ *  workspace-wide row that is only a kept copy of a no (`isKeptCopy`) comes last, and does not
+ *  stop a sender that has the person's own yes at this address (`ownYesTo`); every other row
+ *  does. The copy came from a contact of the workspace itself, so it is no later no to a client;
+ *  a sender that is not one needs a yes said after it. (ADR 0905, correction 2026-12-23.) */
+async function blockingRow(tenantId: string, channel: SuppressionChannel, address: string, senderOrgId: string | undefined, blocks: (r: SuppressionEntry) => boolean): Promise<SuppressionEntry | null> {
+  const wide = await suppressions.get(rowKeyOf(tenantId, channel, address));
+  assertSuppressionIdentity(wide, tenantId, address, channel);
+  const wideStops = wide && blocks(wide) ? wide : null;
+  if (wideStops && !isKeptCopy(wideStops)) return wideStops;
+  if (senderOrgId) {
+    const scoped = await suppressions.get(scopedKeyOf(tenantId, channel, address, senderOrgId));
+    assertSuppressionIdentity(scoped, tenantId, address, channel, senderOrgId);
+    if (scoped && blocks(scoped)) return scoped;
+  }
+  if (!wideStops) return null;
+  const yes = await ownYesTo(tenantId, senderOrgId, channel, address);
+  return yes && (yes.client || yes.at > wideStops.at) ? null : wideStops;
+}
+
+/** `suppressionCheck` for a caller that must know WHICH row stops marketing to the address. */
+export async function suppressionBlock(tenantId: string, input: { channel: SuppressionChannel; address: string; senderOrgId?: string }): Promise<SuppressionEntry | 'clear' | 'unreadable'> {
+  const address = normalizeChannelAddress(input.channel, input.address);
+  if (!address) return 'clear';
+  try {
+    return (await blockingRow(tenantId, input.channel, address, input.senderOrgId, () => true)) ?? 'clear';
+  } catch (err) {
+    log.error('suppression_block_read_failed', { tenantId, channel: input.channel, error: err instanceof Error ? err.message : String(err) });
+    return 'unreadable';
+  }
+}
+
+type OptOut = Required<Pick<SuppressionEntry, 'unsubscribedAt' | 'unsubscribedBy'>> & Pick<SuppressionEntry, 'unsubscribedNote'>;
+
+/** The person's own opt-out a row records, as its reason or beside another one. */
+function optOutOf(row: SuppressionEntry): OptOut | null {
+  if (row.reason === 'unsubscribed') return { unsubscribedAt: row.at, unsubscribedBy: row.actor, ...(row.note ? { unsubscribedNote: row.note } : {}) };
+  if (!row.unsubscribedAt) return null;
+  return { unsubscribedAt: row.unsubscribedAt, unsubscribedBy: row.unsubscribedBy ?? 'unknown', ...(row.unsubscribedNote ? { unsubscribedNote: row.unsubscribedNote } : {}) };
+}
+
+/** The row without the opt-out it carries beside its reason. */
+function withoutOptOut(row: SuppressionEntry): SuppressionEntry {
+  const { unsubscribedAt: _at, unsubscribedBy: _by, unsubscribedNote: _note, ...rest } = row;
+  return rest;
+}
+
+/** The plain `unsubscribed` row a held row turns back into, or null when nobody opted out. */
+function optOutRowOf(row: SuppressionEntry): SuppressionEntry | null {
+  const no = optOutOf(row);
+  if (!no) return null;
+  const { note: _note, ...rest } = withoutOptOut(row);
+  return { ...rest, reason: 'unsubscribed', actor: no.unsubscribedBy, at: no.unsubscribedAt, ...(no.unsubscribedNote ? { note: no.unsubscribedNote } : {}) };
+}
+
+/**
+ * The row to store when `entry` lands on `current`. The person's own opt-out is never dropped:
+ *  - an unsubscribe on a held row is recorded beside the hold, which keeps its reason;
+ *  - a new reason on an opted-out row carries the opt-out along;
+ *  - a manual hold never replaces a bounce or a complaint (both already stop everything, and
+ *    a plain release of the hold would have cleared them).
+ */
+function landOn(current: SuppressionEntry | null, entry: SuppressionEntry): SuppressionEntry {
+  if (!current) return entry;
+  if (entry.reason === 'unsubscribed') return current.reason === 'unsubscribed' ? entry : { ...withoutOptOut(current), ...optOutOf(entry) };
+  if (entry.reason === 'manual' && (current.reason === 'bounced' || current.reason === 'complaint')) return current;
+  return { ...entry, ...optOutOf(current) };
+}
+
+/** Upsert a suppression (idempotent — re-suppressing updates reason/note). Returns the row
+ *  as stored, which keeps a stronger reason or an earlier opt-out (`landOn`). */
 export async function addSuppression(
   tenantId: string,
   email: string,
@@ -287,6 +373,9 @@ export async function addSuppression(
   note?: string,
   /** ADR 0955 D2 — absent ⇒ a tenant-wide EMAIL row, exactly as every writer before it. */
   scope: { channel?: SuppressionChannel; senderOrgId?: string } = {},
+  /** `keepOptOut`: leave a row that already records an opt-out as it is (a copy of a refusal
+   *  must not replace the record of the person making it). An older copy takes the new date. */
+  opts: { keepOptOut?: boolean } = {},
 ): Promise<SuppressionEntry> {
   const channel = scope.channel ?? 'email';
   const senderOrgId = cleanString(scope.senderOrgId, 160) || undefined;
@@ -294,7 +383,7 @@ export async function addSuppression(
   if (!e) {
     throw new OpenwopError('validation_error', channel === 'email' ? 'A valid email address is required.' : 'A phone number in E.164 form (+ and country code) is required.', 400, { field: channel === 'email' ? 'email' : 'address' });
   }
-  if (!REASONS.includes(reason)) throw new OpenwopError('validation_error', `reason must be one of ${REASONS.join(' | ')}.`, 400, { field: 'reason' });
+  if (!SUPPRESSION_REASONS.includes(reason)) throw new OpenwopError('validation_error', `reason must be one of ${SUPPRESSION_REASONS.join(' | ')}.`, 400, { field: 'reason' });
   const rowKey = rowKeyOf(tenantId, channel, e, senderOrgId);
   const existing = await suppressions.get(rowKey);
   assertSuppressionIdentity(existing, tenantId, e, channel, senderOrgId);
@@ -304,7 +393,7 @@ export async function addSuppression(
     // (compliance-critical) suppression.
     const cap = maxPerTenant();
     if (await fastCount(tenantId) >= cap && await reconcileCount(tenantId) >= cap) {
-      throw new OpenwopError('validation_error', 'Suppression list is full.', 400, { cap });
+      throw new OpenwopError('validation_error', 'Suppression list is full.', 400, { cap, reason: SUPPRESSION_LIST_FULL });
     }
   }
   const legacy = channel === 'email' && !senderOrgId;
@@ -322,39 +411,83 @@ export async function addSuppression(
   let current = existing;
   for (let attempt = 0; attempt < 5; attempt++) {
     assertSuppressionIdentity(current, tenantId, e, channel, senderOrgId);
+    if (opts.keepOptOut && current) {
+      const no = optOutOf(current);
+      if (no && !isKeptRefusal(no.unsubscribedBy)) return current;
+    }
     // An unsubscribe narrows marketing only. It cannot erase a bounce, complaint
     // or manual hold, which also protects transactional delivery. Re-evaluate on
     // every lost CAS; unreadable state must never be treated as an absent hold.
-    if (reason === 'unsubscribed' && current && current.reason !== 'unsubscribed') return current;
-    if (await suppressions.compareAndSwap(current, entry)) {
+    const next = landOn(current, entry);
+    if (next === current) return current;
+    if (await suppressions.compareAndSwap(current, next)) {
       if (!current) await bumpCount(tenantId, +1);
-      return entry;
+      // The person's own no ends their yes to the sender it names, or to all of them. A copy
+      // of a no recorded on a contact is not their act. A failure here is thrown: the row
+      // stands, and the caller's retry ends the yes.
+      if ((reason === 'unsubscribed' || reason === 'complaint') && !isKeptRefusal(actor)) {
+        if (senderOrgId) await endOwnYes(tenantId, senderOrgId, channel, e);
+        else await endEveryOwnYes(tenantId, channel, e);
+      }
+      return next;
     }
     current = await suppressions.get(entry.key);
   }
   throw new OpenwopError('conflict', 'Suppression changed concurrently; retry the request.', 409);
 }
 
+/** What a release did. `suppression` is the opt-out that still stands after a hold was lifted. */
+export interface SuppressionRelease { removed: boolean; suppression?: SuppressionEntry }
+
+/** `shown`: the reason the caller saw on the row. */
+export interface ReleaseOptions { force?: boolean; shown?: SuppressionReason; channel?: SuppressionChannel; senderOrgId?: string }
+
 /** Remove a suppression — ONLY 'manual' rows are operator-removable; system
  *  reasons (unsubscribed/bounced/complaint) stay unless the subject re-opts-in
- *  through a consent-bearing flow (not an admin click — the honesty rule). */
-export async function removeSuppression(tenantId: string, email: string, opts: { force?: boolean; channel?: SuppressionChannel; senderOrgId?: string } = {}): Promise<boolean> {
+ *  through a consent-bearing flow (not an admin click — the honesty rule).
+ *
+ *  Lifting any other reason on someone who opted out lifts THAT reason only: the row turns
+ *  back into their `unsubscribed` row, with or without `force`. `force` is the operator's
+ *  attestation, and it covers the reason they were shown (`shown`, required with it), so removing
+ *  the opt-out itself takes a second forced release, of the `unsubscribed` row. A row that says
+ *  something else by then is a 409: a repeated or late request must not take the opt-out the
+ *  first one left. */
+export async function releaseSuppression(tenantId: string, email: string, opts: ReleaseOptions = {}): Promise<SuppressionRelease> {
+  if (opts.force && !opts.shown) throw new OpenwopError('validation_error', 'A forced release must name the reason it lifts.', 400, { field: 'reason' });
   const channel = opts.channel ?? 'email';
   const address = channel === 'email' ? normalizeEmail(email) : normalizeChannelAddress('sms', email);
-  if (!address) return false;
-  const row = await suppressions.get(rowKeyOf(tenantId, channel, address, opts.senderOrgId)).catch(() => undefined);
-  if (!rowMatches(row, tenantId, channel, address, opts.senderOrgId)) return false;
-  if (row.reason !== 'manual' && !opts.force) {
-    throw new OpenwopError('validation_error', `A '${row.reason}' suppression can only be lifted by the subject re-opting in.`, 400, { reason: row.reason });
+  if (!address) return { removed: false };
+  // Compare-and-swap, re-read on a lost swap: an unsubscribe that lands after the read must
+  // not be deleted with the hold.
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const row = await suppressions.get(rowKeyOf(tenantId, channel, address, opts.senderOrgId)).catch(() => undefined);
+    if (!rowMatches(row, tenantId, channel, address, opts.senderOrgId)) return { removed: false };
+    if (opts.shown && row.reason !== opts.shown) {
+      throw new OpenwopError('conflict', `This entry is now '${row.reason}', not '${opts.shown}'. Look at it again before you release it.`, 409, { reason: SUPPRESSION_CHANGED, current: row.reason });
+    }
+    if (row.reason !== 'manual' && !opts.force) {
+      throw new OpenwopError('validation_error', `A '${row.reason}' suppression can only be lifted by the subject re-opting in.`, 400, { reason: row.reason });
+    }
+    const optOut = row.reason === 'unsubscribed' ? null : optOutRowOf(row);
+    if (optOut) {
+      if (await suppressions.compareAndSwap(row, optOut)) return { removed: true, suppression: optOut };
+    } else if (await suppressions.compareAndDelete(row)) {
+      await bumpCount(tenantId, -1); // SUPP-1: keep the fast-path counter in sync
+      return { removed: true };
+    }
   }
-  const deleted = await suppressions.delete(row.key);
-  if (deleted) await bumpCount(tenantId, -1); // SUPP-1: keep the fast-path counter in sync
-  return deleted;
+  throw new OpenwopError('conflict', 'Suppression changed concurrently; retry the request.', 409);
+}
+
+/** `releaseSuppression` for a caller that needs only whether the row or its hold was lifted. */
+export async function removeSuppression(tenantId: string, email: string, opts: ReleaseOptions = {}): Promise<boolean> {
+  return (await releaseSuppression(tenantId, email, opts)).removed;
 }
 
 /**
  * ADR 0955 D3 — lift a row only if `may(row)` says so, for a lifting flow that may not
  * remove every reason (an SMS START lifts only the opt-out a STOP to that sender wrote).
+ * On a held row `may` is asked about the opt-out it carries; a yes lifts that and keeps the hold.
  */
 export async function removeSuppressionIf(
   tenantId: string,
@@ -365,7 +498,10 @@ export async function removeSuppressionIf(
   const a = scope.channel === 'email' ? normalizeEmail(address) : normalizeChannelAddress('sms', address);
   if (!a) return false;
   const row = await suppressions.get(rowKeyOf(tenantId, scope.channel, a, scope.senderOrgId));
-  if (!rowMatches(row, tenantId, scope.channel, a, scope.senderOrgId) || !may(row)) return false;
+  if (!rowMatches(row, tenantId, scope.channel, a, scope.senderOrgId) ) return false;
+  const optOut = row.reason === 'unsubscribed' ? null : optOutRowOf(row);
+  if (optOut && may(optOut)) return suppressions.compareAndSwap(row, withoutOptOut(row));
+  if (!may(row)) return false;
   const deleted = await suppressions.compareAndDelete(row);
   if (deleted) await bumpCount(tenantId, -1);
   return deleted;

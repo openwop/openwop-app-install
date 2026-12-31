@@ -1,6 +1,6 @@
 /**
  * Campaign Studio AGT-03 (user decision 2026-12-18) — "Run again" for ONE channel
- * whose run ended before its draft was approved.
+ * whose run ended before its draft was approved, or whose approved draft is out of date.
  *
  * The button asks first, because a retry starts a new run: it drafts the channel
  * again from the brief with the workspace's AI key, and every review asks again.
@@ -36,7 +36,7 @@ const REASON_KEY: Record<string, string> = {
 };
 
 export function ChannelRetry({ campaignId, channel, channelLabel, how, onRetried, options }: {
-  campaignId: string; channel: string; channelLabel: string; how: 'rejected' | 'stopped'; onRetried: () => void;
+  campaignId: string; channel: string; channelLabel: string; how: 'rejected' | 'stopped' | 'out-of-date'; onRetried: () => void;
   /** GEN-04 / ADR 1347 D4 — what the new draft can be written for; `'failed'` when it
    *  could not be read (said in the dialog); absent or empty: no choice. */
   options?: CampaignLabelOptions | 'failed';
@@ -77,7 +77,7 @@ export function ChannelRetry({ campaignId, channel, channelLabel, how, onRetried
           title={t('retryConfirmTitle', { channel: channelLabel })}
           body={(
             <>
-              <p className="u-mt-0">{t(how === 'rejected' ? 'retryConfirmBodyRejected' : 'retryConfirmBodyStopped')}</p>
+              <p className="u-mt-0">{t(how === 'rejected' ? 'retryConfirmBodyRejected' : how === 'stopped' ? 'retryConfirmBodyStopped' : 'retryConfirmBodyOutOfDate')}</p>
               <SelectField label={t('retryRefineLabel')} help={t('retryRefineHelp')} value={refineOp} disabled={busy}
                 onChange={(e) => setRefineOp(CHANNEL_REFINE_OPS.find((o) => o === e.target.value) ?? '')}>
                 <option value="">{t('retryRefine_none')}</option>

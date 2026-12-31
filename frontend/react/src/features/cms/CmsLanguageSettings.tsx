@@ -25,8 +25,10 @@ function localeLabel(tag: string): string {
   }
 }
 
-export function CmsLanguageSettings({ orgId, onChange }: {
+export function CmsLanguageSettings({ orgId, readOnly = false, onChange }: {
   orgId: string;
+  /** The languages are an administrator's to change: others read them, in one line. */
+  readOnly?: boolean;
   /** Notify the parent when the locale set changes (so the editor's tabs refresh). */
   onChange?: (settings: LanguageSettings) => void;
 }): JSX.Element {
@@ -76,12 +78,13 @@ export function CmsLanguageSettings({ orgId, onChange }: {
     // Admin-tier list. `null` now means 403 (not permitted) and ONLY that, so the
     // panel still hides for a non-admin; any other failure is reported instead of
     // being shown as the same absence.
+    if (readOnly) return () => { live = false; };
     void listLocaleGrants(orgId)
       .then((g) => { if (live) setGrants(g); })
       .catch((e) => { if (live) setGrantsError(e instanceof Error ? e.message : String(e)); });
     void listMembers(orgId).then((m) => { if (live) setMembers(m.filter((x) => !!x.subject)); }).catch(() => { if (live) setMembers([]); });
     return () => { live = false; };
-  }, [orgId]);
+  }, [orgId, readOnly]);
 
   // ADR 0592 §6 (CMSLU-7) — map known backend error CODES to localized copy
   // (the toggle-off 404 by `details.feature`, grant denials by
@@ -126,6 +129,8 @@ export function CmsLanguageSettings({ orgId, onChange }: {
     return <Notice variant="error">{t('langLoadFailed', { error: settingsError })}</Notice>;
   }
   if (!settings) return <span className="u-label-sm">{t('langLoading')}</span>;
+
+  if (readOnly) return <p className="u-label-sm u-m-0">{t('langReadOnly', { languages: [settings.baseLocale, ...settings.supportedLocales].map(localeLabel).join(', ') })}</p>;
 
   const addLocale = (): void => {
     const loc = canonicalContentLocale(newLocale);

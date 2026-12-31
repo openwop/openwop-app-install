@@ -387,6 +387,9 @@ export type ExecuteAgentTool = (
   fromThrow?: true;
   /** TOC2CD-11 — set only by a `toolError` helper: the error's `message` is a host sentence. */
   hostMessage?: true;
+  /** Set only by `explainNotOwner`: the owner check refused the call before it changed
+   *  anything, so the owner's one-call approval was not used up by it. */
+  notOwner?: true;
   /** ADR 1001 D7 — end the turn after this call, replying `text`. */
   endTurn?: { text: string };
   /** ADR 1040 D7 F3 — a display summary; the chat transport strips it (never model text). */
@@ -1146,6 +1149,8 @@ export interface ChatToolLoopOpts {
   /** Each call's result event with its private occurrence key (the `callKey` the approval
    *  gates got), because the event's own `callId` can repeat within a turn. */
   onCallReturned?: (occurrenceKey: string, event: AgentEvent) => void;
+  /** A call that came back `notOwner`, by the same private key. */
+  onCallNotOwner?: (occurrenceKey: string) => void;
   /**
    * ADR 1156 P2 (D11) — calls the person approved on a held-call card, run as this turn's
    * first round BEFORE any model call. They are the model's own calls from the turn that
@@ -1983,6 +1988,7 @@ export async function runChatToolLoop(
       // failed one, which may have half-applied) starts a new generation.
       if (effectOf(call.name) !== 'read') writeGeneration += 1;
       if (!execOut.isError && !execOut.continueTurn) ranAtGeneration.set(callKey, writeGeneration);
+      if (execOut.notOwner) opts.onCallNotOwner?.(approvalOccurrenceKey);
       if (execOut.isError) {
         // RFC 0064 §F — a failure MUST carry `error` populated + `status:'error'`
         // (a bare `status:'error'` with no `error` is the WFAU-4 gap: a failure a

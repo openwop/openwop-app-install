@@ -8,7 +8,7 @@
  */
 
 import Database from 'better-sqlite3';
-import { HOSTEXT_INDEX_NAME_RE, hostExtIndexDropDdl, sqliteHostExtIndexDdl, sqliteHostExtIndexRead } from '../hostExtIndexDdl.js';
+import { HOSTEXT_INDEX_NAME_RE, hostExtIndexDropDdl, sqliteHostExtIndexDdl, sqliteHostExtIndexRead, sqliteHostExtProjectionSql } from '../hostExtIndexDdl.js';
 import { aggregateHostExtTenantActivity, HOSTEXT_ACTIVITY_ROW_CAP } from '../hostExtActivity.js';
 import { kvGroupOf, kvNamespaceOf, kvPrefixRegistry, sortKvPrefixStats } from '../kvNamespaceStats.js';
 import { withRemovalStamp } from '../runRetentionStamp.js';
@@ -346,6 +346,9 @@ export function openSqliteStorage(dbPath: string): Storage {
   `);
 
   const getRunStmt = db.prepare(`SELECT * FROM runs WHERE run_id = ?`);
+  const runMetadataFlagStmt = db.prepare(
+    `SELECT 1 FROM runs, json_each(COALESCE(runs.metadata, '{}')) AS j WHERE runs.run_id = ? AND j.key = ? AND j.type = 'true'`,
+  );
 
   // ADR 1180 P2 — the one host_ext_kv upsert (kvSet + a successful CAS). The
   // database bumps `version` on every write; an omitted meta field binds NULL,
@@ -544,6 +547,11 @@ export function openSqliteStorage(dbPath: string): Storage {
   const getInterruptByNodeStmt = db.prepare(`
     SELECT * FROM interrupts
     WHERE run_id = ? AND node_id = ? AND resolved_at IS NULL
+    ORDER BY created_at DESC, interrupt_id DESC LIMIT 1
+  `);
+  const getAnyInterruptByNodeStmt = db.prepare(`
+    SELECT * FROM interrupts
+    WHERE run_id = ? AND node_id = ?
     ORDER BY created_at DESC, interrupt_id DESC LIMIT 1
   `);
   const getResolvedInterruptByKeyStmt = db.prepare(`
@@ -1807,6 +1815,10 @@ export function openSqliteStorage(dbPath: string): Storage {
       return res.changes > 0;
     },
 
+    async isRunMetadataFlagSet(runId, key) {
+      return runMetadataFlagStmt.get(runId, key) !== undefined;
+    },
+
     async listRuns({ tenantId, workflowId, status, limit = 100, before }) {
       const rows = listRunsStmt.all({
         tenantId: tenantId ?? null,
@@ -2154,8 +2166,8 @@ export function openSqliteStorage(dbPath: string): Storage {
       return row ? rowToInterrupt(row) : null;
     },
 
-    async getInterruptByNode(runId, nodeId) {
-      const row = getInterruptByNodeStmt.get(runId, nodeId);
+    async getInterruptByNode(runId, nodeId, opts) {
+      const row = (opts?.includeResolved ? getAnyInterruptByNodeStmt : getInterruptByNodeStmt).get(runId, nodeId);
       return row ? rowToInterrupt(row) : null;
     },
 
@@ -4452,7 +4464,9 @@ export function openSqliteStorage(dbPath: string): Storage {
       // ADR 1220 D3 / P8a — see `sqliteHostExtIndexRead`: a literal namespace and
       // a named index, so SQLite either uses the declared index or refuses.
       const r = sqliteHostExtIndexRead(spec, q);
-      const rows = db.prepare(`SELECT k, v, version FROM host_ext_kv INDEXED BY ${r.indexName} WHERE ${r.where} ORDER BY k LIMIT ?`)
+      // ADR 1220 P9 — a projected read builds the projection in this statement, from the row.
+      const value = q.project ? sqliteHostExtProjectionSql(spec) : 'v';
+      const rows = db.prepare(`SELECT k, ${value} AS v, version FROM host_ext_kv INDEXED BY ${r.indexName} WHERE ${r.where} ORDER BY k LIMIT ?`)
         .all(...r.params) as Array<{ k: string; v: string; version: number }>;
       if (onVersion) for (const row of rows) onVersion(row.k, Number(row.version));
       return rows.map((row) => ({ key: row.k, value: row.v }));

@@ -31,7 +31,9 @@
  * the managed path emitting the REQUEST's provider/model instead of the managed
  * pipeline's user-facing ids (pv-usage-managed-ids-r2 — the request names the
  * hidden `minimax` precisely so that sabotage shows), a secret in the payload
- * (pv-usage-leak), and a wrong total (pv-usage-total).
+ * (pv-usage-leak), and a wrong total (pv-usage-total). `cacheHit` set again at
+ * any one of the three live emit sites (own-key chat, own-key tools, managed
+ * tools), or `cacheReadTokens` dropped there, reds that site's reuse case.
  */
 
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -51,10 +53,11 @@ vi.mock('../src/providers/managedProvider.js', async (importOriginal) => {
     // Preserve isManagedCredentialRef / managedProviderIdFromRef so callAI's
     // routing logic still works; replace only the dispatch.
     dispatchManagedChat: vi.fn(),
+    dispatchManagedToolsRound: vi.fn(),
   };
 });
 
-import { dispatchManagedChat } from '../src/providers/managedProvider.js';
+import { dispatchManagedChat, dispatchManagedToolsRound } from '../src/providers/managedProvider.js';
 
 beforeAll(async () => {
   // callAI consults `getInvocationLog()` for replay-determinism cache
@@ -339,5 +342,64 @@ describe('RFC 0026 — provider.usage emission via aiProvidersHost.dispatchPlain
     const serialized = JSON.stringify(usageEvents[0]?.payload).toLowerCase();
     expect(serialized, 'underlying provider name MUST NOT appear').not.toContain('minimax');
     expect(serialized, 'underlying provider name MUST NOT appear').not.toContain('anthropic');
+  });
+});
+
+/**
+ * The v2 schema defines `cacheHit` as "served from the LLM response cache … zero
+ * new provider cost". A call that reuses a provider's PREFIX cache was made and
+ * billed, so it reports `cacheReadTokens` and never `cacheHit` (ADR 0148 A2,
+ * correction 2026-12-25). The provider replies here are hand-made, not recorded.
+ */
+describe('provider prefix reuse is a billed call, not a response-cache hit', () => {
+  const tools = [{ name: 'noop', description: 'no-op tool', inputSchema: { type: 'object', properties: {} } }];
+  const reusePayload = (events: EmittedEvent[]): unknown => {
+    const usage = events.filter((e) => e.type === 'provider.usage');
+    expect(usage).toHaveLength(1);
+    return usage[0]?.payload;
+  };
+
+  it('own-key chat reports the reused tokens and no cacheHit', async () => {
+    const events: EmittedEvent[] = [];
+    const chunk = {
+      choices: [{ delta: { content: 'reused' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1200, completion_tokens: 4, prompt_tokens_details: { cached_tokens: 900 } },
+    };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    );
+    await createAiProvidersAdapter(buildScope({ secrets: { openai: 'sk-test' }, events })).callAI({
+      provider: 'openai', model: 'gpt-4o-mini', messages: [{ role: 'user', content: 'reuse, own-key chat' }],
+    });
+    expect(reusePayload(events)).toMatchObject({ inputTokens: 1200, outputTokens: 4, cacheReadTokens: 900 });
+    expect(reusePayload(events)).not.toHaveProperty('cacheHit');
+  });
+
+  it('an own-key tool round reports the reused tokens and no cacheHit', async () => {
+    const events: EmittedEvent[] = [];
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({
+        content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn',
+        usage: { input_tokens: 18, output_tokens: 9, cache_read_input_tokens: 900, cache_creation_input_tokens: 50 },
+      }), { status: 200, headers: { 'content-type': 'application/json' } }),
+    );
+    await createAiProvidersAdapter(buildScope({ secrets: { anthropic: 'sk-test' }, events })).callAIWithTools({
+      provider: 'anthropic', model: 'claude-3-5-sonnet-20241022', messages: [{ role: 'user', content: 'reuse, own-key tools' }], tools,
+    });
+    expect(reusePayload(events)).toMatchObject({ inputTokens: 18, outputTokens: 9, cacheReadTokens: 900, cacheWriteTokens: 50 });
+    expect(reusePayload(events)).not.toHaveProperty('cacheHit');
+  });
+
+  it('a managed tool round reports the reused tokens and no cacheHit', async () => {
+    const events: EmittedEvent[] = [];
+    vi.mocked(dispatchManagedToolsRound).mockResolvedValueOnce({
+      text: 'ok', toolUses: [], finishReason: 'stop', inputTokens: 1200, outputTokens: 5, cachedReadTokens: 900,
+    });
+    await createAiProvidersAdapter(buildScope({ secrets: {}, events })).callAIWithTools({
+      provider: 'openwop-free', model: 'openwop-free', credentialRef: 'managed:openwop-free',
+      messages: [{ role: 'user', content: 'reuse, managed tools' }], tools,
+    });
+    expect(reusePayload(events)).toMatchObject({ provider: 'openwop-free', inputTokens: 1200, outputTokens: 5, cacheReadTokens: 900 });
+    expect(reusePayload(events)).not.toHaveProperty('cacheHit');
   });
 });

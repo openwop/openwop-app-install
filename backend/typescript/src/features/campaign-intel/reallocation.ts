@@ -624,3 +624,10 @@ export async function erasePlanCreators(tenantId: string, forms: ReadonlySet<str
 export async function __clearReallocationPlans(): Promise<void> {
   await plans.__clear();
 }
+
+/** ADR 1227 P5 (PRV-7) — the budget reallocation plans. Keys begin with `${tenantId}::` and each row's
+ *  tenant is re-checked. Read only. */
+export async function exportReallocationPlans(tenantId: string): Promise<ReallocationPlan[]> {
+  if (!tenantId) return [];
+  return (await plans.listByPrefix(`${tenantId}::`)).filter((r) => r.tenantId === tenantId);
+}

@@ -42,6 +42,7 @@ export function EmailTemplateDetailPage(): JSX.Element {
   const { templateId = '' } = useParams<{ templateId: string }>();
   const navigate = useNavigate();
   const access = useFeatureAccess('email');
+  const comments = useFeatureAccess('comments'); // ADR-1307 D1
 
   const [searchParams] = useSearchParams();
   const [orgId, setOrgId] = useState(searchParams.get('org') ?? '');
@@ -204,6 +205,7 @@ export function EmailTemplateDetailPage(): JSX.Element {
         actions={
           <>
             {backLink}
+            {comments.enabled && templateId ? <Link className="btn secondary" to={`/comments?${new URLSearchParams({ orgId, resourceType: 'email.template', resourceId: templateId }).toString()}`}>{t('openComments')}</Link> : null}
             <Button variant="danger" onClick={() => void remove()}><TrashIcon size={14} /> {t('common:delete')}</Button>
             {/* §4.5 rule 4 — THE action on this page. */}
             <Button variant="accent-solid" disabled={busy || smsSaveBlocked} onClick={() => void save()}><SaveIcon size={14} /> {t('common:save')}</Button>

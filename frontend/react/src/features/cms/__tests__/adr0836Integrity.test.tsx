@@ -49,6 +49,12 @@ describe('ADR 0836 — refusal copy', () => {
 
   it('a publish blocker names the [TODO] markers', () => {
     expect(cmsErrorInfo(new CmsApiError('x', 'validation_error', 422, { reason: 'publish_blocked' }))).toEqual({ key: 'errPublishBlocked' });
+    const refused = (blockers: unknown[], more = {}): unknown => cmsErrorInfo(new CmsApiError('x', 'validation_error', 422, { reason: 'publish_blocked', blockers, ...more }));
+    const [own, shared] = [{ rule: 'todo', sectionId: 'a', name: 'Prices', locale: 'es' }, { rule: 'todo', sectionId: 'b', name: 'Footer', sharedSectionId: 'sh' }];
+    expect(refused([own])).toEqual({ key: 'errPublishBlockedAt', options: { places: '“Prices” (español)' } });
+    expect(refused([shared])).toEqual({ key: 'errPublishBlockedShared', options: { shared: '“Footer”' } });
+    expect(refused([own, shared])).toEqual({ key: 'errPublishBlockedBoth', options: { places: '“Prices” (español)', shared: '“Footer”' } });
+    expect(refused([shared], { pageTitle: 'Home' })).toEqual({ key: 'errSharedHasNotes', options: { shared: '“Footer”', title: 'Home' } });
     expect(cmsErrorInfo(new CmsApiError('x', 'validation_error', 400, {}))).toBeNull();
   });
 });

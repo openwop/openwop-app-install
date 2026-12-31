@@ -38,15 +38,20 @@ import { getPage } from '../cms/cmsService.js';
 import { getMarketingEvent } from '../webinars/entities/marketingEvent.js';
 import { getForm } from '../forms/formsService.js';
 import { getDomain, isServingDomain, normalizeHostname } from '../../host/customDomains.js';
-import { STEP_OUTCOMES, type StepOutcome, type StepRule } from './funnelRouting.js';
+import { STEP_DEVICES, STEP_OUTCOMES, type StepDevice, type StepOutcome, type StepRule } from './funnelRouting.js';
+import { assertAnswerRules } from './stepForms.js';
+import { sanitizeAnswerCondition, type FieldWhen } from '../../host/formFieldConditions.js';
 import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subjectErasure.js';
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/subjectActorReattribution.js';
-import { describeStructureProblem, funnelStructureProblems } from './funnelStructure.js';
+import { describeStructureProblem, funnelStructureProblems, type FunnelStructureProblem } from './funnelStructure.js';
+import { createLogger } from '../../observability/logger.js';
+
+const log = createLogger('funnels.service');
 
 const nowIso = (): string => new Date().toISOString();
-const MAX = { name: 200, slug: 80, stepName: 120, steps: 20, perOrg: 200, rulesPerStep: 10, utm: 200, variants: 4, variantKey: 40, stepId: 100 } as const;
+const MAX = { name: 200, slug: 80, stepName: 120, steps: 20, perOrg: 200, rulesPerStep: 10, answersPerRule: 5, utm: 200, variants: 4, variantKey: 40, stepId: 100 } as const;
 
 export const FUNNEL_STEP_KINDS = ['landing', 'optin', 'sales', 'checkout', 'upsell', 'downsell', 'thankyou', 'webinar', 'application'] as const;
 /** ADR 0948 D4 — kinds whose routing outcome the SERVER derives (never the visitor). */
@@ -71,6 +76,10 @@ export interface FunnelStep {
   /** Phase 2 — conditional next-step rules (pure evaluation, funnelRouting.ts);
    *  absent ⇒ sequential. `goto` validated against sibling stepIds at write. */
   routing?: StepRule[];
+  /** ADR-1326 D1 — the sibling step a visitor goes to instead while THIS step's page is
+   *  not published. Absent: the next step in order, or, for a step that is never skipped
+   *  (`NEVER_SKIPPED_STEP_KINDS`), nowhere. Refused on a checkout. */
+  whenUnavailable?: string;
   /** Phase 4 — per-step split test (the ADR 0236 model on funnel steps):
    *  variants bind CMS pages; `pageId: null` = the HOLDOUT (this step's own
    *  page). Assignment = the SHARED salted sticky bucketer with the
@@ -300,13 +309,31 @@ function coerceKind(v: unknown): FunnelStepKind {
   throw new OpenwopError('validation_error', `step.kind must be one of: ${FUNNEL_STEP_KINDS.join(', ')}`, 400, { field: 'steps' });
 }
 
+/** ADR-1326 D1 — one condition on an answer: the forms grammar, with a bounded value.
+ *  That the step's form asks the question is checked once the steps are whole
+ *  (`assertAnswerRules`). */
+function coerceAnswer(raw: unknown): FieldWhen {
+  const left = raw && typeof raw === 'object' && 'left' in raw && typeof raw.left === 'string' ? raw.left : '';
+  const c = sanitizeAnswerCondition(raw, 'rule answers', new Set([left.replace(/^fields\./, '')]));
+  if (c.type === 'truthy' || c.type === 'falsy') return c;
+  // Kept as text: the editor and the comparison both read a number as the text of it.
+  if (typeof c.right === 'number' && Number.isFinite(c.right)) return { ...c, right: String(c.right) };
+  const ok = typeof c.right === 'boolean' || (typeof c.right === 'string' && c.right.trim() !== '' && c.right.length <= MAX.utm);
+  if (!ok) throw new OpenwopError('validation_error', `A rule by answer needs a value to compare with (up to ${MAX.utm} characters).`, 400, { field: 'steps' });
+  return c;
+}
+
 /** One routing rule, bounds + vocabulary checked (goto membership is a second pass). */
 function coerceRule(raw: unknown): StepRule {
   const o = (raw ?? {}) as { when?: unknown; goto?: unknown };
   const goto = typeof o.goto === 'string' ? o.goto.trim() : '';
   if (!goto) throw new OpenwopError('validation_error', 'Every routing rule needs a goto stepId.', 400, { field: 'steps' });
   if (o.when === undefined) return { goto };
-  const w = (o.when ?? {}) as { outcome?: unknown; utm?: unknown };
+  const w = (o.when ?? {}) as { outcome?: unknown; utm?: unknown; answers?: unknown; device?: unknown };
+  // ADR-1326 D1 — a part this server does not know is refused: dropping it would leave a
+  // rule that matches more visitors than its author meant, up to all of them.
+  const unknown = Object.keys(w).find((k) => !['outcome', 'utm', 'answers', 'device'].includes(k));
+  if (unknown !== undefined) throw new OpenwopError('validation_error', `A routing rule has no condition called "${unknown.slice(0, 40)}".`, 400, { field: 'steps' });
   const when: StepRule['when'] = {};
   if (w.outcome !== undefined) {
     if (!(STEP_OUTCOMES as readonly string[]).includes(String(w.outcome))) {
@@ -321,7 +348,21 @@ function coerceRule(raw: unknown): StepRule {
     if (!key || !value) throw new OpenwopError('validation_error', 'A utm rule needs key and value.', 400, { field: 'steps' });
     when.utm = { key, value };
   }
-  if (when.outcome === undefined && when.utm === undefined) return { goto };
+  if (w.answers !== undefined) {
+    if (!Array.isArray(w.answers) || w.answers.length < 1 || w.answers.length > MAX.answersPerRule) {
+      throw new OpenwopError('validation_error', `rule answers must be a list of 1 to ${MAX.answersPerRule} conditions.`, 400, { field: 'steps' });
+    }
+    when.answers = w.answers.map(coerceAnswer);
+  }
+  if (w.device !== undefined) {
+    const named: unknown[] = Array.isArray(w.device) ? w.device : [];
+    const device = STEP_DEVICES.filter((d: StepDevice) => named.includes(d));
+    if (device.length === 0 || named.some((d) => !(STEP_DEVICES as readonly unknown[]).includes(d))) {
+      throw new OpenwopError('validation_error', `rule device must be a list of: ${STEP_DEVICES.join(', ')}`, 400, { field: 'steps' });
+    }
+    when.device = device;
+  }
+  if (Object.keys(when).length === 0) return { goto };
   return { when, goto };
 }
 
@@ -483,7 +524,7 @@ async function coerceSteps(tenantId: string, orgId: string, raw: unknown): Promi
   if (raw.length > MAX.steps) throw new OpenwopError('validation_error', `A funnel may have at most ${MAX.steps} steps.`, 400, { field: 'steps' });
   const steps: FunnelStep[] = [];
   for (const item of raw) {
-    const o = (item ?? {}) as { stepId?: unknown; kind?: unknown; pageId?: unknown; name?: unknown; routing?: unknown; offer?: unknown; webinar?: unknown; application?: unknown };
+    const o = (item ?? {}) as { stepId?: unknown; kind?: unknown; pageId?: unknown; name?: unknown; routing?: unknown; offer?: unknown; webinar?: unknown; application?: unknown; whenUnavailable?: unknown };
     const kind = coerceKind(o.kind);
     const pageId = typeof o.pageId === 'string' ? o.pageId.trim() : '';
     if (!pageId) throw new OpenwopError('validation_error', 'Every step needs a pageId.', 400, { field: 'steps' });
@@ -504,12 +545,18 @@ async function coerceSteps(tenantId: string, orgId: string, raw: unknown): Promi
       routing = o.routing.map(coerceRule);
       if (routing.length === 0) routing = undefined;
     }
+    const { whenUnavailable: rawFallback } = o;
+    if (rawFallback !== undefined && rawFallback !== null && typeof rawFallback !== 'string') throw new OpenwopError('validation_error', 'whenUnavailable must be a stepId.', 400, { field: 'steps' });
+    const whenUnavailable = rawFallback?.trim();
+    // A visitor sent round an unpublished checkout would reach what follows a purchase
+    // without one, so a checkout has no way round it at all.
+    if (whenUnavailable && kind === 'checkout') throw new OpenwopError('validation_error', 'A checkout step cannot be skipped, so it takes no whenUnavailable step.', 400, { field: 'steps', reason: 'checkout_not_skippable' });
     const offer = await coerceOffer(tenantId, orgId, kind, o.offer);
     const webinar = await coerceWebinarBinding(tenantId, orgId, kind, o.webinar);
     const application = await coerceApplicationBinding(tenantId, orgId, kind, o.application);
     steps.push({
       stepId: typeof o.stepId === 'string' && o.stepId.trim() ? o.stepId.trim() : randomUUID(),
-      kind, pageId, ...(name ? { name } : {}), ...(position ? { position } : {}), ...(routing ? { routing } : {}), ...(offer ? { offer } : {}),
+      kind, pageId, ...(name ? { name } : {}), ...(position ? { position } : {}), ...(routing ? { routing } : {}), ...(whenUnavailable ? { whenUnavailable } : {}), ...(offer ? { offer } : {}),
       ...(webinar ? { webinar } : {}), ...(application ? { application } : {}),
     });
   }
@@ -517,6 +564,9 @@ async function coerceSteps(tenantId: string, orgId: string, raw: unknown): Promi
   if (ids.size !== steps.length) throw new OpenwopError('validation_error', 'Duplicate stepId in steps.', 400, { field: 'steps' });
   // Second pass: every goto must reference a sibling step (no dangling routes).
   for (const s of steps) {
+    if (s.whenUnavailable !== undefined && (s.whenUnavailable === s.stepId || !ids.has(s.whenUnavailable))) {
+      throw new OpenwopError('validation_error', `whenUnavailable must name another step of this funnel: ${s.whenUnavailable}`, 400, { field: 'steps' });
+    }
     for (const rule of s.routing ?? []) {
       if (!ids.has(rule.goto)) {
         throw new OpenwopError('validation_error', `Routing rule goto references an unknown step: ${rule.goto}`, 400, { field: 'steps' });
@@ -596,9 +646,11 @@ export async function createFunnelReporting(input: FunnelCreateInput): Promise<{
   const slug = coerceSlug(input.slug, name);
   await assertSlugFree(input.tenantId, input.orgId, slug);
   const steps = await coerceSteps(input.tenantId, input.orgId, input.steps);
+  assertFirstStepFallback([], steps);
   const campaignId = await coerceCampaignId(input.tenantId, input.orgId, input.campaignId);
   const completionCta = input.completionCta === undefined || input.completionCta === null ? null : coerceCompletionCta(input.completionCta);
   const ts = nowIso();
+  await assertAnswerRules(input.tenantId, input.orgId, input.funnelId ?? '', steps);
   const funnel: Funnel = {
     funnelId: input.funnelId ?? randomUUID(), tenantId: input.tenantId, orgId: input.orgId,
     name, slug, status: 'draft', steps,
@@ -649,11 +701,13 @@ export async function cloneFunnel(tenantId: string, orgId: string, funnelId: str
   }
   if (!slug) throw new OpenwopError('conflict', 'Could not find a free address for the copy. Rename a funnel and try again.', 409, { reason: 'clone_slug_exhausted' });
   const newId = new Map(source.steps.map((s) => [s.stepId, randomUUID()]));
-  const steps = source.steps.map((s) => ({
+  const steps = source.steps.map((s, ix) => ({
     stepId: newId.get(s.stepId)!, kind: s.kind, pageId: s.pageId,
     ...(s.name ? { name: s.name } : {}),
     ...(s.position ? { position: { ...s.position } } : {}),
     ...(s.routing ? { routing: s.routing.map((r) => ({ ...r, goto: newId.get(r.goto) ?? r.goto })) } : {}),
+    // A first step's leftover fallback is not copied: a new funnel may not have one.
+    ...(s.whenUnavailable && ix > 0 ? { whenUnavailable: newId.get(s.whenUnavailable) ?? s.whenUnavailable } : {}),
     ...(s.offer ? { offer: s.offer } : {}),
     ...(s.webinar ? { webinar: s.webinar } : {}),
     ...(s.application ? { application: s.application } : {}),
@@ -683,7 +737,9 @@ export interface FunnelUpdateInput {
 function carryOffers(prev: FunnelStep[], next: FunnelStep[], raw: unknown): FunnelStep[] {
   // ADR 0948 D4 — the same rule for the webinar and application bindings: an editor
   // that does not know a field must not delete it by omission.
-  const CARRIED = ['offer', 'webinar', 'application'] as const;
+  // ADR-1326 D1 — and for `whenUnavailable`, unless the step it names is gone.
+  const CARRIED = ['offer', 'webinar', 'application', 'whenUnavailable'] as const;
+  const kept = new Set(next.map((st) => st.stepId));
   const provided = new Map<string, Set<string>>(CARRIED.map((k) => [k, new Set<string>()]));
   if (Array.isArray(raw)) {
     for (const item of raw) {
@@ -699,6 +755,7 @@ function carryOffers(prev: FunnelStep[], next: FunnelStep[], raw: unknown): Funn
     let out = st;
     for (const k of CARRIED) {
       if (provided.get(k)!.has(st.stepId) || before[k] === undefined) continue;
+      if (k === 'whenUnavailable' && !kept.has(before[k]!)) continue;
       out = { ...out, [k]: before[k] };
     }
     return out;
@@ -735,6 +792,24 @@ function carryExperiments(prev: FunnelStep[], next: FunnelStep[]): FunnelStep[] 
   });
 }
 
+/**
+ * ADR-1326 D1 — visitors enter at the first step, before any routing, so a fallback set
+ * there would not be used when they arrive. A new or changed one is refused. One the step
+ * already had (it was moved up, or the step before it was removed) may stay and be cleared.
+ */
+function assertFirstStepFallback(prev: readonly FunnelStep[], next: readonly FunnelStep[]): void {
+  const first = next[0];
+  if (!first?.whenUnavailable || prev.find((s) => s.stepId === first.stepId)?.whenUnavailable === first.whenUnavailable) return;
+  throw new OpenwopError('validation_error', 'The first step cannot name a step to use while its page is not published (whenUnavailable): visitors enter there, so it would not be used. Clear it.', 400, { field: 'steps', reason: 'first_step_no_fallback' });
+}
+
+/** Refuse steps with a structure problem the caller will not accept, naming each one. */
+function assertRoutable(steps: readonly FunnelStep[], refuses: (p: FunnelStructureProblem) => boolean, lead: string): void {
+  const broken = funnelStructureProblems(steps).filter(refuses);
+  if (broken.length === 0) return;
+  throw new OpenwopError('validation_error', `${lead} ${broken.map((p) => describeStructureProblem(p, steps)).join(' ')}`, 400, { field: 'steps', reason: 'funnel_structure', problems: broken });
+}
+
 export async function updateFunnel(tenantId: string, orgId: string, funnelId: string, input: FunnelUpdateInput): Promise<Funnel | null> {
   const f = await getFunnel(tenantId, orgId, funnelId);
   if (!f) return null;
@@ -761,6 +836,7 @@ export async function updateFunnel(tenantId: string, orgId: string, funnelId: st
     }
   }
   if (input.steps !== undefined) next.steps = carryPositions(f.steps, carryOffers(f.steps, carryExperiments(f.steps, await coerceSteps(tenantId, orgId, input.steps)), input.steps), input.steps);
+  if (input.steps !== undefined) assertFirstStepFallback(f.steps, next.steps);
   if (input.campaignId !== undefined) {
     const campaignId = await coerceCampaignId(tenantId, orgId, input.campaignId);
     if (campaignId) next.campaignId = campaignId; else delete next.campaignId;
@@ -769,7 +845,15 @@ export async function updateFunnel(tenantId: string, orgId: string, funnelId: st
   // client-settlement guard runs, so adding a checkout to a published funnel
   // cannot route around the publish check (every lane — route, surface, node,
   // agent tool — writes through here).
-  if (f.status === 'published' && input.steps !== undefined) await assertClientSettlement(tenantId, orgId, next.steps);
+  if (input.steps !== undefined) await assertAnswerRules(tenantId, orgId, funnelId, next.steps);
+  if (f.status === 'published' && input.steps !== undefined) {
+    // ADR-1326 D1 — same reason: a live edit must not put a rule by answer between a
+    // checkout and an offer. `currentOfferStep` cannot follow it, so the buyer would be
+    // sent to an offer the server then refuses. The other structure problems still wait
+    // for the next publish, as before.
+    assertRoutable(next.steps, (p) => p.kind === 'answer_before_offer', 'This funnel is live, so its routing must stay valid.');
+    await assertClientSettlement(tenantId, orgId, next.steps);
+  }
   if (input.primaryHostname !== undefined) {
     const host = await coercePrimaryHostname(tenantId, orgId, input.primaryHostname);
     if (host) next.primaryHostname = host; else delete next.primaryHostname;
@@ -833,6 +917,8 @@ export function funnelPublishDigest(f: Funnel): string {
     steps: f.steps.map((st) => ({
       stepId: st.stepId, kind: st.kind, pageId: st.pageId, name: st.name ?? null, routing: st.routing ?? null, offer: st.offer ?? null,
       webinar: st.webinar ?? null, application: st.application ?? null,
+      // ADR-1326 D1 — only when set, so every digest pinned before it is unchanged.
+      ...(st.whenUnavailable ? { whenUnavailable: st.whenUnavailable } : {}),
       experiment: st.experiment ? { status: st.experiment.status, variants: st.experiment.variants } : null,
     })),
     campaignId: f.campaignId ?? null,
@@ -851,13 +937,17 @@ export function publicFunnelHead(f: Funnel): { slug: string; name: string; resum
   return { slug: f.slug, name: f.name, ...(f.resumeLinks ? { resumeLinks: true as const } : {}) };
 }
 
+/** Does this step's own page exist and is it published? */
+export async function stepPagePublished(tenantId: string, orgId: string, step: Pick<FunnelStep, 'pageId'>): Promise<boolean> {
+  return (await getPage(tenantId, orgId, step.pageId))?.status === 'published';
+}
+
 /** Step pages that are not published (a funnel step serves its page publicly only
  *  when the page is published — `publicFunnelStep` 404s a draft page). */
 export async function unpublishedStepPages(tenantId: string, orgId: string, f: Funnel): Promise<string[]> {
   const out: string[] = [];
   for (const st of f.steps) {
-    const page = await getPage(tenantId, orgId, st.pageId);
-    if (!page || page.status !== 'published') out.push(st.pageId);
+    if (!(await stepPagePublished(tenantId, orgId, st))) out.push(st.pageId);
   }
   return [...new Set(out)];
 }
@@ -898,13 +988,12 @@ export async function assertFunnelPublishable(tenantId: string, orgId: string, f
       throw new OpenwopError('validation_error', 'An application step needs a form of this organization.', 400, { field: 'steps', stepId: st.stepId });
     }
   }
+  // ADR-1326 D1 — a page or form edited since the rule was written may no longer ask it.
+  await assertAnswerRules(tenantId, orgId, f.funnelId, f.steps);
   // FUN-06 — a step no visitor can reach, or one no visitor can leave, is a mistake in
   // every case (`funnelStructure.ts` reports only what is certain), so it is refused
   // here and named, for a person and for the approval lane alike.
-  const broken = funnelStructureProblems(f.steps).filter((p) => p.blocksPublish);
-  if (broken.length > 0) {
-    throw new OpenwopError('validation_error', `Fix the funnel's routing before publishing. ${broken.map((p) => describeStructureProblem(p, f.steps)).join(' ')}`, 400, { field: 'steps', reason: 'funnel_structure', problems: broken });
-  }
+  assertRoutable(f.steps, (p) => p.blocksPublish, "Fix the funnel's routing before publishing.");
   if (opts.requirePublishedPages) {
     const missing = await unpublishedStepPages(tenantId, orgId, f);
     if (missing.length > 0) {
@@ -973,6 +1062,13 @@ export async function deleteFunnel(tenantId: string, orgId: string, funnelId: st
   // funnelStats imports this module, so a static edge back would cycle.
   const { deleteFunnelStats } = await import('./funnelStats.js');
   await deleteFunnelStats(tenantId, orgId, funnelId);
+  // ADR-1307 D1 — its comment threads (dynamic for the same reason). Best-effort, never silent.
+  try {
+    const { pruneFunnelComments } = await import('./commentTarget.js');
+    await pruneFunnelComments(tenantId, funnelId);
+  } catch (err) {
+    log.warn('comment_thread_cascade_failed', { resourceType: 'funnels.funnel', funnelId, error: err instanceof Error ? err.message : String(err) });
+  }
   // ADR 1326 D2 — the visitors' kept places in it (dynamic for the same reason).
   const { deleteFunnelVisits } = await import('./funnelVisits.js');
   await deleteFunnelVisits(tenantId, funnelId);

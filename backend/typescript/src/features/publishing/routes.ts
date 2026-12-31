@@ -64,6 +64,7 @@ import { lastPageChecks, runPageChecks } from './pageChecks.js';
 import { pageMarkdown } from './sectionMarkdown.js';
 import { sendError } from '../../middleware/errorEnvelope.js';
 import { boundSiteOf, boundSiteOrigin } from '../../host/boundSite.js';
+import { countAiCrawler, countAtCanonical } from '../../host/traffic/aiCrawlers.js';
 import { askedPath, sendSiteRedirect, siteRedirectFor, typedPath } from '../../host/siteRedirects.js';
 import { listPagesOf } from '../../host/contentDataSources.js';
 import { PUBLIC_FORM_SECTION_PARAM, publicFormPort, type PublicFormOutcome, type PublicFormPlacement } from '../../host/publicFormPort.js';
@@ -362,6 +363,8 @@ export function registerPublishingRoutes(deps: RouteDeps): void {
       res.setHeader('Cache-Control', visitor ? 'private, no-store' : out.hasForm ? 'private, no-cache' : publicPageCacheControl());
       // ADR 1015 — CSP always; the visitor runtime only on a bound host whose
       // workspace turned it on.
+      const origin = boundSiteOrigin(res);
+      if (origin) countAtCanonical(res, out.html, origin); // ADR 1377 item 19
       await sendPrerenderHtml(res, out.html, out.experiment);
     } catch (err) {
       // ADR 1315 D3 — no page here: the site may have a redirect saved for the address.
@@ -546,6 +549,12 @@ const logDocServe = (outcome: string): void => {
   if (t.emit) log.info('publishing_doc_serve', { outcome, suppressed: t.suppressed });
 };
 
+/** ADR 1377 item 19 — count an AI crawler that gets a PAGE on the app's own address, as the
+ *  host guard does on a customer's. Not one that gets the empty app shell. */
+function countOnOwnAddress(req: Request, res: Response, siteOrg: string): void {
+  countAiCrawler(req, res, () => getOrg(siteOrg), req.path);
+}
+
 /**
  * A platform-origin document door (ADR 0384 Phase 4; exported by ADR 1057 D1 so
  * the docs feature's `/docs` doors are the SAME door, not a copy). The org is
@@ -598,6 +607,7 @@ export function platformDocumentDoor(slugOf: (req: Request) => string, opts: Doc
           logDocServe('bot_prerender');
           if (admission.locale) res.setHeader('Content-Language', admission.locale);
           setPrerenderSecurityHeaders(res);
+          countOnOwnAddress(req, res, siteOrg);
           res.type('html').send(renderDynamicText(admission.html)); // ADR 1351: defaults only, no runtime here
           return;
         }
@@ -606,6 +616,8 @@ export function platformDocumentDoor(slugOf: (req: Request) => string, opts: Doc
           logDocServe('bot_prerender');
           res.setHeader('Content-Language', out.locale);
           setPrerenderSecurityHeaders(res); // ADR 1015 D7 (no runtime: not a bound host)
+          countOnOwnAddress(req, res, siteOrg);
+          countAtCanonical(res, out.html, publicBaseUrl(req).replace(/\/+$/, ''));
           res.type('html').send(renderDynamicText(out.html)); // ADR 1351
           return;
         }

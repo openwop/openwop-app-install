@@ -56,7 +56,8 @@ vi.mock('../cmsClient.js', () => {
     PAGE_STATUSES: ['draft', 'in_review', 'published', 'archived'],
     SYSTEM_SITE_ORG: 'host-site',
     assetUrl: (token: string) => `/asset/${token}`,
-    listOrgs: vi.fn(async () => [{ orgId: 'o1', name: 'Org One' }]),
+    listOrgs: vi.fn(async () => { throw new Error('a translator sees every site their right may be in'); }),
+    listTranslatorOrgs: vi.fn(async () => [{ orgId: 'o1', name: 'Org One' }]),
     listPages: vi.fn(async () => [page]),
     getDesignPolicy: async () => ({ designersOnly: false, lockStructure: false, mayDesign: true, mayManage: true }),
     getLanguageSettings: vi.fn(async () => ({ baseLocale: 'en', supportedLocales: ['es', 'fr'], autoTranslateOnPublish: false })),
@@ -133,6 +134,7 @@ describe('translator surface — no grant (fail-closed presentation)', () => {
     seams.myGrant = null;
     renderTranslator();
     await waitFor(() => expect(screen.getByText(/No translator access/i)).toBeTruthy());
+    expect(screen.getByRole('link', { name: 'Look at the website’s pages' }).getAttribute('href')).toBe('/cms?org=o1');
     // No page list, no create control.
     expect(screen.queryByText('Landing Page')).toBeNull();
     expect(screen.queryByPlaceholderText(/new page title/i)).toBeNull();

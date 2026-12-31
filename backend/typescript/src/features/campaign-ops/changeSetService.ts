@@ -210,3 +210,12 @@ export async function eraseChangeSetCreators(tenantId: string, forms: ReadonlySe
   }
   return n;
 }
+
+/** ADR 1227 P5 (PRV-7) — the change sets, through each store's tenant index with the tenant
+ *  re-checked on every row. Read only. */
+export async function exportChangeSetRows(tenantId: string): Promise<{ changeSets: ChangeSet[] }> {
+  if (!tenantId) return { changeSets: [] };
+  return {
+    changeSets: (await changeSets.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId),
+  };
+}

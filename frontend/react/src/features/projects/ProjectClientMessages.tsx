@@ -9,11 +9,13 @@
  */
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Link } from 'react-router-dom';
 import { Button } from '../../ui/Button.js';
 import { TextareaField } from '../../ui/Field.js';
 import { InlineState } from '../../ui/InlineState.js';
 import { Notice } from '../../ui/Notice.js';
 import { formatDate } from '../../i18n/format.js';
+import { isInternalHref } from '../../lib/internalHref.js';
 import type { Project } from './projectsClient.js';
 import { ClientAccessError, listClientThreads, replyToClient, type ClientThread } from './projectClientAccessClient.js';
 
@@ -79,6 +81,12 @@ function ThreadCard({ projectId, thread, canWrite, onSent }: { projectId: string
             <div className="muted u-fs-12">
               {e.author.kind === 'collaborator' ? e.author.label : t('clientMessagesFromFirm')} · {formatDate(e.createdAt)}
             </div>
+            {e.about ? (
+              <div className="muted u-fs-12">
+                {t('clientMessagesAbout')}{' '}
+                {e.about.href && isInternalHref(e.about.href) ? <Link to={e.about.href}>{e.about.label}</Link> : e.about.label}
+              </div>
+            ) : null}
             <p className="u-m-0 u-fs-13 u-prewrap">{e.text}</p>
           </li>
         ))}

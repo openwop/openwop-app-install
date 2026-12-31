@@ -39,6 +39,7 @@ import {
   listOrgs,
   listRoles,
   listTeams,
+  updateCustomRole,
   updateGroup,
   updateMember,
 } from '../client/accessClient.js';
@@ -104,9 +105,18 @@ export function useOrgsController() {
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [draftGroupMembers, setDraftGroupMembers] = useState<Set<string>>(new Set());
 
-  // Create-custom-role form.
+  // Custom-role form: creates a role, or changes `editingRole` when one is open.
   const [roleName, setRoleName] = useState('');
   const [roleScopes, setRoleScopes] = useState<Set<string>>(new Set());
+  const [editingRole, setEditingRole] = useState<CustomRole | null>(null);
+  // Counts each opening and closing of the form, so a slow save closes only its own.
+  const roleFormUse = useRef(0);
+  const resetRoleForm = useCallback(() => {
+    roleFormUse.current += 1;
+    setEditingRole(null);
+    setRoleName('');
+    setRoleScopes(new Set());
+  }, []);
 
   // "View as member" enforcement seam: when set, the client sends
   // x-openwop-act-as and the backend enforces that member's scopes. viewScopes
@@ -191,6 +201,9 @@ export function useOrgsController() {
     }
     if (selectedOrgId && orgs.some((o) => o.orgId === selectedOrgId)) void loadOrgDetail(selectedOrgId);
   }, [selectedOrgId, orgs, loadOrgDetail]);
+
+  // A role belongs to one org, so a half-made edit does not follow to the next one.
+  useEffect(resetRoleForm, [selectedOrgId, resetRoleForm]);
 
   // Switching orgs resets the "view as" lens — members are org-scoped, so a
   // lens from another org would be confusing. Back to owner (full access).
@@ -478,13 +491,29 @@ export function useOrgsController() {
   const assignableScopes: string[] = assignableScopesFor(roles);
 
   // ── Custom-role actions ──
-  const onCreateRole = async (e: React.FormEvent) => {
+  const startEditRole = (r: CustomRole) => {
+    roleFormUse.current += 1;
+    setEditingRole(r);
+    setRoleName(r.name);
+    setRoleScopes(new Set(r.scopes));
+  };
+
+  const onSubmitRole = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedOrgId || !roleName.trim() || roleScopes.size === 0) return;
+    const use = roleFormUse.current;
     try {
-      await createCustomRole(selectedOrgId, { name: roleName.trim(), scopes: [...roleScopes] });
-      setRoleName('');
-      setRoleScopes(new Set());
+      const name = roleName.trim();
+      if (editingRole) {
+        // Send only what this person changed, so a rename does not put back scopes
+        // another admin has changed since.
+        const sameScopes = roleScopes.size === new Set(editingRole.scopes).size && editingRole.scopes.every((s) => roleScopes.has(s));
+        const patch = { ...(name === editingRole.name ? {} : { name }), ...(sameScopes ? {} : { scopes: [...roleScopes] }) };
+        if (Object.keys(patch).length > 0) await updateCustomRole(selectedOrgId, editingRole.roleId, patch);
+      } else {
+        await createCustomRole(selectedOrgId, { name, scopes: [...roleScopes] });
+      }
+      if (roleFormUse.current === use) resetRoleForm();
       await loadOrgDetail(selectedOrgId);
     } catch (err) {
       fail(err);
@@ -496,6 +525,7 @@ export function useOrgsController() {
     if (!(await confirm({ title: t('confirmDeleteRole', { name: r.name }), danger: true, confirmLabel: t('common:delete') }))) return;
     try {
       await deleteCustomRole(selectedOrgId, r.roleId);
+      if (editingRole?.roleId === r.roleId) resetRoleForm();
       await loadOrgDetail(selectedOrgId);
     } catch (err) {
       fail(err);
@@ -541,6 +571,7 @@ export function useOrgsController() {
     setRoleName,
     roleScopes,
     setRoleScopes,
+    editingRole,
     viewAs,
     viewScopes,
     onCreateOrg,
@@ -569,7 +600,9 @@ export function useOrgsController() {
     assignableRoleIds,
     roleLabel,
     assignableScopes,
-    onCreateRole,
+    onSubmitRole,
+    startEditRole,
+    cancelEditRole: resetRoleForm,
     onDeleteRole,
   };
 }

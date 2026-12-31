@@ -76,6 +76,11 @@ funnel/step context), -19 (direct publish can go live with draft pages),
   `copy` then has one non-`input` port and no declared string input, so
   `toMessages` serializes `{context:{…}}` as one JSON user turn. The system
   prompt names `context.brief` and `context.product`.
+  > **CORRECTED 2026-12-22 (AGT-14):** the copy step's edge is now
+  > `context.prompt → copy.prompt`. `prompt` is the same `{context:{…}}` JSON inside an
+  > untrusted-content fence, because the brief can hold text the chat or an import took
+  > from an outside page. The node still returns `context`, unfenced, for workflow copies
+  > made before this change.
 - `optimize-step`: ported edges `funnel.funnel → propose.funnel` and
   `stats → propose.stats` (the whole outputs map).
 - `get` and `step-stats` fail typed `not_found` for an unknown funnel,

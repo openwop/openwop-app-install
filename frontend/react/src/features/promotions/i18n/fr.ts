@@ -22,7 +22,7 @@ export const messages = {
   noMatchBody: 'Aucune promotion ne correspond à votre recherche.',
   clearSearch: 'Effacer la recherche',
   noPromotionsTitle: 'Aucune promotion pour l’instant',
-  noPromotionsBody: 'Ajoutez une promotion ci-dessus : un seuil de panier, une remise produit ou un produit d’appel plafonné par un budget.',
+  noPromotionsBody: 'Ajoutez une promotion : un seuil de panier, une remise produit ou un produit d’appel plafonné par un budget.',
 
   captionPromotions: 'Promotions',
   colName: 'Nom',

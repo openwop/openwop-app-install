@@ -9,7 +9,11 @@ import type { FrontendFeature } from '../registry.js';
 
 const DomainsPage = lazy(() => import('./DomainsPage.js').then((m) => ({ default: m.DomainsPage })));
 
+const SiteStylesPage = lazy(() => import('./SiteStylesPage.js').then((m) => ({ default: m.SiteStylesPage })));
+
 const routes: FeatureRoute[] = [
+  // ADR 1377 item 8 — reached from the CMS page's header. Its read route asks `workspace:read`.
+  { path: '/cms/styles', element: <SiteStylesPage />, tier: 'admin', archetype: 'admin', opensFor: 'workspace:read' },
   {
     path: '/domains',
     element: <DomainsPage />,

@@ -67,8 +67,10 @@ describe('cleanSiteNav featured (ADR 1062 D2)', () => {
     expect(cleanSiteNav({ featured: { eyebrow: ' New film ', title: ' Whose agent is it? ', meta: '3:57', href: '#whose-agent' } }))
       .toEqual({ featured: { eyebrow: 'New film', title: 'Whose agent is it?', meta: '3:57', href: '#whose-agent' } });
     expect(cleanSiteNav({ featured: { title: 'Film', href: '/p/film' } })).toEqual({ featured: { title: 'Film', href: '/p/film' } });
-    expect(cleanSiteNav({ featured: { title: 'T'.repeat(200), eyebrow: 'E'.repeat(99), meta: 'M'.repeat(99) } })?.featured)
-      .toEqual({ title: 'T'.repeat(60), eyebrow: 'E'.repeat(30), meta: 'M'.repeat(20) });
+    for (const [k, max] of [['title', 60], ['eyebrow', 30], ['meta', 20]] as const) {
+      expect(cleanSiteNav({ featured: { title: 'T', [k]: 'x'.repeat(max) } })?.featured).toMatchObject({ [k]: 'x'.repeat(max) });
+      expect(() => cleanSiteNav({ featured: { title: 'T', [k]: 'x'.repeat(max + 1) } })).toThrow(new RegExp(`at most ${max}`));
+    }
     // An empty href is the default (the page itself), not a refusal.
     expect(cleanSiteNav({ featured: { title: 'Film', href: '' } })).toEqual({ featured: { title: 'Film' } });
   });

@@ -244,7 +244,7 @@ describe('publishChecks', () => {
 // page submitted by an agent or through the API. Both sides answer ONE case table.
 interface SharedCase {
   name: string; page: Pick<Page, 'title' | 'slug' | 'sections'>; resolvedSections: Page['sections']; seo: { metaDescription?: string };
-  baseLocale: string; locales: string[]; formStates: Record<string, FormSectionState>; sitePages: Pick<Page, 'slug' | 'status' | 'title'>[]; measured: boolean;
+  baseLocale: string; locales: string[]; formStates: Record<string, FormSectionState>; sitePages: Pick<Page, 'slug' | 'status' | 'title'>[]; redirectsFrom?: string[]; measured: boolean; livePictures?: string[];
   expected: Record<string, unknown>[];
 }
 const SHARED = (JSON.parse(readFileSync(join(process.cwd(), '../../backend/typescript/test/fixtures/page-check-cases.json'), 'utf8')) as { cases: SharedCase[] }).cases;
@@ -253,8 +253,16 @@ const serverLevel = (c: PublishCheck): string => (c.level === 'block' ? 'fix' : 
 
 describe('the server and the editor give the same answers', () => {
   it.each(SHARED.map((c) => [c.name, c] as const))('%s', (_name, c) => {
-    const checks = publishChecks({ ...page(), ...c.page }, { noindex: false, ...c.seo }, { ...c, formStates: new Map(Object.entries(c.formStates)) });
+    const checks = publishChecks({ ...page(), ...c.page }, { noindex: false, ...c.seo }, { ...c, livePictures: new Set(c.livePictures), formStates: new Map(Object.entries(c.formStates)) });
     expect(checks.map((x) => ({ ...x, level: serverLevel(x) }))).toEqual(c.expected);
+  });
+
+  // Sabotage: block on such a note whatever the editor knows of the live page.
+  it('on a page that is or was live, a note in a translation is a suggestion: the server knows whether readers see it', () => {
+    const c = SHARED.find((x) => x.name.includes('a note in a stored language says which'))!;
+    const { livePictures: _known, ...rest } = c;
+    const level = (extra: object): string | undefined => publishChecks({ ...page(), ...c.page }, c.seo as never, { ...rest, ...extra, formStates: new Map() }).find((x) => x.id === 'todo:c:es')?.level;
+    expect([level({}), level({ livePictures: new Set() })]).toEqual(['warn', 'block']);
   });
 
   it('every check the editor makes has a case in the shared table', () => {

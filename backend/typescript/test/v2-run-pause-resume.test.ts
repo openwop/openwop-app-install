@@ -16,26 +16,33 @@ import { createApp } from '../src/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import { bareRunId } from './support/bareRunId.js';
 
-let server: http.Server; let base = '';
+let server: http.Server; let base = ''; let store: Storage;
+/** Test lever: called with the run id just before any write of a run's metadata lands. */
+let beforeMetadataWrite: ((id: string) => Promise<void>) | undefined;
 /** Test lever: delay the executor's `status: 'paused'` write, the way production
  *  latency does, so the pause race is REPRODUCIBLE (in-process it never shows). */
 let pausedWriteDelayMs = 0;
+/** The unwrapped metadata merge, for the lever above. */
+let mergeDirectly: Storage['mergeRunMetadata'];
 /** Same lever for the `run.resumed` append: prod latency made the `:resume` 202
  *  land before it (the certification floor row read the log and missed it). */
 let resumedAppendDelayMs = 0;
 /** Runs once, right before the next execution claim reaches the store: what happens between a read and its claim. */
 let beforeClaim: (() => Promise<void>) | null = null;
-let store: Storage;
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://'; process.env.OPENWOP_AUTH_DISABLE_COOKIES = 'true'; process.env.OPENWOP_TEST_SEAM_ENABLED = 'true';
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
-  const storage = app.locals.storage as { updateRun: (id: string, patch: { status?: string }) => Promise<unknown> };
+  const storage = app.locals.storage as { updateRun: (id: string, patch: { status?: string; metadata?: unknown }) => Promise<unknown> };
+  store = app.locals.storage as Storage;
   const realUpdate = storage.updateRun.bind(storage);
   storage.updateRun = async (id, patch) => {
+    if (patch?.metadata !== undefined) await beforeMetadataWrite?.(id);
     if (patch?.status === 'paused' && pausedWriteDelayMs > 0) await new Promise((r) => setTimeout(r, pausedWriteDelayMs));
     return realUpdate(id, patch);
   };
-  store = app.locals.storage as Storage;
+  const realMerge = store.mergeRunMetadata.bind(store);
+  mergeDirectly = realMerge;
+  store.mergeRunMetadata = async (id, patch, opts) => { await beforeMetadataWrite?.(id); return realMerge(id, patch, opts); };
   const realClaim = store.claimRunExecution.bind(store);
   store.claimRunExecution = async (...args) => {
     const first = beforeClaim;
@@ -129,6 +136,35 @@ describe('pause', () => {
       await cancel(id);
     }
     } finally { pausedWriteDelayMs = 0; }
+  });
+  it('pause and resume keep a key another request puts on the run while they work, and clear only their own', async () => {
+    const id = await create('conformance-cancellable', { delayMs: 20000 });
+    await waitFor(id, (s) => s.status === 'running', 3000);
+    const landed: string[] = [];
+    beforeMetadataWrite = async (runId) => {
+      if (runId !== bareRunId(id)) return;
+      const key = `test.landed-${landed.length}`;
+      await mergeDirectly(runId, { [key]: true });
+      landed.push(key);
+    };
+    const kept = async (): Promise<Record<string, unknown>> => {
+      const metadata = (await store.getRun(bareRunId(id)))?.metadata ?? {};
+      expect(landed.filter((k) => metadata[k] !== true)).toEqual([]);
+      return metadata;
+    };
+    try {
+      expect((await req('POST', `/runs/${enc(id)}:pause`, { drainPolicy: 'immediate' })).status).toBe(202);
+      await waitFor(id, (x) => x.status === 'paused', 4000);
+      await expect.poll(async () => (await kept()).pauseRequest).toBeUndefined();
+      expect(landed.length).toBeGreaterThanOrEqual(3); // the request, the pause, the request's removal
+      expect(await kept()).toMatchObject({ pausedAt: expect.any(String), pausedNodeIds: expect.any(Array) });
+      const paused = landed.length;
+      expect((await req('POST', `/runs/${enc(id)}:resume`, {})).status).toBe(202);
+      expect(landed.length).toBeGreaterThan(paused);
+      const resumed = await kept();
+      for (const key of ['pauseRequest', 'pausedAt', 'pausedNodeIds']) expect(resumed).not.toHaveProperty(key);
+    } finally { beforeMetadataWrite = undefined; }
+    await cancel(id);
   });
   it('a second pause → 409 run_state_conflict with details.runStatus', async () => {
     const id = await create('conformance-cancellable', { delayMs: 20000 });

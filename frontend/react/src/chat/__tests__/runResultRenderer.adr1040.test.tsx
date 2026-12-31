@@ -23,7 +23,26 @@ let impl: (id: string) => Promise<RunArtifact[]> = async () => [];
 const calls: string[] = [];
 vi.mock('../artifacts/artifactClient.js', () => ({ listRunArtifacts: (id: string) => { calls.push(id); return impl(id); } }));
 
+// Issue 5793 — features' next steps on the card. The stubs pin the HOST's contract.
+const access = vi.hoisted(() => ({ off: new Set<string>(), locked: new Set<string>() }));
+vi.mock('../../featureToggles/FeatureAccessContext.js', async (orig) => ({
+  ...(await orig<typeof import('../../featureToggles/FeatureAccessContext.js')>()),
+  useFeatureVisible: () => (id?: string) => !id || !access.off.has(id),
+  useFeatureLocked: () => (id?: string) => !!id && access.locked.has(id),
+}));
+const pressed = vi.hoisted((): string[] => []);
+vi.mock('../../features/featureExtensions.js', async (orig) => {
+  const real = await orig<typeof import('../../features/featureExtensions.js')>();
+  const button = (label: string) => ({ run }: { run: WorkflowRunState }) => <button type="button" onClick={() => { pressed.push(`${label}:${run.runId}`); }}>{label}</button>;
+  return { ...real, featureRunResultActions: (...a: Parameters<typeof real.featureRunResultActions>) => (a.length > 0 ? real.featureRunResultActions(...a) : [
+    { featureId: 'stub-a', id: 'send', match: (run: WorkflowRunState) => run.workflowId === 'wf-draft', component: button('Send to the client') },
+    { featureId: 'stub-b', id: 'order', match: () => true, component: button('Make the order') },
+    { featureId: 'stub-c', id: 'bad-match', match: () => { throw new Error('match bug'); }, component: button('Never') },
+  ]) };
+});
+
 import { WorkflowCompletionCard } from '../WorkflowCompletionCard.js';
+import { featureRunResultActions, loadFeatureExtensions } from '../../features/featureExtensions.js';
 import { __unregisterRunResultRenderer, registerRunResultRenderer, type RunResultRendererProps } from '../lib/runResultRenderers.js';
 
 const run = (over: Partial<WorkflowRunState> = {}): WorkflowRunState => ({
@@ -122,5 +141,43 @@ describe('run result renderers', () => {
   it('refuses a duplicate id or a renderer that matches nothing', () => {
     expect(() => registerRunResultRenderer({ id: 'bookai.draft', match: { artifactTypes: ['x'] }, Component: DraftResult })).toThrow(/already registered/);
     expect(() => registerRunResultRenderer({ id: 'bookai.none', match: { artifactTypes: [] }, Component: DraftResult })).toThrow(/at least one/);
+  });
+});
+
+describe('next steps on a finished run (runResultActions, issue 5793)', () => {
+  const names = () => screen.queryAllByRole('button').map((b) => b.textContent);
+  let err: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => { access.off.clear(); access.locked.clear(); pressed.length = 0; err = vi.spyOn(console, 'error').mockImplementation(() => {}); });
+  afterEach(() => { err.mockRestore(); });
+
+  it('shows every matching step with its run; one whose match throws takes only itself away', async () => {
+    view(run()); await drain();
+    expect(names()).toEqual(['Send to the client', 'Make the order']);
+    screen.getByRole('button', { name: 'Send to the client' }).click();
+    expect(pressed).toEqual(['Send to the client:run-9']);
+    expect(screen.getByText(/completed/i)).toBeTruthy();
+    cleanup();
+    view(run({ workflowId: 'wf-other' })); await drain();
+    expect(names()).toEqual(['Make the order']);
+  });
+
+  it('follows the feature: off or plan-locked, its step is gone', async () => {
+    access.off.add('stub-a'); access.locked.add('stub-b');
+    view(run()); await drain();
+    expect(names()).toEqual([]);
+  });
+
+  it('offers nothing on a run that failed, was cancelled, or reached no final step', async () => {
+    for (const over of [{ status: 'failed' as const, error: { code: 'x', message: 'y' } }, { status: 'cancelled' as const }, { skippedTerminals: ['draft'] }]) {
+      view(run(over)); await drain();
+      expect(names(), JSON.stringify(over)).toEqual([]);
+      cleanup();
+    }
+  });
+
+  it('reads the lazy extension, stamped with its feature', async () => {
+    const action = { id: 'send', match: () => true, component: () => null };
+    const loaded = await loadFeatureExtensions([{ id: 'stub', routes: [], lazyExtensions: async () => ({ runResultActions: [action] }) }]);
+    expect(featureRunResultActions(loaded)).toEqual([{ ...action, featureId: 'stub' }]);
   });
 });

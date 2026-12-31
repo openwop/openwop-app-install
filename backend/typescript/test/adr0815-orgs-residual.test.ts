@@ -34,17 +34,18 @@
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { __hostExtStorage } from '../src/host/hostExtPersistence.js';
+import { __hostExtStorage, DurableCollection } from '../src/host/hostExtPersistence.js';
 import { getSetCookies } from './headerCookies.js';
 import {
-  createGroup, createMember, createOrg, deleteMember, getMember, getMembersWithRole, hasDistinctScopeHolder, holdsOwnerRoleInTenant, isWorkspaceMember, listGroups,
+  accessRowsOf, createCustomRole, createGroup, createMember, createOrg, deleteMember, getMember, getMembersWithRole, hasDistinctScopeHolder, holdsOwnerRoleInTenant, isWorkspaceMember, listGroups,
   assertNotDeactivated, deactivateMember, listMembers, deleteOrg, eraseSubjectAccessControl, exportSubjectAccessControl, listDeactivatedMembers, listSharedTenantOwners, rekeyMemberSubject, removeDeactivatedMembershipsOf, relationshipRoles, resolveEffectiveAccess, resolveTenantLevelScopes, resolveSubjectScopesUnion, rolesHeldInTenant, updateMember,
 } from '../src/host/accessControlService.js';
 import { getJob, jobActorIsInactive, registerJob, updateJob } from '../src/host/schedulingService.js';
+import { eraseNavigationSettingsSubject } from '../src/features/navigation-settings/service.js';
 import { registerSessionAuthority } from '../src/host/sessionAuthority.js';
 import { initHostEventDispatcher, type HostEventEnvelope } from '../src/host/hostEventDispatcher.js';
 import type { Storage } from '../src/storage/storage.js';
@@ -65,8 +66,9 @@ interface ResBody {
   members?: M[]; keys?: Array<{ keyId: string }>; key?: { keyId: string }; roles?: string[];
   user?: { userId: string }; metadata?: { actingUserId?: string; disabledReason?: string };
   details?: { reason?: string; code?: string };
+  orgs?: Array<{ orgId: string; scopes?: string[] }>;
 }
-interface Res { status: number; body: ResBody }
+interface Res { status: number; body: ResBody; tag?: string | null }
 
 function client() {
   let cookie = '';
@@ -78,7 +80,7 @@ function client() {
     });
     for (const ck of getSetCookies(res.headers) as string[]) { const m = /(__session=[^;]+)/.exec(ck); if (m) cookie = m[1]!; }
     const parsed = res.status === 204 ? undefined : ((await res.json().catch(() => undefined)) as ResBody | undefined);
-    return { status: res.status, body: parsed ?? {} };
+    return { status: res.status, body: parsed ?? {}, tag: res.headers.get('etag') };
   };
   return {
     call,
@@ -225,6 +227,203 @@ describe('ADR 0815 D1 — regressions: what must keep working', () => {
     await createMember({ orgId: a.orgId, tenantId: T, displayName: 'u', subject: 'user:r815-union', roles: ['viewer'] });
     await createMember({ orgId: b.orgId, tenantId: T, displayName: 'u', subject: 'user:r815-union', roles: ['editor'] });
     expect((await resolveSubjectScopesUnion(T, 'user:r815-union')).scopes).toContain('workspace:write');
+  });
+});
+
+// ADR 1377 item 8. Sabotage: answer `orgs` for a named member or while viewing as one; list an
+// organization the caller holds nothing in; ignore `holding`.
+describe('a person learns their own rights in each organization, and nobody else\'s', () => {
+  const effective = `${H}/access/effective`;
+  const rights = (r: Res) => Object.fromEntries((r.body.orgs ?? []).map((o) => [o.orgId, o.scopes ?? []]));
+
+  it('a role in one of two organizations names that one only, and `GET /orgs?holding=` lists that one only', async () => {
+    const T = `t-r1377-${n++}`;
+    const boss = client();
+    await signIn(boss, `r1377-boss-${n++}@acme.test`, T);
+    const mine = (await boss.post(`${H}/orgs`, { name: 'Mine' })).body.orgId!;
+    const theirs = (await boss.post(`${H}/orgs`, { name: 'Theirs' })).body.orgId!;
+    const writer = client();
+    const subject = (await writer.post(`${H}/test/login`, { email: `r1377-writer-${n++}@acme.test`, tenantId: T })).body.user!.userId;
+    expect((await writer.get(effective)).body.orgs).toEqual([]);
+    const added = await boss.post(`${H}/test/orgs/${encodeURIComponent(mine)}/members`, { displayName: 'w', subject, roles: ['editor'] });
+    expect(added.status, JSON.stringify(added.body)).toBe(201);
+
+    const own = await writer.get(effective);
+    expect(Object.keys(rights(own))).toEqual([mine]);
+    expect(rights(own)[mine]).toContain('workspace:write');
+    expect((await writer.get(`${H}/orgs?holding=workspace:read`)).body.orgs!.map((o) => o.orgId)).toEqual([mine]);
+    expect((await writer.get(`${H}/orgs?holding=host:content:publish`)).body.orgs).toEqual([]);
+    expect((await writer.get(`${H}/orgs?holding=everything`)).status).toBe(400);
+    expect((await boss.get(`${H}/orgs?holding=workspace:read`)).body.orgs!.map((o) => o.orgId)).toEqual(expect.arrayContaining([mine, theirs]));
+
+    // Asked about one organization, or about somebody else, the list is not there.
+    expect((await writer.get(`${effective}?orgId=${encodeURIComponent(mine)}`)).body.orgs).toBeUndefined();
+    const id = encodeURIComponent(added.body.memberId!);
+    for (const about of [await boss.call('GET', effective, undefined, { 'x-openwop-act-as': added.body.memberId! }), await boss.get(`${effective}?memberId=${id}`), await writer.get(`${effective}?memberId=${id}`), await boss.get(`${effective}?subject=${encodeURIComponent(subject)}`)]) {
+      expect([about.status, about.body.orgs]).toEqual([200, undefined]);
+    }
+    // Nor in another workspace.
+    const outsider = client();
+    await signIn(outsider, `r1377-out-${n++}@acme.test`);
+    expect(Object.keys(rights(await outsider.get(effective)))).not.toContain(mine);
+  });
+
+  it('in a shared workspace the workspace\'s own row and the organization\'s are told apart', async () => {
+    const { owner, ws, other, otherMember } = await fixture('viewer');
+    const sub = (await owner.post(`${H}/orgs`, { name: 'Client' })).body.orgId!;
+    expect((await owner.post(`${H}/test/orgs/${encodeURIComponent(sub)}/members`, { displayName: 'v', subject: otherMember.subject, roles: ['editor'] })).status).toBe(201);
+    const held = rights(await other.get(effective));
+    expect([held[sub]?.includes('workspace:write'), held[ws]?.includes('workspace:write')]).toEqual([true, false]);
+  });
+
+  // A client's organization with no role in it refuses even the workspace owner; `holding` says so.
+  it('`holding` lists only what the organization\'s own routes allow, for the workspace owner too', async () => {
+    const { owner, ws } = await fixture('viewer');
+    const sub = (await createOrg({ tenantId: ws, name: 'Not mine', createdBy: 'user:seed' })).orgId;
+    expect((await owner.get(`${H}/cms/orgs/${encodeURIComponent(sub)}/pages`)).status).toBe(403);
+    expect((await owner.get(`${H}/orgs`)).body.orgs!.map((o) => o.orgId)).toContain(sub);
+    expect((await owner.get(`${H}/orgs?holding=workspace:read`)).body.orgs!.map((o) => o.orgId)).toEqual([ws]);
+  });
+
+  // A personal workspace asks who its owner is (ADR 0508 correction): once for a request, not once
+  // for each organization. Sabotage: ask `isPersonalWorkspaceOwner` instead of `rows.ownsPersonal`.
+  it('in a personal workspace the owner is looked up once, however many organizations are asked about', async () => {
+    const home = `user:r1377-home-${n++}`;
+    const at = { tenantId: home, createdBy: 'user:seed' };
+    const root = await createMember({ tenantId: home, orgId: home, subject: 'user:r1377-co', displayName: 'Co', roles: ['viewer'] });
+    await createGroup({ tenantId: home, orgId: home, name: 'Owners', roles: ['owner'], memberIds: [root.memberId] });
+    await createMember({ tenantId: home, orgId: home, subject: 'user:r1377-guest', displayName: 'Guest', roles: ['editor'] });
+    const orgIds: string[] = [];
+    while (orgIds.length < 4) orgIds.push((await createOrg({ ...at, name: `Client ${n++}` })).orgId);
+    process.env.OPENWOP_DEMO_MODE = 'true';
+    const looked = vi.spyOn(DurableCollection.prototype, 'listContainingText');
+    try {
+      const rows = accessRowsOf(home, { many: true });
+      for (const orgId of orgIds) expect((await resolveEffectiveAccess(home, { subject: 'user:r1377-co', orgId, rows })).basis).toBe('tenant-owner');
+      expect(looked).toHaveBeenCalledTimes(1);
+      // Kept per person: the owner's answer is not the guest's.
+      for (const orgId of orgIds) expect((await resolveEffectiveAccess(home, { subject: 'user:r1377-guest', orgId, rows })).scopes).toEqual([]);
+    } finally { looked.mockRestore(); delete process.env.OPENWOP_DEMO_MODE; }
+  });
+
+  // Sabotage: resolve each organization from rows of its own again; read a store per organization.
+  it('the answer is the per-organization resolver\'s, and costs the same for 5 organizations and for 50', async () => {
+    const { owner, ws, ownerMember, other, otherMember } = await fixture('viewer');
+    const { c: groupie, m: groupieMember } = await joinAs(owner, ws, 'viewer');
+    const { c: plain } = await joinAs(owner, ws, 'viewer');
+    const at = { tenantId: ws, createdBy: 'user:seed' };
+    const orgIds = [ws];
+    const more = async (upTo: number): Promise<void> => { while (orgIds.length < upTo) orgIds.push((await createOrg({ ...at, name: `Client ${n++}` })).orgId); };
+    await more(5);
+    const [, one, two, three] = orgIds as [string, string, string, string];
+    const custom = await createCustomRole({ tenantId: ws, orgId: two, name: 'Reviewer', scopes: ['workspace:read', 'host:content:publish'] });
+    await createMember({ tenantId: ws, orgId: one, subject: otherMember.subject!, displayName: 'E', roles: ['editor'] });
+    await createMember({ tenantId: ws, orgId: two, subject: otherMember.subject!, displayName: 'C', roles: [custom.roleId] });
+    const bare = await createMember({ tenantId: ws, orgId: three, subject: groupieMember.subject!, displayName: 'G', roles: [] });
+    await createGroup({ tenantId: ws, orgId: three, name: 'Editors', roles: ['editor'], memberIds: [bare.memberId] });
+    await createMember({ tenantId: ws, orgId: one, subject: ownerMember.subject!, displayName: 'O', roles: ['owner'] });
+    const key = await owner.post(`${H}/developer-keys`, { name: 'one client', scopes: ['workspace:read'], orgIds: [one] });
+    expect(key.status, JSON.stringify(key.body)).toBe(201);
+
+    const shared = [accessRowsOf(ws), accessRowsOf(ws, { many: true })];
+    const inAll = async (subject: string) => Object.fromEntries((await Promise.all(orgIds.map(async (orgId) => {
+      const alone = await resolveEffectiveAccess(ws, { subject, orgId });
+      for (const rows of shared) expect(await resolveEffectiveAccess(ws, { subject, orgId, rows }), `${subject} in ${orgId}`).toEqual(alone);
+      return [orgId, alone.scopes] as const;
+    }))).filter(([, scopes]) => scopes.length > 0));
+    const theirs = await inAll(otherMember.subject!);
+    expect([Object.keys(theirs), theirs[two]]).toEqual([[ws, one, two], ['workspace:read', 'host:content:publish']]);
+    expect(rights(await other.get(effective))).toEqual(theirs);
+    const byGroup = await inAll(groupieMember.subject!);
+    expect(byGroup[three]).toContain('workspace:write');
+    expect(rights(await groupie.get(effective))).toEqual(byGroup);
+    expect(Object.keys(rights(await plain.get(effective)))).toEqual([ws]);
+    expect(await inAll('user:nobody')).toEqual({});
+    expect(await inAll(`apikey:${key.body.key!.keyId}`)).toEqual({ [one]: ['workspace:read'] });
+
+    // Counted by store and method, so a difference names the store. The spies see the whole process:
+    // the custom-domain and the two-factor steps before the route read one fixed key again when
+    // their memory runs out, and a timed job may read beside the request. The two fixed keys are left out; of
+    // the rest the smallest of three counts, which a read made for each organization is in every time.
+    const byTheClock = ['custom-domains:meta.get(version)', `governance:policy.get(${ws})`];
+    const once = async (path: string): Promise<Map<string, number>> => {
+      const methods = ['list', 'get', 'listByPrefix', 'listForTenant', 'listForTenantIndexed'] as const;
+      const spies = methods.map((m) => vi.spyOn(DurableCollection.prototype, m));
+      try {
+        expect((await other.get(path)).status).toBe(200);
+        const seen = new Map<string, number>();
+        spies.forEach((spy, at) => spy.mock.calls.forEach((args, i) => {
+          const store = `${(spy.mock.contexts[i] as unknown as { name: string }).name}.${methods[at]}`;
+          if (!byTheClock.includes(`${store}(${String(args[0])})`)) seen.set(store, (seen.get(store) ?? 0) + 1);
+        }));
+        return seen;
+      } finally { for (const x of spies) x.mockRestore(); }
+    };
+    const reads = async (path: string): Promise<Record<string, number>> => {
+      const [first, ...rest] = [await once(path), await once(path), await once(path)] as const;
+      return Object.fromEntries([...first].map(([store, times]) => [store, Math.min(times, ...rest.map((x) => x.get(store) ?? 0))] as const).filter(([, times]) => times > 0));
+    };
+    const paths = [effective, `${H}/orgs?holding=workspace:read`, `${H}/orgs`];
+    const few: Array<Record<string, number>> = []; const many: Array<Record<string, number>> = [];
+    for (const p of paths) { await once(p); few.push(await reads(p)); }
+    await more(50);
+    for (const p of paths) many.push(await reads(p));
+    expect(few.every((x) => (x['access-members.list'] ?? 0) > 0), JSON.stringify(few)).toBe(true);
+    expect(many).toEqual(few);
+  });
+});
+
+// Here because it needs people whose home is not the workspace. `menu-config.test.ts` signs everybody
+// in with the two being one, which is how the default could stand under the operator's home unseen.
+// Sabotage: key the default by the resolved user's tenant again; drop the deletion hook, or its
+// root check; drop the `updatedBy` leg of the eraser.
+describe('ADR 0139 — the default menu of a shared workspace', () => {
+  const MENU = `${H}/menu-config`;
+  const hide = (path: string) => ({ items: { [path]: { hidden: true } }, headers: [] });
+  const layers = async (c: Client) => (await c.get(MENU)).body as unknown as { tenant: unknown; user: unknown };
+  const NONE = { items: {}, headers: [] };
+  const rowOf = async (ws: string) => JSON.parse((await __hostExtStorage()!.kvGet(`hostext:navigation-settings:config:${ws}:tenant`)) ?? 'null') as { updatedBy: string } | null;
+
+  it('reaches everybody in it and nobody else, and goes with the workspace', async () => {
+    const { owner, ws, ownerMember, other } = await fixture('viewer');
+    const { personal: home } = (await owner.get(`${H}/me/workspaces`)).body as unknown as { personal: string };
+    expect(home).toMatch(/^user:/);
+    const outsider = client();
+    await signIn(outsider, `r0139-out-${n++}@acme.test`);
+    const was = process.env.OPENWOP_SUPERADMIN_TENANTS;
+    process.env.OPENWOP_SUPERADMIN_TENANTS = home;
+    try {
+      expect((await other.call('PUT', `${MENU}/tenant`, { config: hide('/cms') })).status).toBe(403);
+      expect((await owner.call('PUT', `${MENU}/me`, { config: hide('/boards') })).status).toBe(200);
+      expect((await owner.call('PUT', `${MENU}/tenant`, { config: hide('/widgets') })).status).toBe(200);
+      expect(await layers(other)).toEqual({ tenant: hide('/widgets'), user: NONE });
+      expect(await layers(owner)).toEqual({ tenant: hide('/widgets'), user: hide('/boards') });
+      expect(await layers(outsider)).toEqual({ tenant: NONE, user: NONE });
+
+      // Two operators' tabs: the tag a menu was loaded with guards this workspace's default.
+      const loaded = (await owner.get(MENU)).tag!;
+      await new Promise((r) => setTimeout(r, 5)); // the version is a time in milliseconds
+      expect((await owner.call('PUT', `${MENU}/tenant`, { config: hide('/prompts') }, { 'if-match': loaded })).status).toBe(200);
+      expect((await owner.call('PUT', `${MENU}/tenant`, { config: hide('/widgets') }, { 'if-match': loaded })).status).toBe(409);
+      expect((await layers(other)).tenant).toEqual(hide('/prompts'));
+
+      // At home the operator has their own layer, and no default from the workspace.
+      expect((await owner.post(`${H}/workspaces/${encodeURIComponent(home)}/switch`)).status).toBe(200);
+      expect(await layers(owner)).toEqual({ tenant: NONE, user: hide('/boards') });
+    } finally { if (was === undefined) delete process.env.OPENWOP_SUPERADMIN_TENANTS; else process.env.OPENWOP_SUPERADMIN_TENANTS = was; }
+
+    // Erased in the workspace, the operator is no longer named on it and the menu stays.
+    expect((await rowOf(ws))?.updatedBy).toBe(ownerMember.subject);
+    await eraseNavigationSettingsSubject(ws, ownerMember.subject!);
+    expect((await rowOf(ws))?.updatedBy).toBe('erased:subject');
+    expect((await layers(other)).tenant).toEqual(hide('/prompts'));
+
+    // An organization inside the workspace takes nothing with it; the workspace does.
+    const inside = await createOrg({ tenantId: ws, name: 'Client', createdBy: 'user:seed' });
+    expect((await deleteOrg(inside.orgId)).org).toBe(true);
+    expect(await rowOf(ws)).not.toBeNull();
+    expect((await deleteOrg(ws)).org).toBe(true);
+    expect(await rowOf(ws)).toBeNull();
   });
 });
 

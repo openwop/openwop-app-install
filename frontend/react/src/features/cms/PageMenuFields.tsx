@@ -5,11 +5,14 @@
  */
 import { useTranslation } from 'react-i18next';
 import type { PageSiteNav, SiteNavGroup } from './cmsClient.js';
+import { LimitNote } from './TextLimits.js';
 
 const SITE_NAV_GROUPS: readonly SiteNavGroup[] = ['product', 'audience', 'resources', 'trust', 'company', 'legal'];
 
-export function PageMenuFields({ value, isHome, onChange }: {
+export function PageMenuFields({ value, savedLabel, isHome, onChange }: {
   value: PageSiteNav | null | undefined;
+  /** The label that is stored: it may stay when it is over the limit. */
+  savedLabel?: string | undefined;
   /** The home page is the site name's link, so it is never a menu entry. */
   isHome: boolean;
   /** Null when nothing is left to store. */
@@ -43,7 +46,8 @@ export function PageMenuFields({ value, isHome, onChange }: {
             <>
               <label className="u-grid u-gap-1">
                 <span className="u-label-sm">{t('menuLabelLabel')}</span>
-                <input value={nav.label ?? ''} maxLength={40} placeholder={t('menuLabelPlaceholder')} onChange={(e) => patch({ label: e.target.value })} />
+                <input value={nav.label ?? ''} placeholder={t('menuLabelPlaceholder')} onChange={(e) => patch({ label: e.target.value })} />
+                <LimitNote value={nav.label ?? ''} max={40} kept={nav.label === savedLabel} />
               </label>
               <label className="u-grid u-gap-1">
                 <span className="u-label-sm">{t('menuOrderLabel')}</span>

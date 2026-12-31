@@ -44,6 +44,15 @@ async function main(): Promise<void> {
   realEnv.OPENWOP_PACK_DIR = mkdtempSync(join(tmpdir(), 'proofline-packs-'));
   const { createApp } = await import('../index.js');
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'proofline', serviceVersion: '0.0.0', enableConsoleTracer: false });
+  // createApp starts the system-site seeds without waiting for them, and they read settings
+  // too (the media caps, the default locale). Wait, or the list depends on the machine's load.
+  // Each ensure joins the run already in flight; the SEO one waits for the page seeds itself.
+  await Promise.allSettled([
+    (await import('../host/systemSiteSeo.js')).ensureSystemSiteSeo(),
+    (await import('../host/systemBrand.js')).ensureSystemBrand(),
+    (await import('../host/systemSiteDocs.js')).ensureSystemSiteDocs(),
+    (await import('../host/systemSiteBlog.js')).ensureSystemSiteBlog(),
+  ]);
   const t1 = performance.now();
   const { collectHostManifest } = await import('./collect.js');
   const manifest = await collectHostManifest({ app, settingsRead });

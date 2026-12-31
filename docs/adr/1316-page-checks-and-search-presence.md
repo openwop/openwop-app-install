@@ -133,7 +133,7 @@ no person.
 
 ## Dependencies and overlaps
 
-- The analytics area owns the event store; P3 adds one exported read there (`pageVitals`).
+- The analytics area owns the event store; P3 adds one exported read there (`pageVitals`; since 2026-12-25 `pageSpeedOf` in `analytics/pageSpeed.ts`).
 - PLT-01 guided setup turns the setting on for new clients.
 - PAG-10 and PAG-13 add rules to this runner; they do not make their own.
 

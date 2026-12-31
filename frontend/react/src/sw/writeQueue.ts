@@ -15,7 +15,7 @@
  *   It is not encrypted. JSON bodies only: a photo needs an upload, which needs a network.
  */
 import { authedHeaders, config, fetchOpts, isOfflineError } from '../client/config.js';
-import { readErrorCode, readErrorMessage } from '../client/errorEnvelope.js';
+import { readErrorCode, readErrorDetail, readErrorMessage } from '../client/errorEnvelope.js';
 import { lastKnownIdentity } from '../featureToggles/lastKnownEntitlement.js';
 import { listPrefixed, prefixedSpec, readJson, removeRaw, STORAGE_PREFIXES, writeJson } from '../platform/storage.js';
 import type { FeatureOffline } from './offlineTypes.js';
@@ -51,8 +51,7 @@ const load = (): QueuedWrite[] => listPrefixed(PREFIX).flatMap((id) => {
 });
 
 /** Matches the server's `queuedWriteOwner`. */
-async function currentOwner(): Promise<string | null> {
-  const who = lastKnownIdentity();
+async function currentOwner(who = lastKnownIdentity()): Promise<string | null> {
   if (!who || !globalThis.crypto?.subtle) return null;
   const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${who.userId}\n${who.tenantId}`));
   return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
@@ -99,10 +98,15 @@ export async function sendOrQueue(offline: FeatureOffline, write: { method: 'POS
     return want.length === got.length && want.every((s, i) => (s.startsWith(':') ? got[i] !== '' : s === got[i]));
   };
   if (!offline.queue?.some((q) => q.method === write.method && matches(q.route))) throw new Error(`${write.method} ${write.path} is not in this feature's offline.queue`);
-  const owner = await currentOwner();
+  const who = lastKnownIdentity();
+  const owner = await currentOwner(who);
   const id = nextId();
   const entry = { ...write, id, owner: owner ?? '', key: `q.${owner ?? 'none'}.${crypto.randomUUID()}` };
   const keep = (): boolean => {
+    // A sign-out clears who is known, then sweeps the queue. A request that was on its way
+    // must not put a write back after that.
+    const now = lastKnownIdentity();
+    if (now?.userId !== who?.userId || now?.tenantId !== who?.tenantId) return false;
     const mine = load().filter((w) => w.owner === owner);
     return owner !== null && mine.length < MAX_QUEUED && save(entry);
   };
@@ -121,8 +125,13 @@ export async function sendOrQueue(offline: FeatureOffline, write: { method: 'POS
 }
 
 /** Not the write's fault: leave it and try again later. */
-function isTemporary(status: number, code: string | undefined): boolean {
-  return status === 401 || status === 408 || status === 425 || status === 429 || status >= 500 || (status === 409 && code === 'idempotency_in_flight');
+function isTemporary(status: number, body: unknown): boolean {
+  if (status === 409) {
+    // `queued_write_owner`: the server is already in another workspace and this page has not
+    // heard yet. Once it has, this write waits for its own workspace.
+    return readErrorCode(body) === 'idempotency_in_flight' || readErrorDetail(body, 'reason') === 'queued_write_owner';
+  }
+  return status === 401 || status === 408 || status === 425 || status === 429 || status >= 500;
 }
 
 async function flushOnce(): Promise<void> {
@@ -136,7 +145,7 @@ async function flushOnce(): Promise<void> {
     try { res = await send(w); } catch { return; }
     if (res.ok) { discardQueuedWrite(w.id); continue; }
     const body: unknown = await res.json().catch(() => ({}));
-    if (isTemporary(res.status, readErrorCode(body))) return;
+    if (isTemporary(res.status, body)) return;
     blocked.add(w.path);
     // Not if it went while the answer was on its way: saving would bring it back.
     if (load().some((x) => x.id === w.id)) save({ ...w, refused: readErrorMessage(body) ?? String(res.status) });

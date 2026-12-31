@@ -1,6 +1,6 @@
 # ADR 1220 — Feature store: declared indexes, the value cap, row expiry, and the query budget
 
-Status: Accepted. P1 (the D2 counters and `value-cap` check) and P10 (the D5 agreement gauge and check) implemented 2026-12-25; P3 (the D4 writer) implemented 2026-12-20, without its index; P4a (the `kv-expiry-stamp` conversion) 2026-12-23; P4b (the restamp job) 2026-12-24; P5 (the D6 SQLite half) 2026-12-24; P7a (declared indexes: declaration, DDL, reconciler) 2026-12-25. See the P3, P4, P5 and P7 records below
+Status: Accepted. P1 (the D2 counters and `value-cap` check) and P10 (the D5 agreement gauge and check) implemented 2026-12-25; P3 (the D4 writer) implemented 2026-12-20, without its index; P4a (the `kv-expiry-stamp` conversion) 2026-12-23; P4b (the restamp job) 2026-12-24; P5 (the D6 SQLite half) 2026-12-24; P7a (declared indexes: declaration, DDL, reconciler) 2026-12-25; P8a–P8c (the indexed reads) 2026-12-27/28; P9 (projected reads; CMS history, kanban board and canvas lists off the markers) 2026-12-29. See the P3, P4, P5, P7, P8 and P9 records below
 Date: 2026-12-03
 Plan tasks: DOC-6, DOC-10, DOC-11, RET-3 (the writer), CON-4
 
@@ -310,6 +310,133 @@ finishing on the install. The fallback runs meanwhile.
 >   read only, adds the Postgres SQL and the shared `v_json IS NULL` second-leg
 >   index, and runs the live plan check. It also brings `kvListByIndex` into the
 >   ADR 1185 scope map, which lists Postgres adapter methods only.
+
+### P9 record (2026-12-29): projections, and every reader off the markers
+
+P9 shipped as three commits in one PR, each revertible alone: **P9a** builds the
+projection and moves the CMS page-history reader; **P9b** moves the kanban board
+reader (`by_board` on `boardId`); **P9c** moves the three canvas readers.
+
+- **Decision for P9c, taken without the user under the standing rule.** The
+  canvas lists read a whole tenant, and D3 takes 1 to 3 equality fields. The
+  index is `by_tenant` on the row's own `tenantId` field, not a new
+  zero-field index shape: it needs no change to D3's rule, and its equality is
+  the tenant column the read already filters on.
+- **The canvas owner is now the row's own.** `listCanvasesForCaller` and
+  `listCanvasIdsOwnedBy` decide visibility from `ownerSubject` and `orgId`. They
+  read them off the row, so a marker can no longer make a private project's canvas
+  look tenant-shared, or claim it for another subject. The old "a marker without
+  the key is unknown, read the row" branch is gone: a row's absent owner is its own.
+- **No production caller of `listForTenantProjected` remains.** It is kept for the
+  marker retirement (Wave 4) and the tests that show what it returned.
+- **Fallback cost.** Until the reconciler has built and recorded an index (after
+  listen, then hourly), these lists read the tenant slice whole and project in
+  Node: heavier than the markers were, for that window only.
+
+- **Correction to D3's "top-level fields".** The readers project nested values
+  (`snapshot.title`) and need some only to test them (`promotionBaseline`), so
+  `projection` takes dotted identifier paths of depth ≤ 3, like `fields`: at most
+  24, no duplicates, and it must include every equality field and `order`, which
+  the read re-checks on the projection. Import refuses anything else.
+- **Correction to D3's "any index on a value-cap-exempt namespace" refusal.** D3
+  also said the projected-marker readers move first, and two of them read
+  value-cap-exempt namespaces (`cms:pageversion`, `canvas`): the rule and the plan
+  could not both hold. D3 gives no reason for the refusal. The cost it guards is
+  real, though: a row over the cap has no JSONB copy on Postgres. So an exempt
+  namespace may declare **only projected** indexes, and the no-copy leg of a
+  projected read builds the projection from `v::jsonb` in the statement as well.
+  A row over the cap is never returned whole.
+  - **Corrected after review (#8157).** The first version projected the no-copy
+    leg in Node, which returned and parsed every over-cap row (a large canvas's
+    whole state) on each list: a memory risk on a live path with no size limit.
+    The review blocked it.
+  - **What is still read whole.** A row is returned whole only when the copy
+    writer's own rule refuses it for good: a `\u0000` or surrogate escape, or a
+    value that is not an object.
+  - **A cast that still fails.** If the cast fails anyway (a value that starts like
+    an object and does not parse), the statement fails alone, outside any
+    transaction, and that page is read the old way (`withKvJsonCopy`'s pattern).
+- **The read.** `DurableCollection.listByIndexProjected(name, opts)` pages like
+  `listByIndex`. SQLite builds `json_object('<path>', v -> '$.<path>', …)` in the
+  indexed statement (`->` keeps each value's JSON type). The Postgres indexed leg
+  builds `jsonb_build_object('<path>', v_json #> '{…}', …)::text`, and the no-copy
+  leg projects `v` in Node with the same rule (`hostExtFlatProjection`). Not ready:
+  `listByIndex` reads whole rows and Node projects them. Both statements live in
+  `storage/hostExtIndexDdl.ts`, the only writer of the copy expression. A null and
+  an absent field both read as absent, on every path.
+- **No marker is read.** A row comes back only when its own `tenant_id` column and
+  indexed fields match, and the collection's `tenantOf` names the asked tenant on
+  the projection. No version is recorded, so a projection never feeds a CAS.
+- **First reader.** `cms:pageversion` declares `by_page` (`orgId`, `pageId`), and
+  `pageVersionMetas` reads it once the tenant index is verified (the full scan
+  before that, as now). `listVersionSummaries` therefore no longer lists a marker
+  whose row write never landed, or one a fold left over another tenant's row:
+  the residue its comment used to record is gone. The read is also narrower: one
+  page's versions, where it was every version of the tenant.
+- **Tests (P9b, P9c).** `kanban.test.ts`: a marker with no row, carrying a valid
+  projection for the board, is not listed. `canvas-access-one-predicate.test.ts`:
+  a marker that calls a private project's canvas tenant-shared does not show it to
+  a non-member; a marker with no row is not listed; a marker that names another
+  owner does not move the canvas to them. Sabotage: read `listForTenantProjected`
+  again in `listCanvasesForCaller` (the non-member sees the private canvas).
+- **Tests (P9a).** In `adr1112-versions-realign.test.ts`: a marker with no row and a
+  marker over another tenant's version, each carrying the whole summary, are not
+  listed, through the tenant slice and through the built index. In
+  `adr1180-kv-columns.test.ts`: the same projections before and after the index is
+  ready, nested paths, a null dropped, never a planted marker's projection; and the
+  four import refusals. The shared contract case adds the projected read on SQLite
+  and real Postgres, including a row with no JSONB copy. Sabotage: read
+  `listForTenantProjected` again in `pageVersionMetas` (the history case goes red).
+
+### P8c record (2026-12-28): the shared no-copy index and the live plan check
+
+- **Index.** `host_ext_kv_nocopy` on `host_ext_kv (ns, tenant_id, k text_pattern_ops)
+  WHERE v_json IS NULL AND ns IS NOT NULL`, one for every namespace. Its name is
+  outside `hek_i_`, so the reconciler never reads it as an undeclared index and
+  never drops it; it has its own drop DDL.
+- **Built by the reconciler.** `Storage.ensureHostExtNoCopyIndex` (Postgres only)
+  checks `pg_index.indisvalid` and compares `pg_get_indexdef` with the current
+  definition, drops an invalid or out-of-date index, builds it `CONCURRENTLY`, and
+  checks again. (Corrected 2026-12-28: the first version checked validity only, so
+  a changed definition was never rebuilt; the review witness found it.) The reconciler calls it after its declared-index pass when at
+  least one declared index is ready, and records the result as
+  `HostExtIndexState.noCopyIndex`; a failure is recorded, not thrown. Scope map:
+  host scope, actor `hostext-index-reconciler`, replay-uncovered.
+- **Plan check (real Postgres).** `storage-contract-postgres-live` seeds 40 rows,
+  a quarter without a copy, builds both indexes, runs `ANALYZE`, sets
+  `enable_seqscan = off`, and asserts the first leg's plan names the declared
+  `hek_i_` index and the second leg's plan names `host_ext_kv_nocopy`.
+- **Still open.** The `order` range compares under the column's collation (see
+  P8b); non-ISO values are dropped by the Node re-check, so a Postgres page can
+  return fewer rows than SQLite for them. A page is never wrong, only short.
+
+### P8b record (2026-12-27): the Postgres indexed read
+
+- **Sweep first.** ADR 1180's verification sweep shipped as the `kv-json-verify`
+  conversion (#7943).
+- **Gate.** On a backend that keeps a JSONB copy, `listByIndex` now also waits
+  for `kv-json-copy` and `kv-json-verify` to be done (condition 3).
+- **Two legs** (`postgresHostExtIndexRead`, built beside the DDL so the copy
+  expression has one template, the one the ADR 1180 read guard admits):
+  - the declared index over `v_json`, keyset-paged by `~<~`;
+  - the rows with no copy (`v_json IS NULL`), up to the first leg's last key when
+    that page is full, filtered from `v` with `hostExtIndexRowMatches` (the same
+    predicate the collection re-checks with).
+  They are merged in byte order of the key, the order both legs use.
+- **Scope map.** `kvListByIndex` is classified tenant-arg on `host_ext_kv`, and
+  listed as replay-uncovered: no replayed route has a built index.
+- **Not yet (P8c, since built: see the P8c record).** The shared second-leg index `(ns, tenant_id) WHERE v_json
+  IS NULL AND ns IS NOT NULL`, built by the reconciler, and the live plan check
+  that the first leg searches the declared index. Until then the second leg reads
+  through `host_ext_kv_ns_tenant`, which is correct but scans the tenant's rows of
+  that namespace that have no copy.
+- **Range collation.** The range compares `v_json #>> '{order}'` under the column's
+  collation. Well-formed ISO-8601 UTC strings order the same in any collation; the
+  collection's Node re-check drops anything else.
+- **Tests.** The shared contract case runs on SQLite and real Postgres with a row
+  jsonb refuses (no copy), which the second leg must return in key order; pg-mem
+  skips it (no `CONCURRENTLY`). In `adr1180-kv-columns`, the indexed read is held
+  until both copy conversions are done.
 
 ### P8a record (2026-12-27): `listByIndex`, the SQLite read, the first consumer
 

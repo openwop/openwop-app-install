@@ -7,7 +7,7 @@
  * gated on the `runtime-posture` toggle (`nav.featureId`).
  */
 import { lazy } from 'react';
-import { ActivityIcon } from '../../ui/icons/index.js';
+import { MonitorIcon } from '../../ui/icons/index.js';
 import type { FeatureRoute } from '../../chrome/featureTypes.js';
 import type { FrontendFeature } from '../registry.js';
 
@@ -16,7 +16,7 @@ const RuntimePosturePage = lazy(() => import('./RuntimePosturePage.js').then((m)
 const routes: FeatureRoute[] = [
   {
     path: '/runtime-posture', element: <RuntimePosturePage />, tier: 'admin', archetype: 'admin', chrome: 'narrow',
-    nav: { group: 'Deployment & customization', labelKey: 'runtimePostureLabel', icon: ActivityIcon, hintKey: 'runtimePostureHint', order: 61, superadminOnly: true, featureId: 'runtime-posture' },
+    nav: { group: 'Deployment & customization', labelKey: 'runtimePostureLabel', icon: MonitorIcon, hintKey: 'runtimePostureHint', order: 61, superadminOnly: true, featureId: 'runtime-posture' },
   },
 ];
 

@@ -127,7 +127,8 @@ export function mediaSubjectVersion(a: Pick<MediaAsset, 'assetId' | 'contentHash
 /** No asset carries a duration yet (ADR 0947 Q5: accept and bound). 24 h. */
 const MAX_TIMECODE_MS = 24 * 60 * 60 * 1000;
 
-function anchorError(message: string, reason: string): OpenwopError {
+/** A refused pin. Exported for the features that check their own (`registerCommentTarget`). */
+export function anchorError(message: string, reason: string): OpenwopError {
   return new OpenwopError('validation_error', message, 400, { field: 'anchor', reason });
 }
 
@@ -235,12 +236,12 @@ function recipientCaller(userId: string): CommentCaller {
 export interface ResolvedTarget {
   title: string; ownerId: string; restricted: boolean; archived?: boolean;
   /** Issue 7215 — where a notification about this thread opens, as an app path
-   *  (`/projects/p1?tab=decisions`). Absent: the Comments page, which shows only
-   *  built-in types. */
+   *  (`/projects/p1?tab=decisions`). Absent: the Comments page, which shows the built-in
+   *  types and the ones its client lists (`FEATURE_RESOURCE_TYPES`). */
   path?: string;
   /** ADR 0947 D2 — present only on targets that accept an anchor: checks one
    *  against the subject as it is now, throwing a 400 when it does not fit. */
-  checkAnchor?: (anchor: CommentAnchor) => void;
+  checkAnchor?: (anchor: CommentAnchor) => void | Promise<void>;
 }
 
 /** A commentable resource: validate it is in (tenant, org) and visible to the caller,
@@ -507,14 +508,19 @@ declareCollection('comments:thread', { // ADR 1169 P2
   owner: 'comments', description: 'One comment or reply on a resource: body, author or the person an agent wrote for, status, mentions, who resolved it, anchor, intent and visibility', tenantKey: 'indexed', pii: ['body', 'authorId', 'onBehalfOf', 'mentions', 'resolvedBy', 'resolvedOnBehalfOf'], erasure: 'eraser', eraser: 'commentsEraser', retention: { kind: 'permanent', reason: 'no fixed window; the operator\'s confidential-pii retention window deletes threads not touched within it' },
   references: [
     // ADR 1222 D7 (REF-9) — `resourceType` says which target a row's id belongs to; a
-    // chat message, priority idea and canvas thread store `<id>#<anchor>` (the TARGETS table above).
+    // chat message, priority idea, canvas and campaign channel thread store `<id>#<anchor>` (see each type's target).
     { field: 'resourceId', target: 'cms:page', onDelete: 'cascade', when: { field: 'resourceType', in: ['cms_page'] } },
     { field: 'resourceId', target: 'kb:collection', onDelete: 'cascade', when: { field: 'resourceType', in: ['kb_collection'] } },
     { field: 'resourceId', target: 'chat:conversation', onDelete: 'cascade', when: { field: 'resourceType', in: ['chat_message'] }, idBefore: '#' },
     { field: 'resourceId', target: 'priority-matrix:list', onDelete: 'cascade', when: { field: 'resourceType', in: ['priority_idea'] }, idBefore: '#' },
     { field: 'resourceId', target: 'canvas', onDelete: 'cascade', when: { field: 'resourceType', in: ['canvas_document', 'canvas_slides'] }, idBefore: '#' },
     { field: 'resourceId', target: 'creative-briefs:brief', onDelete: 'cascade', when: { field: 'resourceType', in: ['creative_brief'] } },
-    { field: 'resourceId', target: 'media:asset', onDelete: 'cascade', when: { field: 'resourceType', in: ['media_asset'] } }, { field: 'parentId', target: 'comments:thread', onDelete: 'cascade' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' },
+    { field: 'resourceId', target: 'media:asset', onDelete: 'cascade', when: { field: 'resourceType', in: ['media_asset'] } },
+    // ADR-1307 D1 — registered by their features (D11).
+    { field: 'resourceId', target: 'campaign-orchestration:campaign', onDelete: 'cascade', when: { field: 'resourceType', in: ['campaign-orchestration.campaign', 'campaign-orchestration.channel'] }, idBefore: '#' },
+    { field: 'resourceId', target: 'email:template', onDelete: 'cascade', when: { field: 'resourceType', in: ['email.template'] } },
+    { field: 'resourceId', target: 'funnels:funnel', onDelete: 'cascade', when: { field: 'resourceType', in: ['funnels.funnel'] } },
+    { field: 'parentId', target: 'comments:thread', onDelete: 'cascade' }, { field: 'orgId', target: 'access-orgs', onDelete: 'refuse' },
   ],
 });
 
@@ -804,7 +810,7 @@ export async function createComment(input: {
   if (input.anchor !== undefined) {
     anchor = parseAnchor(input.anchor);
     if (!target.checkAnchor) throw anchorError(`A ${resourceType} comment cannot carry an anchor.`, 'not_anchorable');
-    target.checkAnchor(anchor);
+    await target.checkAnchor(anchor);
   }
   if (input.intent !== undefined && input.intent !== 'note' && input.intent !== 'change-request') {
     throw new OpenwopError('validation_error', "`intent` MUST be 'note' or 'change-request'.", 400, { field: 'intent' });

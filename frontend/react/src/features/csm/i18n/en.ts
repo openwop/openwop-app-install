@@ -21,7 +21,7 @@ export const messages = {
   notEnabledTitle: 'CSM is not enabled',
   notEnabledBody: 'Ask an administrator to turn on the CSM feature in Admin → Feature toggles.',
   noAccountsTitle: 'No accounts yet',
-  noAccountsBody: 'Add your first customer account with the form above — lowest health sorts to the top.',
+  noAccountsBody: 'Add your first customer account. The lowest health sorts to the top.',
 
   // Table
   captionAccounts: 'Accounts',

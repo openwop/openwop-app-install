@@ -31,6 +31,10 @@ import { buildHostSurfaceBundle, initInMemorySurfaces } from '../src/host/inMemo
 import { ANALYTICS_DEAD_LETTER_AT } from '../src/storage/analyticsOutbox.js';
 import { eventCountsByTypeAndDay, tenantPartFiles, AnalyticsEngineUnavailableError, __resetAnalyticsQueryStateForTests } from '../src/host/analytics/analyticsQuery.js';
 import { analyticsExportCheck } from '../src/features/data-health/service.js';
+import { DASHBOARD_READS_AUTO_SINCE, RUN_COST_PARITY_STREAK_KEY, dashboardReadsMode, nextParityStreak, resolveDashboardSource, type ParityStreak } from '../src/host/analytics/dashboardReads.js';
+import { FIRST_INSTALL_VERSION_KEY } from '../src/host/appVersion.js';
+import { withWarehouseCostHistory, type FleetStats } from '../src/host/workflowFleetStats.js';
+import { runCostDailyFromRollups } from '../src/host/analytics/analyticsQuery.js';
 
 const realEngine = await loadAnalyticsEngine();
 /** ADR 1192 grade fix PQ-6 — with `OPENWOP_ANALYTICS_ENGINE_REQUIRED=1` (or
@@ -617,6 +621,71 @@ describe('ADR 1226 D3 — rollups: layout, closed days, isolation, teardown', ()
   });
 });
 
+/** One workflow's fleet row with just the cost history set (ADR 1226 P4 cases). */
+function fleetOf(costDaily: Array<{ day: string; usd: number }>): FleetStats {
+  return {
+    rowsConsidered: 3, truncated: false, sinceOldest: `${DAY1}T00:00:00.000Z`,
+    workflows: [{
+      workflowId: 'wf-1', runs: 3, nonProductionRuns: 0, completed: 3, failed: 0, cancelled: 0, active: 0, successRate: 1,
+      p50Ms: 10, p95Ms: 20, costUsdTotal: 10, costUsdMedian: 1, costUsdP95: 9, costSamples: 3, costDaily, excludedV1Forks: 0,
+      topFailures: [], nodeFailures: [], lastRunAt: `${DAY2}T09:00:00.000Z`,
+    }],
+  };
+}
+
+describe('ADR 1226 D2 (P4) — the dashboard reads switch', () => {
+  const now = new Date('2026-11-29T12:00:00.000Z');
+  const AUTO = { OPENWOP_ANALYTICS_DASHBOARD_READS: 'auto' } as NodeJS.ProcessEnv;
+  const streakThrough = (lastDay: string, n: number): ParityStreak => {
+    let st: ParityStreak | null = null;
+    for (let i = n - 1; i >= 0; i--) st = nextParityStreak(st, new Date(Date.parse(`${lastDay}T00:00:00.000Z`) - i * 86_400_000).toISOString().slice(0, 10), true);
+    return st!;
+  };
+
+  it('P4-1. live on an older install, auto on a new one; auto needs the engine, a current export and 7 clean parity days', async () => {
+    expect(await dashboardReadsMode(storage, {})).toBe('live');
+    await storage.setAppMeta(FIRST_INSTALL_VERSION_KEY, DASHBOARD_READS_AUTO_SINCE);
+    expect(await dashboardReadsMode(storage, {})).toBe('auto');
+    expect(await dashboardReadsMode(storage, { OPENWOP_ANALYTICS_DASHBOARD_READS: 'live' })).toBe('live');
+    expect(await resolveDashboardSource(storage, { OPENWOP_ANALYTICS_DASHBOARD_READS: 'live' }, now)).toMatchObject({ source: 'live' });
+
+    __setAnalyticsEngineForTests('not installed');
+    expect(await resolveDashboardSource(storage, AUTO, now)).toMatchObject({ source: 'live', reason: 'engine' });
+    expect(await resolveDashboardSource(storage, { OPENWOP_ANALYTICS_DASHBOARD_READS: 'warehouse' }, now)).toMatchObject({ source: 'unavailable' });
+
+    __setAnalyticsEngineForTests(stubEngine());
+    expect(await resolveDashboardSource(storage, AUTO, now)).toMatchObject({ source: 'live', reason: 'export' }); // nothing exported yet
+    await markExported(storage, '2026-11-29T11:00:00.000Z');
+    expect(await resolveDashboardSource(storage, AUTO, now)).toMatchObject({ source: 'live', reason: 'parity' }); // no check has run
+    await storage.kvSet(RUN_COST_PARITY_STREAK_KEY, JSON.stringify(streakThrough('2026-11-28', 6)));
+    expect(await resolveDashboardSource(storage, AUTO, now)).toMatchObject({ source: 'live', reason: 'parity' });
+    await storage.kvSet(RUN_COST_PARITY_STREAK_KEY, JSON.stringify(streakThrough('2026-11-28', 7)));
+    expect(await resolveDashboardSource(storage, AUTO, now)).toEqual({ source: 'warehouse', mode: 'auto', asOf: '2026-11-29T11:00:00.000Z' });
+    // A streak that stopped running is stale; a dirty day breaks it.
+    await storage.kvSet(RUN_COST_PARITY_STREAK_KEY, JSON.stringify(streakThrough('2026-11-25', 9)));
+    expect(await resolveDashboardSource(storage, AUTO, now)).toMatchObject({ source: 'live', reason: 'parity' });
+    expect(nextParityStreak(streakThrough('2026-11-27', 9), '2026-11-28', false).cleanDays).toBe(0);
+    expect(nextParityStreak(streakThrough('2026-11-27', 9), '2026-11-28', true).cleanDays).toBe(10);
+    expect(nextParityStreak(streakThrough('2026-11-26', 9), '2026-11-28', true).cleanDays).toBe(1); // a gap restarts it
+    // The export switched off: live, whatever the streak.
+    await storage.kvSet(RUN_COST_PARITY_STREAK_KEY, JSON.stringify(streakThrough('2026-11-28', 7)));
+    expect(await resolveDashboardSource(storage, { ...AUTO, OPENWOP_ANALYTICS_EXPORT: 'off' }, now)).toMatchObject({ source: 'live', reason: 'export' });
+  });
+
+  it('P4-2. fleet cost history: live is unchanged; auto without the engine answers live; warehouse without it is a 503', async () => {
+    const stats = fleetOf([{ day: DAY1, usd: 9 }]);
+    expect(await withWarehouseCostHistory(storage, 't-a', stats, { OPENWOP_ANALYTICS_DASHBOARD_READS: 'live' }, now)).toEqual({ ...stats, source: 'live' });
+    __setAnalyticsEngineForTests('not installed');
+    expect(await withWarehouseCostHistory(storage, 't-a', stats, AUTO, now)).toEqual({ ...stats, source: 'live' });
+    await expect(withWarehouseCostHistory(storage, 't-a', stats, { OPENWOP_ANALYTICS_DASHBOARD_READS: 'warehouse' }, now)).rejects.toMatchObject({ httpStatus: 503 });
+    // auto is never an error: a source check that throws (here, the outbox count) answers live.
+    __setAnalyticsEngineForTests(stubEngine());
+    await markExported(storage, '2026-11-29T11:00:00.000Z');
+    const broken = Object.create(storage, { analyticsOutboxBacklog: { value: async () => { throw new Error('database unreachable'); } } }) as Storage;
+    expect(await withWarehouseCostHistory(broken, 't-a', stats, AUTO, now)).toEqual({ ...stats, source: 'live' });
+  });
+});
+
 describe.skipIf(!runRealEngine)('ADR 1226 D3 — rollups on the real engine (DuckDB)', () => {
   let dir: string;
   beforeEach(async () => { dir = await mkdtemp(path.join(tmpdir(), 'adr1226-rollup-')); });
@@ -683,6 +752,53 @@ describe.skipIf(!runRealEngine)('ADR 1226 D3 — rollups on the real engine (Duc
 
     // OPENWOP_ANALYTICS_ROLLUPS=off stops the builder.
     expect(await runAnalyticsRollupTick({ storage, env: { ...ROLLUP_ENV, OPENWOP_ANALYTICS_ROLLUPS: 'off' }, now: NOW, engine, store })).toMatchObject({ outcome: 'off' });
+  });
+
+  it('P4-3. closed days read their fresh rollups, a stale day reads its parts, and a tenant never sees another tenant\'s days', async () => {
+    const engine = requireRealEngine();
+    const store = createLocalAnalyticsStore(dir);
+    const at = (h: number): string => `${DAY1}T${String(h).padStart(2, '0')}:00:00.000Z`;
+    await storage.appendAnalyticsOutbox([
+      row('t-a', '1', at(9)), row('t-a', '2', at(10)), row('t-a', '3', at(11), 'click'),
+      runRow('t-a', '1', 'run.completed', at(10), 'wf-1'),
+      costRow('t-a', '5', at(10), 'claude-x', 0.25, 100, 20), costRow('t-a', '6', at(11), 'claude-x', 0.5, 300, 40),
+      row('t-b', '9', at(9)),
+      row('t-a', '7', `${DAY2}T09:00:00.000Z`), // DAY2 is not closed: no rollups
+    ]);
+    await exportAnalyticsBatch({ storage, engine, store, now: NOW }, settings);
+    await markExported(storage, `${DAY2}T06:00:00.000Z`);
+    await runAnalyticsRollupTick({ storage, env: ROLLUP_ENV, now: NOW, engine, store });
+
+    const fromParts = await eventCountsByTypeAndDay({ tenantId: 't-a', from: DAY1, to: DAY2 }, { engine: { ...engine, readRollup: undefined }, store });
+    const mixed = await eventCountsByTypeAndDay({ tenantId: 't-a', from: DAY1, to: DAY2 }, { engine, store, env: { OPENWOP_ANALYTICS_QUERY_CACHE_TTL_MS: '0' } });
+    expect(fromParts.rollupDays).toBe(0);
+    expect(mixed.rollupDays).toBe(1);
+    expect(mixed.rows).toEqual(fromParts.rows);
+    expect(mixed.rows).toContainEqual({ eventType: 'pageview', day: DAY1, count: 2 });
+
+    const cost = await runCostDailyFromRollups({ tenantId: 't-a', from: DAY1, to: DAY2 }, { engine, store });
+    expect(cost.rollupDays).toEqual([DAY1]);
+    expect(cost.rows).toEqual([{ day: DAY1, workflowId: 'wf-1', costUsd: 0.75 }]);
+    expect((await runCostDailyFromRollups({ tenantId: 't-b', from: DAY1, to: DAY2 }, { engine, store })).rows).toEqual([]);
+
+    // The fleet history: DAY1 comes from the rollup, DAY2 (not closed) stays live.
+    const WH = { OPENWOP_ANALYTICS_DASHBOARD_READS: 'warehouse', OPENWOP_ANALYTICS_QUERY_CACHE_TTL_MS: '0' } as NodeJS.ProcessEnv;
+    const live = fleetOf([{ day: DAY1, usd: 9 }, { day: DAY2, usd: 1 }]);
+    expect(await withWarehouseCostHistory(storage, 't-a', live, WH, NOW(), { engine, store })).toMatchObject({
+      source: 'warehouse', asOf: `${DAY2}T06:00:00.000Z`,
+      workflows: [{ workflowId: 'wf-1', costDaily: [{ day: DAY1, usd: 0.75 }, { day: DAY2, usd: 1 }] }],
+    });
+    // t-b's DAY1 rollup holds no spend of its own: none of t-a's 0.75 reaches it.
+    const tb = await withWarehouseCostHistory(storage, 't-b', live, WH, NOW(), { engine, store });
+    expect(tb.workflows[0]?.costDaily).toEqual([{ day: DAY2, usd: 1 }]);
+
+    // A late part file makes DAY1 stale: it reads its parts until the builder rebuilds it.
+    await storage.appendAnalyticsOutbox([row('t-a', '8', at(15), 'click')]);
+    await exportAnalyticsBatch({ storage, engine, store, now: NOW }, settings);
+    const stale = await eventCountsByTypeAndDay({ tenantId: 't-a', from: DAY1, to: DAY1 }, { engine, store, env: { OPENWOP_ANALYTICS_QUERY_CACHE_TTL_MS: '0' } });
+    expect(stale.rollupDays).toBe(0);
+    expect(stale.rows).toContainEqual({ eventType: 'click', day: DAY1, count: 2 });
+    expect((await runCostDailyFromRollups({ tenantId: 't-a', from: DAY1, to: DAY1 }, { engine, store, env: { OPENWOP_ANALYTICS_QUERY_CACHE_TTL_MS: '0' } })).rollupDays).toEqual([]);
   });
 });
 

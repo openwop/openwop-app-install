@@ -193,7 +193,7 @@ broker_stale() {
   # this check.
   local lstart; lstart="$(ps -o lstart= -p "$pid" 2>/dev/null | tr -s ' ')"
   started="$(LC_ALL=C date -j -f '%a %b %d %T %Y' "$lstart" +%s 2>/dev/null || LC_ALL=C date -d "$lstart" +%s 2>/dev/null || echo 0)"
-  mtime="$(stat -f %m "$core" 2>/dev/null || stat -c %Y "$core" 2>/dev/null || echo 0)"
+  mtime="$(stat -c %Y "$core" 2>/dev/null || stat -f %m "$core" 2>/dev/null || echo 0)"
   [ "$started" -gt 0 ] && [ "$mtime" -gt "$started" ] && { BROKER_STALE_WHY="pid $pid started before $core last changed"; return 0; }
   return 1
 }

@@ -22,10 +22,10 @@ import { DurableCollection } from './hostExtPersistence.js';
 import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 import {
-  createPage, getPage, listPages, transitionPage, updatePage,
+  createPage, getPage, listPages,
   type Page, type Section,
 } from '../features/cms/cmsService.js';
-import { ensureSystemSite, SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG } from './systemSite.js';
+import { ensureSystemSite, putSeedLive, SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG } from './systemSite.js';
 import comparisonPage from './seed-data/comparisonPage.json';
 import { StorageScopedOnce } from './storageScopedOnce.js';
 
@@ -111,20 +111,6 @@ async function findComparisonPage(): Promise<Page | null> {
   return pages.find((p) => p.slug === COMPARISON_SLUG) ?? null;
 }
 
-/** Apply the latest sections to the live page + republish (system authority),
- *  keeping `updatedBy = system` so the page stays "unedited". Mirrors
- *  featuresPage.applyDefault: self-heals on a mid-sequence storage error (left
- *  draft → next ensure re-publishes). */
-async function applyDefault(): Promise<void> {
-  const p = await getPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, COMPARISON_PAGE_ID);
-  if (!p) return;
-  if (p.status === 'published' || p.status === 'archived') {
-    await transitionPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, COMPARISON_PAGE_ID, 'unpublish', SYSTEM_ACTOR);
-  }
-  await updatePage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, COMPARISON_PAGE_ID, { title: content.title, sections: COMPARISON_SECTIONS }, SYSTEM_ACTOR);
-  await transitionPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, COMPARISON_PAGE_ID, 'publish', SYSTEM_ACTOR);
-}
-
 async function doEnsure(): Promise<Page> {
   // The reserved system-site org must exist first (idempotent; shared with the home + features pages).
   await ensureSystemSite();
@@ -133,18 +119,18 @@ async function doEnsure(): Promise<Page> {
   if (!page) {
     page = await createPage({
       tenantId: SYSTEM_SITE_TENANT, orgId: SYSTEM_SITE_ORG, pageId: COMPARISON_PAGE_ID,
-      title: content.title, slug: COMPARISON_SLUG, sections: COMPARISON_SECTIONS, createdBy: SYSTEM_ACTOR,
+      title: content.title, slug: COMPARISON_SLUG, sections: COMPARISON_SECTIONS, createdBy: SYSTEM_ACTOR, longText: 'keep',
     });
-    const published = await transitionPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, page.pageId, 'publish', SYSTEM_ACTOR);
-    page = published ?? page;
-    await seedMarker.put({ id: 'seed', version: SEED_VERSION });
-    log.info('comparison_page_seeded', { pageId: page.pageId, seedVersion: SEED_VERSION });
+    if (await putSeedLive(page.pageId)) {
+      await seedMarker.put({ id: 'seed', version: SEED_VERSION });
+      log.info('comparison_page_seeded', { pageId: page.pageId, seedVersion: SEED_VERSION });
+    }
+    page = await getPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, page.pageId) ?? page;
   } else if (page.updatedBy === SYSTEM_ACTOR) {
     // Refresh the built-in content on a redeploy with a newer SEED_VERSION — but
     // only while a human has never edited it (a real edit freezes the page).
     const marker = await seedMarker.get('seed');
-    if (marker?.version !== SEED_VERSION) {
-      await applyDefault();
+    if (marker?.version !== SEED_VERSION && await putSeedLive(COMPARISON_PAGE_ID, { title: content.title, sections: COMPARISON_SECTIONS })) {
       await seedMarker.put({ id: 'seed', version: SEED_VERSION });
       log.info('comparison_page_refreshed', { from: marker?.version ?? null, to: SEED_VERSION });
     }

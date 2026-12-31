@@ -27,7 +27,7 @@ run_case() { # run_case <stub exit code> [VAR=value…] → output in $T/out, ex
   local code="$1"; shift
   {
     echo "import { writeFileSync } from 'node:fs'; writeFileSync('$T/ran', process.cwd());"
-    [ "$code" -ne 0 ] && echo "console.log(' FAIL  src/a.test.ts > breaks');"
+    [ "$code" -ne 0 ] && echo "console.log('\\u001b[41m FAIL \\u001b[49m src/a.test.ts > breaks');"
     echo "console.log(' Test Files  $code failed | 9 passed (10)');"
     echo "process.exit($code);"
   } > "$T/frontend/react/node_modules/vitest/vitest.mjs"

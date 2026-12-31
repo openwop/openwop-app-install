@@ -316,3 +316,11 @@ export async function eventsForVisitors(tenantId: string, visitors: Iterable<str
   }
   return { events: out, truncated };
 }
+
+/** ADR 1227 P5 (PRV-7) — one export page of the live collected events, through the
+ *  tenant index with the tenant re-checked on every row. Deleted tombstones are
+ *  dropped: they hold no data, only that an event was erased. Read only. */
+export async function exportCollectedEventsPage(tenantId: string, after: string | undefined, limit: number): Promise<{ items: CollectedEvent[]; lastId?: string }> {
+  const got = await collectedEvents.listForTenantIndexedPage(tenantId, { limit, ...(after !== undefined ? { afterId: after } : {}) });
+  return { items: got.items.filter((e): e is CollectedEvent => e.tenantId === tenantId && isLiveCollectedEvent(e)), ...(got.lastId ? { lastId: got.lastId } : {}) };
+}

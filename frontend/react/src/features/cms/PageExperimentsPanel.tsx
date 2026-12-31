@@ -51,9 +51,13 @@ const DEFAULT_DRAFT: VariantDraft[] = [
   { key: 'B', versionId: '', weight: '50' },
 ];
 
-export function PageExperimentsPanel({ orgId, pageId, versions, onLoadVersions, onPageChanged }: {
+export function PageExperimentsPanel({ orgId, pageId, mayWrite = true, mayManage = true, versions, onLoadVersions, onPageChanged }: {
   orgId: string;
   pageId: string;
+  /** Make a test, or delete one. */
+  mayWrite?: boolean;
+  /** Start it, end it, or take a version over: an administrator's. */
+  mayManage?: boolean;
   versions: PageVersionSummary[] | null;
   onLoadVersions: () => void;
   onPageChanged: () => void;
@@ -187,14 +191,14 @@ export function PageExperimentsPanel({ orgId, pageId, versions, onLoadVersions, 
                 <span className={expChipClass(exp.status)}>{t(`expStatus_${exp.status}`)}</span>
                 <span className="u-flex-1">{exp.name}</span>
                 {exp.startedAt ? <span className="u-label-sm">{formatDateTime(exp.startedAt)}</span> : null}
-                {exp.status === 'draft' || exp.status === 'stopped' ? (
+                {mayManage && (exp.status === 'draft' || exp.status === 'stopped') ? (
                   <Button variant="quiet" className="u-w-auto" disabled={pending.has(`${exp.experimentId}:start`)} aria-busy={pending.has(`${exp.experimentId}:start`)} onClick={() => void runAction(`${exp.experimentId}:start`, () => start(exp))}><PlayIcon size={13} /> {t('expStart')}</Button>
                 ) : null}
-                {exp.status === 'running' ? (
+                {mayManage && exp.status === 'running' ? (
                   <Button variant="quiet" className="u-w-auto" disabled={pending.has(`${exp.experimentId}:stop`)} aria-busy={pending.has(`${exp.experimentId}:stop`)} onClick={() => void runAction(`${exp.experimentId}:stop`, () => stop(exp))}><StopIcon size={13} /> {t('expStop')}</Button>
                 ) : null}
                 <Button variant="quiet" className="u-w-auto" disabled={pending.has(`${exp.experimentId}:results`)} aria-busy={pending.has(`${exp.experimentId}:results`)} onClick={() => void runAction(`${exp.experimentId}:results`, () => loadResults(exp))}>{t('expResultsShow')}</Button>
-                {exp.status !== 'running' ? (
+                {mayWrite && exp.status !== 'running' ? (
                   <IconButton label={t('expDeleteLabel', { name: exp.name })} icon={<TrashIcon />} className="btn-ghost" disabled={pending.has(`${exp.experimentId}:remove`)} onClick={() => void runAction(`${exp.experimentId}:remove`, () => remove(exp))} />
                 ) : null}
               </div>
@@ -236,7 +240,7 @@ export function PageExperimentsPanel({ orgId, pageId, versions, onLoadVersions, 
                       {r.status !== 'running' && v.significant === false ? <span className="chip chip--muted">{t('expNotSignificantChip')}</span> : null}
                       <span className="u-flex-1" />
                       <span className="u-label-sm">{versionLabel(v.versionId)}</span>
-                      {exp.status === 'running' ? (
+                      {mayManage && exp.status === 'running' ? (
                         <Button variant="quiet" className="u-w-auto" disabled={pending.has(`${exp.experimentId}:promote:${v.key}`)} aria-busy={pending.has(`${exp.experimentId}:promote:${v.key}`)} onClick={() => void runAction(`${exp.experimentId}:promote:${v.key}`, () => promote(exp, v.key))}>{t('expPromote')}</Button>
                       ) : null}
                     </div>
@@ -248,7 +252,8 @@ export function PageExperimentsPanel({ orgId, pageId, versions, onLoadVersions, 
         })}
 
         {/* Create — variants pick from the page's captured versions. */}
-        {versions !== null && versions.length === 0 ? (
+        {mayManage ? null : <span className="u-label-sm">{t('expManagersOnly')}</span>}
+        {!mayWrite ? null : versions !== null && versions.length === 0 ? (
           <Notice variant="info">{t('expNeedsVersions')}</Notice>
         ) : (
           <div className="u-grid u-gap-1">

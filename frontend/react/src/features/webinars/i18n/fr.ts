@@ -19,7 +19,7 @@ export const messages = {
   eventCreated: 'Webinaire ajouté.',
 
   emptyTitle: 'Aucun webinaire suivi pour l’instant',
-  emptyBody: 'Ajoutez un ID de webinaire Zoom ci-dessus. Seuls les webinaires ajoutés ici alimentent votre CRM en inscriptions et en présence ; les autres webinaires et réunions Zoom sont ignorés.',
+  emptyBody: 'Ajoutez un ID de webinaire Zoom. Seuls les webinaires ajoutés ici alimentent votre CRM en inscriptions et en présence ; les autres webinaires et réunions Zoom sont ignorés.',
 
   registrants: '{{n}} inscrits',
   attendees: '{{n}} présents',

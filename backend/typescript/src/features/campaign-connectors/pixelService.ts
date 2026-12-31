@@ -419,3 +419,10 @@ export async function __resetPixels(): Promise<void> {
   for (const p of await pixels.list()) await pixels.delete(p.id);
   for (const c of await conversions.list()) await conversions.delete(c.id);
 }
+
+/** ADR 1227 P5 (PRV-7) — each org's ad pixel configs, through the tenant index
+ *  with the tenant re-checked on every row. Read only. */
+export async function exportPixelConfigs(tenantId: string): Promise<PixelConfig[]> {
+  if (!tenantId) return [];
+  return (await pixels.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
+}

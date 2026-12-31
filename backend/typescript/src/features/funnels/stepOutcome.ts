@@ -16,6 +16,9 @@
  * - **upsell / downsell** (ADR 0948 P2c). The buyer's recorded decision on that step
  *   (`offerDecisions.ts`), read only with the purchase's offer capability, which the
  *   viewer sends in headers (never the URL). No capability, no outcome.
+ *
+ * ADR-1326 D1 adds the visitor's ANSWERS, read the same way (`stepAnswers`): the
+ * address names a submission, and the server reads what was stored for it.
  */
 import type { Funnel, FunnelStep } from './funnelsService.js';
 import type { StepOutcome } from './funnelRouting.js';
@@ -23,6 +26,26 @@ import { getMarketingEvent } from '../webinars/entities/marketingEvent.js';
 import { getSubmission, isSubmissionHeld } from '../forms/formsService.js';
 import { getActivity } from '../crm/entities/activities.js';
 import { offerRoutingOutcome } from './offerDecisions.js';
+import { formIdsOnStep } from './stepForms.js';
+
+/**
+ * The answers a rule on `step` may read: the stored submission `submissionId`, and only
+ * when it is on a form this step serves, was made on this funnel and step, and is
+ * neither held nor erased. Anything else is `undefined` (unknown), so no answer rule
+ * matches and the visitor takes the next rule or the order; never an error, which would
+ * tell a caller which submissions exist. Read only when the step has such a rule.
+ */
+export async function stepAnswers(tenantId: string, orgId: string, funnel: Funnel, step: FunnelStep, submissionId: string): Promise<Readonly<Record<string, unknown>> | undefined> {
+  if (!submissionId || !step.routing?.some((r) => r.when?.answers)) return undefined;
+  for (const formId of await formIdsOnStep(tenantId, orgId, funnel.funnelId, step)) {
+    const sub = await getSubmission(tenantId, orgId, formId, submissionId);
+    if (!sub) continue;
+    const ctx = sub.meta?.context ?? {};
+    if (ctx.funnelId !== funnel.funnelId || ctx.stepId !== step.stepId || sub.erasedAt || await isSubmissionHeld(tenantId, submissionId)) return undefined;
+    return sub.values;
+  }
+  return undefined;
+}
 
 export async function resolveServerOutcome(
   tenantId: string,

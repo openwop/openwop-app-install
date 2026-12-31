@@ -273,6 +273,15 @@ describe('CHAT-7 width rule', () => {
     expect(css).toMatch(/@media \(min-width: 840px\) \{[^@]*body:has\(\.chat-pocket:not\(\[hidden\]\)\) \.app-shell \{ padding-inline-end: var\(--chat-pane-w\); \}/);
   });
 
+  // ADR 1377. Sabotage: put the room inside the phone block only → red.
+  it('the launcher leaves room under a table at every width, and only there', () => {
+    const css = read('../../styles/global.css').replace(/\/\*[\s\S]*?\*\//g, '');
+    const rule = /\n(body:has\(> \.chat-pocket-launcher:not\(\[hidden\]\)\) \.app-main:has\([^{]*)::after \{([^}]*)\}/.exec(css); // at the start of a line: in no @media block
+    expect(rule?.[1]).toContain('.app-main:has(:is(.table-scroll, .data-table))');
+    expect(rule?.[2]).toMatch(/block-size: calc\(56px \+/);
+    expect(rule?.[2]).toMatch(/display: block/);
+  });
+
   it('known positive: the pre-decision stylesheet is not full screen at 839', () => {
     const before = `.chat-pocket { position: fixed; inline-size: min(420px, calc(100vw - 2 * var(--space-5))); }
 @media (max-width: 639px) {

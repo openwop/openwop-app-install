@@ -18,7 +18,7 @@
 #   PAYLOAD_SHA256=<64 hex>              the policy pin (remote_gate_payload's sha256)
 #   PAYLOAD_TGZ=/abs/payload.tgz         the reviewed payload, OR
 #   PAYLOAD_COMMIT=<sha>                 build it from this checkout at that commit
-#   CLIENT_KEY="ssh-ed25519 AAAA…"       the gate client's PUBLIC key (one key)
+#   CLIENT_KEY="ssh-ed25519 AAAA…"       the gate clients' PUBLIC keys, one per line (one per machine)
 #   CLIENT_FROM=100.64.0.0/10            source range sshd accepts it from (Tailscale CGNAT
 #                                        by default; your LAN /24 for plain LAN SSH)
 #   SSH_PORT=22                          sshd port (2222 when WSL shares Windows' ports)
@@ -59,7 +59,7 @@ SSH_PORT=22 PINNED_IMAGE="" PINNED_PLAYWRIGHT=""
 RUNNER_ID="${RUNNER_ID:-openwop-ci-wsl}"
 [[ "$RUNNER_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "RUNNER_ID: letters, digits, . _ - (max 64)"
 [[ "$PAYLOAD_SHA256" =~ ^[a-f0-9]{64}$ ]] || die "PAYLOAD_SHA256: 64 lowercase hex"
-[[ "$CLIENT_KEY" =~ ^ssh-ed25519\ [A-Za-z0-9+/]+=*( [^\"]*)?$ ]] || die "CLIENT_KEY: one ssh-ed25519 public key"
+[[ "$CLIENT_KEY" =~ ^ssh-ed25519\ [A-Za-z0-9+/]+=*( [^\"]*)?$ ]] || die "CLIENT_KEY: ssh-ed25519 public keys, one per line"
 [[ "$CLIENT_FROM" =~ ^[0-9a-fA-F.:/,]+$ ]] || die "CLIENT_FROM: CIDR list, e.g. 100.64.0.0/10"
 [[ "$SSH_PORT" =~ ^[0-9]{1,5}$ ]] && [ "$SSH_PORT" -ge 1 ] && [ "$SSH_PORT" -le 65535 ] || die "SSH_PORT"
 [[ "$PINNED_IMAGE" =~ @sha256:[a-f0-9]{64}$ ]] || die "PINNED_IMAGE: an image pinned by digest (…@sha256:…)"

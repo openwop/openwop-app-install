@@ -38,6 +38,7 @@ export type PublicPageKey =
   | 'preferencesLede'
   | 'preferencesSaved'
   | 'preferencesPartial'
+  | 'preferencesStopped'
   | 'preferencesRefusedStale'
   | 'preferencesRefusedSuppressed'
   | 'preferencesRefusedErased'
@@ -176,6 +177,14 @@ const STRINGS: Record<PublicPageKey, Record<string, string>> = {
     es: 'Tus opciones se registraron, pero no pudimos completar la baja total. Guarda de nuevo para asegurarte de que se aplique.',
     fr: 'Vos choix ont été enregistrés, mais nous n\'avons pas pu finaliser le désabonnement complet. Enregistrez à nouveau pour qu\'il prenne effet.',
     'pt-BR': 'Suas escolhas foram registradas, mas não conseguimos concluir o cancelamento total. Salve novamente para garantir que tenha efeito.',
+  },
+  // The choices are recorded, but a channel the person left on is still stopped by a
+  // suppression row this page cannot lift.
+  preferencesStopped: {
+    en: 'Your choices were recorded, but some of the messages you have on are still stopped, because of an earlier request or a delivery problem.',
+    es: 'Tus opciones se registraron, pero algunos de los mensajes que tienes activados siguen detenidos por una solicitud anterior o un problema de entrega.',
+    fr: 'Vos choix ont été enregistrés, mais certains des messages que vous avez activés restent bloqués à cause d\'une demande précédente ou d\'un problème de distribution.',
+    'pt-BR': 'Suas escolhas foram registradas, mas algumas das mensagens que você deixou ativadas continuam bloqueadas por causa de um pedido anterior ou de um problema de entrega.',
   },
   // ADR 0655 D3 / EM-UX-24 — a re-grant this link cannot make. Narrowing always
   // works; widening needs a FRESH link and an address not on a do-not-send list.

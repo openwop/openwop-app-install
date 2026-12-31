@@ -130,7 +130,12 @@ export function buildCampaignJourneysSurface(scope: BundleScope): FeatureSurface
       await bindJourneyOrg(scope, journeyOrgOf(args.orgId));
       return { ...(await enroll(tenantId, str(args.journeyId), str(args.contactId), optStr(args.runId), enrollOpts(args))) };
     },
-    checkEligibility: async (args) => ({ ...(await checkEligibility(tenantId, str(args.contactId), channelOf(optStr(args.channel)))) }),
+    // ADR 0955 D1 — this verb takes no client, so in a workspace with clients it is refused like
+    // the others: an answer about "no client" would read as "this contact cannot receive it".
+    checkEligibility: async (args) => {
+      await resolveEnrollmentOrg(tenantId, undefined);
+      return { ...(await checkEligibility(tenantId, str(args.contactId), channelOf(optStr(args.channel)))) };
+    },
     // ADR 0955 D2 — the one per-channel check, bound to the run's client.
     checkChannelEligibility: async (args) => {
       const orgId = journeyOrgOf(args.orgId);

@@ -68,7 +68,9 @@ const head = { eyebrow: text(80), heading: text(200), lede: text(280) };
 const titles = { eyebrow: text(80), heading: text(200) };
 const tone = choice('default', 'muted', 'inverse', 'accent');
 const band = { tone, head: choice('stacked', 'split'), headSize: choice('sm') };
-const picture = { imageToken: image, alt };
+/** Said on purpose of a picture that tells a visitor nothing: it needs no `alt` then. */
+const decorative: SectionField = { kind: 'flag' };
+const picture = { imageToken: image, alt, decorative };
 const framed = { ...picture, frameUrl: label };
 /** Every type but `fields` takes these. */
 const shared = { motion: choice('none', 'reveal', 'stagger', 'rise', 'slide-start', 'slide-end', 'zoom'), responsive: { kind: 'devices' } as SectionField };
@@ -156,7 +158,7 @@ const FIELDS = {
     quote: text(240), sources: flag, sourceLabels: values(6, label),
     ...shared,
   },
-  image: { ...head, token: image, alt, caption: text(240), frame: choice('browser'), frameUrl: label, tone, ...shared },
+  image: { ...head, token: image, alt, decorative, caption: text(240), frame: choice('browser'), frameUrl: label, tone, ...shared },
   cta: {
     ...titles, subheading: text(5000), label: must(label), url: link, note: text(240), align: choice('center', 'start', 'split'), tone,
     ...picture, videoSrc: { kind: 'media', site: true }, posterSrc: { kind: 'media', site: true }, queue,
@@ -182,7 +184,7 @@ const FIELDS = {
   form: {
     ...head, formId: ref(128), orgId: ref(120), layout: choice('card'),
     person: only('card', object({ name: label, note: label, ...picture })), note: only('card', text(280)),
-    imageToken: only('card', image), alt: only('card', alt), submitLabel: text(40), ...shared,
+    imageToken: only('card', image), alt: only('card', alt), decorative: only('card', decorative), submitLabel: text(40), ...shared,
   },
   pricing: {
     ...titles, blurb: text(5000), tiers: values(4, choice('free', 'pro', 'team', 'enterprise')),
@@ -214,7 +216,7 @@ const FIELDS = {
     items: must(list(12, {
       variant: ref(40),
       texts: list(24, { key: must(ref(40)), text: must(text(5000)) }), prose: list(8, { key: must(ref(40)), text: must(rich(5000)) }),
-      links: list(8, { key: must(ref(40)), label, href: must(link) }), images: list(8, { key: must(ref(40)), ...picture }),
+      links: list(8, { key: must(ref(40)), label, href: must(link) }), images: list(8, { key: must(ref(40)), imageToken: image, alt }),
     })), ...shared,
   },
   /** Free-form named values (ADR 0748): the author picks the keys, so none are listed. */
@@ -300,6 +302,45 @@ const FIELDS = {
 } satisfies Record<string, SectionShape>;
 export type DescribedSection = keyof typeof FIELDS;
 export const CMS_SECTION_FIELDS: Readonly<Record<DescribedSection, SectionShape>> = FIELDS;
+
+/** Every field a section's data holds, with its value and place. */
+function walkFields(type: string, data: unknown, see: (f: SectionField, v: unknown, path: string) => void): void {
+  const walk = (f: SectionField, v: unknown, path: string): void => {
+    see(f, v, path);
+    if (f.kind === 'values' && Array.isArray(v)) v.forEach((x, i) => walk(f.of, x, `${path}/${i}`));
+    else if (f.kind === 'list' && Array.isArray(v)) v.forEach((x, i) => shape(f.item, x, `${path}/${i}/`));
+    else if (f.kind === 'object') shape(f.shape, v, `${path}/`);
+  };
+  const shape = (s: SectionShape, v: unknown, at: string): void => {
+    if (typeof v !== 'object' || v === null) return;
+    for (const [k, f] of Object.entries(s as Record<string, SectionField>)) walk(f, (v as Record<string, unknown>)[k], at + k);
+  };
+  shape((CMS_SECTION_FIELDS as Readonly<Record<string, SectionShape>>)[type] ?? {}, data, '');
+}
+export interface HeldText { path: string; value: string; max: number }
+/** Every text the section holds, with its limit. */
+export function heldTexts(type: string, data: unknown): HeldText[] {
+  const out: HeldText[] = [];
+  walkFields(type, data, (f, v, path) => { if (typeof v === 'string' && isTranslatable(f)) out.push({ path, value: v, max: f.max }); });
+  return out;
+}
+export const isOverLong = (x: { value: string; max: number }): boolean => x.value.trim().length > x.max;
+/** A strip of logos holds more marks than the other layouts hold items. */
+export const LOGOS_MAX = 24;
+export interface LongList { field: string; count: number; max: number }
+/** The lists of a cleaned section that hold more than they may, with their items. The cleaner
+ *  has already left out what it never keeps, such as an empty row, so only what would be saved
+ *  is counted. `base` is what a translation goes over: it says the layout. */
+export function longLists(type: string, cleaned: Readonly<Record<string, unknown>>, base: Readonly<Record<string, unknown>> = {}): Array<LongList & { items: unknown[] }> {
+  const out: Array<LongList & { items: unknown[] }> = [];
+  const layout = cleaned.layout ?? base.layout;
+  walkFields(type, cleaned, (f, v, field) => {
+    if ((f.kind !== 'list' && f.kind !== 'values') || !Array.isArray(v)) return;
+    const max = type === 'columns' && field === 'columns' && layout === 'logos' ? LOGOS_MAX : f.cap;
+    if (v.length > max) out.push({ field, count: v.length, max, items: v });
+  });
+  return out;
+}
 
 /** Choices that pick or order content, or give a visitor a control. */
 const NOT_DESIGN: ReadonlySet<string> = new Set(['sortDir', 'filter']);

@@ -25,12 +25,15 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { isAllowed, recordConsent, getConsent, setPolicy, __resetConsentStore } from '../src/features/consent/consentService.js';
+import { isAllowed, recordConsent, getConsent, mergeConsentCategories, setPolicy, __resetConsentStore, type ConsentRecord } from '../src/features/consent/consentService.js';
 import { createTemplate, createCampaign, sendCampaign, listSends, setEmailSender } from '../src/features/email/emailService.js';
 import { mintToken, instrumentBody } from '../src/features/email/engagementService.js';
 import { checkEligibility } from '../src/features/campaign-journeys/journeyService.js';
-import { createContact } from '../src/features/crm/contactsService.js';
+import { createContact, deleteContact, updateContact } from '../src/features/crm/contactsService.js';
+import { applyKeywordConsent } from '../src/features/consent/keywordLadder.js';
+import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import { isSuppressed } from '../src/features/crm/suppressionService.js';
+import { mergeContacts } from '../src/features/crm/crmMergeService.js';
 
 let BASE: string;
 let server: http.Server;
@@ -115,6 +118,133 @@ describe('ADR 0227 — sendCampaign gates on marketing.email', () => {
       const sends = await listSends(T, cmp.campaignId);
       expect(sends.find((s) => s.contactId === specificOff.contactId)).toMatchObject({ status: 'skipped', error: 'consent' });
       expect(sends.find((s) => s.contactId === umbrellaOnly.contactId)).toMatchObject({ status: 'sent' });
+    } finally { await enableConsent('off'); }
+  });
+});
+
+describe('a contact merge keeps the most restrictive answer per channel', () => {
+  const said = async (T: string, name: string, categories: Record<string, boolean>): Promise<string> => {
+    const c = await createContact({ tenantId: T, name, email: `${name}@merge.test`, stage: 'lead' });
+    await recordConsent({ tenantId: T, subjectKey: c.contactId, categories, source: 'test' });
+    return c.contactId;
+  };
+  /** A row as it was stored before it said whether `marketing` was answered. */
+  const rawRecords = new DurableCollection<ConsentRecord>('consent:record', (r) => `${r.tenantId}:${r.subjectKey}`);
+  const saidBefore = async (T: string, name: string, states: Array<[source: string, categories: Partial<ConsentRecord['categories']>]>, history = true): Promise<string> => {
+    const c = await createContact({ tenantId: T, name, email: `${name}@merge.test`, stage: 'lead' });
+    const all = states.map(([source, categories], i) => ({ ts: `2026-10-2${9 - i}T00:00:00.000Z`, source, categories: { necessary: true as const, analytics: false, marketing: false, ...categories } }));
+    await rawRecords.put({ tenantId: T, subjectKey: c.contactId, ...all[0]!, ...(history ? { history: all } : {}) });
+    return c.contactId;
+  };
+  it('a STOPALL says nothing about email: a merge, a delete and an address change add no email stop', async () => {
+    const T = 'tChMergeStopAll';
+    const texter = async (name: string): Promise<string> => {
+      const c = await createContact({ tenantId: T, name, email: `${name}@merge.test`, stage: 'lead' });
+      await applyKeywordConsent(T, 'sms', [c.contactId], false, 'sms:keyword:opt-out-all');
+      return c.contactId;
+    };
+    try {
+      await enableConsent('on');
+      const survivor = await said(T, 'yes', { 'marketing.email': true, 'marketing.sms': true });
+      await mergeContacts(T, survivor, await texter('stopall'));
+      expect(await isAllowed(T, survivor, 'marketing.email'), 'the survivor said yes to email').toBe(true);
+      expect(await isAllowed(T, survivor, 'marketing.sms'), 'the STOPALL itself carries over').toBe(false);
+
+      const silent = (await createContact({ tenantId: T, name: 'Silent', email: 'silent@merge.test', stage: 'lead' })).contactId;
+      await mergeContacts(T, silent, await texter('stopall2'));
+      expect((await getConsent(T, silent))?.marketingAnswered, 'nor does the row a merge creates').toBe(false);
+      const mover = await texter('mover');
+      await updateContact(mover, { email: 'mover2@merge.test' });
+      for (const id of [silent, mover]) expect(await deleteContact(id)).toBe(true);
+      for (const a of ['silent', 'stopall2', 'mover', 'mover2']) expect(await isSuppressed(T, `${a}@merge.test`), a).toBe(false);
+    } finally { await enableConsent('off'); }
+  });
+  it('a "no marketing" that was sent outlives a later email yes, through one merge and the next', async () => {
+    const T = 'tChMergeUmbrella';
+    try {
+      await enableConsent('on');
+      const source = await said(T, 'no', { marketing: false });
+      await mergeConsentCategories({ tenantId: T, subjectKey: source, categories: { 'marketing.email': true }, source: 'form-optin:f1:s1' });
+      const [first, second] = [await said(T, 'first', { marketing: true }), await said(T, 'second', { marketing: true, 'marketing.push': true })];
+      await mergeContacts(T, first, source);
+      expect([await isAllowed(T, first, 'marketing.email'), await isAllowed(T, first, 'marketing.push')], 'both said yes to email; push was refused').toEqual([true, false]);
+      expect((await getConsent(T, first))?.marketingAnswered, 'still a no that was sent').toBe(true);
+      await mergeContacts(T, second, first);
+      expect([await isAllowed(T, second, 'marketing.email'), await isAllowed(T, second, 'marketing.push')]).toEqual([true, false]);
+    } finally { await enableConsent('off'); }
+  });
+  it('a row from before the marker: its history decides where it can', async () => {
+    const T = 'tChMergeOld';
+    try {
+      await enableConsent('on');
+      const yes = (name: string) => said(T, name, { marketing: true, 'marketing.push': true });
+      const sent = await yes('a');
+      await mergeContacts(T, sent, await saidBefore(T, 'sent', [['form-optin:f1:s1', { 'marketing.email': true }], ['public:org1', {}], ['public:org1', { marketing: true }]]));
+      expect(await isAllowed(T, sent, 'marketing.push'), 'turned off after it was on: someone sent that no').toBe(false);
+      const full = await yes('b');
+      await mergeContacts(T, full, await saidBefore(T, 'full', [['email-unsubscribe:c1', {}]], false));
+      expect(await isAllowed(T, full, 'marketing.push'), 'an unsubscribe is a full no').toBe(false);
+      const filled = await said(T, 'c', { marketing: true });
+      await mergeContacts(T, filled, await saidBefore(T, 'filled', [['sms:keyword:opt-out-all', { 'marketing.sms': false }]]));
+      expect(await isAllowed(T, filled, 'marketing.email'), 'only texts ever wrote it: the no is the default').toBe(true);
+    } finally { await enableConsent('off'); }
+  });
+  it('a row from before the marker that its history does not settle: no yes is changed, the no stays on the row, and no email stop is made', async () => {
+    const T = 'tChMergeUnsettled';
+    try {
+      await enableConsent('on');
+      const merged = async (name: string, categories: Record<string, boolean>): Promise<string> => {
+        const survivor = await said(T, name, categories);
+        await mergeContacts(T, survivor, await saidBefore(T, `${name}-old`, [['public:org1', {}]], false));
+        return survivor;
+      };
+      const yes = await merged('yes', { marketing: true, 'marketing.email': true });
+      expect(await isAllowed(T, yes, 'marketing.email'), 'an explicit yes is not changed').toBe(true);
+      expect(await isAllowed(T, yes, 'marketing.push'), 'a channel nobody answered keeps the stored no').toBe(false);
+      const open = await merged('open', { marketing: true });
+      expect(await isAllowed(T, open, 'marketing.email')).toBe(false);
+      const alone = await saidBefore(T, 'alone', [['public:org1', {}]], false);
+      for (const id of [yes, open, alone]) expect(await deleteContact(id)).toBe(true);
+      for (const a of ['yes', 'yes-old', 'open', 'open-old', 'alone']) expect(await isSuppressed(T, `${a}@merge.test`), a).toBe(false);
+      const refused = await said(T, 'refused', { marketing: false });
+      expect(await deleteContact(refused)).toBe(true);
+      expect(await isSuppressed(T, 'refused@merge.test'), 'control: a no that was sent does').toBe(true);
+    } finally { await enableConsent('off'); }
+  });
+  it('"no marketing" on the absorbed contact beats an email yes on the survivor', async () => {
+    const T = 'tChMerge';
+    try {
+      await enableConsent('on');
+      const survivor = await said(T, 'yes', { marketing: true, 'marketing.email': true, 'marketing.sms': true });
+      const source = await said(T, 'no', { marketing: false });
+      expect(await isAllowed(T, survivor, 'marketing.email')).toBe(true);
+      await mergeContacts(T, survivor, source);
+      expect(await isAllowed(T, survivor, 'marketing.email')).toBe(false);
+      expect(await isAllowed(T, survivor, 'marketing.sms')).toBe(false);
+    } finally { await enableConsent('off'); }
+  });
+  it('a channel the absorbed contact said yes to is left alone, and a marketing yes takes nothing away', async () => {
+    const T = 'tChMerge2';
+    try {
+      await enableConsent('on');
+      const survivor = await said(T, 'yes', { marketing: true, 'marketing.email': true, 'marketing.sms': true });
+      await mergeContacts(T, survivor, await said(T, 'all', { marketing: true }));
+      expect(await isAllowed(T, survivor, 'marketing.sms'), 'an umbrella yes says nothing about sms').toBe(true);
+      await mergeContacts(T, survivor, await said(T, 'some', { 'marketing.email': true }));
+      expect(await isAllowed(T, survivor, 'marketing.email')).toBe(true);
+      expect(await isAllowed(T, survivor, 'marketing.sms'), 'nor does the default umbrella beside a yes').toBe(true);
+      await mergeContacts(T, survivor, await said(T, 'nosms', { 'marketing.email': true, 'marketing.sms': false }));
+      expect(await isAllowed(T, survivor, 'marketing.sms'), 'an explicit no always counts').toBe(false);
+      expect(await isAllowed(T, survivor, 'marketing.email')).toBe(true);
+    } finally { await enableConsent('off'); }
+  });
+  it('someone who only ticked another box does not take away the survivor\'s umbrella yes', async () => {
+    const T = 'tChMerge3';
+    try {
+      await enableConsent('on');
+      const survivor = await said(T, 'yes', { marketing: true });
+      await mergeContacts(T, survivor, await said(T, 'texter', { 'marketing.sms': true }));
+      expect(await isAllowed(T, survivor, 'marketing.email')).toBe(true);
     } finally { await enableConsent('off'); }
   });
 });

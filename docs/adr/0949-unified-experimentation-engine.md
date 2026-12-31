@@ -1103,6 +1103,29 @@ stop, refreshed by the hourly watch until the 30-day conversion window has passe
 not enough data, effects ready. The list gains an outcome filter and searches name, hypothesis and
 change. ADR-1298 owns the lesson; this row links to it and copies nothing.
 
+> **Built 2026-12-25 (P7, first part: D14; EXP-20).** `host/experiments/outcome.ts`; the outcome is
+> written on stop and abandon and by the hourly pass. D11 (EXP-10) is the rest of P7 and is open.
+> What the code settled:
+> - **Refreshed at most once a day, not hourly.** Each look re-reads the test's events. The hourly pass
+>   does at most 50, and its starting point moves each hour so failing tests can't hold up the rest.
+> - The pass also fills in tests that ended before this shipped, and tests stopped outside the service.
+> - **A guardrail breach is a loss** and names the metric. A stopped test that met the plan's days and
+>   visitors but got no call is "no clear difference", not "not enough data".
+> - **A recorded call is not lost.** If the events are purged, or the test is abandoned, before the
+>   outcome is final, the last outcome stays and becomes final. A test abandoned while still running
+>   has no call, as D2 says. A later look that finds no visitors at all keeps the outcome too, but
+>   doesn't make it final early, because one failed read looks the same.
+> - **A promoted test is not judged again.** Its traffic was moved to the winner, which would read as a
+>   broken split. It is stored as won, from the promotion's gate record, once the promotion has
+>   finished, been stopped or been rolled back. "Won" is about the test. For a rolled-back promotion
+>   the list adds "Won the test, then rolled back".
+> - A page test's outcome needs Analytics to read, as its results do. Without it the row says so.
+>   The routes and workflow runs share one rule (`outcomeAccess.ts`). The run's own `results` call has
+>   never had that check; it is older than this change and still open.
+> - Optimize and older read-only tests keep no outcome. The list counts them under "No result recorded".
+> - The filter and search run in the list, over the rows already loaded, so the route has no new
+>   parameter. The link to a lesson waits for ADR-1298.
+
 #### Matrix changes
 
 | # | Change |

@@ -28,6 +28,7 @@ import { declareCollection } from '../../host/dataCatalog.js';
 import { readSessionSecret } from '../../middleware/cookieSession.js';
 import { registerDefaultWindowSweep } from '../../host/retentionPurger.js';
 import { resolveNextStepIx, type RoutingContext, type StepOutcome } from './funnelRouting.js';
+import { servedStep, visitorFacts } from './routingFacts.js';
 import type { Funnel, FunnelStep } from './funnelsService.js';
 
 const DOMAIN = 'funnel-offer:v1:';
@@ -118,14 +119,21 @@ export function routingOutcomeOf(d: OfferDecision | null): StepOutcome | undefin
  * the checkout step, with the campaign tags the paid order recorded at checkout (the
  * ones the viewer routes by; none when the buyer did not allow analytics), following recorded decisions; the first upsell/downsell
  * without a decision. `null` when the path ends, or reaches no undecided offer.
+ *
+ * ADR-1326 D1 — it is told what the public `next` route is told: the tags, the buyer's
+ * device, the org's "serve defaults" switch, and the fallback of a step whose page is
+ * not published. A rule by ANSWER cannot be on this path: publishing a funnel and saving
+ * a live one (`updateFunnel`) both refuse one between a checkout and an offer.
  */
-export async function currentOfferStep(tenantId: string, funnel: Pick<Funnel, 'funnelId' | 'steps'>, checkoutStepId: string, parentOrderId: string, utm: RoutingContext['utm']): Promise<FunnelStep | null> {
+export async function currentOfferStep(tenantId: string, funnel: Pick<Funnel, 'funnelId' | 'orgId' | 'steps'>, checkoutStepId: string, parentOrderId: string, visitor: Pick<RoutingContext, 'utm' | 'device'>): Promise<FunnelStep | null> {
+  const facts = await visitorFacts(tenantId, funnel, visitor);
   let from = checkoutStepId;
   let outcome: StepOutcome | undefined;
   for (let guard = 0; guard <= funnel.steps.length; guard++) {
-    const r = resolveNextStepIx(funnel.steps, from, { ...(outcome ? { outcome } : {}), ...(utm ? { utm } : {}) });
+    const r = resolveNextStepIx(funnel.steps, from, { ...(outcome ? { outcome } : {}), ...facts });
     if (!('ix' in r)) return null;
-    const step = funnel.steps[r.ix]!;
+    // Nothing servable: the buyer cannot leave the page they are on, so that step stands.
+    const step = funnel.steps[(await servedStep(tenantId, funnel, r.ix))?.ix ?? r.ix]!;
     if (OFFER_STEP_KINDS.includes(step.kind)) {
       const d = await getOfferDecision(tenantId, parentOrderId, funnel.funnelId, step.stepId);
       if (!d) return step;

@@ -142,6 +142,23 @@ describe('ADR 1192 — warehouse/event-counts route', () => {
     expect(JSON.stringify(r.body)).toContain('analytics_engine_unavailable');
   });
 
+  it('workflows/stats (ADR 1226 D2): an older install reads its cost history live; warehouse without the engine is a 503', async () => {
+    const { owner } = await ownerWithOrg();
+    const live = await owner.get('/host/openwop-app/workflows/stats');
+    expect(live.status, JSON.stringify(live.body)).toBe(200);
+    expect(field(live.body, 'source')).toBe('live');
+    __setAnalyticsEngineForTests('not installed');
+    const saved = process.env.OPENWOP_ANALYTICS_DASHBOARD_READS;
+    process.env.OPENWOP_ANALYTICS_DASHBOARD_READS = 'warehouse';
+    try {
+      const r = await owner.get('/host/openwop-app/workflows/stats');
+      expect(r.status).toBe(503);
+      expect(JSON.stringify(r.body)).toContain('analytics_engine_unavailable');
+    } finally {
+      if (saved === undefined) delete process.env.OPENWOP_ANALYTICS_DASHBOARD_READS; else process.env.OPENWOP_ANALYTICS_DASHBOARD_READS = saved;
+    }
+  });
+
   it('200 with counts, and 503 + Retry-After over the concurrency limit', async () => {
     const { owner, orgId, tenantId } = await ownerWithOrg();
     const store = createLocalAnalyticsStore(dir);
@@ -162,6 +179,7 @@ describe('ADR 1192 — warehouse/event-counts route', () => {
 
     const ok = await first;
     expect(ok.status, JSON.stringify(ok.body)).toBe(200);
-    expect(ok.body).toEqual({ from: DAY, to: DAY, files: 1, rows: [{ eventType: 'pageview', day: DAY, count: 1 }] });
+    // ADR 1226 D2 — always the warehouse here, with the last export (none yet) and no rollup day (the stub reads none).
+    expect(ok.body).toEqual({ from: DAY, to: DAY, files: 1, rollupDays: 0, rows: [{ eventType: 'pageview', day: DAY, count: 1 }], source: 'warehouse', asOf: null });
   });
 });

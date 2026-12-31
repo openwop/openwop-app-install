@@ -21,7 +21,11 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { initHostExtPersistence, DurableCollection } from '../src/host/hostExtPersistence.js';
 import { openStorage } from '../src/storage/index.js';
 import { BACKGROUND_APP_JOBS } from '../src/host/appMigrations.js';
-import { createPage, getPage, listVersions, migratePagesToKernel, realignPageOverlays, realignStoredOverlays, transitionPage, updatePage, type Page } from '../src/features/cms/cmsService.js';
+import { createPage, getPage, listVersions, listVersionSummaries, migratePagesToKernel, realignPageOverlays, realignStoredOverlays, transitionPage, updatePage, type Page } from '../src/features/cms/cmsService.js';
+import { __resetIndexGateForTests } from '../src/host/hostExtPersistence.js';
+import { reconcileHostExtIndexes } from '../src/host/hostExtIndexes.js';
+import { collectionDeclaration } from '../src/host/dataCatalog.js';
+import { stateKey as backfillStateKey } from '../src/host/backfill/backfillRunner.js';
 
 type Raw = Record<string, unknown>;
 const ORG = 'org-v';
@@ -80,6 +84,34 @@ describe('DG-1112-11 — page history through the tenant index', () => {
     const kept = await listVersions('tv-a', ORG, a.pageId);
     expect(kept).toHaveLength(50);
     expect(kept.some((v) => v.versionId === 'pver:phantom')).toBe(false);
+  }, 60_000);
+
+  it('ADR 1220 P9: the history summaries are read off the rows, so a marker with no row, or over another tenant\'s row, is never listed', async () => {
+    const a = await createPage({ tenantId: 'tp-a', orgId: ORG, title: 'Own', sections: text('<p>v0</p>'), createdBy: 'u-author' });
+    const b = await createPage({ tenantId: 'tp-b', orgId: ORG, title: 'Theirs', sections: text('<p>v0</p>'), createdBy: 'u-author' });
+    await publishEdits('tp-a', a.pageId, 2);
+    await publishEdits('tp-b', b.pageId, 1);
+    await verifyVersionIndex();
+    const own = (await listVersionSummaries('tp-a', ORG, a.pageId)).map((v) => v.versionId);
+    expect(own).toHaveLength(2);
+    // Each marker carries the whole projection the summary needs, as written by `put`.
+    const claim = (versionId: string) => ({ versionId, tenantId: 'tp-a', orgId: ORG, pageId: a.pageId, version: 900, origin: 'publish', publishedAt: '2999-01-01T00:00:00.000Z', seq: 0, baseline: false, title: 'Planted', slug: 'planted', publishedBy: 'u-x' });
+    await storage.kvSet('hostextidx:cms:pageversion:tp-a:pver:phantom-p9', JSON.stringify({ id: 'pver:phantom-p9', p: claim('pver:phantom-p9') }));
+    const [theirs] = await listVersions('tp-b', ORG, b.pageId);
+    await storage.kvSet(`hostextidx:cms:pageversion:tp-a:${theirs!.versionId}`, JSON.stringify({ id: theirs!.versionId, p: claim(theirs!.versionId) }));
+    const read = async (): Promise<string[]> => (await listVersionSummaries('tp-a', ORG, a.pageId)).map((v) => v.versionId);
+    expect(await read(), 'through the tenant slice (index not built)').toEqual(own);
+    const decl = collectionDeclaration('cms:pageversion')!;
+    await reconcileHostExtIndexes(storage, { entries: [{ namespace: 'cms:pageversion', declaration: decl }], tenantIndexed: () => true, appVersion: '1.0.0' });
+    await storage.setAppMeta(backfillStateKey('kv-namespace-stamp'), JSON.stringify({ status: 'done' }));
+    __resetIndexGateForTests();
+    try {
+      expect(await read(), 'through the declared by_page index').toEqual(own);
+    } finally {
+      for (const i of await storage.listHostExtIndexes!()) await storage.dropHostExtIndex!(i.name);
+      await storage.setAppMeta(backfillStateKey('kv-namespace-stamp'), JSON.stringify({ status: 'pending' }));
+      __resetIndexGateForTests();
+    }
   }, 60_000);
 });
 

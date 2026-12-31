@@ -46,7 +46,7 @@ export function setNotificationBackend(storage: Storage): void {
 
 /** Input accepted by both `emit` and `signal` — the full record minus the
  *  fields the emitter fills in. `status` is overridable only on `emit`. */
-type RecordInput = Omit<NotificationRecord, 'notificationId' | 'createdAt' | 'status'> & {
+export type RecordInput = Omit<NotificationRecord, 'notificationId' | 'createdAt' | 'status'> & {
   notificationId?: string;
   createdAt?: string;
   status?: NotificationRecord['status'];

@@ -70,6 +70,14 @@ export async function listAssets(tenantId: string, orgId: string, campaignId?: s
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
+/** ADR-1302 — page id → campaign id for a tenant's registered pages (the calendar's page
+ *  source). One asset owns a page, so a page has at most one campaign. */
+export async function pageCampaignLinks(tenantId: string): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  for (const a of await assets.listForTenantIndexed(tenantId)) if (a.campaignId && 'pageId' in a.locator) out.set(a.locator.pageId, a.campaignId);
+  return out;
+}
+
 export async function addAsset(input: {
   tenantId: string;
   orgId: string;
@@ -222,4 +230,13 @@ export async function purgeAssetsForOrg(tenantId: string, orgId: string): Promis
   let n = 0;
   for (const a of await listAssets(tenantId, orgId)) if (await removeAsset(tenantId, orgId, a.assetId)) n++;
   return n;
+}
+
+/** ADR 1227 P5 (PRV-7) — the campaign assets, through each store's tenant index with the tenant
+ *  re-checked on every row. Read only. */
+export async function exportCampaignAssetRows(tenantId: string): Promise<{ assets: CampaignAsset[] }> {
+  if (!tenantId) return { assets: [] };
+  return {
+    assets: (await assets.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId),
+  };
 }

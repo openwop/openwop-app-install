@@ -397,6 +397,24 @@ describe('ADR 1002 — privacy: records stay in the tenant and die with the run'
     expect(await invocationLog().get({ runId: fork.runId, nodeId: NODE, attempt: 1, invocationId: forkKey })).toBeNull();
   });
 
+  // Records written before ADR 0148's 2026-12-25 correction carry `cacheHit: true` for
+  // prefix reuse. The host no longer sets it, but a replay repeats what was recorded.
+  it('an older record that carries cacheHit replays its usage payload unchanged', async () => {
+    const src = lane('run-old-usage-src');
+    beginNodeActivity(src.runId, NODE, 1);
+    await src.adapter.callAI(plain);
+    const key = lastReplayLaneKey()!;
+    const rec = await invocationLog().get(key) as Record<string, unknown>;
+    const oldUsage = { ...(rec.providerUsage as Record<string, unknown>), cacheHit: true, cacheReadTokens: 900 };
+    await invocationLog().put(key, { ...rec, providerUsage: oldUsage });
+    managedChat.mockClear();
+    const fork = lane('run-old-usage-fork', { replayFrom: src.runId });
+    beginNodeActivity(fork.runId, NODE, 1);
+    await fork.adapter.callAI(plain);
+    expect(managedChat).not.toHaveBeenCalled();
+    expect(fork.usage).toStrictEqual([oldUsage]);
+  });
+
   it('a model record stamped with ANOTHER tenant is refused and nothing is dispatched', async () => {
     const tenantB = 'user:tenant-b2';
     const src = lane('run-xtm-src', { tenantId: tenantB });

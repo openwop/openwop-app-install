@@ -276,6 +276,13 @@ done
 wait
 seq=$(tr '\n' ' ' < "$TMP/race.log")
 case "$seq" in "in "?" out "?" in "?" out "?" ") ok "two waiters on one dead lock never hold it at once ($seq)" ;; *) bad "overlapping holders: $seq" ;; esac
+#  e) a steal lock whose taker died is cleared once it is 30 s old. This reads the
+#     lock's mtime: on Linux a BSD-first `stat -f %m` succeeds with file-SYSTEM
+#     output, so the age was never computed and the dead steal lock stayed forever.
+D="$TMP/deadsteal"; mkdir -p "$D.steal"; old=$(( $(date +%s) - 120 ))
+touch -d "@$old" "$D.steal" 2>/dev/null || touch -t "$(date -r "$old" +%Y%m%d%H%M.%S)" "$D.steal"
+_dtl_replace "$D" "x|y" 2>/dev/null
+[ -d "$D.steal" ] && bad "a 2-minute-old steal lock from a dead taker was not cleared" || ok "a steal lock older than 30 s from a dead taker is cleared"
 
 # 14. deploy.sh APPENDS its bus id to OPENWOP_RELEASE_BUS_PARENT (review BLOCKER):
 #     as deploy-queued's child it must not queue behind its parent's lease. Runs

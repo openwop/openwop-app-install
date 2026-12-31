@@ -91,6 +91,9 @@ export interface EffectiveAccess {
    *  projected by the route for the caller's own resolution only. Absent on a
    *  backend older than this field, and on every preview of someone else. */
   superadmin?: boolean;
+  /** The caller's own rights in each organization they can act in (ADR 1377 item 8). Only in
+   *  their own answer without an organization; absent for whoever sees every one. */
+  orgs?: { orgId: string; scopes: string[] }[];
 }
 
 const base = `${config.baseUrl}/host/openwop-app`;
@@ -309,6 +312,19 @@ export async function createCustomRole(
 ): Promise<CustomRole> {
   const res = await fetch(`${base}/orgs/${encodeURIComponent(orgId)}/roles`, fetchOpts({ method: 'POST', headers: jsonHeaders(), body: JSON.stringify(input) }));
   return asJson<CustomRole>(res, 'createCustomRole');
+}
+
+/** Change a custom role. A field left out keeps its value. */
+export async function updateCustomRole(
+  orgId: string,
+  roleId: string,
+  patch: { name?: string; scopes?: string[] },
+): Promise<CustomRole> {
+  const res = await fetch(
+    `${base}/orgs/${encodeURIComponent(orgId)}/roles/${encodeURIComponent(roleId)}`,
+    fetchOpts({ method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify(patch) }),
+  );
+  return asJson<CustomRole>(res, 'updateCustomRole');
 }
 
 export async function deleteCustomRole(orgId: string, roleId: string): Promise<void> {

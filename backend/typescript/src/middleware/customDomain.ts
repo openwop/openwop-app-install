@@ -23,6 +23,7 @@ import { sendBusyPage } from './busyPage.js';
 import { sendError } from './errorEnvelope.js';
 import { markBoundSite, type BoundSite } from '../host/boundSite.js';
 import { sendSiteRedirect, siteRedirectRule } from '../host/siteRedirects.js';
+import { countAiCrawler } from '../host/traffic/aiCrawlers.js';
 import { clientIp } from '../host/clientIp.js';
 import { VERSION_RESPONSE_HEADER, vendorPath } from './protocolVersion.js';
 import { configuredPagesHost, liveCustomHostOf, orgPathSegment, pagesHostReady, pagesHostTenantFor } from '../host/pagesHost.js';
@@ -314,6 +315,39 @@ function pagesHostRuntimeOrg(path: string): string | null {
   return isBeaconPath(path) || isRuntimeFile(path, orgId) ? orgId : null;
 }
 
+/** On the host that all workspaces share, an address that is no page sends nobody to another website: anyone could
+ *  borrow the operator's name for it. This workspace's own pages and its own live domain are fine. `cms` refuses
+ *  such a redirect when it is saved (`leavesSharedHost`); this is the rule for whatever is stored. */
+async function leavesSharedHost(to: string, site: BoundSite): Promise<boolean> {
+  if (to.startsWith('/')) return false;
+  const at = new URL(to);
+  if (at.port !== '') return true;
+  const host = canonicalHost(at.host);
+  if (host === site.hostname) return seg(at.pathname.split('/')[1]) !== site.orgId;
+  const own = host ? await resolveCustomHost(host) : null;
+  return own?.tenantId !== site.tenantId || own.orgId !== site.orgId;
+}
+
+/** ADR 1315 D3 — an address the pages host does not serve (`/<org>/old/menu.html`) may have a
+ *  saved redirect, as on a custom domain. True when this answered. */
+async function pagesHostRedirect(req: Request, res: Response, host: string, ip: string, now: number): Promise<boolean> {
+  const m = /^\/([^/]+)(\/.+)$/.exec(req.path);
+  const orgId = m && (req.method === 'GET' || req.method === 'HEAD') && !req.path.startsWith('/host/') ? seg(m[1]) : null;
+  const tenantId = orgId ? await pagesHostTenantFor(orgId) : null;
+  if (!orgId || !tenantId) return false;
+  const site: BoundSite = { tenantId, orgId, hostname: host, pathPrefix: `/${orgPathSegment(orgId)}` };
+  const saved = await siteRedirectRule(site, m![2]!);
+  if (!saved) return false;
+  if (overServed(`${host}/${orgId}`, ip, 'page', now)) {
+    sendBusy(req, res, true);
+    return true;
+  }
+  const to = await saved();
+  if (!to || (await leavesSharedHost(to.to, site))) return false;
+  sendSiteRedirect(req, res, site, to);
+  return true;
+}
+
 /**
  * ADR 1349 — a request on the pages host (`https://<host>/<orgId>/…`). The same
  * public surface a custom domain gets, pinned to the org named by the first path
@@ -354,7 +388,11 @@ async function servePagesHost(req: Request, res: Response, next: NextFunction, h
     if (target === null) orgId = null;
   }
   const tenantId = orgId ? await pagesHostTenantFor(orgId) : null;
-  if (!orgId || !tenantId) { miss(); return; }
+  if (!orgId || !tenantId) {
+    if (await pagesHostRedirect(req, res, host, ip, now)) return;
+    miss();
+    return;
+  }
 
   // One workspace's busy page must not spend the others' budget on a shared host.
   const cls = target === null ? servedClass(req.path, orgId) : 'page';
@@ -372,6 +410,7 @@ async function servePagesHost(req: Request, res: Response, next: NextFunction, h
     }
   }
   markBoundSite(res, { tenantId, orgId, hostname: host, pathPrefix: `/${orgPathSegment(orgId)}`, ...(language ? { language } : {}), document: target !== null, ...(cls !== 'page' ? { siteCall: cls } : {}) });
+  if (target !== null) countAiCrawler(req, res, { tenantId, orgId }, rest); // ADR 1377 item 19: a page, never a script or style file
   if (target !== null) req.url = target;
   next();
 }
@@ -406,6 +445,7 @@ export function customDomainMiddleware() {
       const { target, language } = documentFor(req.method, req.path, bound.orgId);
       const site: BoundSite = { tenantId: bound.tenantId, orgId: bound.orgId, hostname: host, ...(language ? { language } : {}), document: target !== null };
       markBoundSite(res, site);
+      if (target !== null) countAiCrawler(req, res, site, req.path); // ADR 1377 item 19: a page, never a script or style file
       // Classify BEFORE charging: a path this host does not serve is the guard's
       // own 404 and is charged only to the client's miss bucket.
       const now = Date.now();

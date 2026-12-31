@@ -64,6 +64,9 @@ describe('the campaign\'s plans on the Plan step', () => {
   });
 
   it('2. a failed read is a failure with Retry, never the empty state', () => {
+    show(linksWith({ status: 'ok', items: [] }));
+    expect(screen.getByText(/Linking one does not finish the Plan step/)).toBeTruthy();
+    cleanup();
     show(null, true);
     expect(screen.getByText("Couldn't read this campaign's plans.")).toBeTruthy();
     expect(screen.queryByText(EMPTY)).toBeNull();

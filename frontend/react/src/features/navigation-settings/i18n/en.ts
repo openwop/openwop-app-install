@@ -12,6 +12,7 @@ export const messages = {
   scopeTenant: 'Workspace default',
   scopeMineHint: 'Your personal arrangement — only you see it.',
   scopeTenantHint: 'The shared default for everyone in this workspace (admins only).',
+  scopeTenantHintNamed: 'The default for everyone in “{{workspace}}” (admins only).',
   scopeMineConsequence: 'Preview includes the workspace default plus your unsaved personal overrides. Saving changes only your menu.',
   scopeTenantConsequence: 'Preview shows what people inherit before personal overrides. Saving changes the shared default for this workspace.',
   previewTitle: 'Live menu preview',

@@ -1602,6 +1602,38 @@ installs the right one).
 - (b) the real fallback drill, on a real train with the VM flagged;
 - the user's and the release manager's sign-off.
 
+> **CORRECTED 2026-12-28 (user decision: "start gating the drain's trains on the
+> VM"): the drain turns it on, per repo, and a remote red is re-run locally once.**
+> - **Sign-off:** the user's. The release-manager role is retired (ADR 1253 D6).
+> - **Per repo:** `drain-backlog.sh` sets `OPENWOP_REMOTE_GATE=1` only for repos named
+>   in `OPENWOP_DRAIN_REMOTE_GATE` (release.env). It is never machine-wide: the VM is
+>   provisioned for openwop-app's gate.
+> - **"Red is final" no longer holds for a drain train of several PRs.** The remote
+>   gate does not bisect, so such a red names every PR. The drain read that as "the
+>   machine or main", skipped the pass and re-selected a similar batch on the next one,
+>   forever. It now re-runs the same train once with `OPENWOP_REMOTE_GATE=0`, which is
+>   the advice merge-train.sh prints, and judges the train by that local run. A local
+>   half can therefore merge something the VM failed. The VM and the Macs gate the same
+>   tree with the same pinned browser (P5), so the difference is the OS. A one-PR remote
+>   red is still final and parks its PR.
+> - **The Mac's heavy slot is held for the whole train, remote phase included.** The
+>   gain today is a faster gate (about 32 min on the VM against 45 to 75 min here),
+>   not a second gate running in parallel. Releasing the slot during the remote phase is
+>   follow-up work.
+> - **(b), the real fallback drill, is not done.** The fallback paths are covered by
+>   `test-merge-train-bisect.sh`.
+>
+> > **CORRECTED 2026-12-28 (user decision, same day): the Mac's slot is released while
+> > the VM gates.** The drain launches a train that gates remotely first WITHOUT the
+> > heavy slot. merge-train.sh then takes the slot, as class `train`, only for its
+> > installs (`deps_slot`), the solo re-runs of a red gate's failing files (`isolate`,
+> > through `train_slot`) and a local gate, because `npm run ci` re-execs under
+> > heavy.sh and `OPENWOP_HEAVY_CLASS=train` is exported. A
+> > local train, and the local re-run after a remote red, hold the slot throughout as
+> > before. So another repo's gate can run on the Mac while the VM gates this one.
+> > Witness: `test-drain-main-health.sh` counts the train's slot calls (one, for the
+> > local re-run only). The previous script takes two.
+
 ### D9 shadow record and the baseline decisions — 2026-11-02/03
 
 **User decisions (in openwop-app-d8):**

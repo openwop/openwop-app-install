@@ -22,10 +22,11 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { FEATURES } from '../features.js';
 import { useFeatureLocked, useFeatureVisible } from '../../featureToggles/FeatureAccessContext.js';
 import { onAuthChange } from '../../client/config.js';
-import { resolveNav, type ResolveNavInput, type ResolvedNav } from './resolveNav.js';
+import { adopterNarrowed, resolveNav, type ResolveNavInput, type ResolvedNav } from './resolveNav.js';
 import { ADOPTER_MENU_LAYER } from './adopterMenu.js';
 import { EMPTY_MENU_CONFIG_BUNDLE, type MenuConfig, type MenuConfigBundle } from './types.js';
-import { isAdminCaller, useEffectiveAccessState } from '../../client/useEffectiveAccess.js';
+import { useEffectiveAccessState } from '../../client/useEffectiveAccess.js';
+import { navAuthorityOf } from './navAuthority.js';
 
 // The network client is lazy-imported (kept out of the first-paint entry chunk):
 // it's only called from effects/handlers, never at module-eval, and the nav
@@ -134,14 +135,11 @@ function useNavGates(): Required<Pick<ResolveNavInput, 'features' | 'access' | '
   const isLocked = useFeatureLocked();
   const { access } = useEffectiveAccessState();
   return {
-    features: FEATURES,
+    // ADR 1236 O2 — here, so `useOpenableNav` (which takes no menu layer) narrows too.
+    features: adopterNarrowed(FEATURES, ADOPTER_MENU_LAYER),
     access: isVisible,
     locked: isLocked,
-    authority: {
-      admin: isAdminCaller(access),
-      superadmin: access.superadmin === true,
-      scopes: access.scopes,
-    },
+    authority: navAuthorityOf(access),
   };
 }
 

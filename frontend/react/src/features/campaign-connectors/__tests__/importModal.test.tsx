@@ -5,17 +5,21 @@
  *  - The check calls the preview (never the import) with the text, platform and format.
  *  - The preview states new, replaced and skipped rows, the reasons, which column was
  *    read as which field, and which columns were not used.
- *  - Import then sends the SAME text, platform and format.
+ *  - Import then sends the SAME text, platform, format and column match.
+ *  - A wrong column match is corrected, checked again and saved with the same match; a
+ *    column serves one field; a late answer to an older check is ignored (ADR-1304 D1).
  *  - Any change after a check clears it, so Import can never send something unchecked.
  *  - A file with nothing importable offers no Import.
  *  - A chosen file is read into the box; one over 1 MB is refused with a reason.
  *  - A failed check says so and saves nothing.
  *
  * Sabotage witness (ImportModal.tsx): calling `importCsv` from Check; dropping `changed()`
- * from the text handler; offering Import when `willSave` is 0; dropping the size check.
+ * from the text handler; offering Import when `willSave` is 0; dropping the size check;
+ * importing without the match; keeping a taken column on its old field; dropping the
+ * newest-check guard.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, cleanup, fireEvent, waitFor } from '@testing-library/react';
 import type { ImportResult } from '../campaignConnectorsClient.js';
 
 type Client = typeof import('../campaignConnectorsClient.js');
@@ -31,6 +35,7 @@ const PREVIEW: ImportResult = {
   headers: ['Campaign', 'Day', 'Cost', 'Notes'],
   mapping: { campaignName: 'Campaign', date: 'Day', spend: 'Cost' },
 };
+const column = (field: string): HTMLSelectElement => screen.getByRole('combobox', { name: field });
 const onDone = vi.fn();
 const onError = vi.fn();
 const open = (): void => { render(<ImportModal orgId="o1" onClose={() => undefined} onDone={onDone} onError={onError} />); };
@@ -56,17 +61,18 @@ describe('INT-01 — results import dialog', () => {
     fireEvent.change(screen.getByLabelText(/Default platform/), { target: { value: 'meta' } });
     fireEvent.click(button('Check file')!);
     const preview = await screen.findByTestId('import-preview');
-    expect(previewCsv).toHaveBeenCalledWith('o1', CSV, 'meta', 'meta');
+    expect(previewCsv).toHaveBeenCalledWith('o1', CSV, 'meta', 'meta', undefined);
     expect(importCsv).not.toHaveBeenCalled();
     expect(preview.textContent).toContain('3 new rows, 2 will replace rows already stored, 1 will be skipped. Nothing is saved until you import.');
     expect(preview.textContent).toContain('Row 4 skipped: date is not a calendar day');
-    expect([...screen.getByTestId('import-columns').querySelectorAll('li')].map((li) => li.textContent)).toEqual(['Campaign: “Campaign”', 'Date: “Day”', 'Spend: “Cost”']);
+    expect(['Campaign', 'Date', 'Spend', 'Revenue'].map((f) => column(f).value)).toEqual(['Campaign', 'Day', 'Cost', '']);
+    expect([...column('Revenue').options].map((o) => o.text)).toEqual(['Not in this file', 'Campaign', 'Day', 'Cost', 'Notes']);
     expect(screen.getByTestId('import-unused').textContent).toBe('Not used: Notes');
     expect(button('Check file')).toBeNull();
 
     fireEvent.click(button('Import')!);
     await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
-    expect(importCsv).toHaveBeenCalledWith('o1', CSV, 'meta', 'meta');
+    expect(importCsv).toHaveBeenCalledWith('o1', CSV, 'meta', 'meta', PREVIEW.mapping);
     expect(previewCsv).toHaveBeenCalledTimes(1);
   });
 
@@ -75,7 +81,84 @@ describe('INT-01 — results import dialog', () => {
     fireEvent.change(box(), { target: { value: CSV } });
     fireEvent.click(button('Check file')!);
     await screen.findByTestId('import-preview');
-    expect(previewCsv).toHaveBeenCalledWith('o1', CSV, 'google', undefined);
+    expect(previewCsv).toHaveBeenCalledWith('o1', CSV, 'google', undefined, undefined);
+  });
+
+  /** The server answers a corrected check with the match it was sent. */
+  const echo = (): void => { previewCsv.mockImplementation(async (_org, _csv, _platform, _preset, mapping) => ({ ...PREVIEW, mapping: mapping ?? PREVIEW.mapping! })); };
+  const checked = async (): Promise<void> => {
+    open();
+    fireEvent.change(box(), { target: { value: CSV } });
+    fireEvent.click(button('Check file')!);
+    await screen.findByTestId('import-preview');
+  };
+
+  it('a corrected column is checked again at once, and Import sends the corrected match', async () => {
+    echo();
+    await checked();
+    fireEvent.change(column('Spend'), { target: { value: 'Notes' } });
+    expect(button('Checking…')!.disabled).toBe(true); // nothing can be saved until the new check answers
+    await waitFor(() => expect(button('Import')).not.toBeNull());
+    const corrected = { campaignName: 'Campaign', date: 'Day', spend: 'Notes' };
+    expect(previewCsv).toHaveBeenLastCalledWith('o1', CSV, 'google', undefined, corrected);
+    expect(column('Spend').value).toBe('Notes');
+    expect(screen.getByTestId('import-unused').textContent).toBe('Not used: Cost');
+    fireEvent.click(button('Import')!);
+    await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
+    expect(importCsv).toHaveBeenCalledWith('o1', CSV, 'google', undefined, corrected);
+  });
+
+  it('a column serves one field: taking it from another field empties that field and says so', async () => {
+    echo();
+    await checked();
+    fireEvent.change(column('Revenue'), { target: { value: 'Cost' } });
+    await waitFor(() => expect(button('Import')).not.toBeNull());
+    expect(previewCsv).toHaveBeenLastCalledWith('o1', CSV, 'google', undefined, { campaignName: 'Campaign', date: 'Day', revenue: 'Cost' });
+    expect(column('Spend').value).toBe('');
+    expect(screen.getByText('“Cost” is now read as Revenue.')).toBeTruthy();
+    fireEvent.change(column('Revenue'), { target: { value: '' } });
+    await waitFor(() => expect(previewCsv).toHaveBeenLastCalledWith('o1', CSV, 'google', undefined, { campaignName: 'Campaign', date: 'Day' }));
+  });
+
+  it('a file whose columns were not recognised can still be matched by hand', async () => {
+    previewCsv.mockResolvedValue({ ...PREVIEW, imported: 0, deduped: 0, invalid: 1, mapping: {} });
+    await checked();
+    expect(button('Import')).toBeNull();
+    echo();
+    fireEvent.change(column('Date'), { target: { value: 'Day' } });
+    await waitFor(() => expect(button('Import')).not.toBeNull());
+    expect(previewCsv).toHaveBeenLastCalledWith('o1', CSV, 'google', undefined, { date: 'Day' });
+  });
+
+  it('the corrected match survives a failed check and a platform change, and is dropped for another format', async () => {
+    echo();
+    await checked();
+    previewCsv.mockRejectedValueOnce(new Error('down'));
+    fireEvent.change(column('Spend'), { target: { value: 'Notes' } });
+    await screen.findByText('The file could not be checked. Nothing was saved. Try again.');
+    expect(button('Import')).toBeNull();
+    expect(column('Spend').value).toBe('Notes');
+    fireEvent.change(screen.getByLabelText(/Default platform/), { target: { value: 'tiktok' } });
+    fireEvent.click(button('Check file')!);
+    await waitFor(() => expect(button('Import')).not.toBeNull());
+    expect(previewCsv).toHaveBeenLastCalledWith('o1', CSV, 'tiktok', undefined, { campaignName: 'Campaign', date: 'Day', spend: 'Notes' });
+    fireEvent.change(screen.getByLabelText(/Export format/), { target: { value: 'meta' } });
+    expect(screen.queryByTestId('import-columns')).toBeNull();
+    fireEvent.click(button('Check file')!);
+    await waitFor(() => expect(previewCsv).toHaveBeenLastCalledWith('o1', CSV, 'tiktok', 'meta', undefined));
+  });
+
+  it('a late answer to an older check is ignored', async () => {
+    let answer: (r: ImportResult) => void = () => undefined;
+    previewCsv.mockImplementationOnce(() => new Promise<ImportResult>((resolve) => { answer = resolve; }));
+    open();
+    fireEvent.change(box(), { target: { value: CSV } });
+    fireEvent.click(button('Check file')!);
+    fireEvent.change(box(), { target: { value: `${CSV}\nMore,2026-02-02,5,y` } });
+    await act(async () => { answer(PREVIEW); });
+    expect(screen.queryByTestId('import-preview')).toBeNull();
+    expect(button('Import')).toBeNull();
+    expect(button('Check file')!.disabled).toBe(false);
   });
 
   it.each([

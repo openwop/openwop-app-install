@@ -17,7 +17,8 @@
  */
 import { createLogger } from '../../observability/logger.js';
 import type { Storage } from '../../storage/storage.js';
-import { OpenwopError } from '../../types.js';
+import { OpenwopError, type RunRecord } from '../../types.js';
+import { mayActingUserReadRunPayload } from '../../host/runPayloadAccess.js';
 import type { HostAdapterSuite } from '../../host/index.js';
 import { CONVERSATION_WORKFLOW_ID } from '../../host/conversation.js';
 import { ensureConversationMeta, setConversationRun, agentRef } from '../../host/conversationStore.js';
@@ -327,6 +328,8 @@ async function ingest(
         {
           policyResolver: deps.hostSuite.providerPolicyResolver, callerUserId: thread.ownerUserId, callerPrincipal: thread.ownerUserId,
           ...(toolScope ? { toolScope } : {}),
+          // Only the owner's own account writes as the owner; anyone else in the channel reads no run.
+          ...(a.self ? { mayReadRunPayload: (r: RunRecord) => mayActingUserReadRunPayload({ actingUserId: thread.ownerUserId, personalTenant: a.ownerPersonalTenant }, r) } : {}),
         },
       );
       return 'done';

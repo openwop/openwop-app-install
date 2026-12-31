@@ -38,8 +38,8 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { AUTO_TRANSLATE_MAX_CALLS } from '../src/features/cms/translate.js';
 import { updateContentLanguageSettings } from '../src/host/contentLocales.js';
-import type { Page } from '../src/features/cms/cmsService.js';
-import type { PendingApproval } from '../src/host/approvalService.js';
+import { getPage, preparePagePromotion, type Page } from '../src/features/cms/cmsService.js';
+import { listApprovals, type PendingApproval } from '../src/host/approvalService.js';
 
 const mockResolve = vi.mocked(resolveHeadlessAi);
 
@@ -154,6 +154,21 @@ describe('autoTranslateOnPublish — submit-time sweep', () => {
     // The pre-existing human overlay is NEVER overwritten (missing-only).
     expect(page.body.sections[1]!.localizations?.['pt-BR']?.heading).toBe('Segundo');
     expect(page.body.sections[1]!.localizations?.es?.heading).toBe('XLATED');
+  });
+
+  // ADR 1377. Sabotage: read the askers below the translation, when the page has its next version.
+  it('names who asked for a promotion that stopped, also when the submit translates the page', async () => {
+    const { owner, orgId, tenantId } = await ownerOrg();
+    await enableAutoTranslate(owner, orgId, ['es']);
+    const { pageId } = await draftPage(owner, orgId, [{ type: 'hero', data: { heading: 'Welcome' } }]);
+    await preparePagePromotion(tenantId, orgId, pageId, 'by-hand:t:1', 'pver:w', 'u-asked', 'finalize', ['u-asked']);
+    const before = (await getPage(tenantId, orgId, pageId))!.version;
+
+    const sub = await owner.post(u(orgId, `/pages/${pageId}/submit`));
+    expect([sub.status, sub.body.autoTranslated], JSON.stringify(sub.body)).toEqual([200, { es: 1 }]);
+    expect((await getPage(tenantId, orgId, pageId))!.version, 'the translation is saved as a new version').toBeGreaterThan(before);
+    const [row] = (await listApprovals(tenantId, 'pending')).filter((r) => r.pageId === pageId);
+    expect(row).toMatchObject({ submitters: [expect.not.stringMatching('u-asked')], submitterCauses: ['u-asked'] });
   });
 
   it('names the AI-drafted overlays in the approval proposal when the gate is ON', async () => {

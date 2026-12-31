@@ -31,21 +31,27 @@
  * `/p/<slug>`, reds 1; the middleware not recording the verified hostname reds 1, 2
  * and 4.
  */
+import { EventEmitter } from 'node:events';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { getSetCookies } from './headerCookies.js';
+import type { Request, Response } from 'express';
 import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
+import { __resetAiCrawlersForTests, AI_CRAWLERS, aiCrawlerPages, countAiCrawler, flushAiCrawlerHits, noteAiCrawlerHit } from '../src/host/traffic/aiCrawlers.js';
+import type { AiVisitsReport } from '../src/features/analytics/aiVisits.js';
+import { recordEvent } from '../src/features/analytics/analyticsService.js';
 import { addDomain, verifyDomain, invalidateHostCache, __resetCustomDomains } from '../src/host/customDomains.js';
 import { __resetPagesHostForTests, pagesHostTenantFor } from '../src/host/pagesHost.js';
-import { createOrg, getOrg } from '../src/host/accessControlService.js';
+import { createOrg, deleteOrg, getOrg } from '../src/host/accessControlService.js';
 import { setLocalePublishState, updateContentLanguageSettings } from '../src/features/cms/cmsService.js';
 import { createProduct, updateProduct } from '../src/features/commerce/commerceService.js';
-import { hostExtStorage } from '../src/host/hostExtPersistence.js';
+import { hostExtStorage, purgeTenantHostExt } from '../src/host/hostExtPersistence.js';
 import { productGridResolver } from '../src/features/commerce/productGrid.js';
 import { __resetServedRedirectsForTests } from '../src/features/cms/redirectService.js';
+import { redirects, type Redirect } from '../src/features/cms/redirectStore.js';
 import { __resetCustomDomainRateLimitsForTests } from '../src/middleware/customDomain.js';
 
 let BASE: string; let PORT = 0; let server: http.Server; let n = 0;
@@ -254,6 +260,129 @@ describe('the pages host', () => {
     const real = await createOrg({ tenantId: `tenant-real-${n}`, createdBy: 'u', name: 'Real' });
     expect(await pagesHostTenantFor(trial.orgId)).toBeNull();
     expect(await pagesHostTenantFor(real.orgId)).toBe(`tenant-real-${n}`);
+  });
+
+  // ADR 1315 D3. Sabotage: drop `pagesHostRedirect`; drop the workspace prefix it sends on with.
+  it('an old address with a saved redirect is sent on, whatever it looks like, and only for its own workspace', async () => {
+    on();
+    const s = await site({ bind: false });
+    const other = await site({ bind: false });
+    for (const fromPath of ['/prices.html', '/team', '/old/menu/list']) expect((await s.owner.post(cms(s.orgId, '/redirects'), { fromPath, target: { page: s.pages.about! } })).status, fromPath).toBe(201);
+    const ask = (orgId: string, path: string): ReturnType<typeof rawGet> => rawGet(`/${seg(orgId)}${path}`, { host: PAGES });
+    for (const path of ['/prices.html', '/team', '/old/menu/list']) {
+      const r = await ask(s.orgId, `${path}?utm_source=x`);
+      expect([r.status, r.headers.location], path).toEqual([301, `/${seg(s.orgId)}/p/about?utm_source=x`]);
+      expect(r.headers['x-robots-tag']).toBe('noindex, nofollow');
+      expect((await ask(other.orgId, path)).status, path).toBe(404);
+    }
+    expect((await ask(s.orgId, '/never')).status).toBe(404);
+    // One visitor's page limit covers old addresses and pages together. Sabotage: charge it as 'file'.
+    process.env.OPENWOP_CUSTOM_DOMAIN_IP_REQS_PER_MIN = '1';
+    __resetCustomDomainRateLimitsForTests();
+    try {
+      const html = { host: PAGES, accept: 'text/html' };
+      expect((await rawGet(`/${seg(s.orgId)}/team`, html)).status).toBe(301);
+      const busy = await rawGet(`/${seg(s.orgId)}/team`, html);
+      expect([busy.status, busy.headers['retry-after']]).toEqual([429, '60']);
+      expect(busy.body).toContain('This site is very busy');
+      expect((await rawGet(`/${seg(s.orgId)}/p/about`, html)).status, 'the same limit').toBe(429);
+    } finally { delete process.env.OPENWOP_CUSTOM_DOMAIN_IP_REQS_PER_MIN; __resetCustomDomainRateLimitsForTests(); }
+  });
+
+  // ADR 1377 item 6. Sabotage: keep the workspace's name in the saved path; take the shared host whole as ours. Each reds.
+  it('an address pasted from the shared host is saved without the workspace in front, by hand and from a file, and it works', async () => {
+    on();
+    const s = await site({ bind: false });
+    const other = await site({ bind: false });
+    const [mine, theirs] = [s, other].map((x) => `https://${PAGES}/${seg(x.orgId)}`) as [string, string];
+    const add = (fromPath: string, target: unknown) => s.owner.post(cms(s.orgId, '/redirects'), { fromPath, target });
+    const load = async (csv: string) => {
+      const send = (plan?: string) => s.owner.post(cms(s.orgId, '/redirects/import'), { csv, ...(plan ? { plan } : {}) });
+      const seen = (await send()).body as unknown as { plan: string; rows: Array<{ from: string; outcome: string; reason?: string }> };
+      await send(seen.plan);
+      return seen.rows.map((r) => [r.outcome, r.reason]);
+    };
+    // The same three lines, one way and the other.
+    expect((await add(`${mine}/hand/old?utm_source=mail`, { path: `${mine}/p/about` })).status).toBe(201);
+    expect((await add('/hand/two', { url: `${mine}/p/about` })).status).toBe(201);
+    const refused = await add(`${theirs}/hand/no`, { path: '/p/about' });
+    expect([refused.status, JSON.stringify(refused.body).includes('other_site_address')]).toEqual([400, true]);
+    expect(await load(`${mine}/file/old?utm_source=mail,${mine}/p/about\n/file/two,${mine}/p/about\n${theirs}/file/no,/p/about`)).toEqual([['add', undefined], ['add', undefined], ['refused', 'other_site_address']]);
+    for (const path of ['/hand/old', '/hand/two', '/file/old', '/file/two']) {
+      const r = await rawGet(`/${seg(s.orgId)}${path}`, { host: PAGES });
+      expect([r.status, r.headers.location], path).toEqual([301, `/${seg(s.orgId)}/p/about`]);
+    }
+    // Where it leads: another workspace's page is another website, and this one's own is no way round a loop.
+    expect((await add('/p/out', { path: `${theirs}/p/about` })).status).toBe(400);
+    expect((await add('/p/out', { url: `${theirs}/p/about` })).status).toBe(201);
+    expect((await rawGet(`/${seg(s.orgId)}/p/out`, { host: PAGES })).headers.location).toBe(`${theirs}/p/about`);
+    const loop = await add('/round', { url: `${mine}/round?x=1` });
+    expect([loop.status, JSON.stringify(loop.body).includes('redirect_loop')]).toEqual([400, true]);
+    const own = ((await s.owner.get(cms(s.orgId, '/redirects'))).body as unknown as { site: { own: string[] } }).site.own;
+    expect(own, 'what the form compares with').toEqual([`${PAGES}/${seg(s.orgId)}`]);
+  });
+
+  // Sabotage: drop `leavesSharedHost` in the guard; drop the refusal; hold a site with its own domain to it. Each reds.
+  it('on the shared host only an old page address leads to another website; on its own domain every address does', async () => {
+    on();
+    const s = await site({ bind: false });
+    const add = (fromPath: string, target: unknown) => s.owner.post(cms(s.orgId, '/redirects'), { fromPath, target });
+    const ask = async (path: string) => { const r = await rawGet(`/${seg(s.orgId)}${path}`, { host: PAGES }); return [r.status, r.headers.location]; };
+    const away = 'https://partner.example/x';
+    for (const target of [{ url: away }, { url: `https://${PAGES}/org-someone-else/p/about` }]) {
+      const no = await add('/team', target);
+      expect([no.status, JSON.stringify(no.body).includes('outside_shared_address')]).toEqual([400, true]);
+    }
+    expect((await add('/p/partner', { url: away })).status).toBe(201);
+    expect(await ask('/p/partner')).toEqual([301, away]);
+    // It leads to that page address, so it goes there with one hop more. By itself it cannot leave.
+    const chained = await add('/hop', { path: '/p/partner' });
+    expect([chained.status, JSON.stringify(chained.body).includes('outside_shared_address')]).toEqual([400, true]);
+    const file = (await s.owner.post(cms(s.orgId, '/redirects/import'), { csv: `/deal.html,${away}\n/p/deal,${away}` })).body as unknown as { rows: Array<{ outcome: string; reason?: string }> };
+    expect(file.rows.map((r) => [r.outcome, r.reason])).toEqual([['refused', 'outside_shared_address'], ['add', undefined]]);
+    // One that is stored already, from before the rule or from a time with a domain, is not served, and the list says why.
+    const good = await add('/kept', { path: '/p/about' });
+    expect(good.status).toBe(201);
+    const stored = (await redirects.get((good.body as unknown as { redirectId: string }).redirectId))!;
+    await redirects.put({ ...stored, target: { url: away } } as Redirect);
+    __resetServedRedirectsForTests();
+    expect(await ask('/kept')).toEqual([404, undefined]);
+    const problem = async () => ((await s.owner.get(cms(s.orgId, '/redirects'))).body as unknown as { redirects: Array<{ fromPath: string; problem?: string }> }).redirects.find((r) => r.fromPath === '/kept')?.problem;
+    expect(await problem()).toBe('outside_shared_address');
+    // A file the store takes only half of: what is saved works at once. Sabotage: forget the served rules only at the end.
+    const csv = '/half-1,/p/about\n/half-2,/p/about';
+    const { plan } = (await s.owner.post(cms(s.orgId, '/redirects/import'), { csv })).body as unknown as { plan: string };
+    expect((await ask('/half-1'))[0]).toBe(404);
+    const swap = redirects.compareAndSwap.bind(redirects);
+    const broken = vi.spyOn(redirects, 'compareAndSwap').mockImplementation(async (old, row) => { if ((row as { fromPath?: string }).fromPath === '/half-2') throw new Error('store down'); return swap(old, row); });
+    onTestFinished(() => broken.mockRestore());
+    expect((await s.owner.post(cms(s.orgId, '/redirects/import'), { csv, plan })).status).toBeGreaterThanOrEqual(500);
+    broken.mockRestore();
+    expect((await ask('/half-1'))[0]).toBe(301);
+    // While its own domain is being set up, a site that moves can load them: they wait for that domain, and the list says so.
+    // Sabotage: refuse them there too.
+    const moving = await site({ bind: false });
+    const theirDomain = `moving-${n}.example.test`;
+    await addDomain({ tenantId: moving.tenantId, orgId: moving.orgId, hostname: theirDomain, createdBy: 'u' });
+    const load = async (body: object) => (await moving.owner.post(cms(moving.orgId, '/redirects/import'), body)).body as unknown as { plan: string; rows: Array<{ outcome: string; problem?: string }> };
+    const preview = await load({ csv: `/deal.html,${away}` });
+    expect(preview.rows).toMatchObject([{ outcome: 'add', problem: 'outside_shared_address' }]);
+    expect((await load({ csv: `/deal.html,${away}`, plan: preview.plan })).rows[0]?.outcome).toBe('add');
+    __resetServedRedirectsForTests();
+    const shared = await rawGet(`/${seg(moving.orgId)}/deal.html`, { host: PAGES });
+    expect([shared.status, shared.headers.location]).toEqual([404, undefined]);
+    // A site with a domain of its own sends any address anywhere there.
+    const bound = await site();
+    expect((await bound.owner.post(cms(bound.orgId, '/redirects'), { fromPath: '/team', target: { url: away } })).status).toBe(201);
+    const own = (await bound.owner.get(cms(bound.orgId, '/redirects'))).body as unknown as { redirects: Array<{ fromPath: string; problem?: string }> };
+    expect(own.redirects.map((r) => [r.fromPath, r.problem]), 'it works there, so the list says nothing').toEqual([['/team', undefined]]);
+    __resetServedRedirectsForTests();
+    expect((await rawGet('/team', { host: bound.host })).headers.location).toBe(away);
+    expect((await rawGet(`/${seg(bound.orgId)}/team`, { host: PAGES })).status, 'and still not from the shared one').toBe(404);
+    // From the shared address to its own domain is no other website.
+    expect((await bound.owner.post(cms(bound.orgId, '/redirects'), { fromPath: '/mine', target: { url: `https://${bound.host}/p/about?x=1` } })).status).toBe(201);
+    __resetServedRedirectsForTests();
+    expect((await rawGet(`/${seg(bound.orgId)}/mine`, { host: PAGES })).headers.location).toBe(`https://${bound.host}/p/about?x=1`);
   });
 
   it('sends a workspace with a live custom domain there, and the app names whichever address is live', async () => {
@@ -575,6 +704,38 @@ describe('ADR 1315 D3 — a customer site sends old addresses on', () => {
     expect((await go({ host: moved }, '/menu.html')).status).toBe(404);
   });
 
+  // Sabotage: serve the rule without `leadsBack` → red: the two addresses would send a visitor to each other for ever.
+  it('two rules that come to lead to each other are not served, and the list says so', async () => {
+    const s = await site();
+    const moved = `pair-${n}.example.net`;
+    await save(s, { fromPath: '/one.html', target: { url: `https://${moved}/two.html` } });
+    await save(s, { fromPath: '/two.html', target: { url: `https://${moved}/one.html` } });
+    const tenantId = (await getOrg(s.orgId))!.tenantId;
+    const d = await addDomain({ tenantId, orgId: s.orgId, createdBy: 'u', hostname: moved });
+    await verifyDomain(tenantId, s.orgId, moved, async () => [[d.verificationToken]]);
+    invalidateHostCache();
+    for (const path of ['/one.html', '/two.html']) expect((await go({ host: moved }, path)).status, path).toBe(404);
+    const listed = (await s.owner.get(cms(s.orgId, '/redirects'))).body as unknown as { redirects: Array<{ problem?: string }> };
+    expect(listed.redirects.map((r) => r.problem)).toEqual(['loop', 'loop']);
+  });
+
+  // ADR 1377 item 6. Sabotage: check only rules to a full address for a return trip; answer with the address asked for.
+  it('rules two people saved at the same moment never send a visitor round, and capital letters do not matter', async () => {
+    const s = await site();
+    await updateContentLanguageSettings(s.tenantId, s.orgId, { baseLocale: 'en', supportedLocales: ['es'] }, 'u');
+    await save(s, { fromPath: '/p/one', target: { page: s.pages.about! } });
+    const kept = (await redirects.list()).find((r) => r.orgId === s.orgId)!;
+    // Each was fine when it was checked, so both are stored.
+    const put = (n0: string, fromPath: string, path: string): Promise<unknown> => redirects.put({ ...kept, redirectId: `redir:race-${s.orgId}-${n0}`, kind: 'path', fromPath, target: { path } } as Redirect);
+    await put('1', '/p/two', '/p/three'); await put('2', '/p/three', '/p/two');
+    await put('3', '/p/lang', '/es/p/lang'); await put('4', '/old/a', '/old/b');
+    __resetServedRedirectsForTests();
+    for (const path of ['/p/two', '/p/three', '/p/lang', '/es/p/lang']) expect(await go(s, path), path).toMatchObject({ status: 404, to: undefined });
+    expect(await go(s, '/old/a')).toMatchObject({ status: 301, to: '/old/b' });
+    expect(await go(s, '/OLD/A?x=1')).toMatchObject({ status: 301, to: '/old/b?x=1' });
+    expect(await go(s, '/es/p/One')).toMatchObject({ status: 301, to: '/p/about' });
+  });
+
   it('once a visitor has spent the limit, an old address is refused before any page is read', async () => {
     const s = await site();
     await save(s, { fromPath: '/old/menu.html', target: { page: s.pages.about! } });
@@ -633,5 +794,191 @@ describe('a product grid on a customer site', () => {
     expect(await productGridResolver(data, {})).toBeNull();
     await saveConfig({ ...d!, status: 'off' }, 'test');
     expect(await productGridResolver(data, { pageTenantId: tenantId }), 'the store is off').toBeNull();
+  });
+});
+
+// ADR 1377 item 19. Sabotage: write on each request; count a missing or moved page; confirm a
+// name whose address is not on its operator's list; keep the query or the address in the row.
+describe('AI crawlers are counted where the page is served', () => {
+  const GPT = 'Mozilla/5.0 (compatible; GPTBot/1.3; +https://openai.com/gptbot)';
+  const LISTED = '132.196.86.7';
+  const report = async (who: ReturnType<typeof client>, orgId: string): Promise<Res<AiVisitsReport>> => who.get<AiVisitsReport>(`/host/openwop-app/analytics/orgs/${encodeURIComponent(orgId)}/ai-visits?days=7`);
+
+  it('by page, held until a flush, confirmed only from an address the operator publishes', async () => {
+    const asked: string[] = [];
+    __resetAiCrawlersForTests(async (url) => {
+      asked.push(url);
+      if (url.includes('openai.com')) return { prefixes: [{ ipv4Prefix: '132.196.86.0/24' }, { ipv4Prefix: '0.0.0.0/0' }, { ipv6Prefix: '2600:1f28::/36' }] };
+      throw new Error('down');
+    });
+    try {
+      const s = await site();
+      const read = (path: string, ua: string, ip: string): ReturnType<typeof rawGet> => rawGet(path, { host: s.host, 'user-agent': ua, 'x-forwarded-for': ip });
+      expect((await read('/p/about?token=secret', GPT, LISTED)).status).toBe(200);
+      expect((await read('/p/about', GPT, LISTED)).status).toBe(200);
+      expect((await read('/p/about', GPT, '203.0.113.9')).status).toBe(200);
+      expect((await read('/', 'Mozilla/5.0 (compatible; ClaudeBot/1.0)', LISTED)).status).toBe(200);
+      expect((await read('/', 'Mozilla/5.0 (compatible; Bytespider)', '203.0.113.9')).status).toBe(200);
+      // None of these is a page an AI crawler read.
+      await read('/p/nothing-here', GPT, LISTED);
+      await read('/robots.txt', GPT, LISTED);
+      await read('/', BOT['user-agent'], LISTED);
+      await read('/', 'Mozilla/5.0 (iPhone) Safari/604.1', LISTED);
+
+      expect((await report(s.owner, s.orgId)).body.crawlers, 'nothing is written while pages are served').toEqual([]);
+      expect(asked).toEqual([]);
+      await flushAiCrawlerHits();
+      await flushAiCrawlerHits();
+      const { body } = await report(s.owner, s.orgId);
+      expect(body.crawlers).toEqual([
+        { path: '/p/about', crawler: 'GPTBot', operator: 'OpenAI', purpose: 'training', hits: 3, confirmed: 2 },
+        { path: '/', crawler: 'Bytespider', operator: 'ByteDance', purpose: 'training', hits: 1, confirmed: 0 },
+        { path: '/', crawler: 'ClaudeBot', operator: 'Anthropic', purpose: 'training', hits: 1, confirmed: 0 },
+      ]);
+      expect([body.crawlerTotal, body.crawlerConfirmed, body.people.length]).toEqual([5, 2, 0]);
+
+      // A later flush adds to the day, and a list is read once a day, not once a flush.
+      await read('/p/about', GPT, LISTED);
+      await flushAiCrawlerHits();
+      expect((await report(s.owner, s.orgId)).body.crawlers[0]).toMatchObject({ hits: 4, confirmed: 3 });
+      expect(asked).toEqual(['https://openai.com/gptbot.json', 'https://claude.com/crawling/bots.json']);
+
+      // People are counted apart, from the beacon's own rows.
+      await recordEvent({ tenantId: s.tenantId, orgId: s.orgId, raw: { type: 'pageview', path: '/p/about', referrer: 'https://chatgpt.com/' } });
+      await recordEvent({ tenantId: s.tenantId, orgId: s.orgId, raw: { type: 'pageview', path: '/p/about', referrer: 'https://example.org/' } });
+      for (const from of ['copilot.microsoft.com', 'copilot.cloud.microsoft', 'm365.cloud.microsoft', 'cloud.microsoft']) await recordEvent({ tenantId: s.tenantId, orgId: s.orgId, raw: { type: 'pageview', path: '/p/about', referrer: `https://${from}/` } });
+      const withPeople = (await report(s.owner, s.orgId)).body;
+      expect(withPeople.people).toEqual([{ path: '/p/about', source: 'Microsoft Copilot', visits: 3 }, { path: '/p/about', source: 'ChatGPT', visits: 1 }]);
+      expect(withPeople.crawlerTotal).toBe(6);
+
+      const kept = JSON.stringify(await hostExtStorage().kvList('hostext:traffic:ai-crawler-daily:'));
+      expect(kept).toContain('/p/about');
+      for (const never of [LISTED, '203.0.113.9', 'secret', 'Mozilla']) expect(kept).not.toContain(never);
+
+      // Another workspace sees nothing, and has none of its own.
+      const other = await site();
+      expect((await report(other.owner, s.orgId)).status).toBe(404);
+      expect((await report(other.owner, other.orgId)).body.crawlers).toEqual([]);
+    } finally { __resetAiCrawlersForTests(); }
+  });
+
+  // Sabotage: count what the site loads as a read of the home page → red.
+  it('on the pages host too, and only pages: a script or style file is no read', async () => {
+    vi.stubEnv('OPENWOP_PAGES_HOST', 'pages.example.net'); vi.stubEnv('OPENWOP_PAGES_HOST_REPORT', 'mailto:abuse@example.net');
+    onTestFinished(() => { vi.unstubAllEnvs(); __resetPagesHostForTests(); __resetAiCrawlersForTests(); });
+    __resetPagesHostForTests();
+    __resetAiCrawlersForTests(async () => { throw new Error('down'); });
+    const s = await site({ bind: false });
+    const read = async (path: string): Promise<number> => (await rawGet(path, { host: 'pages.example.net', 'user-agent': GPT })).status;
+    const org = encodeURIComponent(s.orgId).replace(/%3A/gi, ':');
+    expect(await read(`/${org}/p/about`)).toBe(200);
+    expect(await read(`/host/openwop-app/public-consent/${encodeURIComponent(s.orgId)}/posture`)).toBe(200);
+    await flushAiCrawlerHits();
+    expect((await report(s.owner, s.orgId)).body.crawlers.map((c) => [c.path, c.hits])).toEqual([['/p/about', 1]]);
+  });
+
+  // Sabotage: count the path as it was typed → red.
+  it('one page is one row, whichever way its address was written', async () => {
+    onTestFinished(() => __resetAiCrawlersForTests());
+    __resetAiCrawlersForTests(async () => { throw new Error('down'); });
+    const s = await site();
+    for (const path of ['/p/about', '/p/%61bout', '/blog/about', '/', '/p/home', `/p/${s.post}`, `/blog/${s.post}`]) {
+      expect((await rawGet(path, { host: s.host, 'user-agent': GPT })).status, path).toBe(200);
+    }
+    await flushAiCrawlerHits();
+    expect((await report(s.owner, s.orgId)).body.crawlers.map((c) => [c.path, c.hits]).sort()).toEqual([['/', 2], [`/blog/${s.post}`, 2], ['/p/about', 3]]);
+  });
+
+  // Sabotage: do not ask whether the organisation is there, before the write or after it. Each reds.
+  it('hits still held when their organisation or workspace is deleted are not written back', async () => {
+    onTestFinished(() => { vi.restoreAllMocks(); __resetAiCrawlersForTests(); });
+    __resetAiCrawlersForTests(async () => { throw new Error('down'); });
+    const made = async (n0: string) => { const tenantId = `tenant-gone-${n0}-${n}`; return { tenantId, orgId: (await createOrg({ tenantId, createdBy: 'u', name: 'Gone' })).orgId }; };
+    const kept = async () => (await hostExtStorage().kvList('hostext:traffic:ai-crawler-daily:')).filter((r) => r.value.includes('tenant-gone-')).length;
+    const hit = (at: { tenantId: string; orgId: string }) => noteAiCrawlerHit({ ...at, crawler: AI_CRAWLERS[0]!, path: '/', ip: '10.0.0.1' });
+    const [deleted, erased, during, stays] = [await made('deleted'), await made('erased'), await made('during'), await made('stays')];
+    hit(deleted);
+    expect((await deleteOrg(deleted.orgId)).org).toBe(true);
+    hit(erased);
+    await purgeTenantHostExt(erased.tenantId);
+    hit({ tenantId: 'tenant-gone-other', orgId: stays.orgId }); // another workspace's organisation
+    await flushAiCrawlerHits({ load: false });
+    expect(await kept(), 'gone before the flush').toBe(0);
+    hit(during);
+    const storage = hostExtStorage();
+    const swap = storage.kvCompareAndSwap.bind(storage);
+    vi.spyOn(storage, 'kvCompareAndSwap').mockImplementation(async (...args) => {
+      if (String(args[0]).includes('ai-crawler-daily') && (await getOrg(during.orgId))) await deleteOrg(during.orgId);
+      return swap(...args);
+    });
+    await flushAiCrawlerHits({ load: false });
+    expect(await getOrg(during.orgId), 'deleted between the check and the write').toBeNull();
+    expect(await kept()).toBe(0);
+    hit(stays);
+    await flushAiCrawlerHits({ load: false });
+    expect(await kept(), 'control').toBe(1);
+  });
+
+  // Sabotage: one allowance for all; await the site lookup before the page; let its error out.
+  it('made-up crawlers cannot push out a confirmed one, and a count never delays or breaks a page', async () => {
+    onTestFinished(() => __resetAiCrawlersForTests());
+    __resetAiCrawlersForTests(async (url) => (url.includes('duckduckgo.com') || url.includes('mistral.ai') ? { prefixes: [{ ipv4Prefix: '20.40.133.240/32' }] } : { prefixes: [{ ipv4Prefix: '132.196.86.0/24' }] }));
+    const s = await site();
+    const at = { tenantId: s.tenantId, orgId: s.orgId };
+    const named = (id: string): (typeof AI_CRAWLERS)[number] => AI_CRAWLERS.find((c) => c.id === id)!;
+    for (let i = 0; i < 700; i += 1) noteAiCrawlerHit({ ...at, crawler: named('gptbot'), path: `/p/fake-${i}`, ip: '203.0.113.9' });
+    await flushAiCrawlerHits();
+    noteAiCrawlerHit({ ...at, crawler: named('gptbot'), path: '/p/real', ip: LISTED });
+    for (const id of ['duckassistbot', 'mistralai-user']) noteAiCrawlerHit({ ...at, crawler: named(id), path: '/p/real', ip: '20.40.133.240' });
+    await flushAiCrawlerHits();
+    const rows = await aiCrawlerPages(s.tenantId, s.orgId);
+    expect(rows.filter((r) => r.path === '/p/real').map((r) => [r.name, r.confirmed]).sort()).toEqual([['DuckAssistBot', 1], ['GPTBot', 1], ['MistralAI-User', 1]]);
+    expect(rows.find((r) => r.path === '*')).toMatchObject({ hits: 200, confirmed: 0 });
+
+    // The site is looked up only after the page was sent, and a lookup that fails costs a count.
+    const res = Object.assign(new EventEmitter(), { statusCode: 200, locals: {} });
+    const req = { method: 'GET', headers: { 'user-agent': GPT }, socket: { remoteAddress: '203.0.113.9' } };
+    const look = vi.fn(async () => { throw new Error('store down'); });
+    countAiCrawler(req as unknown as Request, res as unknown as Response, look, '/p/x');
+    expect(look).not.toHaveBeenCalled();
+    const escaped = vi.fn();
+    process.on('unhandledRejection', escaped);
+    onTestFinished(() => { process.off('unhandledRejection', escaped); });
+    res.emit('finish');
+    await new Promise((r) => { setTimeout(r, 20); }); // Node reports a rejection nobody took after this turn
+    expect(look).toHaveBeenCalledTimes(1);
+    expect(escaped, 'it would stop the server').not.toHaveBeenCalled();
+  });
+
+  // Sabotage: sort by reads alone and keep the first hundred → red.
+  it('the report lists confirmed readers first, with a hundred places of their own', async () => {
+    onTestFinished(() => __resetAiCrawlersForTests());
+    __resetAiCrawlersForTests(async () => ({ prefixes: [{ ipv4Prefix: '132.196.86.0/24' }] }));
+    const s = await site();
+    const gptbot = AI_CRAWLERS.find((c) => c.id === 'gptbot')!;
+    const hit = (path: string, ip: string): void => noteAiCrawlerHit({ tenantId: s.tenantId, orgId: s.orgId, crawler: gptbot, path, ip });
+    for (let i = 0; i < 130; i += 1) for (let n = 0; n < 3; n += 1) hit(`/p/fake-${i}`, '203.0.113.9');
+    for (const path of ['/p/real-1', '/p/real-2']) hit(path, LISTED);
+    await flushAiCrawlerHits();
+    const { crawlers, moreCrawlers, crawlerTotal, crawlerConfirmed } = (await report(s.owner, s.orgId)).body;
+    expect(crawlers.slice(0, 3).map((c) => [c.path, c.confirmed, c.hits])).toEqual([['/p/real-1', 1, 1], ['/p/real-2', 1, 1], [expect.stringContaining('/p/fake-'), 0, 3]]);
+    expect([crawlers.length, moreCrawlers, crawlerTotal, crawlerConfirmed]).toEqual([102, 30, 392, 2]);
+  });
+
+  it('a workspace with analytics off collects nothing, and an unreadable list confirms nobody', async () => {
+    __resetAiCrawlersForTests(async () => ({ prefixes: 'changed' }));
+    const d = getToggleDefault('analytics')!;
+    try {
+      const s = await site();
+      const read = (): ReturnType<typeof rawGet> => rawGet('/p/about', { host: s.host, 'user-agent': GPT, 'x-forwarded-for': LISTED });
+      await saveConfig({ ...d, tenantOverrides: { [s.tenantId]: { status: 'off' } } }, 'test');
+      await read();
+      await flushAiCrawlerHits();
+      await saveConfig(d, 'test');
+      expect((await report(s.owner, s.orgId)).body.crawlers).toEqual([]);
+      await read();
+      await flushAiCrawlerHits();
+      expect((await report(s.owner, s.orgId)).body.crawlers).toMatchObject([{ hits: 1, confirmed: 0 }]);
+    } finally { await saveConfig(d, 'test'); __resetAiCrawlersForTests(); }
   });
 });

@@ -134,6 +134,23 @@ describe('ADR 1154 P5 — Review', () => {
     await waitFor(() => expect(h.getCampaignProgress.mock.calls.length).toBe(readsBefore + 1));
   });
 
+  // ADR-1307 D1 — a comment thread can be started from here, on the campaign or one channel.
+  it('links to the campaign\'s and each channel\'s comments, only while Comments is on', async () => {
+    guided(); h.visible.add('comments');
+    open('review');
+    const paramsOf = async (name: string): Promise<Record<string, string>> => {
+      const href = (await screen.findByRole('link', { name })).getAttribute('href') ?? '';
+      expect(href.startsWith('/comments?')).toBe(true);
+      return Object.fromEntries(new URLSearchParams(href.slice('/comments?'.length)));
+    };
+    expect(await paramsOf('Comments on the whole campaign')).toEqual({ orgId: 'org-a', resourceType: 'campaign-orchestration.campaign', resourceId: 'cmp_a' });
+    expect(await paramsOf('Comments on Email sequence')).toEqual({ orgId: 'org-a', resourceType: 'campaign-orchestration.channel', resourceId: 'cmp_a#email_sequence' });
+    cleanup(); h.visible.delete('comments');
+    open('review');
+    await screen.findByText('Nothing is waiting for a decision on this campaign.');
+    expect(screen.queryByTestId('review-threads')).toBeNull();
+  });
+
   it('a decision that fails still reloads the list', async () => {
     guided();
     h.listReviews.mockResolvedValue([{ reviewId: 'interrupt:i1', summary: 'Review the email sequence.' }]);
@@ -346,6 +363,16 @@ describe('ADR 1154 P5 — Launch, Brief and Measure', () => {
     expect(await screen.findByText('The brief still needs:')).toBeTruthy();
     expect(screen.getAllByRole('link', { name: 'persona' })).toHaveLength(1);
     expect(hrefOf('persona')).toBe('/campaign-brief?brief=b1#audience');
+  });
+
+  it('Brief lists optional setup apart from what it needs, and never twice (live walk, 2026-12-28)', async () => {
+    guided();
+    h.getCampaignProgress.mockResolvedValue(progress({ brief: { state: 'in-progress', missing: ['personaIds', 'message'], recommended: ['persona', 'brand', 'kb'] } }));
+    open('brief');
+    const needs = (await screen.findByText('The brief still needs:')).nextElementSibling!;
+    const optional = screen.getByText('Optional, but it improves the drafts:').nextElementSibling!;
+    expect([...needs.querySelectorAll('li')].map((li) => li.textContent)).toEqual(['persona', 'core message']);
+    expect([...optional.querySelectorAll('li')].map((li) => li.textContent)).toEqual(['brand', 'knowledge collection']);
   });
 
   // ADR 1154 correction (2026-12-04) — MEASURED in production: the Brief step

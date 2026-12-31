@@ -23,6 +23,7 @@ import {
   registerJob, listJobsForSubject, getJob, deleteJob, updateJob, scheduleSubject, ScheduleCadenceError,
   type ScheduledJob,
 } from '../../host/schedulingService.js';
+import { isFeatureConfigured } from '../../host/scheduledJobFireGates.js';
 import { getProject, projectSubject } from './projectsService.js';
 
 /** Soft per-project guard (read-then-write, not CAS) — a workspace limit, not a
@@ -136,14 +137,17 @@ async function ownedJob(tenantId: string, projectId: string, jobId: string): Pro
   return job;
 }
 
+/** `chooser` is the person asking. As on the scheduler door (ADR 0787 D3), whoever picks a
+ *  new workflow becomes the person the schedule acts as; any other edit leaves that alone. */
 export async function updateProjectSchedule(
   tenantId: string,
   projectId: string,
   jobId: string,
   patch: { enabled?: unknown; cronExpr?: unknown; workflowId?: unknown; timezone?: unknown },
+  chooser?: { actingUserId: string; personalTenant?: string },
 ): Promise<ProjectSchedule> {
-  await ownedJob(tenantId, projectId, jobId);
-  const clean: { enabled?: boolean; cronExpr?: string; workflowId?: string; timezone?: string } = {};
+  const job = await ownedJob(tenantId, projectId, jobId);
+  const clean: { enabled?: boolean; cronExpr?: string; workflowId?: string; timezone?: string; actingUserId?: string; personalTenant?: string } = {};
   if (patch.enabled !== undefined) {
     if (typeof patch.enabled !== 'boolean') throw new OpenwopError('validation_error', 'Field `enabled` must be a boolean.', 400, { field: 'enabled' });
     clean.enabled = patch.enabled;
@@ -156,6 +160,12 @@ export async function updateProjectSchedule(
   if (patch.workflowId !== undefined) {
     const workflowId = cleanString(patch.workflowId, 200);
     if (workflowId) clean.workflowId = workflowId;
+    if (workflowId && workflowId !== job.workflowId) {
+      if (isFeatureConfigured(job)) {
+        throw new OpenwopError('conflict', 'This schedule is managed by its feature; change it there.', 409, { jobId });
+      }
+      Object.assign(clean, chooser);
+    }
   }
   if (patch.timezone !== undefined) {
     const timezone = cleanString(patch.timezone, 64);

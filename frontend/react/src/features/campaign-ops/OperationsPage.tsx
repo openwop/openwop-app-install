@@ -56,7 +56,7 @@ const OPS_TABS: readonly OpsTab[] = ['requests', 'team'];
 
 const POLL_MS = 15_000;
 const IN_PROGRESS: ReadonlySet<ChangeRequest['status']> = new Set(['interpreting', 'needs_facts', 'proposing']);
-const KNOWN_REASONS = new Set(['newer_human_edit', 'readback_mismatch', 'publish_blocked', 'creative_blocked', 'not_authorized', 'preview_only', 'email_already_sent', 'unknown']);
+const KNOWN_REASONS = new Set(['newer_human_edit', 'readback_mismatch', 'publish_blocked', 'too_long', 'too_many', 'creative_blocked', 'not_authorized', 'preview_only', 'email_already_sent', 'unknown']);
 
 /** The server's message when it sent one (409/403 copy is already plain), else ours. */
 function errorText(e: unknown, t: TFn): string {

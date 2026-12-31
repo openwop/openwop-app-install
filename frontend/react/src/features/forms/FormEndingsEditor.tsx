@@ -14,13 +14,13 @@
 import type { JSX } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '../../ui/Button.js';
-import type { FormEnding, FormField } from './formsClient.js';
+import type { FormEnding } from './formsClient.js';
 import { effectiveKey } from './fieldKeys.js';
-import { controllerKeyOf, opsFor, takesValue, whenProblem, type FieldWhen } from './FieldWhenEditor.js';
+import { controllerKeyOf } from './FieldWhenEditor.js';
+import { AnswerConditionFields, answerProblem, firstRule, type AnswerField } from './AnswerConditionFields.js';
 
 export const MAX_ENDINGS = 10;
 export const ENDING_MESSAGE_MAX = 2_000;
-type EditorField = Pick<FormField, 'key' | 'label' | 'type' | 'options'>;
 
 /** A link a public form may show: https, with no user name or password. */
 export function endingLinkOk(raw: string | undefined): boolean {
@@ -31,9 +31,8 @@ export function endingLinkOk(raw: string | undefined): boolean {
 
 export type EndingProblem = 'controller' | 'operator' | 'option' | 'value' | 'message' | 'link' | 'redirect';
 /** Why this ending cannot be saved as it stands, or null. */
-export function endingProblem(fields: ReadonlyArray<EditorField>, ending: FormEnding): EndingProblem | null {
-  // An ending may depend on any question, so it is judged as a field placed after all of them.
-  const rule = whenProblem([...fields, { key: '__ending__', label: '__ending__', type: 'text', when: ending.when }], fields.length);
+export function endingProblem(fields: ReadonlyArray<AnswerField>, ending: FormEnding): EndingProblem | null {
+  const rule = answerProblem(fields, ending.when);
   if (rule) return rule;
   if (!ending.message.trim() || ending.message.length > ENDING_MESSAGE_MAX) return 'message';
   if (!endingLinkOk(ending.linkUrl)) return 'link';
@@ -50,14 +49,8 @@ export function followRename(endings: ReadonlyArray<FormEnding>, oldKey: string,
   return endings.map((e) => (controllerKeyOf(e.when) === oldKey ? { ...e, when: { ...e.when, left: `fields.${newKey}` } } : e));
 }
 
-const optionsOf = (f: EditorField): string[] => (f.options ?? []).map((o) => o.trim()).filter(Boolean);
-const firstRule = (f: EditorField): FieldWhen => {
-  const op = opsFor(f.type)[0]!;
-  return { type: op, left: `fields.${effectiveKey(f)}`, ...(takesValue(op) ? { right: f.type === 'select' ? optionsOf(f)[0] ?? '' : '' } : {}) };
-};
-
 export function FormEndingsEditor({ fields, endings, onChange }: {
-  fields: ReadonlyArray<EditorField>;
+  fields: ReadonlyArray<AnswerField>;
   endings: ReadonlyArray<FormEnding>;
   onChange: (next: FormEnding[]) => void;
 }): JSX.Element {
@@ -71,43 +64,16 @@ export function FormEndingsEditor({ fields, endings, onChange }: {
       <h3 id="form-endings-heading" className="u-m-0 u-text-sm">{t('endingsHeading')}</h3>
       <p className="u-label-sm muted u-m-0">{t('endingsHelp')}</p>
       {endings.map((e, i) => {
-        const key = controllerKeyOf(e.when);
-        const q = questions.find((f) => effectiveKey(f) === key);
-        const ops = q ? opsFor(q.type) : [];
         const problem = endingProblem(fields, e);
         const n = i + 1;
-        const right = typeof e.when.right === 'string' ? e.when.right : '';
         return (
           <div key={i} className="surface-card u-p-2 u-grid u-gap-1" data-testid="form-ending">
             <div className="u-flex u-gap-1 u-items-center u-wrap">
               <span className="u-label-sm">{t('endingWhen', { n })}</span>
-              <select
-                value={q ? key : '__missing__'}
-                onChange={(ev) => { const f = questions.find((x) => effectiveKey(x) === ev.target.value); if (f) set(i, { when: firstRule(f) }); }}
-                aria-label={t('endingQuestionAria', { n })} aria-invalid={problem === 'controller' || undefined} className="u-w-auto u-min-w-0"
-              >
-                {q ? null : <option value="__missing__">{t('whenControllerMissing', { key })}</option>}
-                {questions.map((f) => <option key={effectiveKey(f)} value={effectiveKey(f)}>{f.label || effectiveKey(f)}</option>)}
-              </select>
-              {q ? (
-                <select
-                  value={e.when.type}
-                  onChange={(ev) => { const op = ev.target.value as FieldWhen['type']; set(i, { when: { type: op, left: e.when.left, ...(takesValue(op) ? { right } : {}) } }); }}
-                  aria-label={t('endingOperatorAria', { n })} aria-invalid={problem === 'operator' || undefined} className="u-w-auto u-min-w-0"
-                >
-                  {[...ops, ...(ops.includes(e.when.type) ? [] : [e.when.type])].map((op) => <option key={op} value={op}>{t(q.type === 'checkbox' ? `whenOpCheckbox_${op}` : `whenOp_${op}`)}</option>)}
-                </select>
-              ) : null}
-              {q && takesValue(e.when.type) && q.type !== 'checkbox' ? (
-                q.type === 'select' ? (
-                  <select value={right} onChange={(ev) => set(i, { when: { ...e.when, right: ev.target.value } })} aria-label={t('endingValueAria', { n })} aria-invalid={problem === 'option' || undefined} className="u-w-auto u-min-w-0">
-                    {optionsOf(q).includes(right) ? null : <option value={right}>{t('whenOptionMissing')}</option>}
-                    {optionsOf(q).map((o) => <option key={o} value={o}>{o}</option>)}
-                  </select>
-                ) : (
-                  <input value={right} onChange={(ev) => set(i, { when: { ...e.when, right: ev.target.value } })} aria-label={t('endingValueAria', { n })} aria-invalid={problem === 'value' || undefined} className="u-w-auto u-min-w-0" />
-                )
-              ) : null}
+              <AnswerConditionFields
+                fields={fields} when={e.when} onChange={(when) => set(i, { when })} problem={problem}
+                labels={{ question: t('endingQuestionAria', { n }), operator: t('endingOperatorAria', { n }), value: t('endingValueAria', { n }) }}
+              />
               <Button size="sm" variant="quiet" onClick={() => onChange(endings.filter((_, j) => j !== i))} aria-label={t('endingRemoveAria', { n })}>{t('endingRemove')}</Button>
             </div>
             <label className="u-label-sm">{t('endingMessageLabel')}

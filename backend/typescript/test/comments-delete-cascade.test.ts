@@ -43,6 +43,9 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createPage, deletePage, __resetCms } from '../src/features/cms/cmsService.js';
 import { createCollection, deleteCollection } from '../src/features/kb/kbService.js';
 import { createList, submitIdea, deleteIdea, deleteList } from '../src/features/priority-matrix/priorityMatrixService.js';
+import { createTemplate, deleteTemplate } from '../src/features/email/emailService.js';
+import { createFunnel, deleteFunnel } from '../src/features/funnels/funnelsService.js';
+import { __putCampaignRow, deleteCampaign } from '../src/features/campaign-orchestration/campaignService.js';
 import { createComment, listThread, deleteSubjectComments, __resetCommentsStore } from '../src/features/comments/commentsService.js';
 import { PREAUTHORIZED_CALLER } from '../src/host/subjectAccess.js';
 /** Issue 6109 — a comments read as an org member (internal threads included). */
@@ -64,7 +67,7 @@ beforeAll(async () => {
   process.env.OPENWOP_SESSION_SECRET = 'test-session-secret-at-least-32-characters-long';
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   // ADR 0892: these planning surfaces are opt-in; the fixtures below need them on.
-  for (const id of ['priority-matrix', 'strategy']) { const d = getToggleDefault(id); if (d) await saveConfig({ ...d, status: 'on' }, 'test'); }
+  for (const id of ['priority-matrix', 'strategy', 'email', 'funnels', 'campaign-orchestration']) { const d = getToggleDefault(id); if (d) await saveConfig({ ...d, status: 'on' }, 'test'); }
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => res()); });
 });
 afterAll(async () => { await new Promise<void>((res) => server.close(() => res())); });
@@ -143,5 +146,44 @@ describe('CMNT-2 — priority_idea', () => {
     // The `#`-boundary match must not sweep a sibling LIST.
     expect((await listThreadOrFail(T, ORG, 'priority_idea', `${otherList.id}#${c.id}`, MEMBER_READ)).length).toBe(1);
     expect(await deleteSubjectComments(T, 'u2'), 'raw comment rows left — listThread cannot see an orphan (its resolver nulls a gone target)').toBe(1);
+  });
+});
+
+describe('ADR-1307 D1 — an email template, a funnel, a campaign and its channels', () => {
+  const note = (T: string, resourceType: string, resourceId: string) =>
+    createComment({ tenantId: T, orgId: ORG, resourceType, resourceId, body: 'a note naming a person', authorId: 'u2', caller: { subject: 'u2' } });
+
+  it('deleting a template removes its threads and leaves a sibling’s', async () => {
+    const T = 'cmt-casc-tpl';
+    const make = (name: string) => createTemplate({ tenantId: T, orgId: ORG, name, subject: 'Hi', body: 'Hello', createdBy: 'u1' });
+    const [doomed, keeper] = [await make('Doomed'), await make('Keeper')];
+    for (const x of [doomed, keeper]) await note(T, 'email.template', x.templateId);
+    expect(await deleteTemplate(T, ORG, doomed.templateId)).toBe(true);
+    expect((await listThreadOrFail(T, ORG, 'email.template', keeper.templateId, MEMBER_READ)).length).toBe(1);
+    expect(await deleteSubjectComments(T, 'u2'), 'raw comment rows left').toBe(1);
+  });
+
+  it('deleting a funnel removes its threads and leaves a sibling’s', async () => {
+    const T = 'cmt-casc-fun';
+    const page = await createPage({ tenantId: T, orgId: ORG, title: 'Step', createdBy: 'u1' });
+    const make = (name: string) => createFunnel({ tenantId: T, orgId: ORG, createdBy: 'u1', name, steps: [{ kind: 'landing', pageId: page.pageId }] });
+    const [doomed, keeper] = [await make('Doomed'), await make('Keeper')];
+    for (const x of [doomed, keeper]) await note(T, 'funnels.funnel', x.funnelId);
+    expect(await deleteFunnel(T, ORG, doomed.funnelId)).toBe(true);
+    expect((await listThreadOrFail(T, ORG, 'funnels.funnel', keeper.funnelId, MEMBER_READ)).length).toBe(1);
+    expect(await deleteSubjectComments(T, 'u2'), 'raw comment rows left').toBe(1);
+  });
+
+  it('deleting a campaign removes its own thread and each channel’s, and leaves a sibling’s', async () => {
+    const T = 'cmt-casc-cmp';
+    const at = new Date().toISOString();
+    for (const id of ['cmp-doomed', 'cmp-doomed-2']) {
+      await __putCampaignRow({ id, tenantId: T, orgId: ORG, briefId: `b-${id}`, name: id, objective: 'x', personaIds: [], channels: ['email_sequence'], status: 'draft', version: 1, createdBy: 'u1', createdAt: at, updatedAt: at });
+      await note(T, 'campaign-orchestration.campaign', id);
+      await note(T, 'campaign-orchestration.channel', `${id}#email_sequence`);
+    }
+    expect(await deleteCampaign(T, 'cmp-doomed')).toBe(true);
+    expect((await listThreadOrFail(T, ORG, 'campaign-orchestration.channel', 'cmp-doomed-2#email_sequence', MEMBER_READ)).length).toBe(1);
+    expect(await deleteSubjectComments(T, 'u2'), 'raw comment rows left').toBe(2);
   });
 });

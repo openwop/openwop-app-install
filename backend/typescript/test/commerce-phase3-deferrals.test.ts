@@ -19,7 +19,7 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { setGovernancePolicy } from '../src/host/governanceService.js';
 import type { Product, Order } from '../src/features/commerce/commerceService.js';
 import type { Contact } from '../src/features/crm/contactsService.js';
-import type { Deal } from '../src/features/crm/entities/deals.js';
+import { isOrderDeal, type Deal } from '../src/features/crm/entities/deals.js';
 import { buildCartMandate, buildPaymentMandate, signPaymentMandate, verifyPaymentMandate } from '../src/features/commerce/ucpBuyer/ap2Mandates.js';
 
 // ── DEF-2: pure unit (no server) ─────────────────────────────────────────────
@@ -159,6 +159,7 @@ describe('DEF-8 — Deal-on-paid (opt-in)', () => {
     expect(linked).toHaveLength(1);
     expect(linked[0].status).toBe('won');
     expect(linked[0].amount).toBe(40);
+    expect(isOrderDeal(linked[0]), 'campaign revenue must know this money is the order\'s (ADR 1296 D3)').toBe(true);
   });
   it('opt-out (default) ⇒ no Deal is created', async () => {
     const { owner, orgId } = await shopOwner();

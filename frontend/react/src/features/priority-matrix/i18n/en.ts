@@ -136,6 +136,7 @@ export const messages = {
   baseUrl: 'Base URL',
   baseUrlPlaceholder: 'https://peer.example.com',
   addPeer: 'Add peer',
+  peerAdded: 'Peer added.',
   removePeerLabel: 'Remove {{label}}',
 
   // Peer credential form

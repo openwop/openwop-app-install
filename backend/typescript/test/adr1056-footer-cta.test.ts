@@ -55,7 +55,7 @@ describe('cleanSiteNav cta + utility (ADR 1056)', () => {
   it('accepts a trimmed, capped cta label and a true utility flag', () => {
     expect(cleanSiteNav({ group: 'company', cta: '  Book a call  ', utility: true }))
       .toEqual({ group: 'company', cta: 'Book a call', utility: true });
-    expect(cleanSiteNav({ cta: 'C'.repeat(80) })?.cta).toHaveLength(40);
+    expect(() => cleanSiteNav({ cta: 'C'.repeat(41) })).toThrow(/at most 40/);
   });
 
   it('drops a blank cta and a false utility, so neither alone keeps the object', () => {

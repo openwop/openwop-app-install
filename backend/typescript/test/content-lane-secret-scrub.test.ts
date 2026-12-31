@@ -155,11 +155,13 @@ describe('every migrated content path: kept byte for byte, or a typed refusal', 
 
   it('brand identity (footer text, a data-URI favicon)', async () => {
     const favicon = `data:image/svg+xml;base64,${'PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciLz4'.repeat(2)}`;
-    const b = await createBrand(T, O, 'u', { name: 'Acme', identity: { footerText: `Build ${HASH}`, logo: { faviconSrc: favicon } } });
+    const b = await createBrand(T, O, 'u', { name: 'Acme', identity: { footerText: `Build ${HASH}`, appFooterText: '', logo: { faviconSrc: favicon } } });
     const id = b.identity;
     expect(id?.footerText).toBe(`Build ${HASH}`);
+    expect(id?.appFooterText).toBe(''); // ADR 1107 D4 — an empty app footer is kept, not dropped
     expect(id?.logo?.faviconSrc).toBe(favicon);
     await refused(createBrand(T, O, 'u', { name: 'Acme 2', identity: { footerText: KEY } }), 'footerText');
+    await refused(createBrand(T, O, 'u', { name: 'Acme 3', identity: { appFooterText: KEY } }), 'appFooterText');
   });
 
   it('campaign-brief hooks: kept, or refused per variant while the batch lands', async () => {

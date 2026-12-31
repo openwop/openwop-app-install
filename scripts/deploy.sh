@@ -323,6 +323,12 @@ if [ -f "$ROOT/scripts/lib/release-bus.sh" ]; then
       DEPLOY_BUS_REFUSED=1
       exit "$BUS_RC"
     fi
+    # The peer-build window asks who else built during MY deploy. Queue time is not
+    # my deploy: counted in, the build of the deploy we just waited behind reads as a
+    # second one, and verify rolls back a good release. ONLY after a clean turn: a
+    # deploy that went ahead beside a live one keeps the whole window, so verify
+    # still sees the other build.
+    if [ "${RELEASE_BUS_CLEAN_TURN:-0}" = 1 ]; then DEPLOY_START_EPOCH="$(date -u +%s)"; fi
     release_bus publish "{\"kind\":\"deploy\",\"phase\":\"start\",\"commit\":\"$SHA\",\"backend\":$DO_BACKEND,\"targets\":\"$BUS_TARGETS\"}"
   fi
 else

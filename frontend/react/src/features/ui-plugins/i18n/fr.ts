@@ -56,4 +56,10 @@ export const messages = {
   pluginsServed: 'Servis',
   pluginsTrusted: 'De confiance',
   pluginsCommunity: 'Communauté',
+
+  // ADR 1251 — an approved artifact-viewer plugin in the chat workbench.
+  chatViewerTitle: 'Visionneuse',
+  chatViewerLoading: 'Chargement de la visionneuse…',
+  chatViewerError: 'La visionneuse n’a pas pu se charger',
+  chatViewerBadContent: 'Cet artefact n’est pas un JSON valide : la visionneuse ne peut pas l’afficher.',
 } as const;

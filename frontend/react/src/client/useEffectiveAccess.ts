@@ -100,6 +100,11 @@ export function isAdminCaller(a: EffectiveAccess): boolean {
   );
 }
 
+/** Does the caller hold `scope` in at least one organization? With no answer per organization
+ *  (someone who sees them all, or a preview of a member), their rights as a whole decide. */
+export const holdsSomewhere = (a: EffectiveAccess, scope: string): boolean =>
+  a.orgs ? a.orgs.some((o) => o.scopes.includes(scope)) : a.scopes.includes(scope);
+
 /**
  * True when the caller can actually CREATE an organization — i.e. the empty-org
  * state may offer "Create an organization" rather than "ask an administrator".

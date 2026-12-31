@@ -8,7 +8,7 @@
  *
  * Correction to ADR 0922 D3, found while building this: an in-place edit of a
  * PUBLISHED page IS a publish of the new content (ADR 0836 D9 —
- * `assertNoPublishBlockers` runs on it), so there is no separate publish step.
+ * `assertReadyForReaders` runs on it), so there is no separate publish step.
  * One version-guarded `updatePage` is the whole write. Its authority is the
  * CMS's own: a non-draft page needs `host:members:manage` on the client org, the
  * rule the CMS routes apply (`features/cms/routes.ts` delete/PATCH).
@@ -163,9 +163,9 @@ export const cmsPageAdapter: DestinationAdapter = {
           return { kind: 'version_conflict', ...(typeof cur === 'number' ? { currentVersion: cur } : {}) };
         }
         if (err.code === 'forbidden_scope' || err.code === 'not_found') return { kind: 'refused', reason: 'not_authorized' };
-        if ((err.details as { reason?: string } | undefined)?.reason === 'publish_blocked') {
-          return { kind: 'refused', reason: 'publish_blocked', detail: err.message };
-        }
+        // A text or a list over its limit (ADR 1377 item 27) was not stored either.
+        const reason = (err.details as { reason?: string } | undefined)?.reason;
+        if (reason === 'publish_blocked' || reason === 'too_long' || reason === 'too_many') return { kind: 'refused', reason, detail: err.message };
       }
       throw err; // ambiguous: the caller (ADR 0925) records `unknown` and reconciles
     }

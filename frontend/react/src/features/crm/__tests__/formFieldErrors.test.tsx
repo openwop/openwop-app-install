@@ -46,10 +46,11 @@ const crm = vi.hoisted(() => ({
   listContactFields: vi.fn<CrmApi['listContactFields']>(),
   createContact: vi.fn<CrmApi['createContact']>(),
   updateContactFields: vi.fn<CrmApi['updateContactFields']>(),
+  getContactAccess: vi.fn<CrmApi['getContactAccess']>(),
 }));
 vi.mock('../crmClient.js', async (orig) => {
   const actual = await orig<Record<string, unknown>>();
-  return { ...actual, ...crm, getContactAccess: async () => ({ canAssign: true, canAddUnassigned: true, clients: [], writableClients: null }) };
+  return { ...actual, ...crm };
 });
 vi.mock('../../../featureToggles/FeatureAccessContext.js', async () => {
   const { makeFeatureAccess } = await import('../../../featureToggles/__testing__/makeFeatureAccess.js');
@@ -70,6 +71,7 @@ vi.mock('../../../ui/toast.js', async (orig) => {
 import { DealsTab } from '../DealsTab.js';
 import { DealDetailPage } from '../DealDetailPage.js';
 import { ContactsTab } from '../ContactsTab.js';
+import { CrmRequestError } from '../crmRequestError.js';
 
 const PIPELINE: Pipeline = { pipelineId: 'p1', name: 'Sales', stages: [{ stageId: 's1', name: 'New', probability: 10 }] };
 const DEAL: Deal = { dealId: 'd1', title: 'Globex expansion', pipelineId: 'p1', stageId: 's1', amount: 5000, currency: 'USD', status: 'open' };
@@ -94,6 +96,7 @@ beforeEach(() => {
   // DEAL has no companyId, so getCompany is never read.
   crm.listContacts.mockResolvedValue([]);
   crm.listContactFields.mockResolvedValue([]);
+  crm.getContactAccess.mockResolvedValue({ canAssign: true, canAddUnassigned: true, clients: [], writableClients: null });
 });
 afterEach(cleanup);
 
@@ -184,6 +187,29 @@ describe('ContactsTab email (CRM-UX-15)', () => {
     // Typing again clears the mark.
     fireEvent.change(email, { target: { value: 'ada@example.com' } });
     expect(email.getAttribute('aria-invalid')).toBeNull();
+  });
+});
+
+describe('ContactsTab at the plan\'s contact limit (ADR-1346)', () => {
+  it('a refused add says the limit in the dialog, with the plan link, never "no access" or the server\'s English', async () => {
+    crm.createContact.mockRejectedValue(new CrmRequestError('SERVER ENGLISH', 403, { reason: 'plan_limit_reached', limitKey: 'contacts', limit: 1000, count: 1000 }));
+    render(<MemoryRouter><ContactsTab /></MemoryRouter>);
+    const dialog = await openCreate(/add contact/i);
+    fireEvent.change(screen.getByLabelText(/^name$/i), { target: { value: 'Ada' } });
+    fireEvent.click(createSubmit(/add contact/i));
+    await waitFor(() => expect(dialog.textContent).toContain('Contact limit reached: this workspace uses 1,000 of the 1,000 in your plan.'));
+    expect(dialog.textContent).not.toContain('SERVER ENGLISH');
+    expect(dialog.querySelector('a[href="/billing"]')?.textContent).toBe('See your plan');
+  });
+
+  it('says the workspace is over its plan only when the server says so', async () => {
+    const { unmount } = render(<MemoryRouter><ContactsTab /></MemoryRouter>);
+    await waitFor(() => expect(crm.getContactAccess).toHaveBeenCalled());
+    expect(screen.queryByText(/your plan includes/)).toBeNull();
+    unmount();
+    crm.getContactAccess.mockResolvedValue({ canAssign: true, canAddUnassigned: true, clients: [], writableClients: null, overPlan: { limitKey: 'contacts', limit: 2, count: 4 } });
+    render(<MemoryRouter><ContactsTab /></MemoryRouter>);
+    expect(await screen.findByText(/This workspace has 4 contacts and your plan includes 2\./)).toBeTruthy();
   });
 });
 

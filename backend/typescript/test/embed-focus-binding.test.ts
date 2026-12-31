@@ -28,6 +28,7 @@ import { createCanvasForTenant } from '../src/host/canvasSurface.js';
 import { createMember } from '../src/host/accessControlService.js';
 import { getConversationMeta } from '../src/host/conversationStore.js';
 import { createAgentToolProvider } from '../src/host/agentToolProvider.js';
+import { NOT_OWNER_HINT, withTurnStarter } from '../src/host/runOwnerActor.js';
 import { CAD_GET_DESIGN_TOOL_ID, CAD_RENDER_TOOL_ID } from '../src/features/cad/agentTools.js';
 
 let server: http.Server;
@@ -120,6 +121,37 @@ describe('tools default to the focus, never widen with it', () => {
       .executeTool({ name: CAD_GET_DESIGN_TOOL_ID, input: { orgId: f.orgId } });
     expect(out.isError, out.content).toBeFalsy();
     expect(JSON.parse(out.content)).toMatchObject({ canvasId: f.canvasId });
+  });
+
+  it('a colleague\'s message does not read the owner\'s private model beside the chat, by focus or by id, and the agent is told why', async () => {
+    const f = await fixture();
+    const own = (await createCanvasForTenant(f.tenantId, { canvasTypeId: 'canvas.cad', name: 'Own', ownerSubject: { kind: 'user', id: f.a.userId }, initialState: { name: 'Own', solids: [] } })).canvasId;
+    expect((await f.a.put(FOCUS('embed-a-own'), { kind: 'canvas', id: own })).status).toBe(200);
+    const read = (startedByOther: boolean, input: Record<string, unknown> = {}) => withTurnStarter(startedByOther, () =>
+      createAgentToolProvider({ tenantId: f.tenantId, actingUserId: f.a.userId, conversationId: 'embed-a-own' })
+        .executeTool({ name: CAD_GET_DESIGN_TOOL_ID, input: { orgId: f.orgId, ...input } }));
+    expect(JSON.parse((await read(false)).content)).toMatchObject({ canvasId: own });
+    for (const input of [{}, { canvasId: own }]) {
+      const out = await read(true, input);
+      expect(out.isError).toBe(true);
+      const body = JSON.parse(out.content) as { error?: string; message?: string };
+      expect(body.error).toBe('not_found');
+      expect(body.message).toContain(NOT_OWNER_HINT);
+      expect(out.notOwner).toBe(true);
+    }
+    // Said the same about a missing model, but only the owner check's own refusal is
+    // flagged: that is what hands a one-call approval back, on a read and on a write.
+    const write = (canvasId: string) => withTurnStarter(true, () =>
+      createAgentToolProvider({ tenantId: f.tenantId, actingUserId: f.a.userId, conversationId: 'embed-a-own' })
+        .executeTool({ name: CAD_RENDER_TOOL_ID, input: { orgId: f.orgId, canvasId, baseVersion: 1, model: { name: 'New', units: 'mm', solids: [{ kind: 'box', x: 0, y: 0, z: 0, width: 10, height: 10, depth: 10 }] } } }));
+    for (const [out, flag] of [[await read(true, { canvasId: 'canvas-missing' }), undefined], [await write('canvas-missing'), undefined], [await write(own), true]] as const) {
+      expect(out.content).toContain(NOT_OWNER_HINT);
+      expect(out.notOwner).toBe(flag);
+    }
+    // Control: the owner's own message about a missing model gets the plain not-found.
+    const missing = JSON.parse((await read(false, { canvasId: 'canvas-missing' })).content) as { error?: string; message?: string };
+    expect(missing.error).toBe('not_found');
+    expect(missing.message).not.toContain(NOT_OWNER_HINT);
   });
 
   it('a focus the caller cannot read resolves to nothing (the per-call check, ADR 1040 D4)', async () => {

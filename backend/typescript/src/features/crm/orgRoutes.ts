@@ -22,7 +22,7 @@ import { filterVisibleCrmRecords, type CrmVisibilityTarget } from '../../host/cr
 import type { User } from '../users/usersService.js';
 import type { Scope } from '../../host/accessControlService.js';
 import { crmMutated } from './emit.js';
-import { createContact, findContactByEmail, listContacts } from './contactsService.js';
+import { assertContactRoom, contactPlanUse, createContact, findContactByEmail, listContacts } from './contactsService.js';
 import { callerLinkValidators, contactRefCheck, contactViewerForRequest } from './contactVisibility.js';
 import {
   assertUnderCap,
@@ -429,6 +429,7 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
         ...(optionalString(body.owner) ? { owner: String(body.owner) } : {}),
         ...(body.closeDate !== undefined ? { closeDate: body.closeDate } : {}),
         ...(body.status !== undefined ? { status: body.status } : {}),
+        ...(body.lossReason !== undefined ? { lossReason: body.lossReason } : {}),
         ...(customFields ? { customFields } : {}),
         createdBy: ctx.user.userId,
         actor: ctx.user.userId,
@@ -485,6 +486,7 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
       if ('owner' in body) patch.owner = body.owner === null ? null : optionalString(body.owner) ?? null;
       if ('closeDate' in body) patch.closeDate = body.closeDate;
       if ('status' in body) patch.status = body.status;
+      if ('lossReason' in body) patch.lossReason = body.lossReason;
       const cf = await resolveCustomFields(req, ctx, 'deal', 'customFields' in body ? body.customFields : undefined, false, { current: existing.customFields });
       if (cf !== undefined) patch.customFields = cf;
       // ADR 0627 D2 — `updated` / `stage-changed` / `won|lost` are decided on the
@@ -540,6 +542,7 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
         const columns = [
           'dealId', 'title', 'pipelineId', 'stageId', 'amount', 'currency', 'companyId', 'contactId', 'owner', 'closeDate', 'status', 'createdBy', 'createdAt', 'updatedAt',
           ...customFieldColumns(rows),
+          'lossReason', // ADR 1296 D4 — last, so an import that reads by position keeps working
         ];
         csv = toCsv(columns, rows);
       } else if (entityType === 'tasks') {
@@ -748,6 +751,10 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
   // `rows[]`, one verdict per input row. `created` then counts rows that WOULD be
   // created. A duplicate email is the one check the real import makes inside
   // `createContact` (the email claim); the preview reads for it instead.
+  //
+  // ADR-1346 D1 — with a contact limit on the plan, a contact import goes through the
+  // preview pass first and is refused whole, before its first write, when the rows it
+  // would create do not all fit. A dry run is not refused: it answers `planLimit`.
   app.post(`${BASE}/import`, async (req, res, next) => {
     try {
       const ctx = await authorize(req, 'workspace:write');
@@ -798,7 +805,20 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
       // CRM-12 — the preview's emails so far, so a file that repeats an address shows
       // the second row as the failure the real import would make of it.
       const previewEmails = new Map<string, number>();
-      for (let i = 0; i < body.rows.length; i++) {
+      const planUse = entityType === 'contact' ? await contactPlanUse(ctx.tenantId) : null;
+      const seenBefore = [...seen];
+      let preview = dryRun || planUse !== null; // this pass writes nothing
+      for (let i = 0; ; i++) {
+        if (i === body.rows.length) {
+          if (dryRun || !preview) break;
+          await assertContactRoom(ctx.tenantId, created);
+          // It fits: the same rows again, from a clean start, and this time they are written.
+          preview = false;
+          created = 0; skipped = 0; skippedAt.length = 0; errors.length = 0; previewEmails.clear();
+          seen.clear(); for (const v of seenBefore) seen.add(v);
+          i = -1;
+          continue;
+        }
         const raw = body.rows[i];
         if (typeof raw !== 'object' || raw === null) { errors.push({ index: i, message: 'row is not an object' }); continue; }
         const row = mapRow(raw as Record<string, unknown>);
@@ -831,7 +851,7 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
             const customFields = await resolveContactCustomFields(ctx.tenantId, row.customFields, true, contactRefCheck(() => contactViewerForRequest(req), ctx.tenantId, ctx.orgId), { defs: contactFieldDefs });
             // ADR 0627 D2 — per-row SILENT (a 1000-row import must not start 1000
             // `route-new-lead` runs); the ONE `contact.imported` below carries `count`.
-            if (dryRun) {
+            if (preview) {
               const email = typeof row.email === 'string' ? row.email.trim() : '';
               if (email) {
                 const key = email.toLowerCase();
@@ -861,7 +881,8 @@ export function registerCrmOrgRoutes(deps: RouteDeps): void {
         const skip = new Set(skippedAt);
         const rows = body.rows.map((_r, index) => errorAt.has(index) ? { index, verdict: 'error' as const, message: errorAt.get(index)! }
           : skip.has(index) ? { index, verdict: 'skip' as const } : { index, verdict: 'create' as const });
-        res.json({ entityType, dryRun: true, created, skipped, errors, rows });
+        const planLimit = planUse && created > 0 && planUse.count + created > planUse.limit ? { planLimit: { ...planUse, batch: created, fits: Math.max(0, planUse.limit - planUse.count) } } : {};
+        res.json({ entityType, dryRun: true, created, skipped, errors, rows, ...planLimit });
         return;
       }
       crmMutated({

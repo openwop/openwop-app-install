@@ -42,6 +42,7 @@ import { __resetBilling, resolveEntitlements } from '../src/features/billing/bil
 import { EXAMPLE_DATA_SEEDERS } from '../src/host/exampleDataSeeders.js';
 import { tutorialsFeature } from '../src/features/tutorials/feature.js';
 import { SEED_TUTORIALS } from '../src/features/tutorials/seedTutorials.js';
+import { featureTutorialLibrary } from '../src/host/featureContributions.js';
 import { TUTORIALS_CATALOG_TOOL_ID } from '../src/features/tutorials/agentTools.js';
 import { CATALOG_WALK_TIMEOUT_MS } from './helpers/catalogWalkTimeout.js';
 import { expectStockDefault, firstPartySources, proofManifest } from './helpers/forkAware.js';
@@ -198,7 +199,8 @@ describe('core-shrink W1d — tutorials: runtime', () => {
     await saveConfig({ ...d, tenantOverrides: { [tenantId]: { status: 'off' } } }, 'test');
   }
   const T = '/host/openwop-app/tutorials';
-  const SLUG = 'connect-your-ai';
+  // A tutorial this build ships: an adopter library (issue 7823) replaces the stock ones, so a stock id would 404 there.
+  const slug = (): string => featureTutorialLibrary()?.tutorials[0]?.id ?? 'connect-your-ai';
 
   it('registers a default-ON tenant toggle named `tutorials`', () => {
     expect(getToggleDefault(ID)).toMatchObject({ id: ID, status: 'on', bucketUnit: 'tenant', category: 'Platform' });
@@ -223,9 +225,9 @@ describe('core-shrink W1d — tutorials: runtime', () => {
   it('ON (default): routes, the Tutor tool and the run surface serve as before', async () => {
     const m = await member();
     expect((await m.c('GET', T)).status).toBe(200);
-    expect((await m.c('GET', `${T}/${SLUG}`)).status).toBe(200);
+    expect((await m.c('GET', `${T}/${slug()}`)).status).toBe(200);
     expect((await m.c('GET', `${T}/progress`)).status).toBe(200);
-    expect((await m.c('POST', `${T}/progress`, { tutorialId: SLUG, completedStepIds: [] })).status).toBe(200);
+    expect((await m.c('POST', `${T}/progress`, { tutorialId: slug(), completedStepIds: [] })).status).toBe(200);
     const tool = await createAgentToolProvider({ tenantId: m.tenant, runId: `run-w1t-${n++}`, actingUserId: m.userId }).executeTool({ name: TUTORIALS_CATALOG_TOOL_ID, input: {} });
     expect(tool.isError, String(tool.content)).toBeFalsy();
     expect((JSON.parse(tool.content as string).tutorials as unknown[]).length).toBeGreaterThan(0);
@@ -238,8 +240,8 @@ describe('core-shrink W1d — tutorials: runtime', () => {
     const other = await member();
     await tutorialsOffFor(m.tenant);
     for (const [method, path, body] of [
-      ['GET', T, undefined], ['GET', `${T}/${SLUG}`, undefined], ['GET', `${T}/progress`, undefined],
-      ['POST', `${T}/progress`, { tutorialId: SLUG, completedStepIds: [] }],
+      ['GET', T, undefined], ['GET', `${T}/${slug()}`, undefined], ['GET', `${T}/progress`, undefined],
+      ['POST', `${T}/progress`, { tutorialId: slug(), completedStepIds: [] }],
     ] as const) {
       const r = await m.c(method, path, body);
       expect(r.status, `${method} ${path}: ${JSON.stringify(r.body)}`).toBe(404);

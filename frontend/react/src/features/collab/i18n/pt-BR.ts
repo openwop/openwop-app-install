@@ -89,6 +89,8 @@ export const messages = {
   portalChatLede: "O assistente do escritório responde apenas sobre este projeto. Tudo o que você enviar para o escritório agir é revisado por eles primeiro.",
   portalChatEmpty: "Pergunte o que está pendente com você ou o que vem a seguir.",
   portalChatPlaceholder: "Pergunte sobre este projeto…",
+  portalAbout: "Sobre: {{label}}",
+  portalAboutRemove: "Não vincular esta mensagem a {{label}}",
   portalChatLoadFailed: "Sua conversa anterior não pôde ser carregada.",
   portalChatLimit: "O assistente atingiu o limite de hoje. Tente de novo amanhã.",
   portalChatUnavailable: "O assistente não pode responder agora. Tente de novo em instantes.",

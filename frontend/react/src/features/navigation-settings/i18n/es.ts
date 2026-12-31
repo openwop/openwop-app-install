@@ -9,6 +9,7 @@ export const messages = {
   scopeTenant: 'Predeterminado del espacio',
   scopeMineHint: 'Tu disposición personal — solo tú la ves.',
   scopeTenantHint: 'El valor predeterminado compartido para todo el espacio (solo administradores).',
+  scopeTenantHintNamed: 'El valor predeterminado para todas las personas de «{{workspace}}» (solo administradores).',
   scopeMineConsequence: 'La vista previa combina el valor del espacio con tus cambios personales sin guardar. Guardar solo cambia tu menú.',
   scopeTenantConsequence: 'La vista previa muestra lo que las personas heredan antes de sus preferencias. Guardar cambia el valor compartido de este espacio.',
   previewTitle: 'Vista previa del menú',

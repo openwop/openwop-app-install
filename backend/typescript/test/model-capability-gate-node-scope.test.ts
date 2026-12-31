@@ -89,7 +89,7 @@ describe('the EXECUTOR actually feeds the node config to the gate', () => {
     // variables (a deferred copy binds provider/model per run), which must itself
     // be built from `nodeRef.config`.
     expect(src, 'nodeConfig is the node\'s own config, resolved per run').toMatch(
-      /const nodeConfig = resolveNodeConfig\(nodeRef\.config, snapshotRunVariables\(run\.runId\)\);/,
+      /const nodeConfig = resolveNodeConfig\(nodeRef\.config, snapshotRunVariables\(run\.runId\), module\.keepUnsetConfig\);/,
     );
     expect(src, 'the gate input must derive activeProvider from the NODE').toMatch(
       /activeProvider: typeof nodeConfig\.provider === 'string' && nodeConfig\.provider\s*\?\s*nodeConfig\.provider\s*:\s*gateConfig\.defaultProvider,/,

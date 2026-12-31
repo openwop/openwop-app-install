@@ -21,10 +21,10 @@ import { DurableCollection } from './hostExtPersistence.js';
 import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 import {
-  createPage, getPage, transitionPage, updatePage,
+  createPage, getPage,
   type Section,
 } from '../features/cms/cmsService.js';
-import { ensureSystemSiteOrg, SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG } from './systemSite.js';
+import { ensureSystemSiteOrg, putSeedLive, SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG } from './systemSite.js';
 import { systemSiteSeedEnabled } from './systemSiteConfig.js';
 import { StorageScopedOnce } from './storageScopedOnce.js';
 
@@ -227,29 +227,30 @@ async function doEnsure(): Promise<void> {
   const marker = await seedMarker.get('seed');
   if (marker?.version === SEED_VERSION) return; // corpus current — nothing to do
 
+  let refused = false;
+  const done: string[] = [];
   for (const doc of DOCS) {
     const pageId = pageIdFor(doc.slug);
     const existing = await getPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, pageId);
     if (!existing) {
-      const page = await createPage({
+      await createPage({
         tenantId: SYSTEM_SITE_TENANT, orgId: SYSTEM_SITE_ORG, pageId,
         title: doc.title, slug: doc.slug, collection: 'docs', docsNav: doc.docsNav,
-        sections: doc.sections, createdBy: SYSTEM_ACTOR,
+        sections: doc.sections, createdBy: SYSTEM_ACTOR, longText: 'keep',
       });
-      await transitionPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, page.pageId, 'publish', SYSTEM_ACTOR);
-      log.info('system_site_doc_seeded', { pageId, slug: doc.slug });
-    } else if (existing.updatedBy === SYSTEM_ACTOR) {
+      if (await putSeedLive(pageId)) { done.push(doc.slug); log.info('system_site_doc_seeded', { pageId, slug: doc.slug }); } else refused = true;
+    } else if (existing.updatedBy === SYSTEM_ACTOR && (await seedMarker.get(doc.slug))?.version !== SEED_VERSION) {
       // Never-clobber (the systemSite rule): refresh ONLY while the page has
       // never been human-edited; a real edit freezes it forever.
-      await updatePage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, pageId, {
-        title: doc.title, sections: doc.sections, docsNav: doc.docsNav,
-      }, SYSTEM_ACTOR);
-      if (existing.status !== 'published') {
-        await transitionPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, pageId, 'publish', SYSTEM_ACTOR);
-      }
-      log.info('system_site_doc_refreshed', { pageId, slug: doc.slug });
+      if (await putSeedLive(pageId, { title: doc.title, sections: doc.sections, docsNav: doc.docsNav })) { done.push(doc.slug); log.info('system_site_doc_refreshed', { pageId, slug: doc.slug }); } else refused = true;
     }
     // human-edited → frozen; skip silently.
+  }
+  if (refused) {
+    // The next start tries the refused page again, and only that one: the others are marked, or
+    // each start would write them anew and add a version to their History.
+    for (const slug of done) await seedMarker.put({ id: slug, version: SEED_VERSION });
+    return;
   }
   await seedMarker.put({ id: 'seed', version: SEED_VERSION });
   log.info('system_site_docs_seeded', { pages: DOCS.length, seedVersion: SEED_VERSION });

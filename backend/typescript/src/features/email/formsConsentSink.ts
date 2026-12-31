@@ -14,7 +14,9 @@
 import { resolveToggle } from '../../host/featureToggles/service.js';
 import { createLogger } from '../../observability/logger.js';
 import { registerSubmissionSink } from '../forms/submissionSinks.js';
-import { mergeConsentCategories, isErasureTombstoned, getConsent } from '../consent/consentService.js';
+import { mergeConsentCategories, isErasureTombstoned, getConsent, recordOwnYes } from '../consent/consentService.js';
+import { getContact } from '../crm/contactsService.js';
+import { contactAddresses, liftKeptRefusals } from '../crm/refusalsOnDelete.js';
 
 const log = createLogger('email.formsConsentSink');
 
@@ -81,6 +83,16 @@ export function registerEmailFormsConsentSink(): void {
           // `optIn` snapshot are the time and the wording of the tick.
           source: `form-optin:${form.formId}:${submission.submissionId}`,
         });
+        // ADR 0905 — this tick is a yes to the form's own sender, for the address typed: it is
+        // recorded for that sender, and ends that client's copy of an earlier no, never one kept
+        // after the tick. The workspace-wide copy stays: nobody checked who typed the address.
+        const contact = await getContact(submission.contactId);
+        const typed = new Set(Object.values(submission.values).filter((v): v is string => typeof v === 'string').map((v) => v.trim().toLowerCase()));
+        if (contact?.tenantId === submission.tenantId) {
+          const addresses = contactAddresses(contact, 'email').filter((a) => typed.has(a));
+          for (const address of addresses) await recordOwnYes({ tenantId: submission.tenantId, orgId: form.orgId, channel: 'email', address, source: `form-optin:${form.formId}:${submission.submissionId}`, at: submission.createdAt });
+          await liftKeptRefusals(submission.tenantId, form.orgId, 'email', addresses, submission.createdAt);
+        }
       } catch (err) {
         // Fail-soft by seam contract — a consent hiccup never fails the capture.
         log.warn('email opt-in consent failed', { formId: form.formId, error: err instanceof Error ? err.message : String(err) });

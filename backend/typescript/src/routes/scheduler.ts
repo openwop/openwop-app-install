@@ -66,14 +66,15 @@ import { fireJob } from '../host/scheduleDaemon.js';
 import { getRosterEntry } from '../host/rosterService.js';
 import { agentStorageId } from '../executor/agentIdAliases.js';
 import { ERASED } from '../host/subjectErasureRedaction.js';
-import { callerSubject, personalTenantOf, isDurableCaller, isPersonalTenantId } from '../host/requestSubject.js';
+import { callerSubject, ownPersonalStamp, personalTenantOf, isDurableCaller, isPersonalTenantId } from '../host/requestSubject.js';
 import { resolveSubjectAccess, type AccessLevel } from '../host/subjectAccess.js';
 import { scheduledJobReadable } from '../host/scheduledJobReadGates.js';
-import { isDerivedScheduledJobId, isFeatureReservedJobId, registerDerivedScheduledJobIds, reservedJobOwner, scheduledJobCadenceRefusal, scheduledJobPaused } from '../host/scheduledJobFireGates.js';
+import { isDerivedScheduledJobId, isFeatureConfigured, isFeatureReservedJobId, registerDerivedScheduledJobIds, reservedJobOwner, scheduledJobCadenceRefusal, scheduledJobPaused } from '../host/scheduledJobFireGates.js';
 import { keyDeclarationPermits } from '../host/protocolAuthorization.js';
-import { callerHoldsTenantScope, callerOwnerSpellings, callerSubjectSpellings, requireTenantWrite } from '../features/featureRoute.js';
+import { callerHoldsTenantScope, callerOwnerSpellings, callerSpellingsIn, callerSubjectSpellings, requireTenantWrite } from '../features/featureRoute.js';
 import { CALLER_AI_DEFAULT_KEYS, CALLER_LINKAGE_KEYS } from '../host/runLinkage.js';
 import { ANON_ACTOR_KEYS, APPROVER_SCOPE_KEYS } from '../host/runDispatch.js';
+import { STARTED_BY_OTHER_KEY } from '../host/runOwnerActor.js';
 
 interface Deps {
   storage: Storage;
@@ -109,7 +110,9 @@ const RESERVED_JOB_METADATA_KEYS = new Set<string>(['actingUserId', 'heartbeat',
   'tool', ...CALLER_LINKAGE_KEYS, ...CALLER_AI_DEFAULT_KEYS, ...APPROVER_SCOPE_KEYS,
   // RFC 0132 — job metadata rides onto every run the job fires, so the anon-actor
   // markers are refused here too (the same rule as `POST /runs`).
-  ...ANON_ACTOR_KEYS]);
+  ...ANON_ACTOR_KEYS,
+  // Host-written: a client may not clear it from a job (`runOwnerActor.ts`).
+  STARTED_BY_OTHER_KEY]);
 
 /** ADR 0908 D2 — the refusal for a goal's continuation job, naming its owner. */
 /** ADR 0985 D3 — the 409 for a job under a feature-reserved prefix names the
@@ -132,14 +135,6 @@ function actingUserOf(req: Request): string | undefined {
   return req.userId ?? req.principal?.principalId;
 }
 
-/** The job's workspace, when it is the caller's own personal one: the stamp
- *  `routes/runs.ts` puts on a run they start by hand (ADR 0627 D3). Asked of the JOB's
- *  tenant, not the active one: a personal schedule (`owner: 'me'`) is made and edited
- *  from any workspace. */
-function ownPersonalStamp(req: Request, jobTenant: string): { personalTenant?: string } {
-  return isPersonalTenantId(jobTenant) && personalTenantOf(req) === jobTenant ? { personalTenant: jobTenant } : {};
-}
-
 // ADR 0908 D1 — `ownerSpellings` moved to `featureRoute.ts` (`callerOwnerSpellings`)
 // so goals matches a goal's owner by the same set.
 const ownerSpellings = callerOwnerSpellings;
@@ -150,20 +145,6 @@ const ownerSpellings = callerOwnerSpellings;
 function credentialPermitsWrite(req: Request): boolean {
   const auth = req.principal?.auth;
   return !(auth?.kind === 'api-key' && !keyDeclarationPermits(auth.scopes, 'workspace:write'));
-}
-
-/**
- * ADR 0787 D3 — a job a FEATURE built for one workflow. Its `configurable`
- * (e.g. a platform credential ref), seeded `inputs`, owning `featureId` or
- * feature marker were stamped server-side for THAT workflow; retargeting it would
- * hand them to a workflow the patcher chose. Change such a job through its
- * feature.
- */
-function isFeatureConfigured(job: ScheduledJob): boolean {
-  const m = job.metadata ?? {};
-  return job.configurable !== undefined || job.inputs !== undefined || job.featureId !== undefined
-    || m.assistantLoop !== undefined || m.purpose !== undefined || m.tool !== undefined
-    || isFeatureReservedJobId(job.jobId);
 }
 
 /**
@@ -645,6 +626,9 @@ export function registerSchedulerRoutes(app: Express, deps: Deps): void {
         const outcome = await fireJob(deps, job, {
           trigger: 'manual',
           ...(clickedBy !== undefined ? { triggeredBy: clickedBy } : {}),
+          // Narrower than `clicker`: outside the caller's own workspace an older spelling may
+          // be somebody else's, and this opens what is private to the job's person.
+          startedBy: await callerSpellingsIn(req, job.tenantId),
           // The autonomous-run budget is skipped ONLY for a human firing their own
           // job with their own credentials: a workspace writer must not be able
           // to fire a colleague's credentialed workflow without limit.

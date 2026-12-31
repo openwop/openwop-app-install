@@ -5,6 +5,7 @@
  * model-priced floor is never shown); the slug-keyed hand-off is one-shot.
  */
 import { render, screen, cleanup, waitFor, fireEvent, act } from '@testing-library/react';
+import { useState } from 'react';
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import type { RunVariable } from '../../workflows/workflowsClient.js';
 import type { FleetStats, WorkflowCostEstimate, WorkflowStatsRow } from '../../workflows/fleetInsightsClient.js';
@@ -76,6 +77,29 @@ describe('SlashInputsPanel (ADR 0768 B2)', () => {
       expect(last?.values['topic']).toBe('tides');
       expect(last?.variables.map((v) => v.name)).toEqual(['topic', 'audience']);
     });
+  });
+
+  // The chat input keeps the state it is given, so each report renders this panel again,
+  // and every render finds a new entry object: reporting on that never ended.
+  it('reports once per change to a parent that keeps the state', async () => {
+    state.inputs = two;
+    const reports: Array<SlashInputsState | null> = [];
+    const Parent = (): JSX.Element => {
+      const [, keep] = useState<SlashInputsState | null>(null);
+      const [onChange] = useState(() => (s: SlashInputsState | null) => {
+        reports.push(s);
+        if (reports.length < 20) keep(s); // a loop fails here instead of hanging
+      });
+      return <SlashInputsPanel text="/brief " onChange={onChange} />;
+    };
+    render(<Parent />);
+    const topic = await screen.findByLabelText(/Topic/);
+    await settleReads();
+    expect(reports.map((r) => r?.slug ?? null)).toEqual([null, 'brief']);
+    fireEvent.change(topic, { target: { value: 'tides' } });
+    await settleReads();
+    expect(reports).toHaveLength(3);
+    expect(reports[2]?.values['topic']).toBe('tides');
   });
 
   it('shows nothing for a one-input workflow with no history (trailing text still carries it)', async () => {

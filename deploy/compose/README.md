@@ -49,7 +49,7 @@ Three services come up: `db` (Postgres), `backend` (the app container), and
 |---|---|---|
 | Container runtime | `backend` service | the shared `../../Dockerfile`, `$PORT=8080` |
 | Relational store | `db` (Postgres 16) | durable; `pgdata` volume survives restarts |
-| Durable surfaces | Postgres | `OPENWOP_SURFACE_BACKEND=durable` (kv/table/cache/queue) |
+| Durable surfaces | Postgres | `OPENWOP_SURFACE_BACKEND=durable` (kv/table/cache/queue); blob and observability have no such adapter and default to `memory` |
 | BYOK secret wrap | local-AES master key | `OPENWOP_BYOK_ENCRYPTION_KEY`; no cloud KMS |
 | Identity | anon cookie (default) | or any OIDC issuer via `OPENWOP_OIDC_*` |
 | Edge / SPA / SSE | nginx | `proxy_buffering off` → SSE streams on a single origin |
@@ -86,9 +86,8 @@ OPENWOP_SURFACE_BLOB=s3 docker compose --profile blob up --build
   a real KMS key — at that point a cloud pack (`../aws`, `../azure`, `../gcp`)
   is usually the better fit. See `../README.md`.
   In that posture the boot guard (ADR 0636) requires every surface that HAS a
-  durable adapter to use one: add `OPENWOP_SURFACE_OBSERVABILITY=memory` (no
-  durable adapter exists) and either `--profile blob` with `OPENWOP_SURFACE_BLOB=s3`
-  or `OPENWOP_SURFACE_BLOB=memory` + `OPENWOP_ALLOW_INMEMORY_SURFACES=blob`.
+  durable adapter to use one: either `--profile blob` with `OPENWOP_SURFACE_BLOB=s3`,
+  or keep `OPENWOP_SURFACE_BLOB=memory` and add `OPENWOP_ALLOW_INMEMORY_SURFACES=blob`.
 
 ## Backup and restore
 

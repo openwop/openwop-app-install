@@ -6,13 +6,23 @@
  */
 import { createHash } from 'node:crypto';
 import { OpenwopError } from '../../types.js';
-import { registerPlaybookContentAdapter, shallowFieldDiff } from '../../host/playbookContentAdapters.js';
-import { createPage, getPage, updatePage, type Page } from './cmsService.js';
+import { registerPlaybookContentAdapter, shallowFieldDiff, type PlaybookContentKept } from '../../host/playbookContentAdapters.js';
+import { createPage, getPage, longTextsIn, updatePage, type Page } from './cmsService.js';
 
 const pageIdOf = (key: string): string => `pb-${createHash('sha256').update(key).digest('hex').slice(0, 24)}`;
 
 function normalize(p: Page): Record<string, unknown> {
   return { title: p.title, slug: p.slug, sections: p.sections.map((s) => ({ type: s.type, data: s.data })) };
+}
+
+/** What a page kept over its limits, or had no room for. A playbook's words were accepted when they
+ *  were stored, so installing them elsewhere keeps them and says so. */
+function keptIn(p: Page): { kept?: PlaybookContentKept[] } {
+  const kept: PlaybookContentKept[] = [
+    ...longTextsIn(p).map((x) => ({ reason: 'too_long' as const, field: x.field, size: x.length, max: x.max })),
+    ...(p.leftOut ?? []).map((x) => ({ reason: 'too_many' as const, field: x.field, size: x.count, max: x.max })),
+  ];
+  return kept.length > 0 ? { kept } : {};
 }
 
 export function registerCmsPlaybookContent(): void {
@@ -36,23 +46,23 @@ export function registerCmsPlaybookContent(): void {
       const id = pageIdOf(ctx.key);
       if (await getPage(ctx.tenantId, ctx.orgId, id)) throw new OpenwopError('conflict', 'This page already exists; its earlier outcome needs review.', 409, { reason: 'content_outcome_unconfirmed', resourceId: id });
       const page = await createPage({
-        tenantId: ctx.tenantId, orgId: ctx.orgId, title: String(desired.title), createdBy: ctx.by, pageId: pageIdOf(ctx.key),
+        tenantId: ctx.tenantId, orgId: ctx.orgId, title: String(desired.title), createdBy: ctx.by, pageId: pageIdOf(ctx.key), longText: 'keep',
         ...(desired.slug ? { slug: String(desired.slug) } : {}), sections: desired.sections,
       });
-      return { resourceId: page.pageId, snapshot: { value: normalize(page), revision: page.version } };
+      return { resourceId: page.pageId, snapshot: { value: normalize(page), revision: page.version, ...keptIn(page) } };
     },
     async update(ctx, resourceId, desired, expected) {
       const out = await updatePage(ctx.tenantId, ctx.orgId, resourceId, {
         title: String(desired.title), ...(desired.slug ? { slug: String(desired.slug) } : {}), sections: desired.sections,
       }, ctx.by, {
-        expectedVersion: Number(expected.revision),
+        expectedVersion: Number(expected.revision), longText: 'keep',
         // ADR 0836 — decided on the row actually written: a page that left draft is not ours to change.
         authorize: async (current) => {
           if (current.status !== 'draft') throw new OpenwopError('conflict', 'This page is no longer a draft, so a playbook cannot change it.', 409, { reason: 'content_locked', pageId: resourceId });
         },
       });
       if (!out) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId: resourceId });
-      return { value: normalize(out), revision: out.version };
+      return { value: normalize(out), revision: out.version, ...keptIn(out) };
     },
   });
 }

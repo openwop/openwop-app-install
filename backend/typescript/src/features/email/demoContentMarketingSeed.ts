@@ -92,10 +92,10 @@ export async function seedDemoContentMarketing(tenantId: string): Promise<{ crea
   // 2) CMS 6-page site (always-on). Deterministic page ids; publish transitions.
   const PAGES: { slug: string; title: string; status: 'published' | 'in_review' | 'scheduled'; sections: { type: string; data: Record<string, unknown> }[] }[] = [
     { slug: 'home', title: 'Home', status: 'published', sections: [
-      { type: 'hero', data: { eyebrow: 'Solstice Roasters', heading: 'Small-batch coffee, roasted to order', subheading: 'Fresh beans for your kitchen and your café.', ...(heroToken ? { imageToken: heroToken } : {}), ctaLabel: 'Shop coffee', ctaUrl: '/shop' } },
+      { type: 'hero', data: { eyebrow: 'Solstice Roasters', heading: 'Small-batch coffee, roasted to order', subheading: 'Fresh beans for your kitchen and your café.', ...(heroToken ? { imageToken: heroToken, alt: 'A bag of Solstice House Blend coffee' } : {}), ctaLabel: 'Shop coffee', ctaUrl: '/p/shop' } },
       // ADR 1029 — the seeded site shows the section motion (cards arrive one by one).
       { type: 'columns', data: { heading: 'Why Solstice', motion: 'stagger', columns: [{ title: 'Roasted to order', text: 'Every bag ships days after roast.' }, { title: 'Transparent sourcing', text: 'We name the farm, not just the country.' }, { title: 'DTC & wholesale', text: 'From your kitchen to your café.' }] } },
-      { type: 'cta', data: { heading: 'Ready to brew?', label: 'Start a subscription', url: '/shop' } },
+      { type: 'cta', data: { heading: 'Ready to brew?', label: 'Start a subscription', url: '/p/shop' } },
     ] },
     { slug: 'shop', title: 'Shop', status: 'published', sections: productIds.length ? [{ type: 'productGrid', data: { heading: 'Our coffee', productIds, storeOrgId: orgId } }] : [{ type: 'richText', data: { heading: 'Shop', text: 'Our storefront is brewing — check back soon.' } }] },
     // ADR 0407 — the About page carries an entityList section over the
@@ -127,7 +127,7 @@ export async function seedDemoContentMarketing(tenantId: string): Promise<{ crea
   const existingPages = new Map((await listPages(tenantId, orgId)).filter((p) => p.createdBy === ACTOR).map((p) => [p.slug, p]));
   for (const pg of PAGES) {
     if (existingPages.has(pg.slug)) continue;
-    const page = await createPage({ tenantId, orgId, title: pg.title, slug: pg.slug, createdBy: ACTOR, sections: pg.sections });
+    const page = await createPage({ tenantId, orgId, title: pg.title, slug: pg.slug, createdBy: ACTOR, sections: pg.sections, longText: 'keep' });
     if (pg.status === 'published') { await transitionPage(tenantId, orgId, page.pageId, 'publish', ACTOR); }
     else if (pg.status === 'in_review') {
       // ADR 0859 D7 (`CMSAWF-6`) — the demo's "awaiting review" page gets its review

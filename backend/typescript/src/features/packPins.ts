@@ -29,7 +29,7 @@ import type { PackRef } from './types.js';
 import { ADOPTER_PACK_PINS } from './adopterPackPins.generated.js';
 
 export const PACK_PINS = {
-  'core.openwop.hitl': '1.0.1',
+  'core.openwop.hitl': '2.0.0',
   'core.openwop.mcp': '1.1.3',
   'feature.accessibility.nodes': '1.0.2',
   'feature.advisory-board.nodes': '1.0.1',
@@ -53,9 +53,9 @@ export const PACK_PINS = {
   'feature.campaign-playbooks.nodes': '1.0.0',
   'feature.campaign-studio.nodes': '1.1.0',
   'feature.cdp.nodes': '1.1.1',
-  'feature.cms.nodes': '1.11.0',
+  'feature.cms.nodes': '1.12.1',
   'feature.code-exec.nodes': '1.2.0',
-  'feature.comments.nodes': '1.2.1',
+  'feature.comments.nodes': '1.2.2',
   'feature.commerce-connect.nodes': '1.0.2',
   'feature.commerce.buyer.nodes': '1.2.0',
   'feature.commerce.nodes': '1.5.0',
@@ -76,7 +76,7 @@ export const PACK_PINS = {
   'feature.evals.nodes': '1.1.0',
   'feature.experiments.nodes': '1.5.1', // 1.5.1 = EXP-09 split-watch notice-only + owner told; 1.5.0 = EXP-09 split-watch node; 1.4.2 = #6908 + #6915 landed together (both had bumped to 1.4.1)
   'feature.forms.nodes': '1.3.0',
-  'feature.funnels.nodes': '1.6.2',
+  'feature.funnels.nodes': '1.7.0',
   'feature.insights-suite.nodes': '1.3.0',
   'feature.interactive-artifacts.nodes': '1.0.2',
   'feature.job-search.nodes': '1.1.2',
@@ -117,9 +117,9 @@ export const PACK_PINS = {
   'vendor.openwop-app.campaign-orchestration.agents': '1.4.4',
   'vendor.openwop-app.campaign-studio.agents': '1.2.3',
   'vendor.openwop-app.career-agent.agents': '1.0.2',
-  'vendor.openwop-app.cms.agents': '1.4.0',
+  'vendor.openwop-app.cms.agents': '1.5.0',
   'vendor.openwop-app.code-exec.agents': '1.0.1',
-  'vendor.openwop-app.comments.agents': '1.0.5',
+  'vendor.openwop-app.comments.agents': '1.0.6',
   'vendor.openwop-app.commerce.agents': '1.2.2',
   'vendor.openwop-app.commerce.buyer.agents': '1.0.4',
   'vendor.openwop-app.computer-use.agents': '1.0.3',

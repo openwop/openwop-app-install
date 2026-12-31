@@ -54,6 +54,7 @@ import {
   type Organization,
   BUILT_IN_ROLES,
   BUILT_IN_ROLE_IDS,
+  accessRowsOf,
   resolveEffectiveAccess,
   createOrg,
   listOrgs,
@@ -94,6 +95,7 @@ import {
   type EffectiveAccess,
   holdsOwnerRoleInTenant,
   isMembershipRootedWorkspace,
+  isSinglePrincipalTenant,
   isWorkspaceRootMembership,
   relationshipRoles,
   runMemberAuthorityLostHooks,
@@ -109,6 +111,7 @@ import { recordLegacySubjectBind, refuseLastingGrant, type AddExistingGuards } f
 import { refuseLastingAccess } from '../host/recentAuth.js';
 import { appendAudit } from '../host/auditChainService.js';
 import { createLogger } from '../observability/logger.js';
+import { isDelegatedSubject } from '../host/delegatedSubject.js';
 import { actingAccess, actingMemberId, callerOrgAccess, callerTenantAccess, requireOwner } from '../host/actingAccess.js';
 import { memberAdded, memberReactivated, memberRolesChanged, registerMemberLifecycleEvents } from '../host/memberLifecycleEvents.js';
 
@@ -352,29 +355,57 @@ async function loadOrgOwned(req: Request, orgId: string) {
  *  for a workspace admin: `host:members:manage` on the ROOT of a membership-rooted
  *  workspace. Elsewhere (the shared SSO `default` tenant) the tenant-level union
  *  spans sub-orgs, so an admin of one client would see the others. There it is
- *  per org. */
-export async function listCallerOrgs(req: Request): Promise<Organization[]> {
-  const tenantId = tenantOf(req);
-  const orgs = await listOrgs(tenantId);
-  if (orgs.length === 0) return orgs;
-  if (await seesEveryOrg(req)) return orgs;
-  const visible: Organization[] = [];
-  for (const org of orgs) { // sequential: each resolve reads the member stores, and the pool is small
-    if (await holdsScopeInOrg(req, org.orgId)) visible.push(org);
-  }
-  return visible;
+ *  per org.
+ *  `holding`: only those where the caller holds that one scope, as that organization's own
+ *  routes ask it (ADR 1377 item 8). A workspace admin or superadmin with no role in a client's
+ *  organization is refused there, so it is not listed. */
+export async function listCallerOrgs(req: Request, holding?: Scope): Promise<Organization[]> {
+  if (holding ? operatesHost(req) : await seesEveryOrg(req)) return listOrgs(tenantOf(req));
+  return (await callerOrgRights(req)).filter((r) => !holding || r.scopes.includes(holding)).map((r) => r.org);
 }
+
+/** The organizations where the caller holds any scope, and which, oldest first. One resolver, the
+ *  one every route asks, over rows read once: `/access/effective` runs this on each page load, so
+ *  its reads must not grow with the workspace's organizations. A person holds nothing where they
+ *  have no member row, so only those are asked about; a key, or the one principal of a tenant that
+ *  is theirs, has none, and is asked about each. */
+async function callerOrgRights(req: Request): Promise<Array<{ org: Organization; scopes: Scope[] }>> {
+  const tenantId = tenantOf(req);
+  const subject = callerSubject(req);
+  const rows = accessRowsOf(tenantId, { many: true });
+  const byRow = subject !== undefined && !isDelegatedSubject(subject) && !isSinglePrincipalTenant(tenantId);
+  const orgIds = byRow ? new Set((await rows.scanned()).filter((m) => m.subject === subject).map((m) => m.orgId)) : (await listOrgs(tenantId)).map((o) => o.orgId);
+  const held: Array<{ org: Organization; scopes: Scope[] }> = [];
+  for (const orgId of orgIds) {
+    const { scopes } = await actingAccess(req, await callerOrgAccess(req, orgId, rows), orgId, rows);
+    const org = scopes.length > 0 ? await getOrg(orgId) : null;
+    if (org?.tenantId === tenantId) held.push({ org, scopes });
+  }
+  return held.sort((a, b) => a.org.createdAt.localeCompare(b.org.createdAt));
+}
+
+/** An operator's own credential (a wildcard bearer or an env key): no person, no membership. */
+const operatesHost = (req: Request): boolean => req.principal?.tenants?.includes('*') === true || req.principal?.auth?.kind === 'env-key';
 
 /** The callers `GET /orgs` lists everything for (see `listCallerOrgs`). */
 async function seesEveryOrg(req: Request): Promise<boolean> {
-  if (isSuperadmin(req) || req.principal?.tenants?.includes('*') === true || req.principal?.auth?.kind === 'env-key') return true;
+  if (isSuperadmin(req) || operatesHost(req)) return true;
   if (!isMembershipRootedWorkspace(tenantOf(req)) || !callerSubject(req)) return false;
   const admin = await actingAccess(req, await callerTenantAccess(req));
   return admin.scopes.includes('host:members:manage');
 }
 
-async function holdsScopeInOrg(req: Request, orgId: string): Promise<boolean> {
+async function holdsAnythingInOrg(req: Request, orgId: string): Promise<boolean> {
   return (await actingAccess(req, await callerOrgAccess(req, orgId), orgId)).scopes.length > 0;
+}
+
+/** What the caller may do in each organization `GET /orgs` lists for them (ADR 1377 item 8).
+ *  Someone with a role in one client's organization and none in the workspace holds nothing
+ *  workspace-wide, so without this their own menu could not know they have work there.
+ *  Undefined for whoever sees every organization anyway. */
+async function callerRightsByOrg(req: Request): Promise<Array<{ orgId: string; scopes: Scope[] }> | undefined> {
+  if (await seesEveryOrg(req)) return undefined;
+  return (await callerOrgRights(req)).map(({ org, scopes }) => ({ orgId: org.orgId, scopes }));
 }
 
 /** Load an org the caller may READ: one `GET /orgs` lists for them. Issue 7849: the
@@ -383,7 +414,7 @@ async function holdsScopeInOrg(req: Request, orgId: string): Promise<boolean> {
  *  404 as a missing one, so the read does not confirm that the id exists. */
 async function loadOrgReadable(req: Request, orgId: string): Promise<Organization> {
   const org = await loadOrgOwned(req, orgId);
-  if (!(await seesEveryOrg(req)) && !(await holdsScopeInOrg(req, orgId))) {
+  if (!(await seesEveryOrg(req)) && !(await holdsAnythingInOrg(req, orgId))) {
     throw new OpenwopError('not_found', 'Organization not found.', 404, { orgId });
   }
   return org;
@@ -620,8 +651,9 @@ export function registerAccessControlRoutes(app: Express): void {
       // ADR 0969 — say WHY superadmin is false when only the second factor is
       // missing, so the SPA can point at Settings → Security instead of silently
       // hiding every admin surface. Present only when true (additive).
+      const orgs = ownResolution && orgId === undefined && access.basis !== 'tenant-owner' ? await callerRightsByOrg(req) : undefined;
       res.json(ownResolution
-        ? { ...access, superadmin: isSuperadmin(req), ...(superadminNeedsMfa(req) ? { superadminNeedsMfa: true } : {}) }
+        ? { ...access, ...(orgs ? { orgs } : {}), superadmin: isSuperadmin(req), ...(superadminNeedsMfa(req) ? { superadminNeedsMfa: true } : {}) }
         : access);
     } catch (err) {
       next(err);
@@ -663,7 +695,9 @@ export function registerAccessControlRoutes(app: Express): void {
   // ── Organizations ──
   app.get('/host/openwop-app/orgs', async (req, res, next) => {
     try {
-      res.json({ orgs: await listCallerOrgs(req) });
+      const { holding } = req.query;
+      if (holding !== undefined && !isCustomRoleScope(holding)) throw new OpenwopError('validation_error', '`holding` must name a known scope.', 400, { field: 'holding' });
+      res.json({ orgs: await listCallerOrgs(req, holding) });
     } catch (err) {
       next(err);
     }

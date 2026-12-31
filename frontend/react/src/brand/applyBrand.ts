@@ -35,6 +35,7 @@ export interface PublicBrandIdentity {
   wordmark?: { pre: string; emphasis: string; sub: string };
   tagline?: string;
   footerText?: string;
+  appFooterText?: string;
   instanceName?: string;
   assistantName?: string;
   documentTitle?: string;
@@ -261,6 +262,7 @@ export function hydrateBrandSingleton(identity: PublicBrandIdentity): void {
   if (identity.wordmark) brand.brandMark = identity.wordmark;
   if (identity.tagline) brand.tagline = identity.tagline;
   if (identity.footerText !== undefined) brand.footerText = identity.footerText;
+  if (identity.appFooterText !== undefined) brand.appFooterText = identity.appFooterText; // ADR 1107 D4
   if (identity.chromePolicy?.customCopyright !== undefined) brand.customCopyright = identity.chromePolicy.customCopyright; // ADR 1062 D5
   if (identity.instanceName) brand.instanceName = identity.instanceName;
   if (identity.assistantName) brand.assistantName = identity.assistantName;

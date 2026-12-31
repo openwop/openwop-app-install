@@ -1,0 +1,34 @@
+{
+  "name": "feature.twin3d.nodes",
+  "version": "0.1.0",
+  "kind": "node",
+  "description": "ADR 1251 producer node pack. The `render` node emits a typed `community.openflow3d.canvas.twin3d` artifact (an openflow3d scenario: conveyors, stations, storage aisles, demand, failures, KPIs) that the vendor.openwop.openflow3d-twin3d-viewer plugin shows as an interactive 3D simulation. Constrained typed JSON, never executable code; pure transform; replay-safe (the simulation is seeded and deterministic in the viewer).",
+  "author": "OpenWOP App",
+  "license": "Apache-2.0",
+  "keywords": [
+    "feature",
+    "twin3d",
+    "simulation",
+    "3d",
+    "material-flow"
+  ],
+  "engines": {
+    "openwop": ">=1.0.0 <3.0.0"
+  },
+  "nodes": [
+    {
+      "typeId": "feature.twin3d.nodes.render",
+      "version": "0.1.0",
+      "label": "Render 3D twin",
+      "description": "Emit a `community.openflow3d.canvas.twin3d` artifact: openflow3d's twin artifact, validated against openflow3d's own schema (vendored in feature.twin3d.canvas-twin3d). Inputs: { scenario } (or `source` JSON) = an openflow3d scenario v1 { version: 1, name?, seed?, duration?, nodes: [{ type: an openflow3d node kind, id, ... }], demand?, failures?, kpis? }, plus optional { title?, view?: { lighting?, heat?, speed?, autoplay?, view?, dark?, bottlenecks? } }. Fails fast with paths: version, node kinds (the vendored schema's list), node ids unique and slash-free, exits/outputs naming known nodes. Unknown view keys are dropped. Pure transform.",
+      "category": "data",
+      "role": "action"
+    }
+  ],
+  "runtime": {
+    "language": "javascript",
+    "format": "esm",
+    "entry": "./index.mjs",
+    "minRuntimeVersion": "node>=20"
+  }
+}

@@ -95,7 +95,10 @@ export interface OrgDetailPanelProps {
   roleScopes: Set<string>;
   setRoleScopes: Dispatch<SetStateAction<Set<string>>>;
   assignableScopes: string[];
-  onCreateRole: (e: FormEvent) => void;
+  onSubmitRole: (e: FormEvent) => void;
+  editingRole: CustomRole | null;
+  startEditRole: (r: CustomRole) => void;
+  cancelEditRole: () => void;
   onDeleteRole: (r: CustomRole) => void;
 
   // Shared helpers.
@@ -162,7 +165,10 @@ export function OrgDetailPanel(props: OrgDetailPanelProps): JSX.Element {
     roleScopes,
     setRoleScopes,
     assignableScopes,
-    onCreateRole,
+    onSubmitRole,
+    editingRole,
+    startEditRole,
+    cancelEditRole,
     onDeleteRole,
     can,
     roleLabel,
@@ -297,7 +303,10 @@ export function OrgDetailPanel(props: OrgDetailPanelProps): JSX.Element {
             roleScopes={roleScopes}
             setRoleScopes={setRoleScopes}
             assignableScopes={assignableScopes}
-            onCreateRole={onCreateRole}
+            onSubmitRole={onSubmitRole}
+            editingRole={editingRole}
+            startEditRole={startEditRole}
+            cancelEditRole={cancelEditRole}
             onDeleteRole={onDeleteRole}
             can={can}
             toggleStr={toggleStr}

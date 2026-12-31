@@ -264,8 +264,8 @@ export const messages = {
   requireMfaLabel: 'Require two-factor authentication for this workspace',
   requireMfaHint: 'Members whose session did not verify a second factor are refused until they enroll (Settings → Security) and sign in again. SSO members satisfy this via their identity provider. API keys (machine credentials) are exempt — rotate them if that matters for your workspace.',
   spenderTitle: "Who may approve ad spend",
-  spenderLabel: "Ask for a spender to approve ad spend",
-  spenderHint: "When on, an ad spend approval also needs someone with the spender right (\"Approve ad spend\" on a role). Admins and owners have it. It can only be turned on once someone holds it.",
+  spenderLabel: "Ask for an ad spend approver as well",
+  spenderHint: "When on, an ad spend approval also needs someone with the right to approve ad spend (\"Approve ad spend\" on a role). Admins and owners have it. It can only be turned on once someone holds it.",
   // ADR 0783 D1 — a connection as a workflow data source
   dataSourceAction: "Data source",
   dataSourceLabel: "Data source for {{name}}",

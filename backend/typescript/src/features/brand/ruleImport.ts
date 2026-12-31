@@ -429,3 +429,8 @@ export async function listBrandProposalsForSubjectExport(tenantId: string, forms
   }
   return out;
 }
+
+/** ADR 1227 P5 — the workspace's brand-rule proposals. Tenant re-checked per row. */
+export async function exportRuleProposals(tenantId: string): Promise<BrandRuleProposal[]> {
+  return (await proposals.listByPrefix(`${tenantId}::`)).filter((p) => p.tenantId === tenantId);
+}

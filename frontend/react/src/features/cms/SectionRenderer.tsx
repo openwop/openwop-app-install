@@ -1847,9 +1847,9 @@ function usePublicSectionRoot(section: Section): JSX.Element {
       if (layout === 'flow') {
         // Six steps, like the validator's cap (an overlay replaces the list whole
         // and is not checked against it). Text is inline markdown, like steps.
-        const steps = cols.slice(0, 6)
+        const steps = cols
           .map((c, i) => ({ label: str(c.title), text: str(c.text) ? inlineMarkdown(str(c.text), `flow-${i}`) : undefined, status: str((c as { status?: unknown }).status) || undefined, state: str((c as { state?: unknown }).state) || undefined }))
-          .filter((st) => st.label);
+          .filter((st) => st.label).slice(0, 6);
         return (
           <section className={`cms-public-section fp-section fp-cols fp-cols--flow${sx}${mx}`}>
             <div className="fp-shell">

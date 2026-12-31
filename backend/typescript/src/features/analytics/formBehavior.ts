@@ -266,3 +266,10 @@ export async function readFormBehavior(input: {
 /** Test-only. A bounded page, not `list()`: no caller in `src` may scan every tenant (ADR 1180). */
 export async function __listFormDailyRowsForTests(): Promise<FormDailyRow[]> { return (await rows.listByPrefixPage('', { limit: 100 })).items; }
 export async function __resetFormBehaviorForTests(): Promise<void> { await rows.__clear(); }
+
+/** ADR 1227 P5 (PRV-7) — one export page of the daily form-behavior aggregates, through the tenant index with
+ *  the tenant re-checked on every row. Read only. */
+export async function exportFormDailyPage(tenantId: string, after: string | undefined, limit: number): Promise<{ items: FormDailyRow[]; lastId?: string }> {
+  const got = await rows.listForTenantIndexedPage(tenantId, { limit, ...(after !== undefined ? { afterId: after } : {}) });
+  return { items: got.items.filter((r) => r.tenantId === tenantId), ...(got.lastId ? { lastId: got.lastId } : {}) };
+}

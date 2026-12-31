@@ -8,6 +8,7 @@ import { OpenwopError } from '../../types.js';
 import { planExemptScopeOfRequest, type PlanExemptScope } from '../../host/operatorPlanExemption.js';
 import { holdsCmsScope, requireLiveTier } from './cmsScope.js';
 import { assertLocaleScopedSectionsPatch, updatePage, validateSections, type CmsLocaleGrant, type Page } from './cmsService.js';
+import { asStored } from './cmsText.js';
 import { liveEditGateActive } from './contentApproval.js';
 
 /** The page-PATCH lane's live-edit refusal (a `published` page under the gate —
@@ -40,7 +41,7 @@ export function personSaveRules(
     authorize: async (current) => {
       if (current.status !== 'draft' && !(await isAdmin())) await requireLiveTier(req); // throws the canonical 403 (+ reason)
       await refusePublishedEditUnderGate(ctx.tenantId, ctx.orgId, current, planExemptScopeOfRequest(req, ctx.tenantId));
-      if (grant && sections !== undefined) assertLocaleScopedSectionsPatch(current, validateSections(sections, baseLocale), grant.locales);
+      if (grant && sections !== undefined) assertLocaleScopedSectionsPatch(current, asStored(() => validateSections(sections, baseLocale)), grant.locales);
     },
     mayDesign: () => holdsCmsScope(req, 'host:content:design'), // ADR 1365 D5
     // ADR 0836 D3 — an admin's edit keeps (re-pins) a pending scheduled publish; anyone

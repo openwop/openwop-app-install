@@ -4,6 +4,7 @@
  * faceted search. Gated by the `discovery` toggle.
  */
 import { Button } from '../../ui/Button.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { PageHeader } from '../../ui/PageHeader.js';
@@ -64,6 +65,7 @@ export function DiscoveryPage(): JSX.Element {
   // failed load. Named for what it covers, not for one of its two consumers.
   const [rowsFailed, setRowsFailed] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [adding, setAdding] = useState<'collection' | 'rule' | null>(null);
 
   const [colName, setColName] = useState('');
   const [colType, setColType] = useState<'manual' | 'dynamic'>('dynamic');
@@ -96,16 +98,12 @@ export function DiscoveryPage(): JSX.Element {
 
   const addCollection = useCallback(async () => {
     if (!orgId || !colName.trim()) return;
-    setBusy(true);
-    try {
-      await createCollection(orgId, colType === 'dynamic'
-        ? { name: colName.trim(), type: 'dynamic', rule: { categories: colCategory.trim() ? [colCategory.trim().toLowerCase()] : [] } }
-        : { name: colName.trim(), type: 'manual', productIds: [] });
-      setColName(''); setColCategory('');
-      toast.success(t('collectionAdded'));
-      await load(orgId);
-    } catch (e) { toast.error(e instanceof Error ? e.message : t('addFailed')); }
-    finally { setBusy(false); }
+    await createCollection(orgId, colType === 'dynamic'
+      ? { name: colName.trim(), type: 'dynamic', rule: { categories: colCategory.trim() ? [colCategory.trim().toLowerCase()] : [] } }
+      : { name: colName.trim(), type: 'manual', productIds: [] });
+    setColName(''); setColCategory('');
+    toast.success(t('collectionAdded'));
+    await load(orgId);
   }, [orgId, colName, colType, colCategory, load, t]);
 
   const removeCollection = useCallback(async (c: Collection) => {
@@ -131,14 +129,10 @@ export function DiscoveryPage(): JSX.Element {
 
   const addRule = useCallback(async () => {
     if (!orgId || !ruleName.trim() || !ruleCategory.trim()) return;
-    setBusy(true);
-    try {
-      await createRule(orgId, { name: ruleName.trim(), scope: 'all', actions: [{ kind: 'hide', predicate: { categories: [ruleCategory.trim().toLowerCase()] } }] });
-      setRuleName(''); setRuleCategory('');
-      toast.success(t('ruleAdded'));
-      await load(orgId);
-    } catch (e) { toast.error(e instanceof Error ? e.message : t('addFailed')); }
-    finally { setBusy(false); }
+    await createRule(orgId, { name: ruleName.trim(), scope: 'all', actions: [{ kind: 'hide', predicate: { categories: [ruleCategory.trim().toLowerCase()] } }] });
+    setRuleName(''); setRuleCategory('');
+    toast.success(t('ruleAdded'));
+    await load(orgId);
   }, [orgId, ruleName, ruleCategory, load, t]);
 
   const removeRule = useCallback(async (r: MerchRule) => {
@@ -222,6 +216,9 @@ export function DiscoveryPage(): JSX.Element {
     );
   }
 
+  const addCollectionButton = <Button variant="primary" disabled={!orgId} onClick={() => setAdding('collection')}>{t('addCollection')}</Button>;
+  const addRuleButton = <Button variant="secondary" disabled={!orgId} onClick={() => setAdding('rule')}>{t('addRule')}</Button>;
+
   return (
     <section className="u-grid u-gap-4" data-walkthrough="discovery.page">
       <PageHeader eyebrow={t('eyebrow')} title={t('title')} lede={t('lede')} />
@@ -244,11 +241,15 @@ export function DiscoveryPage(): JSX.Element {
           the form and an empty combobox is no better there. */}
       <OrgSelectionState orgs={orgs} orgsFailed={orgsFailed} retry={retryOrgs}
         emptyBody={t('orgsEmptyClause')} failedBody={t('orgsFailedClause')} icon={<BoxesIcon />}>
-      <form className="surface-card u-p-4 surface-form" onSubmit={(e) => { e.preventDefault(); void addCollection(); }}>
+      <div className="action-bar u-items-end">
         <SelectField label={t('ui:orgPickerLabel')} value={orgId} onChange={(e) => setOrgId(e.target.value)}>
           {orgs === null ? <option value="">{t('ui:orgPickerLoading')}</option> : null}
           {(orgs ?? []).map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}
         </SelectField>
+        {addCollectionButton}
+      </div>
+      {adding === 'collection' ? (
+        <CreateDialog title={t('addCollection')} submitLabel={t('addCollection')} canSubmit={!!orgId && !!colName.trim()} onSubmit={addCollection} onClose={() => setAdding(null)} errorFallback={t('addFailed')}>
         <TextField label={t('fieldCollectionName')} value={colName} onChange={(e) => setColName(e.target.value)} placeholder={t('collectionPlaceholder')} required />
         <SelectField label={t('fieldType')} value={colType} onChange={(e) => setColType(e.target.value as 'manual' | 'dynamic')}>
           <option value="dynamic">{t('type_dynamic')}</option>
@@ -257,8 +258,8 @@ export function DiscoveryPage(): JSX.Element {
         {colType === 'dynamic' ? (
           <TextField label={t('fieldCategory')} help={t('fieldCategoryHelp')} value={colCategory} onChange={(e) => setColCategory(e.target.value)} placeholder={t('categoryPlaceholder')} />
         ) : null}
-        <Button variant="primary" type="submit" disabled={busy || !orgId || !colName.trim()}>{t('addCollection')}</Button>
-      </form>
+        </CreateDialog>
+      ) : null}
 
       {/* Branch order is load-bearing, and the branch covers the WHOLE
           store-scoped block — both tables and the rule form between them — because
@@ -268,17 +269,21 @@ export function DiscoveryPage(): JSX.Element {
       <DataTable stack rows={collections ?? []} rowKey={(c) => c.collectionId} columns={colColumns} caption={t('captionCollections')}
         empty={rowsFailed
           ? <StateCard announce icon={<BoxesIcon />} title={t('rowsFailedTitle')} body={t('rowsFailedBody')} action={<Button variant="secondary" onClick={() => void load(orgId)}>{t('orgsRetry')}</Button>} />
-          : collections === null ? <SkeletonRows rows={2} columns={[160, 90, 160, 80, 120]} /> : <StateCard icon={<BoxesIcon />} title={t('noCollectionsTitle')} body={t('noCollectionsBody')} />} />
+          : collections === null ? <SkeletonRows rows={2} columns={[160, 90, 160, 80, 120]} /> : <StateCard icon={<BoxesIcon />} title={t('noCollectionsTitle')} body={t('noCollectionsBody')} action={addCollectionButton} />} />
 
-      <form className="surface-card u-p-4 surface-form" onSubmit={(e) => { e.preventDefault(); void addRule(); }}>
-        <h2 className="u-label-sm">{t('rulesTitle')}</h2>
+      <div className="action-bar">
+        <h2 className="u-label-sm u-m-0">{t('rulesTitle')}</h2>
+        {addRuleButton}
+      </div>
+      {adding === 'rule' ? (
+        <CreateDialog title={t('addRule')} submitLabel={t('addRule')} canSubmit={!!orgId && !!ruleName.trim() && !!ruleCategory.trim()} onSubmit={addRule} onClose={() => setAdding(null)} errorFallback={t('addFailed')}>
         <TextField label={t('fieldRuleName')} value={ruleName} onChange={(e) => setRuleName(e.target.value)} placeholder={t('rulePlaceholder')} required />
         {/* This hides matching products from the live storefront — the help slot
             is where that consequence belongs, and it was the reason this
             migration was worth more than a like-for-like swap. */}
         <TextField label={t('fieldHideCategory')} help={t('fieldHideCategoryHelp')} value={ruleCategory} onChange={(e) => setRuleCategory(e.target.value)} placeholder={t('categoryPlaceholder')} required />
-        <Button variant="primary" type="submit" disabled={busy || !orgId || !ruleName.trim() || !ruleCategory.trim()}>{t('addRule')}</Button>
-      </form>
+        </CreateDialog>
+      ) : null}
 
       {/* PD-G3 — collections get a skeleton and a designed empty state; the rules
           table rendered NOTHING at all when empty, so a merchandiser could not
@@ -286,7 +291,7 @@ export function DiscoveryPage(): JSX.Element {
       <DataTable stack rows={rules ?? []} rowKey={(r) => r.ruleId} columns={ruleColumns} caption={t('captionRules')}
         empty={rowsFailed
           ? <StateCard announce icon={<BoxesIcon />} title={t('rulesFailedTitle')} body={t('rulesFailedBody')} action={<Button variant="secondary" onClick={() => void load(orgId)}>{t('orgsRetry')}</Button>} />
-          : rules === null ? <SkeletonRows rows={2} columns={[160, 90, 160, 80, 80, 120]} /> : <StateCard icon={<BoxesIcon />} title={t('noRulesTitle')} body={t('noRulesBody')} />} />
+          : rules === null ? <SkeletonRows rows={2} columns={[160, 90, 160, 80, 80, 120]} /> : <StateCard icon={<BoxesIcon />} title={t('noRulesTitle')} body={t('noRulesBody')} action={addRuleButton} />} />
 
       {/* INSIDE the wrapper, and it was not. Taking `children` stops a caller
           rendering content ABOVE the guard, but a sibling BELOW it escapes the

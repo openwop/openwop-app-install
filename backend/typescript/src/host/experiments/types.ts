@@ -106,7 +106,10 @@ export interface Experiment {
   stickinessCapped?: boolean;
   /** ADR 0950 — the promotion: which arm, what it replaced (the surface's
    *  baseline content, recorded at finalize so a rollback can restore it). */
-  promotion?: { winner: string; holdoutPct: number; baselineRef?: string | null; finalizeRequestedAt?: string; finalizedAt?: string; pendingApproval?: boolean; rolledBackAt?: string; contentRestoredAt?: string };
+  promotion?: { winner: string; holdoutPct: number; baselineRef?: string | null; finalizeRequestedAt?: string; finalizedAt?: string; pendingApproval?: boolean; rolledBackAt?: string; contentRestoredAt?: string;
+    /** The page's draft (`pageId`) holds somebody's changes, so the old content cannot go to review
+     *  yet; or (`changed`) the page itself was changed since, so it was not put back. */
+    rollbackHeld?: { at: string; pageId: string; changed?: boolean } };
   /** Initial gate evidence, frozen by the promotion reservation CAS. */
   promotionGate?: PromotionAdmission;
   /** ADR 0950 P2 — the ONE run allowed to promote this experiment (bare run id).
@@ -122,6 +125,8 @@ export interface Experiment {
   /** EXP-09 — set when the split watch found the split broken but the client chose
    *  notice only, so the test was left running and its owner told (once). */
   splitNotice?: { reason: 'sample_ratio_mismatch'; at: string; chiSquare: number; pValue: number; units: Record<string, number> };
+  /** ADR 0949 D14 (EXP-20) — how an ended Decide test came out. See `outcome.ts`. */
+  outcome?: ExperimentOutcome;
   epochs: AllocationEpoch[];
   /** A pre-engine experiment migrated as-is (ADR 0949 D5): it keeps assigning
    *  byte-identically and its manual promote, and cannot enter ADR 0950 until it
@@ -132,6 +137,30 @@ export interface Experiment {
   updatedAt: string;
   startedAt?: string;
   stoppedAt?: string;
+}
+
+/** ADR 0949 D14 — a test's result as a stored word. `lost` is a called difference in
+ *  the original's favour, on the main metric or (with `metric`) on a guardrail. `won` is
+ *  about the test: whether the winner's rollout was then rolled back is the row's status. */
+export interface ExperimentOutcome {
+  kind: 'won' | 'lost' | 'no_clear_difference' | 'invalid' | 'not_enough_data';
+  /** `won`: the winner. Otherwise the variant the figures describe. */
+  arm?: string;
+  /** `lost` on a guardrail: which one. */
+  metric?: string;
+  /** `not_enough_data`: what was missing (the verdict's own reason). */
+  reason?: string;
+  /** That variant's rate minus the original's, and its likely range. */
+  delta?: number;
+  range?: [number, number];
+  /** The counts it was judged on. Null: promoted without a gate record. */
+  cellsHash: string | null;
+  /** False when the locked plan no longer matched its fingerprint. */
+  planIntact: boolean;
+  /** When it was last looked at. */
+  at: string;
+  /** True once late conversions can no longer change it. */
+  final: boolean;
 }
 
 /** Host-owned admission evidence. Resumed stages use their own allocation and

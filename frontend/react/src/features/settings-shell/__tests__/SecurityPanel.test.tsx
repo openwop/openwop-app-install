@@ -87,6 +87,24 @@ describe('SecurityPanel', () => {
     expect(screen.queryByText(/Single-factor session/i)).toBeNull();
   });
 
+  it('signing out everywhere says when unsent offline writes would be lost (ADR 0873 D14)', async () => {
+    mocks.getMySecurity.mockResolvedValue({ source: 'oidc', mfaSessionVerified: false });
+    mocks.getCurrentUser.mockReturnValue(null);
+    const ask = vi.spyOn(window, 'confirm').mockReturnValue(false); // the fallback when no ConfirmRoot is mounted
+    render(<SecurityPanel />);
+    const button = await screen.findByRole('button', { name: /sign out of all devices/i });
+    fireEvent.click(button);
+    await waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+    expect(ask.mock.calls[0]?.[0]).not.toMatch(/unsent/);
+    localStorage.setItem('openwop-app.queued-write:1', '{}');
+    try {
+      fireEvent.click(button);
+      await waitFor(() => expect(ask).toHaveBeenCalledTimes(2));
+      expect(ask.mock.calls[1]?.[0]).toContain('1 unsent change?');
+      expect(localStorage.getItem('openwop-app.queued-write:1')).toBe('{}');
+    } finally { localStorage.removeItem('openwop-app.queued-write:1'); ask.mockRestore(); }
+  });
+
   it('no Firebase user → sign-in hint instead of enrollment', async () => {
     mocks.getMySecurity.mockResolvedValue({ source: 'oidc', mfaSessionVerified: false });
     mocks.getCurrentUser.mockReturnValue(null);

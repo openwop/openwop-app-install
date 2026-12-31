@@ -5054,3 +5054,22 @@ export async function exportSubjectKb(tenantId: string, subjectKey: string): Pro
   };
 }
 registerSubjectExporter(exportSubjectKb, { mirrors: ['eraseKbSubject'] });
+
+/** ADR 1227 P5 (PRV-7) — the knowledge-base business export: every collection,
+ *  every document with its full text, and each document's compact revision
+ *  records. Keys begin with the tenant id and tenant ids can contain colons, so
+ *  each row's tenant is re-checked.
+ *
+ *  Left out: the chunk embeddings and the model-written context prefixes (caches,
+ *  rebuilt from the documents), the reindex jobs, and the daily embed, parse and
+ *  rerank counters (operational). Read only. */
+export async function exportKbData(tenantId: string): Promise<{ collections: KnowledgeCollection[]; documents: KnowledgeDocument[]; revisions: DocRevisionRow[] }> {
+  if (!tenantId) return { collections: [], documents: [], revisions: [] };
+  const own = <T extends { tenantId: string }>(rows: T[]): T[] => rows.filter((r) => r.tenantId === tenantId);
+  return {
+    collections: own(await collections.listByPrefix(`${tenantId}:`)),
+    documents: own(await documents.listByPrefix(`${tenantId}:`)),
+    revisions: own(await docRevisions.listByPrefix(`${tenantId}:`)),
+  };
+}
+

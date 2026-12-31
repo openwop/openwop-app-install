@@ -136,6 +136,7 @@ import { startOperatorAccessSweepDaemon } from './host/operatorAccess.js';
 import { installDsarDueNotifier } from './host/dsarDueNotify.js';
 import { shouldStartRetentionSweep, startRetentionSweepDaemon } from './host/retentionSweepDaemon.js';
 import { configureDeleteEngine, drainDeleteEngineWithin } from './host/deleteEngine.js';
+import { flushAiCrawlerHits } from './host/traffic/aiCrawlers.js';
 import { startHeartbeatDaemon } from './host/heartbeatService.js';
 import { listRosterTenants } from './host/rosterService.js';
 import { getInstanceId } from './host/instanceId.js';
@@ -1193,7 +1194,7 @@ async function main(): Promise<void> {
       // couple of seconds; when the cap wins, the skips it leaves behind are
       // logged (`delete_engine_shutdown_cap_hit`), not lost silently, and so
       // are they when the drain rejects (`delete_engine_shutdown_drain_failed`).
-      void drainDeleteEngineWithin(2000).finally(() => { void storage.close(); });
+      void Promise.allSettled([drainDeleteEngineWithin(2000), flushAiCrawlerHits({ load: false })]).finally(() => { void storage.close(); });
 
       // BOUNDED FORCE-EXIT — the backstop, not the mechanism.
       //

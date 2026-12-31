@@ -33,7 +33,9 @@ import type { Storage } from '../src/storage/storage.js';
 const HERO = 'workforce.finance.invoice-exception';
 const NOW = 1_700_000_000_000;
 
-describe('workforceService', () => {
+// Every case seeds hundreds of runs. MEASURED 2026-12-30 over six full gates on the VM:
+// the showcase case takes 2 to 17 s with the load, against the default limit of 15 s.
+describe('workforceService', { timeout: 60_000 }, () => {
   let storage: Storage;
 
   beforeEach(async () => {
@@ -68,6 +70,20 @@ describe('workforceService', () => {
     const third = await seedShowcaseWorkforces(storage, NOW);
     expect(third.healed).toBe(true);
     expect(await count()).toBe(TOTAL);
+  });
+
+  // Red when the showcase runs lose their pin: the engine prune then deletes every
+  // showcase run older than the retention window and the next boot rebuilds them all.
+  it('the engine prune keeps the showcase (no rebuild on the next boot) and still prunes a tenant\'s own demo history', async () => {
+    await seedShowcaseWorkforces(storage, NOW);
+    await seedWorkforceHistory(storage, 'demo', { nowMs: NOW, runCount: 40 });
+    const demoBefore = (await storage.listRuns({ tenantId: 'demo', limit: 5000 })).length;
+
+    const cutoff = new Date(NOW - 30 * 24 * 60 * 60 * 1000).toISOString();
+    await storage.pruneTerminalRuns(cutoff, 5000);
+
+    expect((await storage.listRuns({ tenantId: 'demo', limit: 5000 })).length).toBeLessThan(demoBefore);
+    expect((await seedShowcaseWorkforces(storage, NOW)).healed).toBe(false);
   });
 
   it('seeds the hero workforce entity idempotently', async () => {

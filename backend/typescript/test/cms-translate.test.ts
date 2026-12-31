@@ -63,12 +63,11 @@ describe('sanitizeSectionOverlay — AI output is cleaned like a stored overlay'
     expect(out.label).toBe('Ir');
     expect(out.url).toBe(''); // dangerous scheme dropped, same as base sanitization
   });
-  it('keeps only present fields (partial overlay) and bounds them', () => {
+  it('keeps only present fields (partial overlay) and refuses one that is too long', () => {
     // richText's base layer always carries `text`; a partial overlay must not invent it.
     expect(sanitizeSectionOverlay('richText', { heading: 'Bem-vindo' })).toEqual({ heading: 'Bem-vindo' });
-    const long = sanitizeSectionOverlay('hero', { heading: 'palavra '.repeat(100) });
-    expect((long.heading as string).length).toBeLessThanOrEqual(200); // MAX.heading
-    expect((long.heading as string).length).toBeGreaterThan(150);
+    expect(sanitizeSectionOverlay('hero', { heading: 'p'.repeat(200) })).toEqual({ heading: 'p'.repeat(200) });
+    expect(() => sanitizeSectionOverlay('hero', { heading: 'palavra '.repeat(26) })).toThrow(/heading.*at most 200/);
   });
 });
 

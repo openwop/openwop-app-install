@@ -34,7 +34,7 @@ vi.mock('../../client/runsClient.js', async (importActual) => ({
   pollEvents: (runId: string, after?: number, limit?: number) => pollEvents(runId, after, limit),
 }));
 
-import { fetchTurns, seedRunState, turnsToBubbles, openConversationSession, streamDeltaFromEvent, exchangeSettleSignal, exchangeErrorPayload, toolActivityFromEvent, titledFromEvent, recallUsedFromEvent, contextDegradedFromEvent, contextBudgetedFromEvent, modelServedFromEvent } from '../conversationTransport.js';
+import { fetchTurns, seedRunState, turnsToBubbles, openConversationSession, streamDeltaFromEvent, exchangeSettleSignal, exchangeErrorPayload, toolActivityFromEvent, titledFromEvent, recallUsedFromEvent, contextDegradedFromEvent, contextBudgetedFromEvent, modelServedFromEvent, providerWaitFromEvent } from '../conversationTransport.js';
 import type { ConversationTurn } from '../conversationClient.js';
 
 const turn = (p: Partial<ConversationTurn> & Pick<ConversationTurn, 'messageId' | 'role' | 'turnIndex' | 'from'>): ConversationTurn => ({
@@ -243,6 +243,16 @@ describe('modelServedFromEvent — the model the provider reported', () => {
     expect(modelServedFromEvent({ type: T, sequence: 3, payload }, 3)).toBeNull();
     expect(modelServedFromEvent({ type: T, sequence: 9, payload: { model: 'a' } }, 3)).toBeNull();
     expect(modelServedFromEvent({ type: 'openwop-app.conversation.titled', sequence: 9, payload }, 3)).toBeNull();
+  });
+});
+
+describe('providerWaitFromEvent — issue 7729', () => {
+  const T = 'openwop-app.conversation.provider-wait';
+  it('returns the wait from a live event only', () => {
+    expect(providerWaitFromEvent({ type: T, sequence: 9, payload: { waitMs: 30_000 } }, 3)).toBe(30_000);
+    expect(providerWaitFromEvent({ type: T, sequence: 3, payload: { waitMs: 30_000 } }, 3)).toBeNull();
+    for (const waitMs of [0, -1, '30000', undefined, Infinity]) expect(providerWaitFromEvent({ type: T, sequence: 9, payload: { waitMs } }, 3)).toBeNull();
+    expect(providerWaitFromEvent({ type: 'openwop-app.conversation.titled', sequence: 9, payload: { waitMs: 30_000 } }, 3)).toBeNull();
   });
 });
 

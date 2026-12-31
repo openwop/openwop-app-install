@@ -37,6 +37,9 @@ export interface Company {
 }
 export type DealStatus = 'open' | 'won' | 'lost';
 export const DEAL_STATUSES: readonly DealStatus[] = ['open', 'won', 'lost'];
+/** ADR 1296 D4 — why a deal was lost (the backend's closed list). */
+export const DEAL_LOSS_REASONS = ['price', 'timing', 'competitor', 'no_budget', 'no_response', 'not_a_fit', 'other'] as const;
+export type DealLossReason = (typeof DEAL_LOSS_REASONS)[number];
 export interface Deal {
   dealId: string;
   title: string;
@@ -49,6 +52,8 @@ export interface Deal {
   owner?: string;
   closeDate?: string;
   status?: DealStatus;
+  /** Set only while the deal is lost. */
+  lossReason?: DealLossReason;
   /** ADR 0837 D8 — the earliest open task on the deal; `null` = none scheduled.
    *  Absent only on a response from an older backend. */
   nextTask?: { taskId: string; title: string; dueDate: string | null } | null;
@@ -182,7 +187,7 @@ export async function createDeal(orgId: string, input: { title: string; amount?:
 export async function updateDeal(
   orgId: string,
   dealId: string,
-  patch: { title?: string; stageId?: string; amount?: number | null; currency?: string | null; companyId?: string | null; owner?: string | null; closeDate?: string | null; status?: DealStatus },
+  patch: { title?: string; stageId?: string; amount?: number | null; currency?: string | null; companyId?: string | null; owner?: string | null; closeDate?: string | null; status?: DealStatus; lossReason?: DealLossReason | null },
 ): Promise<Deal> {
   const res = await fetch(`${orgBase(orgId)}/deals/${encodeURIComponent(dealId)}`, fetchOpts({ method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify(patch) }));
   return asJson<Deal>(res, 'updateDeal');

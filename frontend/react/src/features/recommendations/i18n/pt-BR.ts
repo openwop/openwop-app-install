@@ -16,7 +16,7 @@ export const messages = {
   notEnabledTitle: 'As recomendações não estão ativadas',
   notEnabledBody: 'Peça a um administrador para ativar o recurso Recomendações em Admin → Interruptores de recurso.',
   noPlacementsTitle: 'Ainda não há posicionamentos',
-  noPlacementsBody: 'Adicione um posicionamento acima para vincular um espaço da loja (página do produto, carrinho, pós-compra…) a uma fonte de recomendação.',
+  noPlacementsBody: 'Adicione um posicionamento para vincular um espaço da loja (página do produto, carrinho, pós-compra…) a uma fonte de recomendação.',
 
   captionPlacements: 'Posicionamentos',
   colSlot: 'Espaço',
@@ -82,7 +82,7 @@ export const messages = {
   deleteFailed: 'Falha ao excluir o posicionamento.',
   rebuildFailed: 'Falha ao recalcular a afinidade.',
   previewFailed: 'Falha ao pré-visualizar as recomendações.',
-  previewNoPlacement: "Nenhum posicionamento ativo corresponde ao espaço {{slot}}, então esse espaço não mostra nada na loja. Adicione um posicionamento acima.",
+  previewNoPlacement: "Nenhum posicionamento ativo corresponde ao espaço {{slot}}, então esse espaço não mostra nada na loja. Adicione um posicionamento.",
   previewServedBy: "Servido por {{source}}",
   previewVariant: "variante {{variant}}",
   fieldHoldoutHelp: "Parcela de compradores que NÃO veem recomendações aqui, para medir o ganho em relação a eles.",

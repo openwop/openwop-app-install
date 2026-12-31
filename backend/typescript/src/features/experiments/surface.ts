@@ -30,6 +30,8 @@ import { MIN_SESSIONS_PER_VARIANT } from '../../host/variantAssignment.js';
 import { autonomyToggleOn, decideGate } from '../../host/autonomyPolicy/index.js';
 import { promotionRead } from '../../host/experiments/promotionRead.js';
 import { PROMOTE_CHAIN_ID } from './promotionService.js';
+import { readableOutcome, readableOutcomes } from './outcomeAccess.js';
+import { scopeToggleSubject } from '../../host/operatorPlanExemption.js';
 
 /** The run's frozen assignment instant (ADR 0949 P3): its stamp when the run has
  *  one (a fork carries the source's), else now (a runless caller). */
@@ -72,12 +74,13 @@ export function buildExperimentsSurface(scope: BundleScope): FeatureSurface {
   return {
     list: async ({ orgId, kind, ref, status }) => {
       const o = await read(orgId);
-      return { experiments: (await listExperiments(tenantId, o, { kind: str(kind) || undefined, ref: str(ref) || undefined, status: str(status) || undefined })).map(project) };
+      const rows = await listExperiments(tenantId, o, { kind: str(kind) || undefined, ref: str(ref) || undefined, status: str(status) || undefined });
+      return { experiments: (await readableOutcomes(tenantId, scopeToggleSubject(scope), rows)).map(project) };
     },
     get: async ({ orgId, experimentId }) => {
       const o = await read(orgId);
       const e = await getExperiment(tenantId, o, required(experimentId, 'experimentId'));
-      return { experiment: e ? project(e) : null };
+      return { experiment: e ? project(await readableOutcome(tenantId, scopeToggleSubject(scope), e)) : null };
     },
     results: async ({ orgId, experimentId }) => {
       const o = await read(orgId);
@@ -151,7 +154,8 @@ export function buildExperimentsSurface(scope: BundleScope): FeatureSurface {
     },
     stop: async ({ orgId, experimentId }) => {
       const o = await write(orgId);
-      return { experiment: project(await stop(tenantId, o, required(experimentId, 'experimentId'), authorOf(scope))) };
+      const stopped = await stop(tenantId, o, required(experimentId, 'experimentId'), authorOf(scope));
+      return { experiment: project(await readableOutcome(tenantId, scopeToggleSubject(scope), stopped)) };
     },
 
     // Campaign Studio EXP-09 — stop every running Decide experiment of this client

@@ -82,7 +82,7 @@ vi.mock('../../kb/kbClient.js', async (importOriginal) => {
 });
 
 import { CommentsPage } from '../CommentsPage.js';
-import { ALL_RESOURCE_TYPES, type Comment, type ResourceType } from '../commentsClient.js';
+import { ALL_RESOURCE_TYPES, FEATURE_RESOURCE_TYPES, type Comment, type PageResourceType } from '../commentsClient.js';
 import type { EffectiveAccess } from '../../../client/accessClient.js';
 
 const ORG = { orgId: 'org_1', name: 'Org One' };
@@ -127,7 +127,7 @@ afterEach(cleanup);
 describe('CMNT-1 — a notification actionUrl opens the thread it names, for every commentable type', () => {
   // The ids are deliberately shaped like the real ones (composite for the
   // chat/canvas/idea types) so a `#`-splitting regression is visible here.
-  const CASES: ReadonlyArray<{ rt: ResourceType; id: string }> = [
+  const CASES: ReadonlyArray<{ rt: PageResourceType; id: string }> = [
     { rt: 'cms_page', id: 'page_two' },
     { rt: 'kb_collection', id: 'kb_1' },
     { rt: 'chat_message', id: 'sess_9#msg_4' },
@@ -136,10 +136,14 @@ describe('CMNT-1 — a notification actionUrl opens the thread it names, for eve
     { rt: 'creative_brief', id: 'brief_5' },
     { rt: 'canvas_slides', id: 'cnv_9#slide-3' }, // ADR 0886 D5
     { rt: 'media_asset', id: 'ast_6' }, // ADR 0947 D2
+    { rt: 'campaign-orchestration.campaign', id: 'cmp_1' }, // ADR-1307 D1
+    { rt: 'campaign-orchestration.channel', id: 'cmp_1#email_sequence' },
+    { rt: 'email.template', id: 'tpl:7' },
+    { rt: 'funnels.funnel', id: 'fn_2' },
   ];
 
   it('covers every type the backend registers (no type is silently untested)', () => {
-    expect(CASES.map((c) => c.rt).sort()).toEqual([...ALL_RESOURCE_TYPES].sort());
+    expect(CASES.map((c) => c.rt).sort()).toEqual([...ALL_RESOURCE_TYPES, ...FEATURE_RESOURCE_TYPES].sort());
   });
 
   for (const { rt, id } of CASES) {
@@ -242,6 +246,18 @@ describe('ADR 0886 SL2UX-4 — a slide thread links back to its slide', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Open the slide' }));
     const at = await screen.findByTestId('location');
     expect(at.textContent).toBe(`/slides/cnv_9?org=${ORG.orgId}&frame=slide-3`);
+  });
+});
+
+describe('ADR-1307 D1 — a campaign, channel, template or funnel thread links to its screen', () => {
+  it.each([
+    ['campaign-orchestration.campaign', 'cmp_1', '/campaign-studio/campaigns/cmp_1'],
+    ['campaign-orchestration.channel', 'cmp_1#email_sequence', '/campaign-studio/campaigns/cmp_1/review'],
+    ['email.template', 'tpl:7', `/email/templates/tpl%3A7?org=${ORG.orgId}`],
+    ['funnels.funnel', 'fn_2', `/funnels/fn_2?org=${ORG.orgId}`],
+  ])('%s', async (rt, id, href) => {
+    view(actionUrl(ORG.orgId, rt, id));
+    expect((await screen.findByRole('link', { name: 'Open' })).getAttribute('href')).toBe(href);
   });
 });
 

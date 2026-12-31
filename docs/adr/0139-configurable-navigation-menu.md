@@ -135,6 +135,14 @@ A regression test pins this.
 > `GET`. `PUT /tenant` now keys by the resolved user's tenant, falling back to
 > `tenantOf(req)` only for the user-less superadmin bearer (which reads via
 > `getTenantBundle`). The `/me` layer was already consistent.
+>
+> > **CORRECTED 2026-12-28.** This fix made the two agree on the wrong key. For a person who signs
+> > in for real, the resolved user's `tenantId` is their own home (`user:…`), so a default saved in
+> > a shared workspace stood under the operator's home: they saw it, and no colleague did. Shown
+> > with two people in one `ws:` workspace. `GET` and `PUT /tenant` now both use `tenantOf(req)`,
+> > the workspace the caller is in; the `/me` layer stays under the person's home. Rows already
+> > stored are not moved, because a row does not say which workspace it was meant for. Such a row
+> > is the default of that personal workspace. A deleted workspace takes its default with it.
 - Backed by `DurableCollection`(s); per-user layer stored server-side for
   cross-device parity. Config payload schema-validated; unknown item paths /
   header ids are tolerated on read (a feature can be removed between writes) and

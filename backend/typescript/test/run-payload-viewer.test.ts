@@ -26,6 +26,9 @@
  * the other two (the personal workspace's owner is its admin): a recorded
  * double guard, not a gap.
  *
+ * The diff and `openwop:runs.diagnose` are held to the same rule in the last block.
+ * That block also holds the diagnose tool and the builder pairing to the client rule (ADR 1121).
+ *
  * `settle` is a 50 ms run-status poll: an honest ceiling (no settle hook).
  */
 import http from 'node:http';
@@ -39,6 +42,7 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { toWireRunId } from '../src/host/v2Ids.js';
 import { VENDOR_ROOT } from '../src/middleware/protocolVersion.js';
 import { runOwner } from '../src/host/runOwner.js';
+import { createAgentToolProvider } from '../src/host/agentToolProvider.js';
 
 let server: http.Server;
 let BASE = '';
@@ -53,11 +57,11 @@ beforeAll(async () => {
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   storage = app.locals.storage;
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
-  for (const id of ['users']) { const d = getToggleDefault(id); if (d) await saveConfig({ ...d, status: 'on' }, 'test'); }
+  for (const id of ['users', 'builder-pair']) { const d = getToggleDefault(id); if (d) await saveConfig({ ...d, status: 'on' }, 'test'); }
 });
 afterAll(async () => { await new Promise<void>((res) => server.close(() => res())); });
 
-interface Res<T = unknown> { status: number; body: T }
+interface Res<T = unknown> { status: number; body: T; headers: Headers }
 /** Narrow views of the response bodies this file reads. */
 interface RunRow { runId: string; status?: string; inputs?: unknown; [k: string]: unknown }
 interface RunList { runs: RunRow[] }
@@ -73,17 +77,21 @@ function client() {
     let out: unknown;
     try { out = text ? JSON.parse(text) : undefined; } catch { out = text; }
     // The ONE place a body is given its expected type; every call site names it.
-    return { status: res.status, body: out as T };
+    return { status: res.status, body: out as T, headers: res.headers };
   };
   return {
     get: <T = unknown>(p: string, h?: Record<string, string>) => call<T>('GET', p, undefined, h),
     post: <T = unknown>(p: string, b?: unknown) => call<T>('POST', p, b),
+    put: <T = unknown>(p: string, b?: unknown) => call<T>('PUT', p, b),
   };
 }
 type Client = ReturnType<typeof client>;
+/** The user id each signed-up client acts as: what a chat turn stamps as its acting user. */
+const userIds = new WeakMap<Client, string>();
 async function signup(c: Client): Promise<{ userId: string }> {
   const r = await c.post<{ user: { userId: string } }>('/host/openwop-app/test/login', { email: `payload-${Date.now()}-${n++}@acme.test` });
   expect(r.status, JSON.stringify(r.body)).toBe(201);
+  userIds.set(c, r.body.user.userId);
   return r.body.user;
 }
 async function startRun(c: Client, marker: string): Promise<string> {
@@ -323,5 +331,150 @@ describe('#4543 — the run event log is the run owner\'s and the admins\'', () 
     const allowed = await prefill<{ pinned: string[] }>(owner);
     expect(allowed.status, JSON.stringify(allowed.body)).toBe(200);
     expect(allowed.body.pinned).toEqual(['a']);
+  });
+});
+
+interface DiffSide { type: string; payload: Record<string, unknown> }
+interface RunDiff { divergedAtSeq: number | null; eventDiffs: Array<{ seq: number; op: string; aEvent?: DiffSide; bEvent?: DiffSide }>; stateDiff: Record<string, unknown> }
+
+describe('#4543 — the run diff and the diagnose tool follow the same rule', () => {
+  it('the diff shows event payloads only to a caller who may read both runs', async () => {
+    const { owner, join } = await sharedWorkspace();
+    const viewer = await join('viewer');
+    const admin = await join('admin');
+    const editor = await join('editor');
+    const first = await startRun(owner, 'owner-diff-one');
+    const second = await startRun(owner, 'owner-diff-two');
+    const editorRun = await startRun(editor, 'editor-diff');
+    for (const r of [first, second, editorRun]) await settle(owner, r);
+    const diff = async (c: Client, a: string, b: string): Promise<RunDiff & { withheld: string | null }> => {
+      const r = await c.get<RunDiff>(`/runs/${encodeURIComponent(a)}:diff?against=${encodeURIComponent(raw(b))}`);
+      expect(r.status, JSON.stringify(r.body)).toBe(200);
+      return { ...r.body, withheld: r.headers.get('x-run-results-withheld') };
+    };
+
+    // Positive control: the inputs differ, and both the owner and an admin see how.
+    for (const c of [owner, admin]) {
+      const seenInFull = await diff(c, first, second);
+      expect(seenInFull.withheld).toBeNull();
+      const full = JSON.stringify(seenInFull);
+      expect(full).toContain('owner-diff-one');
+      expect(full).toContain('owner-diff-two');
+    }
+
+    const seen = await diff(viewer, first, second);
+    expect(JSON.stringify(seen)).not.toContain('owner-diff');
+    // Nor does it report that the withheld inputs differ.
+    expect(seen.eventDiffs.map((d) => (d.aEvent ?? d.bEvent)?.type)).not.toContain('run.started');
+    // But it says the results were left out, whether or not they differ.
+    expect(seen.withheld).toBe('true');
+    expect((await diff(viewer, first, first)).withheld).toBe('true');
+
+    // One readable run and one that is not, in both positions: neither side's payload.
+    for (const [a, b] of [[editorRun, first], [first, editorRun]] as const) {
+      const mixed = await diff(editor, a, b);
+      expect(JSON.stringify(mixed)).not.toContain('owner-diff');
+      expect(mixed.withheld).toBe('true');
+      // One side's variables against nothing would read as a difference.
+      expect(mixed.stateDiff).toEqual({});
+      expect(mixed.eventDiffs.map((d) => (d.aEvent ?? d.bEvent)?.type)).not.toContain('run.started');
+      for (const d of mixed.eventDiffs) for (const e of [d.aEvent, d.bEvent]) for (const k of Object.keys(e?.payload ?? {})) expect(KEPT, `diff keeps payload.${k}`).toContain(k);
+    }
+  });
+
+  it('runs.diagnose gives a member who may not read the payload the failing step and error, without the excerpts', async () => {
+    const { owner, join, ws } = await sharedWorkspace();
+    const viewer = await join('viewer');
+    const admin = await join('admin');
+    const wf = `payload-diagnose-${n++}`;
+    const made = await owner.post('/host/openwop-app/workflows', {
+      workflowId: wf,
+      nodes: [
+        { nodeId: 'before', typeId: 'core.noop', inputs: { found: 'owner-step-output' } },
+        { nodeId: 'boom', typeId: 'core.fail', config: { code: 'quota_used_up', message: 'The daily quota is used up.' } },
+      ],
+      edges: [{ edgeId: 'e1', sourceNodeId: 'before', targetNodeId: 'boom' }],
+      metadata: { name: wf, lifecycle: { transient: true, generatedBy: 'test' } },
+    });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    const run = await owner.post<{ runId: string }>('/runs', { workflowId: wf, inputs: {} });
+    expect(run.status, JSON.stringify(run.body)).toBeLessThan(300);
+    await settle(owner, run.body.runId);
+    const runId = raw(run.body.runId);
+
+    interface Diagnosis { failedNodeId?: string; failedNode?: { typeId: string }; error?: { code: string; message: string }; failedEvent?: Record<string, unknown>; predecessorOutputs?: unknown[]; payloadWithheld?: boolean; links?: { runDetail?: string; debugInBuilder?: string } }
+    const diagnose = async (c: Client): Promise<{ text: string; body: Diagnosis }> => {
+      const text = (await createAgentToolProvider({ tenantId: ws, actingUserId: userIds.get(c)! }).executeTool({ name: 'openwop:runs.diagnose', input: { runId } })).content;
+      return { text, body: JSON.parse(text) as Diagnosis };
+    };
+    const expectFull = async (c: Client): Promise<void> => {
+      const full = await diagnose(c);
+      expect(full.text).toContain('owner-step-output');
+      expect(full.body.payloadWithheld).toBeUndefined();
+      expect(full.body.links?.debugInBuilder).toBeDefined();
+    };
+    const expectWithheld = async (c: Client): Promise<void> => {
+      const seen = await diagnose(c);
+      expect(seen.text).not.toContain('owner-step-output');
+      expect(seen.body.predecessorOutputs).toEqual([]);
+      expect(seen.body.payloadWithheld).toBe(true);
+      for (const k of Object.keys(seen.body.failedEvent ?? {})) expect(KEPT, `diagnose keeps payload.${k}`).toContain(k);
+      // Still enough to explain the failure.
+      expect(seen.body.failedNodeId).toBe('boom');
+      expect(seen.body.failedNode?.typeId).toBe('core.fail');
+      expect(seen.body.error).toMatchObject({ code: 'quota_used_up', message: 'The daily quota is used up.' });
+      expect(seen.body.links?.runDetail).toBe(`/runs/${runId}`);
+      expect(seen.body.links?.debugInBuilder).toBeUndefined();
+    };
+    await expectFull(owner);
+    await expectFull(admin);
+    await expectWithheld(viewer);
+
+    // A run with no recorded owner: the admins', as on the run page.
+    const { owner: _o, actingUserId: _a, anonPrincipal: _p, principalKind: _k, ...unowned } = (await storage.getRun(runId))!.metadata;
+    await storage.updateRun(runId, { metadata: unowned });
+    await expectFull(admin);
+    await expectWithheld(viewer);
+  });
+
+  it('a run for a client the member is not in is no run at all to the diagnose tool or the builder pairing', async () => {
+    const { owner, join, ws } = await sharedWorkspace();
+    const org = async (name: string): Promise<string> => {
+      const r = await owner.post<{ orgId: string }>('/host/openwop-app/orgs', { name });
+      expect(r.status, JSON.stringify(r.body)).toBe(201);
+      return r.body.orgId;
+    };
+    const [orgA, orgB] = [await org('Client A'), await org('Client B')];
+    const memberA = await join('viewer');
+    const admin = await join('admin');
+    const add = await owner.post(`/host/openwop-app/test/orgs/${encodeURIComponent(orgA)}/members`, { displayName: 'A', subject: userIds.get(memberA), roles: ['viewer'] });
+    expect(add.status, JSON.stringify(add.body)).toBe(201);
+
+    const workflowId = `payload-client-${n++}`;
+    const failedRun = async (orgId: string): Promise<string> => {
+      const now = new Date().toISOString();
+      const runId = `payload-client-run-${n++}`;
+      await storage.insertRun({ runId, tenantId: ws, workflowId, status: 'failed', inputs: {}, configurable: {}, metadata: { 'openwop-app.campaignOps': { orgId } }, error: { code: 'provider_error', message: 'client-only words' }, createdAt: now, updatedAt: now });
+      return runId;
+    };
+    const [runA, runB] = [await failedRun(orgA), await failedRun(orgB)];
+
+    const diagnose = async (c: Client, runId: string): Promise<string> =>
+      (await createAgentToolProvider({ tenantId: ws, actingUserId: userIds.get(c)! }).executeTool({ name: 'openwop:runs.diagnose', input: { runId } })).content;
+    expect(await diagnose(memberA, runA)).toContain('client-only words');
+    expect(await diagnose(admin, runB)).toContain('client-only words');
+    const refused = await diagnose(memberA, runB);
+    expect(refused).toContain('No such run');
+    expect(refused, 'the same answer as a run that does not exist').toBe(await diagnose(memberA, 'no-such-run'));
+
+    // The pairing keeps a last run for `read-canvas` to describe: only one the person may open.
+    const paired = async (c: Client, lastRunId: string): Promise<string | null> => {
+      const r = await c.put<{ lastRunId: string | null }>('/host/openwop-app/builder-pair/context', { conversationId: `pair-${n++}`, workflowId, lastRunId });
+      expect(r.status, JSON.stringify(r.body)).toBe(200);
+      return r.body.lastRunId;
+    };
+    expect(await paired(memberA, runA)).toBe(runA);
+    expect(await paired(admin, runB)).toBe(runB);
+    expect(await paired(memberA, runB)).toBeNull();
   });
 });

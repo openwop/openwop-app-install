@@ -65,8 +65,11 @@ run -- --for train
 fit; stub gcloud 'sleep 30'
 start=$(date +%s); run OPENWOP_PM_TIMEOUT_S=2 -- --for drain; took=$(( $(date +%s) - start ))
 [ "$RC" = 1 ] && has "hung" && [ "$took" -lt 15 ] && ok "a hanging token refresh → fails within the bound (${took}s)" || bad "gcloud hang (rc $RC, ${took}s): $(cat "$TMP/out")"
+# A machine may have its own gcloud in /usr/bin (the remote gate VM does), so this case gets the
+# system tools without it.
+mkdir "$TMP/sys"; for f in /bin/* /usr/bin/*; do [ "${f##*/}" = gcloud ] || ln -sf "$f" "$TMP/sys/${f##*/}"; done
 fit; rm -f "$TMP/bin/gcloud"
-run -- --for drain
+run PATH="$TMP/bin:$TMP/sys" -- --for drain
 [ "$RC" = 1 ] && has "not on PATH" && ok "no gcloud at all → fails for a drain" || bad "no gcloud (rc $RC)"
 
 # node

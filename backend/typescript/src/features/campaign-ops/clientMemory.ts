@@ -240,3 +240,12 @@ export async function listClientRecall(tenantId: string, orgId: string, limit = 
     .slice(0, limit)
     .map((r) => ({ id: r.id, content: r.content, contentTrust: r.tags.includes(MEMORY_UNTRUSTED_TAG) ? 'untrusted' as const : 'trusted' as const, createdAt: r.createdAt, ...(r.expiresAt ? { expiresAt: r.expiresAt } : {}) }));
 }
+
+/** ADR 1227 P5 (PRV-7) — the proposed client notes, through each store's tenant index with the tenant
+ *  re-checked on every row. Read only. */
+export async function exportClientNoteProposalRows(tenantId: string): Promise<{ clientNoteProposals: ClientNoteProposal[] }> {
+  if (!tenantId) return { clientNoteProposals: [] };
+  return {
+    clientNoteProposals: (await proposals.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId),
+  };
+}

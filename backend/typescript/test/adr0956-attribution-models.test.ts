@@ -40,6 +40,19 @@ import { __putRawEventForTests, deleteSubjectEvents, type AnalyticsEvent } from 
 import { linkSession } from '../src/features/analytics/identityLinkService.js';
 import { createBrief, setKernel, updateBrief } from '../src/features/campaign-brief/briefService.js';
 import { finalizeFromBrief } from '../src/features/campaign-orchestration/campaignService.js';
+import { readCampaignRevenue, type CampaignDealRow, type CampaignRevenueReport } from '../src/features/campaign-intel/campaignRevenue.js';
+import { createDeal, orderDealId, type Deal } from '../src/features/crm/crmEntitiesService.js';
+import { createContact } from '../src/features/crm/contactsService.js';
+import { mergeContacts, unmergeContacts } from '../src/features/crm/crmMergeService.js';
+import { listMergeEvents } from '../src/features/crm/crmMergeEventsService.js';
+import { setCrmVisibilityResolver } from '../src/host/crmRecordVisibility.js';
+import { readCampaignResults } from '../src/host/campaignResults.js';
+import { registerTerritoryVisibility } from '../src/features/territories/visibility.js';
+import { registerCampaignIntelRoutes } from '../src/features/campaign-intel/routes.js';
+import { registerCampaignStudioRoutes } from '../src/features/campaign-orchestration/routes.js';
+import { errorEnvelopeMiddleware } from '../src/middleware/errorEnvelope.js';
+import type { RouteDeps } from '../src/routes/registerAllRoutes.js';
+import express from 'express';
 import { nodes as intelNodes } from '../../../packs/feature.campaign-intel.nodes/index.mjs';
 
 const DAY = 86_400_000;
@@ -180,7 +193,7 @@ async function setToggle(id: string, status: 'on' | 'off'): Promise<void> {
   await saveConfig({ ...d, status }, 'test');
 }
 
-interface Seeded { tenantId: string; orgId: string; owner: ReturnType<typeof client>; peer: ReturnType<typeof client>; spring: string; summer: string }
+interface Seeded { tenantId: string; orgId: string; ownerId: string; owner: ReturnType<typeof client>; peer: ReturnType<typeof client>; spring: string; summer: string }
 let seq = 0;
 /** A FRESH tenant + org per case (order-independent under shuffle): an owner, a same-tenant
  *  zero-scope peer (a second `test/login`), two campaigns, session A (lands from Spring, converts
@@ -191,7 +204,10 @@ async function seed(): Promise<Seeded> {
   const tenantId = `mt-${tag}`;
   const owner = client();
   const peer = client();
-  expect((await owner.call('POST', '/host/openwop-app/test/login', { email: `mt-o-${tag}@acme.test`, tenantId })).status).toBe(201);
+  const login = await owner.call('POST', '/host/openwop-app/test/login', { email: `mt-o-${tag}@acme.test`, tenantId });
+  expect(login.status).toBe(201);
+  const ownerId = strField(Reflect.get(Object(login.body), 'user'), 'userId');
+  if (!ownerId) throw new Error('login gave no user id');
   const org = await owner.call('POST', '/host/openwop-app/orgs', { name: `Client M ${tag}` });
   const orgId = strField(org.body, 'orgId');
   if (!orgId) throw new Error(`org create failed: ${org.status}`);
@@ -207,7 +223,7 @@ async function seed(): Promise<Seeded> {
   await put({ eventId: `evt:c2-${tag}`, ts: iso(now - 3 * DAY + 60_000), sessionKey: 'sessC', type: 'conversion', utm: { campaign: 'spring' } });
   await linkSession(tenantId, 'sessB', 'crm:buyer', 'email-click');
   await linkSession(tenantId, 'sessC', 'crm:buyer', 'email-click');
-  return { tenantId, orgId, owner, peer, spring, summer };
+  return { tenantId, orgId, ownerId, owner, peer, spring, summer };
 }
 
 describe('ADR 0956 P1 — report, settings routes, sub-toggle, erasure', () => {
@@ -333,5 +349,165 @@ describe('ADR 0956 P1 — report, settings routes, sub-toggle, erasure', () => {
     expect(await getAttributionSettings(T, 'org-e')).toEqual({ isDefault: false, version: 1, settings: { lookbackDays: 30, halfLifeDays: 3, defaultModel: 'last_click' } });
     // Editor tombstoned: alice is no longer on the row, so a second erase finds nothing of hers.
     expect((await eraseCampaignIntelSubject(T, 'user:alice')).rowsTouched).toBe(0);
+  });
+
+  // ── ADR 1296 (CRM-13) — deals credited to the campaigns that brought the contact ──
+  const links = { validateCompany: async () => true, validateContact: async () => true };
+  type DealInput = Partial<Pick<Deal, 'amount' | 'currency' | 'contactId' | 'dealId'>> & { status?: string; lossReason?: string };
+  const deal = (s: Pick<Seeded, 'tenantId' | 'orgId'>, o: DealInput = {}): Promise<Deal> =>
+    createDeal({ tenantId: s.tenantId, orgId: s.orgId, title: 'D', contactId: 'crm:buyer', createdBy: 'test', ...links, ...o });
+  const okDeals = (r: CampaignRevenueReport) => { if (r.deals.status !== 'ok') throw new Error(`deals are ${r.deals.status}`); return r.deals; };
+  const read = async (s: Pick<Seeded, 'tenantId' | 'orgId' | 'ownerId'>, model?: (typeof ATTRIBUTION_MODELS)[number]) =>
+    okDeals(await readCampaignRevenue({ tenantId: s.tenantId, orgId: s.orgId, viewerSubject: s.ownerId, model }));
+  const of = (rows: CampaignDealRow[], id: string): CampaignDealRow => rows.find((r) => r.campaignId === id)!;
+  const NONE = { deals: 0, amounts: [], withoutAmount: 0 };
+
+  it('ADR 1296: a won deal credits its campaign once; a reopen takes it back; a loss carries its reason', async () => {
+    await setToggle('crm', 'on');
+    const s = await seed();
+    const { orgId, owner, spring, summer } = s;
+    const d = await deal(s, { amount: 1250.5, currency: 'usd' });
+    const path = `/host/openwop-app/crm/orgs/${orgId}/deals/${encodeURIComponent(d.dealId)}`;
+    const won = { deals: 1, amounts: [{ currency: 'USD', minor: 125_050 }], withoutAmount: 0 };
+    expect(of((await read(s)).rows, spring)).toMatchObject({ won: NONE, open: won });
+
+    // Won, then the same change delivered again: one credit.
+    for (let i = 0; i < 2; i++) expect((await owner.call('PATCH', path, { status: 'won' })).status).toBe(200);
+    const first = await owner.call('GET', `/host/openwop-app/campaign-intel/orgs/${orgId}/revenue`);
+    expect(first.status).toBe(200);
+    expect(first.body).toMatchObject({ model: 'last_click', lookbackDays: 30, deals: { status: 'ok', coverage: { deals: 1, credited: 1, noContact: 0, noTouch: 0, fromOrders: 0 } } });
+    expect(of((await read(s)).rows, spring)).toMatchObject({ won, open: NONE });
+    expect(of((await read(s)).rows, summer)).toMatchObject({ won: NONE });
+
+    // Reopened: the won revenue is gone, not negated beside itself.
+    await owner.call('PATCH', path, { status: 'open' });
+    expect(of((await read(s)).rows, spring)).toMatchObject({ won: NONE, open: won });
+
+    // A reason needs a lost deal and a known value; it leaves with the loss.
+    for (const bad of [{ lossReason: 'price' }, { status: 'won', lossReason: 'price' }, { status: 'lost', lossReason: 'they were rude' }]) {
+      const res = await owner.call('PATCH', path, bad);
+      expect(res.status, JSON.stringify(bad)).toBe(400);
+      expect(res.body).toMatchObject({ error: 'validation_error', details: { field: 'lossReason' } });
+    }
+    expect((await owner.call('PATCH', path, { status: 'lost', lossReason: 'price' })).body).toMatchObject({ status: 'lost', lossReason: 'price' });
+    await deal(s, { status: 'lost' });
+    const lost = of((await read(s)).rows, spring).lost;
+    expect(lost).toEqual({ deals: 2, amounts: won.amounts, withoutAmount: 1, reasons: [{ reason: null, deals: 1 }, { reason: 'price', deals: 1 }] });
+    expect(strField((await owner.call('PATCH', path, { status: 'open' })).body, 'lossReason')).toBeUndefined();
+  });
+
+  it('ADR 1296: the credit goes to touches BEFORE the deal; every model splits it exactly', async () => {
+    const s = await seed();
+    const d = await deal(s, { amount: 100.01, currency: 'USD', status: 'won' });
+    // A Summer click while the deal is being worked did not source it.
+    await __putRawEventForTests({ tenantId: s.tenantId, orgId: s.orgId, type: 'pageview', eventId: `evt:late-${d.dealId}`, ts: iso(Date.parse(d.createdAt) + 60_000), sessionKey: 'sessB', utm: { campaign: 'summer' } });
+    const split = async (m: (typeof ATTRIBUTION_MODELS)[number]): Promise<number[]> => {
+      const { rows } = await read(s, m);
+      return [s.summer, s.spring].map((id) => of(rows, id).won.amounts[0]?.minor ?? 0);
+    };
+    expect(await split('last_click')).toEqual([0, 10_001]);
+    expect(await split('first_touch')).toEqual([10_001, 0]);
+    expect(await split('linear')).toEqual([5_000, 5_001]);
+    for (const m of ATTRIBUTION_MODELS) expect((await split(m)).reduce((a, b) => a + b, 0), m).toBe(10_001);
+  });
+
+  it('ADR 1296: currencies stay apart, a missing amount is not zero, an order deal is left to the order', async () => {
+    const s = await seed();
+    await deal(s, { amount: 10, currency: 'USD', status: 'won' });
+    await deal(s, { amount: 5, currency: 'USD', status: 'won' });
+    await deal(s, { amount: 700, currency: 'JPY', status: 'won' });
+    await deal(s, { amount: 9, status: 'won' }); // no currency
+    await deal(s, { status: 'won' }); // no amount
+    await deal(s, { amount: 999, currency: 'USD', status: 'won', dealId: orderDealId('ord:1') });
+    await createDeal({ tenantId: s.tenantId, orgId: s.orgId, title: 'no contact', amount: 1, currency: 'USD', status: 'won', createdBy: 'test', ...links });
+    await deal(s, { contactId: 'crm:stranger', amount: 1, currency: 'USD', status: 'won' });
+    const r = await read(s);
+    expect(of(r.rows, s.spring).won).toEqual({ deals: 5, amounts: [{ currency: 'JPY', minor: 700 }, { currency: 'USD', minor: 1500 }], withoutAmount: 2 });
+    expect(r.coverage).toEqual({ deals: 7, credited: 5, noContact: 1, noTouch: 1, fromOrders: 1 });
+    // A tag no campaign owns is shown as unmapped, never dropped.
+    await __putRawEventForTests({ tenantId: s.tenantId, orgId: s.orgId, type: 'pageview', eventId: `evt:x-${s.orgId}`, ts: iso(Date.now() - DAY), sessionKey: 'sessX', utm: { campaign: 'nobody' } });
+    await linkSession(s.tenantId, 'sessX', 'crm:other', 'email-click');
+    await deal(s, { contactId: 'crm:other', amount: 3, currency: 'USD', status: 'won' });
+    expect((await read(s)).unmapped.won).toEqual({ deals: 1, amounts: [{ currency: 'USD', minor: 300 }], withoutAmount: 0 });
+  });
+
+  it('ADR 1296: a merged contact keeps the visits that brought it, until the merge is undone', async () => {
+    const s = await seed();
+    const survivor = await createContact({ tenantId: s.tenantId, name: 'Ann', email: `ann-${s.orgId}@acme.test` });
+    const source = await createContact({ tenantId: s.tenantId, name: 'Ann B', email: `annb-${s.orgId}@acme.test` });
+    await linkSession(s.tenantId, 'sessA', source.contactId, 'form-submit');
+    await deal(s, { contactId: survivor.contactId, amount: 20, currency: 'USD', status: 'won' });
+    expect((await read(s)).coverage.noTouch).toBe(1);
+    await mergeContacts(s.tenantId, survivor.contactId, source.contactId, 'test');
+    expect(of((await read(s)).rows, s.spring).won.amounts).toEqual([{ currency: 'USD', minor: 2000 }]);
+    await unmergeContacts(s.tenantId, (await listMergeEvents(s.tenantId))[0]!.mergeEventId);
+    expect((await read(s)).coverage.noTouch).toBe(1);
+  });
+
+  it('ADR 1296: needs workspace:read, reads deals as the caller, and says unavailable while CRM is off', async () => {
+    const s = await seed();
+    const path = `/host/openwop-app/campaign-intel/orgs/${s.orgId}/revenue`;
+    const denied = await s.peer.call('GET', path);
+    expect(denied.status).toBe(403);
+    expect(denied.body).toMatchObject({ error: 'forbidden_scope', details: { requiredScope: 'workspace:read', orgId: s.orgId } });
+    expect((await s.owner.call('GET', `${path}?model=linear`)).body).toMatchObject({ error: 'validation_error', details: { field: 'model' } });
+
+    await deal(s, { amount: 10, currency: 'USD', status: 'won' });
+    // Three deals this caller may not see: a sum, an unvalued count, an order count.
+    const hidden = new Set([
+      (await deal(s, { amount: 90, currency: 'USD', status: 'won' })).dealId,
+      (await deal(s, { status: 'won' })).dealId,
+      (await deal(s, { amount: 7, currency: 'USD', status: 'won', dealId: orderDealId(`ord:h-${s.orgId}`) })).dealId,
+    ]);
+    const coverage = { deals: 1, credited: 1, noContact: 0, noTouch: 0, fromOrders: 0 };
+    const mine = { campaignId: s.spring, won: { deals: 1, amounts: [{ currency: 'USD', minor: 1000 }], withoutAmount: 0 } };
+    await setToggle('campaign-orchestration', 'on');
+    // The territory seam: this caller may not see `hidden`.
+    setCrmVisibilityResolver(async (q) => new Set(q.records.map((r) => r.recordId).filter((id) => !hidden.has(id))));
+    try {
+      expect((await s.owner.call('GET', path)).body).toMatchObject({ deals: { rows: expect.arrayContaining([expect.objectContaining(mine)]), coverage } });
+      const results = await s.owner.call('GET', `/host/openwop-app/campaign-orchestration/campaigns/${s.spring}/results`);
+      expect(results.body).toMatchObject({ sections: { revenue: { status: 'ok', data: { model: 'last_click', deals: mine, coverage } } } });
+      await setToggle('crm', 'off');
+      expect((await s.owner.call('GET', path)).body).toMatchObject({ deals: { status: 'unavailable', reason: 'feature_off' } });
+      expect((await s.owner.call('GET', `/host/openwop-app/campaign-orchestration/campaigns/${s.spring}/results`)).body)
+        .toMatchObject({ sections: { revenue: { status: 'unavailable', reason: 'feature_off' } } });
+    } finally {
+      registerTerritoryVisibility(); // the app's own resolver
+      await setToggle('crm', 'on');
+    }
+  });
+
+  it('ADR 1296 D5: with nobody identified, the read, the results section and both routes give no deal figures', async () => {
+    const s = await seed();
+    await deal(s, { amount: 10, currency: 'USD', status: 'won' });
+    await setToggle('campaign-orchestration', 'on');
+    // '' is the shape of a subject that was read but not found.
+    for (const viewerSubject of [undefined, '']) {
+      expect((await readCampaignRevenue({ tenantId: s.tenantId, orgId: s.orgId, viewerSubject })).deals).toEqual({ status: 'unavailable', reason: 'no_viewer' });
+    }
+    const ctx = { tenantId: s.tenantId, orgId: s.orgId, campaignId: s.spring };
+    expect((await readCampaignResults(ctx, async () => true)).revenue).toEqual({ status: 'failed', error: 'read_failed' });
+    expect((await readCampaignResults({ ...ctx, viewerSubject: s.ownerId }, async () => true)).revenue).toMatchObject({ status: 'ok', data: { deals: { won: { deals: 1 } } } });
+
+    // The real routes behind a request that has a tenant and no person. The host lets it in as the
+    // tenant's owner (`resolveEffectiveAccess`), so the read itself has to hold the figures back.
+    const bare = express();
+    bare.use((req, _res, next) => { Object.assign(req, { tenantId: s.tenantId }); next(); });
+    registerCampaignIntelRoutes({ app: bare } as unknown as RouteDeps);
+    registerCampaignStudioRoutes({ app: bare } as unknown as RouteDeps);
+    bare.use(errorEnvelopeMiddleware());
+    const srv = await new Promise<http.Server>((res) => { const h = bare.listen(0, '127.0.0.1', () => res(h)); });
+    try {
+      const at = `http://127.0.0.1:${(srv.address() as AddressInfo).port}/host/openwop-app`;
+      const org = await fetch(`${at}/campaign-intel/orgs/${s.orgId}/revenue`);
+      expect(org.status).toBe(200);
+      const orgText = await org.text();
+      expect(JSON.parse(orgText)).toMatchObject({ deals: { status: 'unavailable', reason: 'no_viewer' } });
+      expect(orgText).not.toContain('minor');
+      const results = await fetch(`${at}/campaign-orchestration/campaigns/${s.spring}/results`);
+      expect(results.status).toBe(200);
+      expect(await results.json()).toMatchObject({ sections: { revenue: { status: 'failed', error: 'read_failed' } } });
+    } finally { await new Promise<void>((res) => srv.close(() => res())); }
   });
 });

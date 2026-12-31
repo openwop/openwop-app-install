@@ -44,12 +44,29 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+
+/** The chat cases below: what the model "calls" next, and the messages it was sent. */
+const model = vi.hoisted(() => ({ call: undefined as Record<string, unknown> | undefined, seen: [] as string[] }));
+vi.mock('../src/providers/managedProvider.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/providers/managedProvider.js')>();
+  return {
+    ...actual,
+    dispatchManagedToolsRound: vi.fn(async (req: { messages: unknown }) => {
+      model.seen.push(JSON.stringify(req.messages));
+      const input = model.call;
+      model.call = undefined;
+      return input ? { text: '', toolUses: [{ id: 'c1', name: 'openwop:test.adr0787-look', input }] } : { text: 'Done.', toolUses: [] };
+    }),
+  };
+});
+
 import { getSetCookies } from './headerCookies.js';
 import { createApp } from '../src/index.js';
-import { createMember, createWorkspace } from '../src/host/accessControlService.js';
-import { applyBoardCommand, createBoard, getWorkItem } from '../src/host/kanbanService.js';
+import { createMember, createOrg, createWorkspace } from '../src/host/accessControlService.js';
+import { applyBoardCommand, createBoard, createCard, getCard, getWorkItem } from '../src/host/kanbanService.js';
 import { sweepKanbanWorkItemOutbox } from '../src/host/kanbanWorkItemDaemon.js';
-import { registerJob, getJob, updateJob, eraseSubjectSchedules, exportSubjectSchedules, ONE_SHOT_CRON, type ScheduledJob } from '../src/host/schedulingService.js';
+import { listSubscriptions } from '../src/host/triggerBridgeService.js';
+import { ACTING_MEMBER_REMOVED, registerJob, getJob, updateJob, eraseSubjectSchedules, exportSubjectSchedules, ONE_SHOT_CRON, type ScheduledJob } from '../src/host/schedulingService.js';
 import { createRosterEntry } from '../src/host/rosterService.js';
 import { eraseSubject } from '../src/host/subjectErasure.js';
 import { fireJob, processDueSchedules } from '../src/host/scheduleDaemon.js';
@@ -63,15 +80,13 @@ import { getRevision } from '../src/host/workflowRevisions.js';
 import { recordRoomKey, workflowRoomId } from '../src/host/collab/workflowCollabResource.js';
 import { joinCollabRoom } from '../src/host/collab/collabRoom.js';
 import { registerExchangeObserver } from '../src/host/exchange/persistExchange.js';
-import { handleConversationResolve } from '../src/host/conversationExchange.js';
 import { withLifecycle } from '../src/host/workflowLifecycle.js';
 import { EventEmitter } from 'node:events';
 import * as Y from 'yjs';
 import * as encoding from 'lib0/encoding';
 import { writeUpdate } from 'y-protocols/sync';
-import { startWorkflowRun } from '../src/host/runStarter.js';
 import { persistAuthoredWorkflow } from '../src/features/workflow-author/workflowAuthorService.js';
-import { RUN_LIMITS_METADATA_KEY, runLimitsOf, withRunLimits } from '../src/host/runLimits.js';
+import { currentRunLimits, RUN_LIMITS_METADATA_KEY, runLimitsOf, withRunLimits } from '../src/host/runLimits.js';
 import { isAutonomyRequester } from '../src/host/autonomyPolicy/selfApproval.js';
 import { actor as asDecider } from './helpers/deciderIdentity.js';
 import { applyApprovalRedactorsForSubject, createCompensationApproval, exportApprovalSubject, getApproval, listApprovals } from '../src/host/approvalService.js';
@@ -86,15 +101,33 @@ import { createFunnel } from '../src/features/funnels/funnelsService.js';
 import { buildFunnelsSurface } from '../src/features/funnels/surface.js';
 import type { WorkflowDefinition } from '../src/executor/types.js';
 import { hasWorkflowScope } from '../src/host/workflowWriteAuthority.js';
-import type { StartRunDeps } from '../src/host/runStarter.js';
 import type { HostAdapterSuite } from '../src/host/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import { createUser, resolveCanonicalUserForTenant, upsertFromPrincipal, userIdFor, legacyPrincipalOf, type User } from '../src/features/users/usersService.js';
 import { DurableCollection } from '../src/host/hostExtPersistence.js';
+import { createCanvasForTenant, getCanvasForCaller } from '../src/host/canvasSurface.js';
+import { createProject, setProjectVisibility } from '../src/features/projects/projectsService.js';
+import { startWorkflowRun, type StartRunDeps } from '../src/host/runStarter.js';
+import { executeRun } from '../src/executor/executor.js';
+import { getEventLog } from '../src/executor/eventLog.js';
+import { currentEffectContext } from '../src/host/runEffectContext.js';
+import type { RunRecord } from '../src/types.js';
+import { dispatchSubWorkflow } from '../src/executor/subWorkflowDispatcher.js';
+import { inheritedRunMetadata } from '../src/host/inheritedRunMetadata.js';
+import { inRunStartedByOther, markClosedByOther, NOT_OWNER_HINT, STARTED_BY_OTHER_KEY, startedByOtherStamp, withTurnStarter } from '../src/host/runOwnerActor.js';
+import { handleConversationResolve, type ConversationHostDeps } from '../src/host/conversationExchange.js';
+import { ensureConversationMeta, userRef } from '../src/host/conversationStore.js';
+import { registerFeatureAgentTool } from '../src/host/agentToolProvider.js';
+import { getAgentRegistry } from '../src/executor/agentRegistry.js';
+import { __clearAgentIdentityCache } from '../src/host/agentIdentity.js';
+import { upsertAgentProfile } from '../src/host/agentProfileService.js';
+import { claimApproval } from '../src/host/approvalDecision.js';
+import { mintDeciderIdentity } from '../src/host/approvalIdentity.js';
+import { bareRunId } from './support/bareRunId.js';
 
 let BASE: string;
 let server: http.Server;
-let deps: StartRunDeps;
+let deps: StartRunDeps & { hostSuite: HostAdapterSuite };
 let n = 0;
 
 beforeAll(async () => {
@@ -123,6 +156,8 @@ interface DoorBody {
   skipped?: string;
   error?: string;
   message?: string;
+  results?: Array<{ redriveRunId?: string }>;
+  rosterId?: string;
   details?: { field?: string; maxFutureHorizon?: string; requiredScope?: string };
 }
 interface Res { status: number; body: DoorBody }
@@ -156,6 +191,8 @@ function client(): Client {
 }
 
 const S = '/host/openwop-app/scheduler/jobs';
+/** A protocol path names a run with its tenant; storage and the host lane use the bare id. */
+const onRun = (tenantId: string, runId: string, action: string): string => `/runs/${encodeURIComponent(`${tenantId}/${runId}`)}${action}`;
 const uniq = (who: string): string => `${who}-${Date.now()}-${n++}`;
 
 /**
@@ -338,6 +375,84 @@ describe('ADR 0787 D3 — one write gate', () => {
     const principalId = `oidc:${uniq('guest')}`;
     await createUser({ tenantId: home, principalId });
     expect(await fireOld({ tenantId: home, metadata: { actingUserId: principalId } })).toBeUndefined();
+  });
+
+  it('a job saved before sign-up acts as the account it was moved to, once the move is on record', async () => {
+    const me = await personAtHome();
+    const other = await personAtHome();
+    const sid = uniq('sid');
+    const visitor = `session:${sid}`;
+    const r = await registerJob({ jobId: uniq('visitor'), tenantId: me.home, cronExpr: '0 9 * * *', workflowId: OLD, metadata: { actingUserId: visitor, personalTenant: `anon:${sid}` } });
+    if (!r.ok) throw new Error(r.error.message);
+    const fire = async () => {
+      const job = await getJob(r.job.jobId);
+      if (!job) throw new Error('the job is gone');
+      const outcome = await fireJob(deps, job, { trigger: 'schedule', applyBudget: false });
+      if (!('runId' in outcome)) throw new Error(`no run: ${JSON.stringify(outcome)}`);
+      const { actingUserId, personalTenant } = (await deps.storage.getRun(outcome.runId))?.metadata ?? {};
+      return { actingUserId, personalTenant };
+    };
+    const recordMove = (from: string, to: string) => deps.storage.appendAudit({ timestamp: new Date().toISOString(), action: 'tenant.migrate', resource: to, outcome: 'success', payload: { from, to } });
+
+    // Another visitor's move into this workspace, and this visitor's move elsewhere, prove nothing.
+    await recordMove(`anon:${uniq('sid')}`, me.home);
+    await recordMove(`anon:${sid}`, other.home);
+    expect(await fire()).toEqual({ actingUserId: visitor, personalTenant: `anon:${sid}` });
+    expect((await resolveTenantLevelScopes(me.home, visitor)).scopes, 'the old id itself is nobody').toEqual([]);
+
+    await recordMove(`anon:${sid}`, me.home);
+    expect(await fire()).toEqual({ actingUserId: me.userId, personalTenant: me.home });
+    expect((await getJob(r.job.jobId))?.metadata, 'stored, so every later reader sees the account').toMatchObject({ actingUserId: me.userId, personalTenant: me.home });
+    expect((await resolveTenantLevelScopes(me.home, me.userId)).scopes).toContain('workspace:write');
+    expect((await resolveTenantLevelScopes(me.home, visitor)).scopes, 'still nobody').toEqual([]);
+  });
+
+  it('a cleared own-workspace stamp stays cleared when the job\'s old id becomes the account', async () => {
+    const me = await personAtHome();
+    const sid = uniq('sid');
+    await deps.storage.appendAudit({ timestamp: new Date().toISOString(), action: 'tenant.migrate', resource: me.home, outcome: 'success', payload: { from: `anon:${sid}`, to: me.home } });
+    const fire = async (cleared: boolean) => {
+      const r = await registerJob({ jobId: uniq('project'), tenantId: me.home, cronExpr: '0 9 * * *', workflowId: 'wf.first', ownerSubject: { kind: 'project', id: uniq('project') }, metadata: { actingUserId: `session:${sid}`, personalTenant: `anon:${sid}` } });
+      if (!r.ok) throw new Error(r.error.message);
+      // The project door: another person picks the workflow, and the stamp goes.
+      const job = cleared ? await updateJob(r.job.jobId, { workflowId: OLD }) : r.job;
+      if (!job) throw new Error('the job is gone');
+      const outcome = await fireJob(deps, cleared ? job : { ...job, workflowId: OLD }, { trigger: 'schedule', applyBudget: false });
+      if (!('runId' in outcome)) throw new Error(`no run: ${JSON.stringify(outcome)}`);
+      const run = (await deps.storage.getRun(outcome.runId))?.metadata;
+      return { actingUserId: run?.actingUserId, run: run?.personalTenant, stored: (await getJob(r.job.jobId))?.metadata?.personalTenant };
+    };
+    expect(await fire(false), 'CONTROL: a stamp that is still there is replaced').toEqual({ actingUserId: me.userId, run: me.home, stored: me.home });
+    expect(await fire(true)).toEqual({ actingUserId: me.userId, run: undefined, stored: undefined });
+  });
+
+  it('the mark for somebody else\'s choice outlives the rename to the account, and the account\'s own "Run now" is its own', async () => {
+    const me = await personAtHome();
+    const sid = uniq('sid');
+    await deps.storage.appendAudit({ timestamp: new Date().toISOString(), action: 'tenant.migrate', resource: me.home, outcome: 'success', payload: { from: `anon:${sid}`, to: me.home } });
+    const saved = async (workflowId: string): Promise<ScheduledJob> => {
+      const r = await registerJob({ jobId: uniq('project'), tenantId: me.home, cronExpr: '0 9 * * *', workflowId, ownerSubject: { kind: 'project', id: uniq('project') }, metadata: { actingUserId: `session:${sid}`, personalTenant: `anon:${sid}` } });
+      if (!r.ok) throw new Error(r.error.message);
+      return r.job;
+    };
+    const fire = async (job: ScheduledJob, by: { trigger: 'schedule' } | { trigger: 'manual'; startedBy: readonly string[] }) => {
+      const outcome = await fireJob(deps, job, { ...by, applyBudget: false });
+      if (!('runId' in outcome)) throw new Error(`no run: ${JSON.stringify(outcome)}`);
+      return [(await deps.storage.getRun(outcome.runId))?.metadata, (await getJob(job.jobId))?.metadata];
+    };
+
+    // Somebody else picked the workflow, so the job is marked before it is renamed.
+    const chosen = await updateJob((await saved('wf.first')).jobId, { workflowId: OLD });
+    if (!chosen) throw new Error('the job is gone');
+    for (const metadata of await fire(chosen, { trigger: 'schedule' })) {
+      expect(metadata).toMatchObject({ actingUserId: me.userId, [STARTED_BY_OTHER_KEY]: true });
+      expect(metadata).not.toHaveProperty('personalTenant');
+    }
+
+    // The starter is compared with the account, not with the id the job was saved under.
+    const [run] = await fire(await saved(OLD), { trigger: 'manual', startedBy: [me.userId] });
+    expect(run).toMatchObject({ actingUserId: me.userId, personalTenant: me.home });
+    expect(run).not.toHaveProperty([STARTED_BY_OTHER_KEY]);
   });
 
   it('an old job with a mixed, missing, key or project owner runs without one', async () => {
@@ -623,6 +738,924 @@ describe('ADR 0787 D5 — Run now fires what the schedule fires', () => {
     expect(job?.nextFireAt, 'a manual fire must not eat the next scheduled slot').toBe(before);
     expect(job?.lastFiredTick).toBe(fired.body.lastFiredTick);
     expect(job?.metadata?.actingUserId).toBe(writerId);
+  });
+});
+
+describe('ADR 0787 D5 (2026-12-23) — "Run now" reaches what is private to the actor only when the actor pressed it', () => {
+  /** What one probe run could open, by run id. */
+  const seen = new Map<string, { mine: string; org: string; team: string; child?: string; jobId?: string }>();
+  const NODE = `test.private-probe-${Date.now()}`;
+
+  async function fixture() {
+    const ws = await workspace();
+    const { tenantId, writer, writerId } = ws;
+    const mine = await createCanvasForTenant(tenantId, { canvasTypeId: 'doc', initialState: { a: 1 }, ownerSubject: { kind: 'user', id: writerId } });
+    const org = await createCanvasForTenant(tenantId, { canvasTypeId: 'doc', initialState: { a: 1 } });
+    const project = await createProject(tenantId, tenantId, { name: uniq('team') }, writerId);
+    await setProjectVisibility(tenantId, project.id, 'private', writerId);
+    const team = await createCanvasForTenant(tenantId, { canvasTypeId: 'doc', initialState: { a: 1 }, ownerSubject: { kind: 'project', id: project.id } });
+    const probe = uniq('wf.probe');
+    const spawner = uniq('wf.spawner');
+    const parent = uniq('wf.parent');
+    getNodeRegistry().register({
+      typeId: NODE,
+      version: '1.0.0',
+      async execute(ctx) {
+        const open = async (id: string): Promise<string> => {
+          try { await ctx.canvas!.read(id); return 'read'; } catch (err) {
+            const e = err as { code?: string; details?: { reason?: string } };
+            return e.details?.reason ?? e.code ?? String(err);
+          }
+        };
+        const result: { mine: string; org: string; team: string; child?: string; jobId?: string } = { mine: await open(mine.canvasId), org: await open(org.canvasId), team: await open(team.canvasId) };
+        if (ctx.nodeId === 'spawn') {
+          // What an agent tool does: start work, and schedule work, as the run's actor.
+          const child = await startWorkflowRun(deps, { tenantId, workflowId: probe, metadata: { actingUserId: ctx.actingUserId } });
+          const job = await registerJob({ jobId: uniq('followup'), tenantId, cronExpr: '0 9 * * *', workflowId: probe, metadata: { actingUserId: ctx.actingUserId } });
+          if (child) result.child = child;
+          if (job.ok) result.jobId = job.job.jobId;
+        }
+        seen.set(ctx.runId, result);
+        return { status: 'success', outputs: { output: null } };
+      },
+    });
+    for (const [workflowId, nodeId] of [[probe, 'look'], [spawner, 'spawn']] as const) {
+      const made = await writer.post('/host/openwop-app/workflows', { workflowId, nodes: [{ nodeId, typeId: NODE }], edges: [] });
+      expect(made.status, JSON.stringify(made.body)).toBe(201);
+    }
+    const nested = await writer.post('/host/openwop-app/workflows', { workflowId: parent, nodes: [{ nodeId: 'child', typeId: 'core.subWorkflow', config: { workflowId: probe } }], edges: [] });
+    expect(nested.status, JSON.stringify(nested.body)).toBe(201);
+    const jobFor = async (workflowId: string): Promise<string> => idOf(await writer.post(S, { cronExpr: '0 9 * * *', workflowId }));
+    const press = async (who: Client, jobId: string): Promise<string> => {
+      const fired = await who.post(`${S}/${jobId}/trigger`);
+      expect(typeof fired.body.runId, JSON.stringify(fired.body)).toBe('string');
+      return bareRunId(fired.body.runId!);
+    };
+    const scheduled = async (jobId: string): Promise<string> => {
+      const out = await fireJob(deps, (await getJob(jobId))!, { trigger: 'schedule', applyBudget: false });
+      if (!('runId' in out)) throw new Error(`skipped: ${out.skipped}`);
+      return bareRunId(out.runId);
+    };
+    return { ...ws, probe, spawner, parent, jobFor, press, scheduled, canvases: { mine: mine.canvasId, org: org.canvasId, team: team.canvasId } };
+  }
+
+  /** The finished run's view of the two canvases. */
+  async function saw(runId: string) {
+    await vi.waitFor(async () => expect((await deps.storage.getRun(runId))?.status).toBe('completed'), { timeout: 20_000 });
+    const r = seen.get(runId);
+    if (!r) throw new Error(`run ${runId} never reached the probe`);
+    return r;
+  }
+  const OWNER_RUN = { mine: 'read', org: 'read', team: 'read' };
+  const COLLEAGUE_RUN = { mine: 'canvas_not_found', org: 'read', team: 'read' };
+  /** A run its owner only caused, with nobody else behind it: they are told why. */
+  const CAUSED_RUN = { ...COLLEAGUE_RUN, mine: 'private_canvas_needs_its_owner' };
+
+  it('the owner\'s press and the schedule itself open it; a colleague\'s press opens only what is shared', async () => {
+    const { writer, writer2, writerId, probe, jobFor, press, scheduled } = await fixture();
+    const jobId = await jobFor(probe);
+    expect(await saw(await press(writer, jobId))).toEqual(OWNER_RUN);
+    expect(await saw(await scheduled(jobId))).toEqual(OWNER_RUN);
+    const colleague = await press(writer2, jobId);
+    expect(await saw(colleague)).toEqual(COLLEAGUE_RUN);
+    // Nothing else about the colleague's run changed: it still acts as the job's person.
+    expect((await deps.storage.getRun(colleague))?.metadata.actingUserId).toBe(writerId);
+  });
+
+  it('a fork, a redrive, a run it starts and a schedule it makes stay "not the owner"', async () => {
+    const { tenantId, writer, writer2, probe, spawner, jobFor, press, scheduled } = await fixture();
+    const jobId = await jobFor(probe);
+    const fork = async (who: Client, runId: string): Promise<string> => {
+      const f = await who.post(onRun(tenantId, runId, ':fork'), { mode: 'branch', fromSeq: 0 });
+      expect(f.status, JSON.stringify(f.body)).toBe(201);
+      return bareRunId(f.body.runId!);
+    };
+    const own = await press(writer, jobId);
+    const colleague = await press(writer2, jobId);
+    await saw(own);
+    await saw(colleague);
+    expect(await saw(await fork(writer, own))).toEqual(OWNER_RUN);
+    expect(await saw(await fork(writer, colleague))).toEqual(COLLEAGUE_RUN);
+    await deps.storage.updateRun(colleague, { status: 'failed' });
+    const redriven = await writer.post('/host/openwop-app/runs/redrive', { runIds: [colleague] });
+    const redriveId = redriven.body.results?.[0]?.redriveRunId;
+    expect(redriveId, JSON.stringify(redriven.body)).toBeTruthy();
+    expect(await saw(bareRunId(redriveId!))).toEqual(COLLEAGUE_RUN);
+    // The key a sub-workflow child and an `inheritFromRunId` start copy.
+    expect(inheritedRunMetadata({ [STARTED_BY_OTHER_KEY]: true })[STARTED_BY_OTHER_KEY]).toBe(true);
+
+    const spawnJob = await jobFor(spawner);
+    for (const [who, expected] of [[writer, OWNER_RUN], [writer2, COLLEAGUE_RUN]] as const) {
+      const parent = await saw(await press(who, spawnJob));
+      expect(parent).toMatchObject(expected);
+      expect(await saw(bareRunId(parent.child!))).toEqual(expected);
+      expect(await saw(await scheduled(parent.jobId!))).toEqual(expected);
+    }
+  });
+
+  it('a step that starts after the mark is written obeys it, though its execution loaded the run before', async () => {
+    const { writer, writer2, canvases, jobFor, press } = await fixture();
+    const [typeId, workflowId] = [uniq('test.overlap'), uniq('wf.overlap')];
+    /** What each execution's second step could open, older execution first. */
+    let looks: Array<{ execution: 'older' | 'newer'; mine: boolean }> = [];
+    let holding = (): void => {};
+    let release = (): void => {};
+    let olderLooked = (): void => {};
+    let held = Promise.resolve();
+    let released = Promise.resolve();
+    let looked = Promise.resolve();
+    let holds = 0;
+    const arm = (): void => {
+      looks = [];
+      holds = 0;
+      held = new Promise((r) => { holding = r; });
+      released = new Promise((r) => { release = r; });
+      looked = new Promise((r) => { olderLooked = r; });
+    };
+    let newerLooks = false;
+    getNodeRegistry().register({
+      typeId,
+      version: '1.0.0',
+      async execute(ctx) {
+        if (ctx.nodeId === 'hold') {
+          holds += 1;
+          if (holds === 1) { holding(); await released; }
+          return { status: 'success', outputs: { output: null } };
+        }
+        const mine = await ctx.canvas!.read(canvases.mine).then(() => true, () => false);
+        // The newer execution, when there is one, reaches this step first. It stays in it
+        // until the older one has looked, so the two really overlap.
+        const newer = newerLooks;
+        newerLooks = false;
+        looks.push({ execution: newer ? 'newer' : 'older', mine });
+        if (newer) { release(); await looked; } else olderLooked();
+        return { status: 'success', outputs: { output: null } };
+      },
+    });
+    const definition = { workflowId, nodes: [{ nodeId: 'hold', typeId }, { nodeId: 'look', typeId }], edges: [{ edgeId: 'e1', sourceNodeId: 'hold', targetNodeId: 'look' }] };
+    const made = await writer.post('/host/openwop-app/workflows', definition);
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    const jobId = await jobFor(workflowId);
+    const { storage } = deps;
+    /** Press "Run now" and stop its execution inside the first step. */
+    const older = async (who: Client): Promise<string> => {
+      arm();
+      const runId = await press(who, jobId);
+      await held;
+      return runId;
+    };
+    const done = async (runId: string): Promise<void> => {
+      release();
+      await vi.waitFor(async () => expect((await storage.getRun(runId))?.status).toBe('completed'), { timeout: 20_000 });
+    };
+
+    // Two executions of one run: the newer proceeds without the claim, as a resume does
+    // once its wait for the older one is over.
+    for (const marked of [false, true]) {
+      const runId = await older(writer);
+      if (marked) await markClosedByOther(storage, (await storage.getRun(runId))!);
+      newerLooks = true;
+      await executeRun(storage, (await storage.getRun(runId))!, definition, { executionPreclaimed: true });
+      await done(runId);
+      expect(looks, marked ? 'marked in between' : 'control: no mark').toEqual([{ execution: 'newer', mine: !marked }, { execution: 'older', mine: !marked }]);
+    }
+
+    // A mark the execution was loaded with stays, whatever the row says later.
+    const colleague = await older(writer2);
+    await storage.mergeRunMetadata(colleague, { [STARTED_BY_OTHER_KEY]: null });
+    await done(colleague);
+    expect(looks, 'the mark was held from the start').toEqual([{ execution: 'older', mine: false }]);
+  });
+
+  /** Fail the reads of the mark that `fails` picks (by run and by count, from 1), and
+   *  record the run each read asked about. */
+  function markReads(fails: (runId: string, nth: number) => boolean) {
+    const asked: string[] = [];
+    const { storage } = deps;
+    const real = storage.isRunMetadataFlagSet.bind(storage);
+    const spy = vi.spyOn(storage, 'isRunMetadataFlagSet').mockImplementation(async (runId, key) => {
+      asked.push(runId);
+      if (fails(runId, asked.length)) throw new Error('storage blip');
+      return real(runId, key);
+    });
+    return { asked, restore: () => spy.mockRestore() };
+  }
+  async function ended(runId: string, status: 'completed' | 'failed') {
+    await vi.waitFor(async () => expect((await deps.storage.getRun(runId))?.status).toBe(status), { timeout: 20_000 });
+    return (await deps.storage.getRun(runId))!;
+  }
+  const eventsOf = async (runId: string, nodeId: string): Promise<string[]> =>
+    (await deps.storage.listEvents(runId)).filter((e) => e.nodeId === nodeId && /^node\.(started|completed|failed)$/.test(e.type)).map((e) => e.type);
+
+  it('a step that cannot read the mark does not start: nothing is stored, and the step can be retried', async () => {
+    const { tenantId, writer, probe, canvases, jobFor, scheduled } = await fixture();
+    const typeId = uniq('test.unread');
+    const board = await createBoard({ tenantId, name: 'ADR 0787', triggerWorkflowId: probe });
+    const card = async (): Promise<string> => (await createCard({ boardId: board.id, columnId: 'doing', title: uniq('card') })).id;
+    let cardId = '';
+    let jobMade = '';
+    /** What each body that ran could open. */
+    let bodies: string[] = [];
+    getNodeRegistry().register({
+      typeId,
+      version: '1.0.0',
+      async execute(ctx) {
+        bodies.push(await ctx.canvas!.read(canvases.mine).then(() => 'read', (err: Error) => err.message));
+        const metadata = { actingUserId: ctx.actingUserId };
+        await registerJob({ jobId: jobMade, tenantId, cronExpr: '0 9 * * *', workflowId: probe, metadata });
+        await ctx.kanban!.moveTask(cardId, 'todo');
+        return { status: 'success', outputs: { output: null } };
+      },
+    });
+    const jobs: Record<'once' | 'retried', string> = { once: '', retried: '' };
+    for (const [name, config] of [['once', {}], ['retried', { retry: { maxAttempts: 2 } }]] as const) {
+      const workflowId = uniq(`wf.unread-${name}`);
+      const made = await writer.post('/host/openwop-app/workflows', { workflowId, nodes: [{ nodeId: 'try', typeId, config }], edges: [] });
+      expect(made.status, JSON.stringify(made.body)).toBe(201);
+      jobs[name] = await jobFor(workflowId);
+    }
+    /** Runs the board started. */
+    const boardRuns = () => deps.storage.listRuns({ tenantId, workflowId: probe });
+    const started = async (): Promise<number> => (await boardRuns()).length;
+    const boardState = async (): Promise<string[]> => (await listSubscriptions(tenantId)).filter((x) => x.label === `Kanban board ${board.id}`).map((x) => x.state);
+    const fire = async (job: string, failures: number, status: 'completed' | 'failed') => {
+      bodies = [];
+      cardId = await card();
+      jobMade = uniq('made-in-step');
+      const reads = markReads((_runId, nth) => nth <= failures);
+      try {
+        const run = await ended(await scheduled(job), status);
+        // The run the board started asks too: let it end before the next count begins.
+        await vi.waitFor(async () => { for (const r of await boardRuns()) expect(['completed', 'failed']).toContain(r.status); }, { timeout: 20_000 });
+        return run;
+      } finally { reads.restore(); }
+    };
+
+    // No failure, one, then two: the owner's own scheduled run, and no mark is stored.
+    for (const [i, failures] of [0, 1, 2].entries()) {
+      const run = await fire(jobs.once, failures, 'completed');
+      expect(bodies, `${failures} failed`).toEqual(['read']);
+      expect(run.metadata).not.toHaveProperty([STARTED_BY_OTHER_KEY]);
+      expect((await getJob(jobMade))?.metadata).not.toHaveProperty([STARTED_BY_OTHER_KEY]);
+      expect(await started()).toBe(i + 1);
+    }
+    expect(await boardState()).toEqual(['active']);
+
+    // Three: the body never ran.
+    const refused = await fire(jobs.once, 3, 'failed');
+    expect(bodies).toEqual([]);
+    expect(refused.error).toMatchObject({ code: 'service_unavailable', message: expect.stringContaining('this step did not start') });
+    expect(refused.metadata).not.toHaveProperty([STARTED_BY_OTHER_KEY]);
+    expect(await eventsOf(refused.runId, 'try')).toEqual(['node.started', 'node.failed']);
+    expect(await getJob(jobMade), 'no schedule was stored').toBeNull();
+    expect((await getCard(cardId))?.columnId, 'the card did not move').toBe('doing');
+    expect(await started(), 'the board started nothing').toBe(3);
+    expect(await boardState(), 'the board still listens').toEqual(['active']);
+
+    // A step with a retry policy tries again, and its body runs once.
+    const again = await fire(jobs.retried, 3, 'completed');
+    expect(bodies).toEqual(['read']);
+    expect(await eventsOf(again.runId, 'try')).toEqual(['node.started', 'node.failed', 'node.started', 'node.completed']);
+    expect(await started()).toBe(4);
+  });
+
+  it('a recovered step that cannot read the mark is not tried again: only its first attempt is protected', async () => {
+    const { tenantId, writerId } = await fixture();
+    const typeId = uniq('test.recovered');
+    /** Each body that ran, and whether it had the cut-off attempt's records to go by. */
+    let bodies: boolean[] = [];
+    getNodeRegistry().register({
+      typeId,
+      version: '1.0.0',
+      async execute() { bodies.push(currentEffectContext()?.recovery?.active === true); return { status: 'success', outputs: { output: null } }; },
+    });
+    const definition = { workflowId: uniq('wf.recovered'), nodes: [{ nodeId: 'try', typeId, config: { retry: { maxAttempts: 2 } } }], edges: [] };
+    /** A run cut off inside its step, executed again with the first `failures` reads failing. */
+    const again = async (recovering: boolean, failures: number, status: 'completed' | 'failed') => {
+      bodies = [];
+      const now = new Date().toISOString();
+      const run: RunRecord = { runId: uniq('run-cut-off'), workflowId: definition.workflowId, tenantId, status: 'running', inputs: {}, metadata: { actingUserId: writerId }, configurable: {}, createdAt: now, updatedAt: now };
+      await deps.storage.insertRun(run);
+      await getEventLog().append({ runId: run.runId, nodeId: 'try', type: 'node.started', payload: { nodeId: 'try', typeId } });
+      const reads = markReads((runId, nth) => runId === run.runId && nth <= failures);
+      try { await executeRun(deps.storage, run, definition, { executionPreclaimed: true, ...(recovering ? { reclaimRecovery: true } : {}) }); } finally { reads.restore(); }
+      return ended(run.runId, status);
+    };
+
+    const stopped = await again(true, 3, 'failed');
+    expect(bodies, 'neither attempt ran').toEqual([]);
+    expect(await eventsOf(stopped.runId, 'try')).toEqual(['node.started', 'node.started', 'node.failed']);
+    expect(stopped.error).toMatchObject({ code: 'service_unavailable', message: expect.stringContaining('may already have changed something') });
+    expect(stopped.error?.message).not.toContain('changed nothing');
+    const failed = (await deps.storage.listEvents(stopped.runId)).find((e) => e.type === 'node.failed');
+    expect(failed?.payload).toMatchObject({ error: { retryable: false } });
+
+    // Controls: a recovered step whose mark is read in time continues, and the same step
+    // when it is not a recovery keeps its retry.
+    await again(true, 2, 'completed');
+    expect(bodies).toEqual([true]);
+    const retried = await again(false, 3, 'completed');
+    expect(bodies).toEqual([false]);
+    expect(await eventsOf(retried.runId, 'try')).toEqual(['node.started', 'node.started', 'node.failed', 'node.started', 'node.completed']);
+  });
+
+  it('a parallel step and a nested workflow that fail this way are reported as failed', async () => {
+    const { writer, parent, jobFor, scheduled } = await fixture();
+    const [typeId, workflowId] = [uniq('test.branch'), uniq('wf.branches')];
+    const ran: string[] = [];
+    getNodeRegistry().register({ typeId, version: '1.0.0', async execute(ctx) { ran.push(ctx.nodeId); return { status: 'success', outputs: { output: null } }; } });
+    const made = await writer.post('/host/openwop-app/workflows', { workflowId, nodes: [{ nodeId: 'a', typeId }, { nodeId: 'b', typeId }], edges: [] });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    // The first read answers, for whichever branch asked first; the other branch's three fail.
+    const branches = markReads((_runId, nth) => nth > 1);
+    try {
+      const run = await ended(await scheduled(await jobFor(workflowId)), 'failed');
+      expect(run.error?.code).toBe('service_unavailable');
+      expect(ran).toHaveLength(1);
+      const other = ran[0] === 'a' ? 'b' : 'a';
+      expect(await eventsOf(run.runId, ran[0]!)).toEqual(['node.started', 'node.completed']);
+      expect(await eventsOf(run.runId, other)).toEqual(['node.started', 'node.failed']);
+    } finally { branches.restore(); }
+
+    // The parent's own step reads first and answers; every read of the child fails.
+    let parentRun = '';
+    const nested = markReads((runId) => { parentRun ||= runId; return runId !== parentRun; });
+    try {
+      const run = await ended(await scheduled(await jobFor(parent)), 'failed');
+      expect(run.runId).toBe(parentRun);
+      expect(run.error?.code).toBe('subworkflow_child_failed');
+      const [child] = await deps.storage.listRunsByParent(run.runId);
+      expect(child).toMatchObject({ status: 'failed', error: { code: 'service_unavailable' } });
+      expect(seen.has(child!.runId), 'the child\'s step never ran').toBe(false);
+    } finally { nested.restore(); }
+  });
+
+  it('a step whose body will not run does not read the mark; one whose body runs does', async () => {
+    const { tenantId, writer, jobFor, scheduled } = await fixture();
+    const [effect, refused, plain] = [uniq('test.effect'), uniq('test.refused'), uniq('test.plain')];
+    const ran: string[] = [];
+    const execute = (typeId: string) => async () => { ran.push(typeId); return { status: 'success' as const, outputs: { output: null } }; };
+    getNodeRegistry().register({ typeId: effect, version: '1.0.0', sideEffecting: true, execute: execute(effect) });
+    getNodeRegistry().register({ typeId: plain, version: '1.0.0', execute: execute(plain) });
+    getNodeRegistry().register({ typeId: refused, version: '1.0.0', executionRefusal: { code: 'pack_revoked', message: 'refused' }, execute: execute(refused) });
+    const runOf = async (typeId: string, status: 'completed' | 'failed') => {
+      const workflowId = uniq('wf.one-step');
+      const made = await writer.post('/host/openwop-app/workflows', { workflowId, nodes: [{ nodeId: 'only', typeId }], edges: [] });
+      expect(made.status, JSON.stringify(made.body)).toBe(201);
+      return ended(await scheduled(await jobFor(workflowId)), status);
+    };
+    const reads = markReads(() => false);
+    const replay = async (runId: string): Promise<string> => {
+      const f = await writer.post(onRun(tenantId, runId, ':fork'), { mode: 'replay', fromSeq: 0 });
+      expect(f.status, JSON.stringify(f.body)).toBe(201);
+      const forked = bareRunId(f.body.runId!);
+      await ended(forked, 'completed');
+      return forked;
+    };
+    try {
+      const live = await runOf(effect, 'completed');
+      const control = await runOf(plain, 'completed');
+      const never = await runOf(refused, 'failed');
+      expect(never.error?.code).toBe('pack_revoked');
+      const served = await replay(live.runId);
+      const rerun = await replay(control.runId);
+      expect(ran).toEqual([effect, plain, plain]);
+      expect(reads.asked, 'one read for each body that ran').toEqual([live.runId, control.runId, rerun]);
+      expect(reads.asked).not.toContain(served);
+    } finally { reads.restore(); }
+  });
+
+  it('a nested workflow (a real child run) opens the project and the organization canvas, not the one private to its cause', async () => {
+    const { writer, writer2, writerId, parent, jobFor, press } = await fixture();
+    const jobId = await jobFor(parent);
+    for (const who of [writer, writer2]) {
+      const parentRun = await press(who, jobId);
+      await vi.waitFor(async () => expect((await deps.storage.getRun(parentRun))?.status).toBe('completed'), { timeout: 20_000 });
+      const [child, ...more] = await deps.storage.listRunsByParent(parentRun);
+      expect(more).toEqual([]);
+      // The child has no actor: its parent's person is only the cause.
+      expect(child?.metadata).toMatchObject({ orgScopeSubject: writerId });
+      expect(child?.metadata).not.toHaveProperty('actingUserId');
+      expect(child?.metadata?.[STARTED_BY_OTHER_KEY]).toBe(who === writer2 ? true : undefined);
+      expect(await saw(child!.runId)).toEqual(who === writer2 ? COLLEAGUE_RUN : CAUSED_RUN);
+    }
+  });
+
+  it('a nested workflow dispatched while a colleague\'s value reaches its parent takes the parent\'s mark as it is by then', async () => {
+    const { tenantId, writer, parent, probe, jobFor, press } = await fixture();
+    const parentRun = await press(writer, await jobFor(parent));
+    await vi.waitFor(async () => expect((await deps.storage.getRun(parentRun))?.status).toBe('completed'), { timeout: 20_000 });
+    // Dispatched here, outside a node: only the parent's own row can carry the mark. It is
+    // written after the dispatcher first read the parent, as a gate closed meanwhile does.
+    const catalog = deps.hostSuite.workflowCatalog;
+    const resolve = catalog.getWorkflow.bind(catalog);
+    const late = vi.spyOn(catalog, 'getWorkflow').mockImplementation(async (id) => {
+      if (id === probe) await deps.storage.mergeRunMetadata(parentRun, { [STARTED_BY_OTHER_KEY]: true });
+      return resolve(id);
+    });
+    try {
+      const { childRunId } = await dispatchSubWorkflow({ parentRunId: parentRun, parentTenantId: tenantId, childWorkflowId: probe, parentNodeId: 'child' });
+      expect((await deps.storage.getRun(childRunId))?.metadata?.[STARTED_BY_OTHER_KEY]).toBe(true);
+      expect(await saw(childRunId)).toEqual(COLLEAGUE_RUN);
+    } finally {
+      late.mockRestore();
+    }
+  });
+
+  it('a colleague\'s fork of such a run is that colleague\'s own: it acts as them and keeps no mark', async () => {
+    const { tenantId, writer2, writer2Id, probe, jobFor, press } = await fixture();
+    const colleague = await press(writer2, await jobFor(probe));
+    await saw(colleague);
+    const f = await writer2.post(onRun(tenantId, colleague, ':fork'), { mode: 'branch', fromSeq: 0 });
+    expect(f.status, JSON.stringify(f.body)).toBe(201);
+    const forked = bareRunId(f.body.runId!);
+    expect(await saw(forked)).toEqual({ mine: 'canvas_not_found', org: 'read', team: 'canvas_not_found' });
+    const metadata = (await deps.storage.getRun(forked))?.metadata;
+    expect(metadata?.actingUserId).toBe(writer2Id);
+    expect(metadata).not.toHaveProperty([STARTED_BY_OTHER_KEY]);
+  });
+
+  it('a colleague\'s redrive of such a run is that colleague\'s own too', async () => {
+    const { tenantId, writer2, writer2Id, probe, jobFor, press } = await fixture();
+    const colleague = await press(writer2, await jobFor(probe));
+    await saw(colleague);
+    expect((await deps.storage.getRun(colleague))?.metadata?.[STARTED_BY_OTHER_KEY], 'the source carries the mark').toBe(true);
+    await deps.storage.updateRun(colleague, { status: 'failed' });
+    const redriven = await writer2.post('/host/openwop-app/runs/redrive', { runIds: [colleague] });
+    const redriveId = redriven.body.results?.[0]?.redriveRunId;
+    expect(redriveId, JSON.stringify(redriven.body)).toBeTruthy();
+    const runId = bareRunId(redriveId!);
+    expect(await saw(runId)).toEqual({ mine: 'canvas_not_found', org: 'read', team: 'canvas_not_found' });
+    const run = await deps.storage.getRun(runId);
+    expect(run).toMatchObject({ tenantId, metadata: { actingUserId: writer2Id } });
+    expect(run?.metadata).not.toHaveProperty([STARTED_BY_OTHER_KEY]);
+  });
+
+  it('a new workflow chosen by nobody named still runs as the schedule\'s person, but not as their own', async () => {
+    const { tenantId, writerId, probe, scheduled } = await fixture();
+    const make = async (metadata: Record<string, unknown>): Promise<string> => {
+      const r = await registerJob({ jobId: uniq('unnamed'), tenantId, cronExpr: '0 9 * * *', workflowId: 'wf.before', metadata });
+      if (!r.ok) throw new Error(r.error.message);
+      return r.job.jobId;
+    };
+    const id = await make({ actingUserId: writerId, label: 'kept' });
+    // Controls: the same workflow, or another field, is nobody's new choice.
+    await updateJob(id, { workflowId: 'wf.before', cronExpr: '0 10 * * *' });
+    expect((await getJob(id))?.metadata).toEqual({ actingUserId: writerId, label: 'kept' });
+    await updateJob(id, { workflowId: probe });
+    expect((await getJob(id))?.metadata).toEqual({ actingUserId: writerId, label: 'kept', [STARTED_BY_OTHER_KEY]: true });
+    expect(await saw(await scheduled(id))).toEqual(COLLEAGUE_RUN);
+    // Their own choice, named, makes it theirs again.
+    await updateJob(id, { workflowId: 'wf.before', actingUserId: writerId });
+    await updateJob(id, { workflowId: probe, actingUserId: writerId });
+    expect(await saw(await scheduled(id))).toEqual(OWNER_RUN);
+  });
+
+  it('on the project door, whoever picks the new workflow becomes the schedule\'s person; a feature\'s job is refused', async () => {
+    const { tenantId, writer, writerId, writer2, writer2Id, probe, scheduled } = await fixture();
+    const project = await createProject(tenantId, tenantId, { name: uniq('shared') }, writerId);
+    const make = async (extra: Partial<Parameters<typeof registerJob>[0]> = {}): Promise<string> => {
+      const r = await registerJob({ jobId: uniq('project'), tenantId, cronExpr: '0 9 * * *', workflowId: 'wf.before', ownerSubject: { kind: 'project', id: project.id }, metadata: { actingUserId: writerId }, ...extra });
+      if (!r.ok) throw new Error(r.error.message);
+      return r.job.jobId;
+    };
+    const door = (id: string): string => `/host/openwop-app/projects/${project.id}/schedules/${id}`;
+
+    const id = await make();
+    // A change of time picks no workflow, so the person stays.
+    expect((await writer2.patch(door(id), { cronExpr: '0 10 * * *', workflowId: 'wf.before' })).status).toBe(200);
+    expect((await getJob(id))?.metadata).toEqual({ actingUserId: writerId });
+    const theirs = await writer2.patch(door(id), { workflowId: probe });
+    expect(theirs.status, JSON.stringify(theirs.body)).toBe(200);
+    expect((await getJob(id))?.metadata).toEqual({ actingUserId: writer2Id });
+    expect(await saw(await scheduled(id))).toEqual({ mine: 'canvas_not_found', org: 'read', team: 'canvas_not_found' });
+
+    const own = await make();
+    expect((await writer.patch(door(own), { workflowId: probe })).status).toBe(200);
+    expect(await saw(await scheduled(own))).toEqual(OWNER_RUN);
+
+    const configured = await make({ inputs: { k: 1 } });
+    const refused = await writer2.patch(door(configured), { workflowId: probe });
+    expect(refused.status).toBe(409);
+    expect(refused.body.message).toBe(FEATURE_MANAGED);
+    expect(await getJob(configured)).toMatchObject({ workflowId: 'wf.before', inputs: { k: 1 }, metadata: { actingUserId: writerId } });
+  });
+
+  describe('a conversation turn: the agent is the owner only for a message the run\'s own person posted', () => {
+    const LOOK = 'openwop:test.adr0787-look';
+    const AGENT = 'test.adr0787.turn-agent';
+    interface Turn { mine: boolean; org: boolean; team: boolean; child: string; jobId: string }
+    const turns: Turn[] = [];
+
+    beforeAll(() => {
+      registerFeatureAgentTool({
+        contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'read',
+        def: { name: LOOK, description: 'ADR 0787 turn probe', inputSchema: { type: 'object' } },
+        run: async (input, scope) => {
+          const opens = async (id: unknown): Promise<boolean> => (await getCanvasForCaller(scope.tenantId, String(id), { subject: scope.actingUserId })) !== null;
+          const metadata = { actingUserId: scope.actingUserId };
+          const child = await startWorkflowRun(deps, { tenantId: scope.tenantId, workflowId: String(input.probe), metadata });
+          const job = await registerJob({ jobId: uniq('from-turn'), tenantId: scope.tenantId, cronExpr: '0 9 * * *', workflowId: String(input.probe), metadata });
+          if (!child || !job.ok) throw new Error('fixture: the turn could not start its run or schedule');
+          const turn = { mine: await opens(input.mine), org: await opens(input.org), team: await opens(input.team), child: bareRunId(child), jobId: job.job.jobId };
+          turns.push(turn);
+          return turn.mine
+            ? { content: 'opened' }
+            : { content: JSON.stringify({ error: 'not_found', message: 'That canvas was not found in this workspace.' }), isError: true, hostMessage: true };
+        },
+      });
+      getAgentRegistry().register({ agentId: AGENT, persona: 'Turn Agent', modelClass: 'chat', systemPrompt: 'sp', packName: 'test.adr0787', packVersion: '0.0.1', toolAllowlist: [LOOK] });
+      __clearAgentIdentityCache();
+    });
+
+    async function chatFixture() {
+      const f = await fixture();
+      const { tenantId } = f;
+      const chat = uniq('wf.chat');
+      const made = await f.writer.post('/host/openwop-app/workflows', { workflowId: chat, nodes: [{ nodeId: 'gate', typeId: 'core.conversationGate', config: { prompt: 'x' } }], edges: [] });
+      expect(made.status, JSON.stringify(made.body)).toBe(201);
+      /** `who` posts one message; the reply is generated in the background after the ack. */
+      const say = async (who: Client, runId: string): Promise<Turn & { told: boolean }> => {
+        await vi.waitFor(async () => expect((await deps.storage.getRun(runId))?.status).toMatch(/^waiting/), { timeout: 20_000 });
+        const exchanged = async (): Promise<number> => (await deps.storage.listEvents(runId, { fromSeq: -1, limit: 1000 })).filter((e) => e.type === 'conversation.exchanged').length;
+        const before = await exchanged();
+        turns.length = 0;
+        model.seen.length = 0;
+        model.call = { ...f.canvases, probe: f.probe };
+        const r = await who.post(onRun(tenantId, runId, '/interrupts/gate'), { resumeValue: { operation: 'exchange', turn: { content: 'open it', to: AGENT } } });
+        expect(r.status, JSON.stringify(r.body)).toBe(200);
+        await vi.waitFor(async () => expect(await exchanged()).toBe(before + 2), { timeout: 20_000 });
+        expect(turns).toHaveLength(1);
+        return { ...turns[0]!, told: model.seen.at(-1)!.includes(NOT_OWNER_HINT) };
+      };
+      return { ...f, chat, say };
+    }
+    const OWN_TURN = { mine: true, org: true, team: true, told: false };
+    const OTHER_TURN = { mine: false, org: true, team: true, told: true };
+
+    it('a colleague\'s "Run now" plus one message, theirs or the owner\'s, does not open it; the agent is told why', async () => {
+      const { writer, writer2, writerId, chat, jobFor, press, say } = await chatFixture();
+      const jobId = await jobFor(chat);
+      const colleague = await press(writer2, jobId);
+      expect(await say(writer2, colleague)).toMatchObject(OTHER_TURN);
+      expect(await say(writer, colleague)).toMatchObject(OTHER_TURN);
+      // The agent still acts as the job's person: only what is private to them is closed.
+      expect((await deps.storage.getRun(colleague))?.metadata.actingUserId).toBe(writerId);
+      expect(await say(writer, await press(writer, jobId))).toMatchObject(OWN_TURN);
+    });
+
+    it('a colleague\'s message into the gate of a run the schedule fired does not; the owner\'s own does', async () => {
+      const { writer, writer2, chat, jobFor, scheduled, say } = await chatFixture();
+      const runId = await scheduled(await jobFor(chat));
+      expect(await say(writer2, runId)).toMatchObject(OTHER_TURN);
+      expect(await say(writer, runId)).toMatchObject(OWN_TURN);
+    });
+
+    it('a shared chat is judged per message, and a run or schedule made in a turn keeps that turn\'s answer', async () => {
+      const { tenantId, writer, writerId, writer2, writer2Id, chat, scheduled, say } = await chatFixture();
+      const session = uniq('shared');
+      await ensureConversationMeta(tenantId, session, { type: 'agent', ownerUserId: writerId, participants: [userRef(writer2Id)] });
+      const started = await writer.post('/runs', { workflowId: chat, inputs: {}, tenantId, metadata: { chatSessionId: session } });
+      expect(started.status, JSON.stringify(started.body)).toBe(201);
+      const runId = bareRunId(started.body.runId!);
+      for (const [who, turn, later] of [[writer, OWN_TURN, OWNER_RUN], [writer2, OTHER_TURN, COLLEAGUE_RUN], [writer, OWN_TURN, OWNER_RUN]] as const) {
+        const made = await say(who, runId);
+        expect(made).toMatchObject(turn);
+        expect(await saw(made.child)).toEqual(later);
+        expect(await saw(await scheduled(made.jobId))).toEqual(later);
+      }
+    });
+
+    it('a colleague who closes the gate picks what the next step reads, so the run is not the owner\'s from there', async () => {
+      const { tenantId, writer, writer2, canvases, jobFor, scheduled } = await fixture();
+      const gated = uniq('wf.gated');
+      const made = await writer.post('/host/openwop-app/workflows', {
+        workflowId: gated,
+        nodes: [{ nodeId: 'gate', typeId: 'core.conversationGate', config: { prompt: 'x' } }, { nodeId: 'look', typeId: NODE }],
+        edges: [{ edgeId: 'e1', sourceNodeId: 'gate', targetNodeId: 'look' }],
+      });
+      expect(made.status, JSON.stringify(made.body)).toBe(201);
+      const jobId = await jobFor(gated);
+      const outcome = { canvasId: canvases.mine };
+      const close = (who: Client) => (runId: string) => who.post(onRun(tenantId, runId, '/interrupts/gate'), { resumeValue: { operation: 'close', outcome } });
+      // The gate's own link names nobody, so it is never the owner.
+      const byLink = async (runId: string) => client().post(`/interrupts/${(await deps.storage.getInterruptByNode(runId, 'gate'))!.token}`, { resumeValue: outcome });
+      for (const [closeIt, expected, mark] of [[close(writer), OWNER_RUN, undefined], [close(writer2), COLLEAGUE_RUN, true], [byLink, COLLEAGUE_RUN, true]] as const) {
+        const runId = await scheduled(jobId);
+        await vi.waitFor(async () => expect((await deps.storage.getRun(runId))?.status).toMatch(/^waiting/), { timeout: 20_000 });
+        const closed = await closeIt(runId);
+        expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+        expect(await saw(runId)).toEqual(expected);
+        expect((await deps.storage.getRun(runId))?.metadata?.[STARTED_BY_OTHER_KEY]).toBe(mark);
+      }
+    });
+
+    it('a close that is refused marks no run and records no close', async () => {
+      const { tenantId, writer, writer2, writerId, jobFor, scheduled } = await fixture();
+      const [gated, outer] = [uniq('wf.refused-gate'), uniq('wf.refused-outer')];
+      for (const [workflowId, node] of [[gated, { nodeId: 'gate', typeId: 'core.conversationGate', config: { prompt: 'x' } }], [outer, { nodeId: 'child', typeId: 'core.subWorkflow', config: { workflowId: gated } }]] as const) {
+        const made = await writer.post('/host/openwop-app/workflows', { workflowId, nodes: [node], edges: [] });
+        expect(made.status, JSON.stringify(made.body)).toBe(201);
+      }
+      const waiting = async (runId: string): Promise<string> => {
+        await vi.waitFor(async () => expect((await deps.storage.getRun(runId))?.status).toMatch(/^waiting/), { timeout: 20_000 });
+        return runId;
+      };
+      const untouched = async (runId: string, nodeId: string): Promise<void> => {
+        expect((await deps.storage.getRun(runId))?.metadata).not.toHaveProperty([STARTED_BY_OTHER_KEY]);
+        expect((await deps.storage.listEvents(runId)).filter((e) => e.type === 'conversation.closed')).toEqual([]);
+        expect(await deps.storage.getInterruptByNode(runId, nodeId), 'still open').toBeTruthy();
+      };
+      const close = (runId: string, nodeId: string) => writer2.post(onRun(tenantId, runId, `/interrupts/${nodeId}`), { resumeValue: { operation: 'close' } });
+
+      // The parent's copy of a nested run's gate is not a place to answer.
+      const parentRun = await waiting(await scheduled(await jobFor(outer)));
+      expect((await deps.storage.getInterruptByNode(parentRun, 'child'))?.kind).toBe('conversation');
+      const copy = await close(parentRun, 'child');
+      expect(copy.status, JSON.stringify(copy.body)).toBe(409);
+      expect(copy.body.message).toMatch(/^This step is waiting on a sub-workflow's own gate/);
+      await untouched(parentRun, 'child');
+
+      // A conversation this colleague may not see.
+      const hidden = await waiting(await scheduled(await jobFor(gated)));
+      const { conversationId } = (await deps.storage.getInterruptByNode(hidden, 'gate'))!.data as { conversationId: string };
+      await ensureConversationMeta(tenantId, conversationId, { type: 'agent', ownerUserId: writerId });
+      const refused = await close(hidden, 'gate');
+      expect(refused.status, JSON.stringify(refused.body)).toBe(404);
+      await untouched(hidden, 'gate');
+    });
+
+    it('a colleague who closes a dispatched child\'s gate hands their value to the parent, so the parent is not the owner\'s either', async () => {
+      const { tenantId, writer, writer2, writerId, canvases, jobFor, scheduled } = await fixture();
+      const save = async (workflowId: string, nodes: unknown[], edges: unknown[] = []): Promise<void> => {
+        const made = await writer.post('/host/openwop-app/workflows', { workflowId, nodes, edges });
+        expect(made.status, JSON.stringify(made.body)).toBe(201);
+      };
+      const [plain, gated, parent] = [uniq('wf.plain'), uniq('wf.child-gate'), uniq('wf.fan-out')];
+      await save(plain, [{ nodeId: 'n', typeId: 'core.noop' }]);
+      await save(gated, [{ nodeId: 'gate', typeId: 'core.conversationGate', config: { prompt: 'x' } }]);
+      await save(parent, [
+        { nodeId: 'sup', typeId: 'core.orchestrator.supervisor', config: { mockDispatchPlan: [{ kind: 'next-worker', nextWorkerIds: [plain, gated] }, { kind: 'terminate', reason: 'done' }] } },
+        { nodeId: 'dispatch', typeId: 'core.dispatch', config: { fanOutPolicy: 'parallel', joinPolicy: { mode: 'wait-all', onChildFailure: 'collect' } } },
+        { nodeId: 'look', typeId: NODE },
+      ], [
+        { edgeId: 'e1', sourceNodeId: 'sup', targetNodeId: 'dispatch' },
+        { edgeId: 'e2', sourceNodeId: 'dispatch', sourcePort: 'dispatched', targetNodeId: 'look' },
+      ]);
+      const jobId = await jobFor(parent);
+      const outcome = { canvasId: canvases.mine };
+      const close = (who: Client) => (runId: string) => who.post(onRun(tenantId, runId, '/interrupts/gate'), { resumeValue: { operation: 'close', outcome } });
+      const byLink = async (runId: string) => client().post(`/interrupts/${(await deps.storage.getInterruptByNode(runId, 'gate'))!.token}`, { resumeValue: outcome });
+      for (const [closeIt, expected, mark] of [[close(writer), OWNER_RUN, undefined], [close(writer2), COLLEAGUE_RUN, true], [byLink, COLLEAGUE_RUN, true]] as const) {
+        const parentRun = await scheduled(jobId);
+        await vi.waitFor(async () => expect((await deps.storage.getRun(parentRun))?.status).toMatch(/^waiting/), { timeout: 20_000 });
+        const child = (await deps.storage.listRunsByParent(parentRun)).find((r) => r.workflowId === gated);
+        if (!child) throw new Error('fixture: the gated child was dispatched');
+        expect(child.metadata).toMatchObject({ orgScopeSubject: writerId });
+        expect(child.metadata).not.toHaveProperty('actingUserId');
+        const closed = await closeIt(child.runId);
+        expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+        expect(await saw(parentRun)).toEqual(expected);
+        for (const id of [child.runId, parentRun]) expect((await deps.storage.getRun(id))?.metadata?.[STARTED_BY_OTHER_KEY]).toBe(mark);
+        // The child names its person only as its cause. Their fork acts as them, so it must
+        // keep the mark; a colleague's fork is the colleague's own.
+        for (const [who, kept] of [[writer, mark], [writer2, undefined]] as const) {
+          const forked = await who.post(onRun(tenantId, child.runId, ':fork'), { mode: 'branch', fromSeq: 0 });
+          expect(forked.status, JSON.stringify(forked.body)).toBe(201);
+          expect((await deps.storage.getRun(bareRunId(forked.body.runId!)))?.metadata?.[STARTED_BY_OTHER_KEY]).toBe(kept);
+        }
+      }
+    });
+
+    it('the mark goes up to every run that waits, and not to a fork\'s source, another tenant\'s run, or round a loop', async () => {
+      type Row = { runId: string; tenantId: string; metadata: Record<string, unknown>; parentRunId?: string; forkMode?: 'branch' };
+      const marked = async (rows: Row[]): Promise<string[]> => {
+        const writes: string[] = [];
+        const byId = new Map(rows.map((r) => [r.runId, r]));
+        await markClosedByOther({
+          getRun: async (id) => { const r = byId.get(id); return r ? { ...r, workflowId: 'wf', status: 'running', inputs: {}, configurable: {}, createdAt: '', updatedAt: '' } : null; },
+          mergeRunMetadata: async (id, patch) => { expect(patch).toEqual({ [STARTED_BY_OTHER_KEY]: true }); writes.push(id); return true; },
+        }, rows[0]!);
+        return writes;
+      };
+      const child: Row = { runId: 'c', tenantId: 't', metadata: { orgScopeSubject: 'u' }, parentRunId: 'p' };
+      const parent: Row = { runId: 'p', tenantId: 't', metadata: { orgScopeSubject: 'u' }, parentRunId: 'g' };
+      const top: Row = { runId: 'g', tenantId: 't', metadata: { actingUserId: 'u' } };
+      expect(await marked([child, parent, top])).toEqual(['c', 'p', 'g']);
+      expect(await marked([child, { ...parent, metadata: {} }, top]), 'a run for nobody is passed over, not a stop').toEqual(['c', 'g']);
+      expect(await marked([child, { ...parent, forkMode: 'branch' }, top])).toEqual(['c', 'p']);
+      expect(await marked([child, { ...parent, tenantId: 'other' }, top])).toEqual(['c']);
+      expect(await marked([child, { ...parent, parentRunId: 'c' }])).toEqual(['c', 'p']);
+    });
+
+    it('a channel turn names the owner as its caller, but an outside sender is not the owner', async () => {
+      const { writerId, writer2Id, chat, jobFor, scheduled } = await chatFixture();
+      const runId = await scheduled(await jobFor(chat));
+      await vi.waitFor(async () => expect((await deps.storage.getRun(runId))?.status).toMatch(/^waiting/), { timeout: 20_000 });
+      const interrupt = await deps.storage.getInterruptByNode(runId, 'gate');
+      if (!interrupt) throw new Error('fixture: the gate is open');
+      // `close` calls back inside the turn, so the answer the turn gives is readable here.
+      const inTurn = async (host: ConversationHostDeps): Promise<boolean | undefined> => {
+        let answer: boolean | undefined;
+        await handleConversationResolve(deps.storage, interrupt, { operation: 'close' }, async () => { answer = inRunStartedByOther(); }, host);
+        return answer;
+      };
+      expect(await inTurn({ callerPrincipal: writerId })).toBe(false);
+      expect(await inTurn({ callerPrincipal: writerId, toolScope: { mode: 'narrow' } })).toBe(true);
+      expect(await inTurn({ callerPrincipal: writer2Id })).toBe(true);
+      expect(await inTurn({})).toBe(true);
+    });
+  });
+
+  it('a schedule somebody takes over is theirs: the mark goes with its old person, unless such a run or turn made the change', async () => {
+    const { tenantId, writer2, writer2Id, writerId } = await workspace();
+    const marked = async (extra: Record<string, unknown> = {}, enabled = true): Promise<string> => {
+      const r = await registerJob({ jobId: uniq('marked'), tenantId, cronExpr: '0 9 * * *', workflowId: 'wf.a', enabled, metadata: { actingUserId: writerId, [STARTED_BY_OTHER_KEY]: true, ...extra } });
+      if (!r.ok) throw new Error('fixture: registerJob refused');
+      return r.job.jobId;
+    };
+    const retargeted = await marked();
+    expect((await writer2.patch(`${S}/${retargeted}`, { workflowId: 'wf.b' })).status).toBe(200);
+    // Re-armed after its person was removed from the workspace.
+    const rearmed = await marked({ disabledReason: ACTING_MEMBER_REMOVED }, false);
+    await updateJob(rearmed, { enabled: true, actingUserId: writer2Id });
+    for (const id of [retargeted, rearmed]) {
+      const metadata = (await getJob(id))?.metadata;
+      expect(metadata?.actingUserId).toBe(writer2Id);
+      expect(metadata).not.toHaveProperty([STARTED_BY_OTHER_KEY]);
+    }
+    // Control: a change that names no person leaves the mark.
+    const kept = await marked();
+    await updateJob(kept, { cronExpr: '0 10 * * *' });
+    expect((await getJob(kept))?.metadata?.[STARTED_BY_OTHER_KEY]).toBe(true);
+    await withTurnStarter(true, () => updateJob(retargeted, { actingUserId: writerId }));
+    expect((await getJob(retargeted))?.metadata).toMatchObject({ actingUserId: writerId, [STARTED_BY_OTHER_KEY]: true });
+  });
+
+  it('a held slot refused to a Viewer starts nothing on either door, and the owner\'s own approval is still theirs', async () => {
+    const { tenantId, writer, writerId, viewer } = await workspace();
+    const workflowId = uniq('wf.refused');
+    expect((await writer.post('/host/openwop-app/workflows', { workflowId, nodes: [{ nodeId: 'n', typeId: 'core.noop' }], edges: [] })).status).toBe(201);
+    const { rosterId } = (await writer.post('/host/openwop-app/roster', { persona: uniq('refused'), agentRef: { agentId: 'core.openwop.agents.brief-writer' } })).body;
+    if (!rosterId) throw new Error('fixture: no roster entry');
+    await upsertAgentProfile(tenantId, rosterId, { roleKey: 'held', autonomy: { specLevel: 'recommend' }, hitl: [workflowId] });
+    const runs = async (): Promise<number> => (await deps.storage.listRuns({ tenantId, workflowId })).length;
+    for (const door of [(id: string) => `/host/openwop-app/approvals/${encodeURIComponent(id)}/claim`, (id: string) => `/host/openwop-app/reviews/${encodeURIComponent(`approval:${id}`)}/actions/approve`]) {
+      const r = await registerJob({ jobId: uniq('refused'), tenantId, cronExpr: '0 9 * * *', rosterId, workflowId, metadata: { actingUserId: writerId } });
+      if (!r.ok) throw new Error('fixture: registerJob refused');
+      expect(await fireJob(deps, r.job, { trigger: 'schedule', applyBudget: false })).toEqual({ skipped: 'awaiting-approval' });
+      const held = (await listApprovals(tenantId, 'pending')).find((a) => a.scheduleJobId === r.job.jobId);
+      const before = await runs();
+      const refused = await viewer.post(door(held!.approvalId), {});
+      expect(refused.status, JSON.stringify(refused.body)).toBe(403);
+      expect(refused.body.message).toBe('Missing required scope: approvals:respond');
+      expect(await runs()).toBe(before);
+      expect((await getJob(r.job.jobId))?.metadata).not.toHaveProperty([STARTED_BY_OTHER_KEY]);
+      const approved = await writer.post(door(held!.approvalId), {});
+      expect(approved.status, JSON.stringify(approved.body)).toBe(200);
+      expect((await deps.storage.getRun(bareRunId(approved.body.runId!)))?.metadata).not.toHaveProperty([STARTED_BY_OTHER_KEY]);
+    }
+  });
+
+  it('the owner of a marked schedule with stored inputs cannot point it at another workflow', async () => {
+    const { tenantId, writer, writerId } = await workspace();
+    const r = await registerJob({ jobId: uniq('marked-inputs'), tenantId, cronExpr: '0 9 * * *', workflowId: 'wf.a', inputs: { k: 1 }, metadata: { actingUserId: writerId, [STARTED_BY_OTHER_KEY]: true } });
+    if (!r.ok) throw new Error('fixture: registerJob refused');
+    const refused = await writer.patch(`${S}/${r.job.jobId}`, { workflowId: 'wf.b' });
+    expect(refused.status).toBe(409);
+    expect(refused.body.message).toBe(FEATURE_MANAGED);
+    const job = await getJob(r.job.jobId);
+    expect(job).toMatchObject({ workflowId: 'wf.a', inputs: { k: 1 } });
+    expect(job?.metadata).toMatchObject({ actingUserId: writerId, [STARTED_BY_OTHER_KEY]: true });
+  });
+
+  it('in the store, the same person naming themselves again keeps the mark while inputs are stored; otherwise it goes', async () => {
+    const markAfter = async (inputs: Record<string, unknown> | undefined, actor: string): Promise<unknown> => {
+      const r = await registerJob({ jobId: uniq('keeps'), tenantId: uniq('t'), cronExpr: '0 9 * * *', workflowId: 'wf.a', ...(inputs ? { inputs } : {}), metadata: { actingUserId: 'user:one', [STARTED_BY_OTHER_KEY]: true } });
+      if (!r.ok) throw new Error('fixture: registerJob refused');
+      const job = await updateJob(r.job.jobId, { workflowId: 'wf.b', actingUserId: actor });
+      expect(job).toMatchObject({ workflowId: 'wf.b', metadata: { actingUserId: actor } });
+      return job?.metadata?.[STARTED_BY_OTHER_KEY];
+    };
+    expect(await markAfter({ k: 1 }, 'user:one'), 'same person, stored inputs').toBe(true);
+    expect(await markAfter(undefined, 'user:one'), 'same person, no inputs').toBeUndefined();
+    expect(await markAfter({ k: 1 }, 'user:two'), 'a new person').toBeUndefined();
+  });
+
+  it('approving your own held slot counts as yours under the older spelling a schedule can carry, on both doors', async () => {
+    const me = client();
+    const subject = `oidc:held-${uniq('s')}`;
+    await me.post('/host/openwop-app/test/login', { subject, email: `${uniq('held')}@acme.test` });
+    const workflowId = uniq('wf.held');
+    expect((await me.post('/host/openwop-app/workflows', { workflowId, nodes: [{ nodeId: 'gate', typeId: 'core.conversationGate', config: { prompt: 'x' } }], edges: [] })).status).toBe(201);
+    const roster = await me.post('/host/openwop-app/roster', { persona: uniq('held'), agentRef: { agentId: 'core.openwop.agents.brief-writer' } });
+    expect(roster.status, JSON.stringify(roster.body)).toBe(201);
+    const { tenantId, rosterId } = roster.body;
+    if (!tenantId || !rosterId) throw new Error(`no roster entry in ${JSON.stringify(roster.body)}`);
+    await upsertAgentProfile(tenantId, rosterId, { roleKey: 'held', autonomy: { specLevel: 'recommend' }, hitl: [workflowId] });
+    const doors = [(id: string) => `/host/openwop-app/approvals/${encodeURIComponent(id)}/claim`, (id: string) => `/host/openwop-app/reviews/${encodeURIComponent(`approval:${id}`)}/actions/approve`];
+    for (const door of doors) {
+      for (const [actor, mark] of [[subject, undefined], ['oidc:someone-else', true]] as const) {
+        const r = await registerJob({ jobId: uniq('held'), tenantId, cronExpr: '0 9 * * *', rosterId, workflowId, metadata: { actingUserId: actor } });
+        if (!r.ok) throw new Error('fixture: registerJob refused');
+        expect(await fireJob(deps, r.job, { trigger: 'schedule', applyBudget: false })).toEqual({ skipped: 'awaiting-approval' });
+        const held = (await listApprovals(tenantId, 'pending')).find((a) => a.scheduleJobId === r.job.jobId);
+        const approved = await me.post(door(held!.approvalId), {});
+        expect(approved.status, JSON.stringify(approved.body)).toBe(200);
+        const metadata = (await deps.storage.getRun(bareRunId(approved.body.runId!)))?.metadata;
+        expect(metadata?.actingUserId).toBe(actor);
+        expect(metadata?.[STARTED_BY_OTHER_KEY], `${door('x')} as ${actor}`).toBe(mark);
+      }
+    }
+  });
+
+  it('a message into your own gate counts as yours under the older spelling a schedule can carry', async () => {
+    const me = client();
+    const subject = `oidc:turn-${uniq('s')}`;
+    await me.post('/host/openwop-app/test/login', { subject, email: `${uniq('turn')}@acme.test` });
+    const workflowId = uniq('wf.turn');
+    expect((await me.post('/host/openwop-app/workflows', { workflowId, nodes: [{ nodeId: 'gate', typeId: 'core.conversationGate', config: { prompt: 'x' } }], edges: [] })).status).toBe(201);
+    const { tenantId } = (await me.post(S, { owner: 'me', cronExpr: '0 9 * * *', workflowId })).body;
+    if (!tenantId) throw new Error('fixture: the personal schedule names its tenant');
+    for (const [actor, mark] of [[subject, undefined], ['oidc:someone-else', true]] as const) {
+      const r = await registerJob({ jobId: uniq('turn'), tenantId, cronExpr: '0 9 * * *', workflowId, metadata: { actingUserId: actor } });
+      if (!r.ok) throw new Error('fixture: registerJob refused');
+      const out = await fireJob(deps, r.job, { trigger: 'schedule', applyBudget: false });
+      if (!('runId' in out)) throw new Error(`skipped: ${out.skipped}`);
+      const runId = bareRunId(out.runId);
+      await vi.waitFor(async () => expect((await deps.storage.getRun(runId))?.status).toMatch(/^waiting/), { timeout: 20_000 });
+      // Closing is the turn whose answer the run records.
+      const closed = await me.post(onRun(tenantId, runId, '/interrupts/gate'), { resumeValue: { operation: 'close' } });
+      expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+      expect((await deps.storage.getRun(runId))?.metadata?.[STARTED_BY_OTHER_KEY], actor).toBe(mark);
+    }
+  });
+
+  it('in a shared workspace an older spelling may be another person\'s, so it is not the owner on any door; the current one is', async () => {
+    const me = client();
+    const subject = `oidc:shared-${uniq('s')}`;
+    const myId = (await me.post('/host/openwop-app/test/login', { subject, email: `${uniq('shared')}@acme.test` })).body.user?.userId;
+    if (!myId) throw new Error('fixture: the login names its user');
+    const { tenantId } = await workspace();
+    await createMember({ orgId: tenantId, tenantId, displayName: 'me', subject: myId, roles: ['admin'] });
+    expect((await me.post(`/host/openwop-app/workspaces/${encodeURIComponent(tenantId)}/switch`)).status).toBe(200);
+    const workflowId = uniq('wf.shared');
+    expect((await me.post('/host/openwop-app/workflows', { workflowId, nodes: [{ nodeId: 'gate', typeId: 'core.conversationGate', config: { prompt: 'x' } }], edges: [] })).status).toBe(201);
+    const roster = await me.post('/host/openwop-app/roster', { persona: uniq('shared'), agentRef: { agentId: 'core.openwop.agents.brief-writer' } });
+    const { rosterId } = roster.body;
+    if (!rosterId) throw new Error(`no roster entry in ${JSON.stringify(roster.body)}`);
+    await upsertAgentProfile(tenantId, rosterId, { roleKey: 'held', autonomy: { specLevel: 'recommend' }, hitl: [workflowId] });
+    const jobAs = async (actor: string, extra: { rosterId?: string } = {}): Promise<ScheduledJob> => {
+      const r = await registerJob({ jobId: uniq('shared'), tenantId, cronExpr: '0 9 * * *', workflowId, ...extra, metadata: { actingUserId: actor } });
+      if (!r.ok) throw new Error('fixture: registerJob refused');
+      return r.job;
+    };
+    const markOf = async (runId: string): Promise<unknown> => (await deps.storage.getRun(bareRunId(runId)))?.metadata?.[STARTED_BY_OTHER_KEY];
+    for (const [actor, mark] of [[myId, undefined], [subject, true]] as const) {
+      const pressed = await me.post(`${S}/${(await jobAs(actor)).jobId}/trigger`);
+      expect(await markOf(pressed.body.runId!), `Run now as ${actor}`).toBe(mark);
+      const fired = await fireJob(deps, await jobAs(actor), { trigger: 'schedule', applyBudget: false });
+      if (!('runId' in fired)) throw new Error(`skipped: ${fired.skipped}`);
+      const gated = bareRunId(fired.runId);
+      await vi.waitFor(async () => expect((await deps.storage.getRun(gated))?.status).toMatch(/^waiting/), { timeout: 20_000 });
+      const closed = await me.post(onRun(tenantId, gated, '/interrupts/gate'), { resumeValue: { operation: 'close' } });
+      expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+      expect(await markOf(gated), `closed as ${actor}`).toBe(mark);
+      for (const door of [(id: string) => `/host/openwop-app/approvals/${encodeURIComponent(id)}/claim`, (id: string) => `/host/openwop-app/reviews/${encodeURIComponent(`approval:${id}`)}/actions/approve`]) {
+        const job = await jobAs(actor, { rosterId });
+        expect(await fireJob(deps, job, { trigger: 'schedule', applyBudget: false })).toEqual({ skipped: 'awaiting-approval' });
+        const held = (await listApprovals(tenantId, 'pending')).find((a) => a.scheduleJobId === job.jobId);
+        const approved = await me.post(door(held!.approvalId), {});
+        expect(approved.status, JSON.stringify(approved.body)).toBe(200);
+        expect(await markOf(approved.body.runId!), `${door('x')} as ${actor}`).toBe(mark);
+      }
+      // A caller that names no spellings: the ids that may only refuse (ADR 1355) do not make the approver the owner.
+      const job = await jobAs(actor, { rosterId });
+      expect(await fireJob(deps, job, { trigger: 'schedule', applyBudget: false })).toEqual({ skipped: 'awaiting-approval' });
+      const held = (await listApprovals(tenantId, 'pending')).find((a) => a.scheduleJobId === job.jobId);
+      const decider = mintDeciderIdentity({ ref: myId, grantIds: [myId], alsoKnownAs: [subject] });
+      expect(decider.refuseIds).toContain(actor);
+      const claimed = await claimApproval(deps, { tenantId, decider }, held!.approvalId);
+      expect(await markOf(claimed.runId!), `approved without spellings as ${actor}`).toBe(mark);
+    }
+  });
+
+  it('a client can neither set nor clear the mark on a schedule', async () => {
+    const { tenantId, writer, writerId } = await workspace();
+    const made = idOf(await writer.post(S, { cronExpr: '0 9 * * *', workflowId: 'wf.a', metadata: { label: 'x', [STARTED_BY_OTHER_KEY]: true } }));
+    expect((await getJob(made))?.metadata).toMatchObject({ label: 'x' });
+    expect((await getJob(made))?.metadata).not.toHaveProperty([STARTED_BY_OTHER_KEY]);
+    const r = await registerJob({ jobId: uniq('marked'), tenantId, cronExpr: '0 9 * * *', workflowId: 'wf.a', metadata: { actingUserId: writerId, [STARTED_BY_OTHER_KEY]: true } });
+    const marked = r.ok ? r.job.jobId : '';
+    expect((await writer.patch(`${S}/${marked}`, { metadata: { label: 'y', [STARTED_BY_OTHER_KEY]: false } })).status).toBe(200);
+    expect((await getJob(marked))?.metadata).toMatchObject({ label: 'y', [STARTED_BY_OTHER_KEY]: true });
+  });
+
+  it('matches the starter by every spelling of one person; an unknown starter or actor is not the owner', () => {
+    expect(startedByOtherStamp('oidc:a', ['user:1', 'oidc:a'])).toEqual({});
+    for (const [actor, starter] of [['oidc:a', ['user:1']], ['oidc:a', undefined], [undefined, ['user:1']]] as const) {
+      expect(startedByOtherStamp(actor, starter)).toEqual({ [STARTED_BY_OTHER_KEY]: true });
+    }
   });
 });
 
@@ -1238,6 +2271,81 @@ describe('ADR 0787 note 2026-12-26 — a workflow runs with the limits of whoeve
     expect(await turnOf(viewerId), 'the viewer still narrows').toBe(false);
   });
 
+  it('a run can have a key\'s limits and the "not the owner\'s own" mark at once: each step, child, fork and turn obeys both', async () => {
+    interface Look { runId: string; actor: string | undefined; marked: boolean; limited: boolean; mine: boolean; started?: string }
+    let mineId = '';
+    const looks: Look[] = [];
+    const [typeId, both, leaf] = [uniq('test.both-rules'), uniq('both'), uniq('leaf')];
+    getNodeRegistry().register({
+      typeId,
+      version: '1.0.0',
+      async execute(ctx) {
+        const look: Look = { runId: ctx.runId, actor: ctx.actingUserId, marked: inRunStartedByOther(), limited: currentRunLimits() !== undefined, mine: await ctx.canvas!.read(mineId).then(() => true, () => false) };
+        if (ctx.nodeId === 'start') {
+          const started = await startWorkflowRun(deps, { tenantId: ctx.tenantId, workflowId: leaf, ...(ctx.actingUserId ? { metadata: { actingUserId: ctx.actingUserId } } : {}) });
+          if (started) look.started = bareRunId(started);
+        }
+        looks.push(look);
+        return { status: 'success', outputs: { output: null } };
+      },
+    });
+    const { tenantId, writer, writerId, writer2, writer2Id, wideKey, wideSubject } = await wideKeyScene({ typeId });
+    mineId = (await createCanvasForTenant(tenantId, { canvasTypeId: 'doc', initialState: { a: 1 }, ownerSubject: { kind: 'user', id: writerId } })).canvasId;
+    expect((await writer.post(W, { workflowId: leaf, nodes: [{ nodeId: 'leaf', typeId }], edges: [] })).status).toBe(201);
+    const made = await wideKey.post(W, {
+      workflowId: both,
+      nodes: [{ nodeId: 'gate', typeId: 'core.conversationGate', config: { prompt: 'x' } }, { nodeId: 'start', typeId }, { nodeId: 'nested', typeId: 'core.subWorkflow', config: { workflowId: leaf } }],
+      edges: [{ edgeId: 'e1', sourceNodeId: 'gate', targetNodeId: 'start' }, { edgeId: 'e2', sourceNodeId: 'start', targetNodeId: 'nested' }],
+    });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    const atGate = async (): Promise<string> => {
+      const runId = await startWorkflowRun(deps, { tenantId, workflowId: both, inputs: { provider: 'mock', model: 'mock-1' }, metadata: { actingUserId: writerId } });
+      if (!runId) throw new Error('no run started');
+      await vi.waitFor(async () => expect((await deps.storage.getRun(bareRunId(runId)))?.status).toMatch(/^waiting/), { timeout: 20_000 });
+      return bareRunId(runId);
+    };
+    const stored = async (runId: string) => {
+      const metadata = (await deps.storage.getRun(runId))?.metadata;
+      return { actor: metadata?.actingUserId, keys: runLimitsOf(metadata)?.keys, marked: metadata?.[STARTED_BY_OTHER_KEY] === true };
+    };
+
+    // The run acts as the key. Its person closing their own gate still adds no mark.
+    for (const [closer, marked] of [[writer, false], [writer2, true]] as const) {
+      const runId = await atGate();
+      looks.length = 0;
+      const closed = await closer.post(onRun(tenantId, runId, '/interrupts/gate'), { resumeValue: { operation: 'close', outcome: 'go' } });
+      expect(closed.status, JSON.stringify(closed.body)).toBe(200);
+      await vi.waitFor(async () => expect((await deps.storage.getRun(runId))?.status).toBe('completed'), { timeout: 20_000 });
+      const started = looks.find((l) => l.runId === runId)?.started;
+      if (!started) throw new Error('the step started no run');
+      await vi.waitFor(() => expect(looks.map((l) => l.runId)).toContain(started), { timeout: 20_000 });
+      // The step, the run it started, and the nested workflow. The key is nobody's private
+      // reader, so the person's own canvas stays closed with and without the mark.
+      expect(looks).toHaveLength(3);
+      for (const l of looks) expect(l, marked ? 'a colleague closed the gate' : 'its person closed the gate').toMatchObject({ actor: wideSubject, limited: true, marked, mine: false });
+      for (const l of looks) expect(await stored(l.runId)).toEqual({ actor: wideSubject, keys: [wideSubject], marked });
+      if (!marked) continue;
+      // A fork keeps the limits whoever makes it; only somebody else's fork drops the mark.
+      for (const [who, keeps] of [[writer, true], [writer2, false]] as const) {
+        const fork = await who.post(onRun(tenantId, runId, ':fork'), { mode: 'branch', fromSeq: 0 });
+        expect(fork.status, JSON.stringify(fork.body)).toBe(201);
+        expect(await stored(bareRunId(fork.body.runId!))).toEqual({ actor: wideSubject, keys: [wideSubject], marked: keeps });
+      }
+    }
+
+    // One turn: the person's own message is theirs, a colleague's is not; the limits hold in both.
+    let turn: { marked: boolean; limited: boolean } | undefined;
+    registerExchangeObserver({ id: 'test.adr0787-both', afterExchange: () => { turn = { marked: inRunStartedByOther(), limited: currentRunLimits() !== undefined }; } });
+    const runId = await atGate();
+    const [gate] = await deps.storage.listOpenInterrupts(runId);
+    if (!gate) throw new Error('the gate never opened');
+    for (const [person, marked] of [[writerId, false], [writer2Id, true]] as const) {
+      turn = undefined;
+      await handleConversationResolve(deps.storage, gate, { operation: 'exchange', turn: { content: 'hi' } }, async () => undefined, { callerPrincipal: person, callerUserId: person, callerSpellings: [person] });
+      expect(turn).toEqual({ marked, limited: true });
+    }
+  });
+
   it('a live room\'s save keeps the key another instance recorded', async () => {
     const { tenantId, writer, workflowId, subject } = await scene();
     const roomId = workflowRoomId(workflowId);
@@ -1283,6 +2391,86 @@ describe('ADR 0787 note 2026-12-26 — a workflow runs with the limits of whoeve
     }
     expect(calls, 'the scan still finds the calls').toBeGreaterThan(25);
     expect(silent).toEqual([]);
+  });
+
+  it('in a personal workspace the owner narrows nothing and a member narrows to their own role: started, child and forked runs', async () => {
+    interface Asked { runId: string; actor: string | undefined; readA: boolean; writeA: boolean; readB: boolean; union: boolean }
+    const asked: Asked[] = [];
+    getNodeRegistry().register({
+      typeId: 'test.asks-in-two-clients',
+      version: '1.0.0',
+      async execute(ctx) {
+        const may = async (org: unknown, scope: 'workspace:read' | 'workspace:write') => ctx.actingUserId !== undefined && await holds(assertOrgScope(ctx.tenantId, ctx.actingUserId, String(org), scope));
+        asked.push({
+          runId: ctx.runId,
+          actor: ctx.actingUserId,
+          readA: await may(ctx.config?.a, 'workspace:read'),
+          writeA: await may(ctx.config?.a, 'workspace:write'),
+          readB: await may(ctx.config?.b, 'workspace:read'),
+          union: ctx.actingUserId !== undefined && (await resolveTenantLevelScopes(ctx.tenantId, ctx.actingUserId)).scopes.includes('workspace:write'),
+        });
+        return { status: 'success', outputs: {} };
+      },
+    });
+    /** The answer of the one run `start` leads to. */
+    const answer = async (start: () => Promise<unknown>): Promise<Asked> => {
+      const before = asked.length;
+      const started = await start();
+      for (let i = 0; i < 400 && asked.length === before; i++) await new Promise((r) => setTimeout(r, 10));
+      expect(asked.length, `one run asked: ${JSON.stringify(started)}`).toBe(before + 1);
+      return asked[before]!;
+    };
+    const OWNER = { readA: true, writeA: true, readB: true, union: true };
+    const MEMBER = { readA: true, writeA: false, readB: false, union: false };
+
+    // Someone's own workspace, with no member row for them, and a viewer of its first client.
+    const home = `user:${uniq('home')}`;
+    const principalId = `oidc:${uniq('person')}`;
+    const { userId: owner } = await resolveCanonicalUserForTenant({ homeTenant: home, principalId, source: 'oidc' });
+    const a = (await createOrg({ tenantId: home, createdBy: owner, name: 'A' })).orgId;
+    const b = (await createOrg({ tenantId: home, createdBy: owner, name: 'B' })).orgId;
+    const guestPrincipal = `oidc:${uniq('guest')}`;
+    const guest = userIdFor(home, guestPrincipal);
+    for (const orgId of [home, a]) await createMember({ orgId, tenantId: home, displayName: 'Guest', subject: guest, roles: ['viewer'] });
+
+    // The owner's key writes the workflow, and one that starts it.
+    const own = await issueApiKey({ tenantId: home, name: 'own', createdBy: owner, scopes: ['*'] });
+    const subject = `apikey:${own.key.keyId}`;
+    const [byKey, parent, byPerson] = [uniq('asks'), uniq('parent'), uniq('person-asks')];
+    const asks = (workflowId: string) => ({ workflowId, metadata: { name: 'asks' }, edges: [], nodes: [{ nodeId: 'a', typeId: 'test.asks-in-two-clients', config: { a, b } }] });
+    const save = async (c: Client, body: unknown): Promise<void> => {
+      const r = await c.post(W, body);
+      expect(r.status, JSON.stringify(r.body)).toBe(201);
+    };
+    await save(keyClient(own.token), asks(byKey));
+    await save(keyClient(own.token), { workflowId: parent, metadata: { name: 'p' }, edges: [], nodes: [{ nodeId: 'a', typeId: 'core.subWorkflow', config: { workflowId: byKey } }] });
+    const start = (workflowId: string, person: string, startedBy?: string) => () =>
+      startWorkflowRun(deps, { tenantId: home, workflowId, metadata: { actingUserId: person }, ...(startedBy ? { startedBy } : {}) });
+
+    for (const [person, want] of [[owner, OWNER], [guest, MEMBER]] as const) {
+      expect(await answer(start(byKey, person)), `started for ${person}`).toMatchObject({ ...want, actor: subject });
+      expect(await answer(start(parent, person)), `child of a run for ${person}`).toMatchObject({ ...want, actor: subject });
+    }
+    expect(await answer(start(byKey, 'user:nobody-here')), 'someone with no role there').toMatchObject({ readA: false, writeA: false, readB: false, union: false });
+
+    // The owner signs in first: the test login makes the first arrival the workspace's founder.
+    const me = client();
+    expect((await me.post('/host/openwop-app/test/login', { subject: principalId, tenantId: home })).body.user?.userId).toBe(owner);
+    const them = client();
+    expect((await them.post('/host/openwop-app/test/login', { subject: guestPrincipal, tenantId: home, sharedWorkspace: true })).body.user?.userId).toBe(guest);
+    const { runId } = await answer(start(byKey, guest));
+    const fork = (c: Client) => async () => {
+      const r = await c.post(`/runs/${home}~2F${runId}:fork`, { mode: 'replay', fromSeq: 0 });
+      expect(r.status, JSON.stringify(r.body)).toBe(201);
+      return r.body;
+    };
+    expect(await answer(fork(them)), 'the member forks it').toMatchObject({ ...MEMBER, actor: subject });
+    expect(await answer(fork(me)), 'the owner forks it: their own rights count, not the member\'s').toMatchObject({ ...OWNER, actor: subject });
+
+    // The other way round: a member's key starts what the owner wrote.
+    const theirs = await issueApiKey({ tenantId: home, name: 'theirs', createdBy: guest, scopes: ['*'] });
+    await save(me, asks(byPerson));
+    expect(await answer(start(byPerson, owner, `apikey:${theirs.key.keyId}`)), 'the member\'s key, for the owner').toMatchObject({ ...MEMBER, actor: `apikey:${theirs.key.keyId}` });
   });
 
   it('outside a limited run nobody\'s rights move', async () => {

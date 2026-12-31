@@ -64,7 +64,7 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { signSession, COOKIE_TTL_SECONDS } from '../src/middleware/cookieSession.js';
 import { createCustomRole, createMember, createOrg, createWorkspace } from '../src/host/accessControlService.js';
 import { upsertFromPrincipal } from '../src/features/users/usersService.js';
-import { createBrief } from '../src/features/campaign-brief/briefService.js';
+import { createBrief, setKernel, updateBrief } from '../src/features/campaign-brief/briefService.js';
 import { claimChannelRetry, ensureDraftCampaign, getCampaign, recordChannelOutcome, releaseChannelRetry, updateCampaignStatus } from '../src/features/campaign-orchestration/campaignService.js';
 import { readCampaignRunTag, stampCampaignRun } from '../src/features/campaign-orchestration/campaignRunTag.js';
 import type { MarketingCampaign } from '../src/features/campaign-orchestration/types.js';
@@ -137,6 +137,12 @@ async function channelRun(c: MarketingCampaign, status: RunRecord['status'], err
   if (status !== 'running') await storage.updateRun(run.runId, { status, ...(error ? { error } : {}) });
   await recordChannelOutcome(TENANT, c.id, 'email_sequence', { runId: run.runId, state: 'awaiting-review' });
   return run.runId;
+}
+/** The email channel as approved by `runId`, whose draft was made from the core `kernelAt`. */
+async function setEntry(c: MarketingCampaign, runId: string, kernelAt: string): Promise<void> {
+  // A record keeps the core of the run's FIRST record, so another run's comes between.
+  await recordChannelOutcome(TENANT, c.id, 'email_sequence', { runId: 'r-between', state: 'drafting' });
+  await recordChannelOutcome(TENANT, c.id, 'email_sequence', { runId, state: 'approved', kernelAt });
 }
 const REJECTED = { code: 'approval_rejected', message: 'Rejected.' };
 const entryOf = async (c: MarketingCampaign) => (await getCampaign(TENANT, c.id))?.channelState?.email_sequence;
@@ -492,6 +498,52 @@ describe('AGT-03 — retry one ended channel', () => {
     const run = await storage.getRun(r.body.runId);
     expect(run?.inputs).toEqual({ briefId: c.briefId, refineOp: 'more-like-this', priorDraft: { channel: 'email_sequence', emails: [draft.emails[1]] } });
     expect(run?.metadata).toMatchObject({ retryRefineOp: 'more-like-this', retryItemPath: 'emails[1]', retryOfRun: ended });
+  });
+
+  it('13. ADR 1274 D3: an approved channel is run again only when its draft is out of date, its run is over and the campaign is a draft', async () => {
+    const kernel = (generatedAt: string) => ({ headline: 'H', supportingStatement: 'S', proofPoints: ['P'], primaryCta: 'C', secondaryCta: '', tone: 't', channelTones: {}, sourceDocIds: [], generatedAt });
+    /** An approved channel drafted from the core the brief holds; `renew` then gives the brief a new one. */
+    const approvedChannel = async (runStatus: RunRecord['status'], renew: boolean): Promise<{ c: MarketingCampaign; runId: string }> => {
+      const c = await campaignIn(orgA);
+      const first = await setKernel(TENANT, c.briefId, kernel('2026-12-20T10:00:00.000Z'));
+      const runId = await channelRun(c, runStatus);
+      await setEntry(c, runId, first!.kernel!.generatedAt);
+      if (renew) await setKernel(TENANT, c.briefId, kernel('2026-12-21T10:00:00.000Z'));
+      return { c, runId };
+    };
+    const refusedUnchanged = async (c: MarketingCampaign, body?: unknown): Promise<void> => {
+      const before = await entryOf(c);
+      const r = await call<Refusal>(editorCookie, 'POST', retryPath(c.id, 'email_sequence'), body);
+      expect([r.status, r.body.details?.reason]).toEqual([409, 'not_retryable']);
+      expect(await entryOf(c)).toEqual(before);
+    };
+    const offered = async (c: MarketingCampaign): Promise<unknown> =>
+      (await call<{ progress: { detail: { channelRuns: { value: { redraftable?: string[] } } } } }>(editorCookie, 'GET', `${ORCH}/campaigns/${c.id}/progress`)).body.progress.detail.channelRuns.value.redraftable;
+
+    await refusedUnchanged((await approvedChannel('completed', false)).c); // up to date
+    const going = (await approvedChannel('running', true)).c; // its run is not over
+    expect(await offered(going)).toBeUndefined();
+    await refusedUnchanged(going);
+    const live = (await approvedChannel('completed', true)).c;
+    await updateCampaignStatus(TENANT, live.id, 'active');
+    expect(await offered(live)).toBeUndefined();
+    await refusedUnchanged(live);
+    const noCurrentCore = (await approvedChannel('completed', true)).c;
+    await updateBrief(TENANT, noCurrentCore.briefId, { status: 'confirmed' }, adminUser);
+    expect((await updateBrief(TENANT, noCurrentCore.briefId, { objective: 'Changed' }, adminUser))?.kernelStale).toBe(true);
+    await refusedUnchanged(noCurrentCore);
+
+    const { c, runId } = await approvedChannel('completed', true);
+    expect(await offered(c)).toEqual(['email_sequence']);
+    await refusedUnchanged(c, { refineOp: 'more-like-this', itemPath: 'emails[0]' });
+    expect((await call(noRunsCookie, 'POST', retryPath(c.id, 'email_sequence'))).status).toBe(403);
+    const r = await call<Started>(editorCookie, 'POST', retryPath(c.id, 'email_sequence'));
+    expect(r.status, JSON.stringify(r.body)).toBe(201);
+    expect(r.body.replaced).toEqual({ runId, how: 'out-of-date' });
+    expect((await entryOf(c))?.runId).toBe(r.body.runId);
+    expect((await entryOf(c))?.state).not.toBe('approved');
+    expect((await storage.getRun(r.body.runId))?.metadata?.retryOfRun).toBe(runId);
+    expect((await storage.getRun(runId))?.status).toBe('completed');
   });
 
   it('5. a claim is won only against the ended run, and is given back only while it is still that claim\'s', async () => {

@@ -398,6 +398,39 @@ are gated and `rollingSafe: false`.
 > - The "77 runnable rows" sentence above is therefore now 88. The finding is
 >   unchanged: no ratchet in the inventory is vacuous.
 
+> **ADDED 2026-12-29 — the two `pgvector-*-live` rows now have green controls
+> and red runs.** Both were re-run through `scripts/break-it.mjs` on local
+> PostgreSQL 15.20 + pgvector 0.8.7, runner `claude-session-63927b55`:
+> - `pgvector-embedder-identity-live` at `a4443eab5`: the unpatched file
+>   passed (9/9), and the named case went red under its patch.
+> - `pgvector-hnsw-live` at `2c9b64f1f`: the unpatched file passed, and both
+>   named cases went red under its patch.
+>
+> Their `open: control-red` notes are removed. The "second builder backs off"
+> failure both notes named no longer reproduces; between `d4464acef` and these
+> runs, `1f36dede1` changed how the adapter finds its own indexes, which is the
+> likely reason, not measured here.
+>
+> **The HNSW recall flake was the test's random data, not the index.** The
+> recall case built its data and queries from `Math.random()`, so each run
+> measured a different set. MEASURED unseeded: 0.934 and 0.940 in the full file
+> (the second also failed), while the same case alone passed at ef_search 100,
+> 200 and 400. `2c9b64f1f` seeds the rows, the centres and the queries
+> (`setseed` plus a mulberry32 for the queries). The HNSW build still has its
+> own randomness, so recall still varies by build: seeded, it read 0.954 to
+> 0.994 over ten builds at the default ef_search 100, and 0.970 to 0.998 at
+> 200, which is no better. The 0.95 floor and the default are unchanged; the
+> lowest seeded build is 0.004 above the floor, which the test's comment
+> records.
+>
+> **No row is `control-red` or `pending-run` any more.** The nine rows added
+> to the inventory since the last pass ran in one batch on 2026-12-29: all nine
+> went `red` under their sabotage (data health, the two KV columns, worker job
+> names, both approval-authority rows, the teardown drift guard, the
+> qualification table and the upgrade fixtures). Every inventory row now has a
+> red run on this branch. The A+ exit test's first line still needs those runs
+> at a commit on `main`, and the grader's re-run (D7).
+
 ## A+ exit test
 
 1. Every inventory ratchet has a `red` ledger row at a commit on `main`, run by

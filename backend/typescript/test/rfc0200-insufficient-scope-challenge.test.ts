@@ -9,16 +9,15 @@
  * while the body stays `forbidden` (§B.4) and no status changes (§B.3).
  *
  * Enforcement (`OPENWOP_AUTHORIZATION_ENFORCEMENT`) is read per call, so it is
- * switched on here without rebuilding the app. The low-scope key is a
- * NON-wildcard env bearer with no membership: it resolves to zero scopes and is
- * refused fail-closed. Its 8-char prefix is distinct from `dev-token` because env
- * bearers are identified by `bearer:<first 8 chars>`.
+ * switched on here without rebuilding the app. The low-scope credential is an
+ * `owk_` key that declares `runs:read` only.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
 
-const LOW = 'lowscope-key-0200';
+const OPERATOR = 'operator-key-0200';
+let LOW = '';
 let server: Server;
 let base = '';
 const saved: Record<string, string | undefined> = {};
@@ -27,11 +26,14 @@ beforeAll(async () => {
   for (const k of ['OPENWOP_STORAGE_DSN', 'OPENWOP_AUTH_DISABLE_COOKIES', 'OPENWOP_API_KEYS', 'OPENWOP_AUTHORIZATION_ENFORCEMENT']) saved[k] = process.env[k];
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
   process.env.OPENWOP_AUTH_DISABLE_COOKIES = 'true';
-  process.env.OPENWOP_API_KEYS = `dev-token:*,${LOW}:tenant-lowscope`;
+  process.env.OPENWOP_API_KEYS = `dev-token:*,${OPERATOR}:tenant-lowscope`;
   const { createApp } = await import('../src/index.js');
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
   server = await new Promise<Server>((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const { issueApiKey } = await import('../src/features/developer-keys/apiKeyService.js');
+  const { envKeyPrincipalId } = await import('../src/middleware/envKeyPrincipal.js');
+  LOW = (await issueApiKey({ tenantId: 'tenant-lowscope', name: 'low', createdBy: envKeyPrincipalId(OPERATOR), scopes: ['runs:read'] })).token;
   process.env.OPENWOP_AUTHORIZATION_ENFORCEMENT = 'true';
 }, 120_000);
 
@@ -50,7 +52,7 @@ const createRun = (key: string): Promise<Response> =>
 describe('RFC 0200 §B.1 — the insufficient-scope challenge', () => {
   it('a credential lacking runs:create gets 403 with Bearer error="insufficient_scope", scope="runs:create"', async () => {
     const r = await createRun(LOW);
-    expect(r.status, 'fail-closed: no membership ⇒ no scope').toBe(403);
+    expect(r.status, 'the key does not declare runs:create').toBe(403);
     const challenge = r.headers.get('www-authenticate') ?? '';
     expect(challenge).toMatch(/^Bearer\b/);
     expect(challenge).toMatch(/error="insufficient_scope"/);

@@ -1,5 +1,6 @@
 /**
- * ADR 1279 (Campaign Studio BEH-09) — the click map drawn on the layout visitors saw.
+ * ADR 1279 (Campaign Studio BEH-09) — a heat map drawn on the layout visitors saw: the
+ * clicks, and (ADR 0951 P5, BEH-02) how far they scrolled and which sections held them.
  *
  * The chosen page version's own sections, read from the CMS history, rendered by the
  * same public renderer the site uses, at the width of the device being looked at, and
@@ -11,7 +12,8 @@
  * It is a re-render, not a screenshot: fonts, images still loading and content that
  * depends on the visitor can place things a little differently from what a visitor saw,
  * so the caption says the layout is approximate. A version the page no longer stores,
- * or one that cannot be read, falls back to the plain grid with a note.
+ * or one that cannot be read, falls back to the plain figure with a note. An overlay that
+ * needs to know where each section landed (attention) is a function of the measured places.
  *
  * Lazy (own chunk): the section renderer is large and only this view needs it here.
  */
@@ -21,27 +23,43 @@ import { InlineState } from '../../ui/InlineState.js';
 import { RenderSections } from '../cms/SectionRenderer.js';
 import { getVersion, type Section } from '../cms/cmsClient.js';
 import type { HeatDevice } from './analyticsClient.js';
+import type { HeatMode } from './heatLink.js';
+import type { SectionBox } from './HeatOverlays.js';
 
 /** The page width each device class is drawn at (the middle of its range on the site). */
 export const LAYOUT_WIDTH: Record<HeatDevice, number> = { all: 1280, desktop: 1280, tablet: 820, mobile: 390 };
 
+const CAPTION = { clicks: 'heatLayoutCaption', scroll: 'heatLayoutScrollCaption', attention: 'heatLayoutAttentionCaption' } as const;
+const UNREADABLE = { clicks: 'heatLayoutUnreadable', scroll: 'heatLayoutUnreadableScroll', attention: 'heatLayoutUnreadableTable' } as const;
+
+/** Where each section landed on the drawn page, as shares of its height. */
+function sectionBoxes(page: HTMLElement): SectionBox[] {
+  const whole = page.getBoundingClientRect();
+  if (whole.height <= 0) return [];
+  return [...page.querySelectorAll<HTMLElement>('[data-owx-section]')].map((el) => {
+    const r = el.getBoundingClientRect();
+    return { id: el.dataset.owxSection ?? '', top: (r.top - whole.top) / whole.height, height: r.height / whole.height };
+  });
+}
+
 type Load = { kind: 'loading' } | { kind: 'failed' } | { kind: 'ready'; sections: Section[] };
 
-export function HeatLayout({ orgId, cmsPageId, versionId, device, overlay, plain }: {
+export function HeatLayout({ orgId, cmsPageId, versionId, device, mode, overlay, plain }: {
   orgId: string;
   cmsPageId: string;
   versionId: string;
   device: HeatDevice;
-  /** The click grid, drawn over the layout. */
-  overlay: ReactNode;
-  /** The plain grid, shown while the layout loads or when it cannot be read. */
+  mode: HeatMode;
+  /** What is drawn over the layout. */
+  overlay: ReactNode | ((sections: readonly SectionBox[]) => ReactNode);
+  /** The figure without a layout, shown while it loads or when it cannot be read. */
   plain: ReactNode;
 }): JSX.Element {
   const { t } = useTranslation('analytics');
   const [load, setLoad] = useState<Load>({ kind: 'loading' });
   const frame = useRef<HTMLDivElement>(null);
   const pageRef = useRef<HTMLDivElement>(null);
-  const [fit, setFit] = useState<{ scale: number; height: number } | null>(null);
+  const [fit, setFit] = useState<{ scale: number; height: number; sections: SectionBox[] } | null>(null);
   const width = LAYOUT_WIDTH[device];
 
   useEffect(() => {
@@ -62,7 +80,7 @@ export function HeatLayout({ orgId, cmsPageId, versionId, device, overlay, plain
       const box = frame.current; const page = pageRef.current;
       if (!box || !page) return;
       const scale = Math.min(1, (box.clientWidth || width) / width);
-      setFit({ scale, height: Math.ceil(page.scrollHeight * scale) });
+      setFit({ scale, height: Math.ceil(page.scrollHeight * scale), sections: sectionBoxes(page) });
     };
     measure();
     if (typeof ResizeObserver === 'undefined' || !frame.current) return;
@@ -75,7 +93,7 @@ export function HeatLayout({ orgId, cmsPageId, versionId, device, overlay, plain
   if (load.kind === 'failed') {
     return (
       <div className="u-flex u-flex-col u-gap-1" data-testid="heat-layout-failed">
-        <p className="u-m-0 u-fs-12 muted">{t('heatLayoutUnreadable')}</p>
+        <p className="u-m-0 u-fs-12 muted">{t(UNREADABLE[mode])}</p>
         {plain}
       </div>
     );
@@ -100,9 +118,9 @@ export function HeatLayout({ orgId, cmsPageId, versionId, device, overlay, plain
         >
           <RenderSections sections={load.sections} mode="public" />
         </div>
-        <div className="heatmap-layout-overlay">{overlay}</div>
+        <div className="heatmap-layout-overlay">{typeof overlay === 'function' ? overlay(fit?.sections ?? []) : overlay}</div>
       </div>
-      <figcaption className="u-fs-12 muted">{t('heatLayoutCaption', { width })}</figcaption>
+      <figcaption className="u-fs-12 muted">{t(CAPTION[mode], { width })}</figcaption>
     </figure>
   );
 }

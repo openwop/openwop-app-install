@@ -50,9 +50,10 @@ describe('ADR 1037 — column item fields', () => {
     expect(colsOf(d)[0]!.frameUrl).toBeUndefined();
   });
   it('bounds the alt and the address, and refuses an unsafe token', () => {
-    const d = data('columns', { layout: 'bento', columns: [{ title: 'A', text: 'B', imageToken: 'tok_1', alt: 'a'.repeat(500), frameUrl: 'x'.repeat(500) }] });
-    expect(colsOf(d)[0]!.alt).toHaveLength(200);
-    expect(colsOf(d)[0]!.frameUrl).toHaveLength(120);
+    const long = (over: object): unknown => data('columns', { layout: 'bento', columns: [{ title: 'A', text: 'B', imageToken: 'tok_1', alt: 'A', ...over }] });
+    expect(colsOf(long({ alt: 'a'.repeat(200), frameUrl: 'x'.repeat(120) }) as Record<string, unknown>)[0]).toMatchObject({ alt: 'a'.repeat(200), frameUrl: 'x'.repeat(120) });
+    expect(() => long({ alt: 'a'.repeat(201) })).toThrow(/at most 200/);
+    expect(() => long({ frameUrl: 'x'.repeat(121) })).toThrow(/at most 120/);
     const bad = data('columns', { layout: 'bento', columns: [{ title: 'A', text: 'B', imageToken: 'tok"><script>', alt: 'A' }] });
     expect(colsOf(bad)[0]!.imageToken).toBeUndefined();
   });

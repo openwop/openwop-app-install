@@ -56,6 +56,10 @@ export const brand: BrandConfig = {
     env.VITE_BRAND_FOOTER_TEXT as string | undefined,
     BRAND_DEFAULTS.footerText,
   ),
+  appFooterText: coalesce(
+    env.VITE_BRAND_APP_FOOTER_TEXT as string | undefined,
+    BRAND_DEFAULTS.appFooterText,
+  ),
   assistantName: coalesce(
     env.VITE_BRAND_ASSISTANT_NAME as string | undefined,
     BRAND_DEFAULTS.assistantName,

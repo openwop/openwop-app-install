@@ -115,7 +115,7 @@ function PlaybookDetail({ playbook, nameOf }: { playbook: PlaybookSummary; nameO
 
   const act = useCallback(async (fn: () => Promise<unknown>, done: string) => {
     setNotice(null);
-    try { await fn(); setNotice({ kind: 'success', text: done }); } catch (e) { setNotice({ kind: 'error', text: errorText(e, t) }); }
+    try { const more = await fn(); setNotice({ kind: 'success', text: typeof more === 'string' && more ? `${done} ${more}` : done }); } catch (e) { setNotice({ kind: 'error', text: errorText(e, t) }); }
     refresh();
   }, [refresh, t]);
 
@@ -254,6 +254,9 @@ function PlanTable({ plan, nameOf }: { plan: TargetPlan[]; nameOf: (o: string) =
 
 function RolloutsSection({ rollouts, nameOf, act }: { rollouts: Rollout[]; nameOf: (o: string) => string; act: (fn: () => Promise<unknown>, done: string) => Promise<void> }): JSX.Element {
   const { t } = useTranslation('campaign-playbooks');
+  /** What was kept over a limit is said beside "upgraded", in the reader's language. */
+  const apply = async (rolloutId: string, orgId: string, overwrite: boolean): Promise<string> => (await applyTarget(rolloutId, orgId, overwrite))
+    .map((k) => t(k.reason === 'too_long' ? 'keptLongText' : 'keptPartOfList', { slot: k.slot, size: k.size, max: k.max, left: k.size - k.max })).join(' ');
   const [confirm, setConfirm] = useState<{ rolloutId: string; orgId: string } | null>(null);
   if (rollouts.length === 0) {
     return (
@@ -292,7 +295,7 @@ function RolloutsSection({ rollouts, nameOf, act }: { rollouts: Rollout[]; nameO
                     <span className={CLASS_CHIP[p.class]}>{t(`class_${p.class}`)}</span>
                     <span className="chip chip--muted">{t(`target_${st}`)}</span>
                     {r.status === 'approved' && st === 'pending' ? (
-                      <Button size="sm" onClick={() => (p.class === 'detached' ? setConfirm({ rolloutId: r.rolloutId, orgId: p.orgId }) : void act(() => applyTarget(r.rolloutId, p.orgId, false), t('applied')))}>{t('apply')}</Button>
+                      <Button size="sm" onClick={() => (p.class === 'detached' ? setConfirm({ rolloutId: r.rolloutId, orgId: p.orgId }) : void act(() => apply(r.rolloutId, p.orgId, false), t('applied')))}>{t('apply')}</Button>
                     ) : null}
                     {st === 'applied' ? (
                       <Button size="sm" variant="quiet" onClick={() => void act(() => rollbackTarget(r.rolloutId, p.orgId), t('rolledBack'))}>{t('rollback')}</Button>
@@ -310,7 +313,7 @@ function RolloutsSection({ rollouts, nameOf, act }: { rollouts: Rollout[]; nameO
           body={t('overwriteBody')}
           confirmLabel={t('overwriteConfirm')}
           danger
-          onConfirm={() => { const c = confirm; setConfirm(null); void act(() => applyTarget(c.rolloutId, c.orgId, true), t('applied')); }}
+          onConfirm={() => { const c = confirm; setConfirm(null); void act(() => apply(c.rolloutId, c.orgId, true), t('applied')); }}
           onCancel={() => setConfirm(null)}
         />
       ) : null}

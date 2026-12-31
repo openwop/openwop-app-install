@@ -292,6 +292,7 @@ describe('ADR 0955 D1 (J9) — every enrollment names its client', () => {
     const s = buildCampaignJourneysSurface({ tenantId: TENANT });
     for (const [verb, args] of [
       ['enroll', { journeyId: 'welcome', contactId: 'ct-abs' }],
+      ['checkEligibility', { contactId: 'ct-abs' }],
       ['checkChannelEligibility', { contactId: 'ct-abs', channel: 'sms' }],
       ['listEnrollments', {}],
     ] as const) {

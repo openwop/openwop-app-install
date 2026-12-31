@@ -27,11 +27,14 @@ import { isSuperadmin } from '../host/superadmin.js';
 import { planExemptScopeOfRequest, planExemptStampOf } from '../host/operatorPlanExemption.js';
 import { isOwnPersonalWorkspace } from '../host/requestSubject.js';
 import { requestRunReviewAccess } from '../host/runClientAccess.js';
+import { collabAboutOptions } from '../host/collabProposals.js';
+import { parseMessageAbout } from '../host/messageAbout.js';
 import { listReviews, getReview, type ReviewStatus, type ReviewAuthCtx } from '../host/reviewProjection.js';
 import { claimApproval, rejectApproval } from '../host/approvalDecision.js';
 import { requireApprovalRespond } from '../host/approvalDecideScope.js';
-import { requireInterruptAnswerScope, requireInterruptDecider, resolveAndResume, runControlAnswerer, reviewerOf, validateResumeValue } from './interrupts.js';
-import { callerHoldsTenantScope, deciderIdentityOf } from '../features/featureRoute.js';
+import { interruptReadCtx, requireInterruptAnswerScope, requireInterruptDecider, resolveAndResume, reviewerOf, validateResumeValue } from './interrupts.js';
+import { callerSpellingsIn, deciderIdentityOf } from '../features/featureRoute.js';
+import { actingHumanUserId } from '../features/users/usersGuards.js';
 import { requestSubjectV2 } from '../host/runOwner.js';
 import { isHumanSignInSubject } from '../host/autonomyPolicy/selfApproval.js';
 
@@ -51,15 +54,16 @@ export function authCtx(req: Request): ReviewAuthCtx {
     // READ gate (ADR 0862); the decide route's spelling is source-counted by assistant-decide-authority.test.ts.
     viewerExits: { isOperator: (req.principal?.tenants ?? []).includes('*'), isPersonalOwner: isOwnPersonalWorkspace(req) },
     runAccess: requestRunReviewAccess(req, tenantId), // ADR 1121 / 1133
+    memberUserId: () => actingHumanUserId(req), // ADR 1099 D13
   };
 }
 
 /** ADR 0778 D8 — the caller's decide authority, resolved ONCE per request, so
  *  each review can say whether THIS caller may decide it (`canDecide`). */
 async function withDecider(req: Request, ctx: ReviewAuthCtx): Promise<ReviewAuthCtx> {
-  const reviewer = await reviewerOf(req);
-  const holdsRespond = await callerHoldsTenantScope(req, ctx.tenantId, 'approvals:respond');
-  return { ...ctx, decider: { holdsRespond, answersRun: runControlAnswerer(req, ctx.tenantId), ...('subjectRef' in reviewer ? { reviewerRef: reviewer.subjectRef } : {}) } };
+  // #4543 — the same context decides `canDecide` and what each review may show.
+  // Its decider carries ADR 0778 D2's `answersRun` for refinements and cancellations.
+  return { ...ctx, ...(await interruptReadCtx(req, ctx.tenantId)) };
 }
 
 function noteOf(req: Request): string | undefined {
@@ -104,6 +108,20 @@ export function registerReviewRoutes(app: Express, deps: Deps): void {
     }
   });
 
+  // ADR 1099 D13 — the items a member may link a client's message to while approving.
+  app.get('/host/openwop-app/reviews/:reviewId/about-options', async (req, res, next) => {
+    try {
+      await requireProtocolScope(req, 'runs:read');
+      const ctx = authCtx(req);
+      const review = await getReview(storage, ctx, req.params.reviewId);
+      if (!review?.approvalId || !review.collabProposal) throw new OpenwopError('not_found', 'Review not found.', 404, { reviewId: req.params.reviewId });
+      const found = await collabAboutOptions(ctx.tenantId, review.approvalId, { subjectRef: ctx.subjectRef, userId: await actingHumanUserId(req) }, typeof req.query.q === 'string' ? req.query.q : undefined);
+      res.status(200).json(found);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Decide. The review must be visible (else 404, no existence leak) AND offer the
   // requested action (derived from the source record); then dispatch to the owner.
   app.post('/host/openwop-app/reviews/:reviewId/actions/:action', async (req, res, next) => {
@@ -141,7 +159,10 @@ export function registerReviewRoutes(app: Express, deps: Deps): void {
         // ADR 0862 D1 — the assistant-action sibling (a different hash over a different object).
         const contentHash = (req.body as { expectedContentHash?: unknown } | undefined)?.expectedContentHash;
         const changeSetHash = (req.body as { expectedChangeSetHash?: unknown } | undefined)?.expectedChangeSetHash;
-        const decideCtx = { tenantId: ctx.tenantId, decider, ...(noteOf(req) !== undefined ? { note: noteOf(req) } : {}), ...(typeof bodyHash === 'string' && bodyHash.trim().length > 0 ? { expectedDefinitionHash: bodyHash.trim() } : {}), ...(typeof contentHash === 'string' && contentHash.trim().length > 0 ? { expectedContentHash: contentHash.trim() } : {}), ...(typeof changeSetHash === 'string' && changeSetHash.trim().length > 0 ? { expectedChangeSetHash: changeSetHash.trim() } : {}), ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}), ...(planExemptStampOf(req) ? { decidedByPlanExemption: planExemptScopeOfRequest(req, ctx.tenantId) } : {}), ...(req.principal?.tenants?.includes('*') ? { decidedByWildcardOperator: true } : {}), ...(isOwnPersonalWorkspace(req) ? { decidedByPersonalOwner: true } : {}), ...(isHumanSignInSubject(requestSubjectV2(req, ctx.tenantId)) ? { decidedByHumanSession: true } : {}) };
+        // ADR 1099 D13 — `about` on an approve: the item the member chose, or null for none.
+        const rawAbout = action === 'approve' && review.collabProposal ? (req.body as { about?: unknown } | undefined)?.about : undefined;
+        const aboutChoice = rawAbout === undefined ? undefined : { about: parseMessageAbout(rawAbout) ?? null, userId: await actingHumanUserId(req) };
+        const decideCtx = { tenantId: ctx.tenantId, decider, ...(aboutChoice ? { aboutChoice } : {}), startedBySpellings: await callerSpellingsIn(req, ctx.tenantId), ...(noteOf(req) !== undefined ? { note: noteOf(req) } : {}), ...(typeof bodyHash === 'string' && bodyHash.trim().length > 0 ? { expectedDefinitionHash: bodyHash.trim() } : {}), ...(typeof contentHash === 'string' && contentHash.trim().length > 0 ? { expectedContentHash: contentHash.trim() } : {}), ...(typeof changeSetHash === 'string' && changeSetHash.trim().length > 0 ? { expectedChangeSetHash: changeSetHash.trim() } : {}), ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}), ...(planExemptStampOf(req) ? { decidedByPlanExemption: planExemptScopeOfRequest(req, ctx.tenantId) } : {}), ...(req.principal?.tenants?.includes('*') ? { decidedByWildcardOperator: true } : {}), ...(isOwnPersonalWorkspace(req) ? { decidedByPersonalOwner: true } : {}), ...(isHumanSignInSubject(requestSubjectV2(req, ctx.tenantId)) ? { decidedByHumanSession: true } : {}) };
         const result = action === 'approve'
           ? await claimApproval(deps, decideCtx, review.approvalId)
           : await rejectApproval(deps, decideCtx, review.approvalId);

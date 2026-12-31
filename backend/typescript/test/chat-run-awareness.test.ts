@@ -175,7 +175,59 @@ describe('ADR 0764 — digest rendering (pure)', () => {
   });
 });
 
+describe('#4543 — a run\'s outputs reach the model only when the person who sent the message may read them', () => {
+  it('in a shared chat: its starter and an admin get them, another participant gets the status', async () => {
+    const people: Record<'admin' | 'starter' | 'mate', { cookie: string; userId: string }> = { admin: { cookie: '', userId: '' }, starter: { cookie: '', userId: '' }, mate: { cookie: '', userId: '' } };
+    const as = async <T>(who: keyof typeof people, act: () => Promise<T>): Promise<T> => {
+      cookie = people[who].cookie;
+      try { return await act(); } finally { people[who].cookie = cookie; }
+    };
+    for (const who of ['admin', 'starter', 'mate'] as const) {
+      await as(who, async () => {
+        const r = await api<{ user: { userId: string } }>('/host/openwop-app/test/login', { method: 'POST', body: JSON.stringify({ email: `digest-${who}-${Date.now()}@acme.test` }) });
+        expect(r.status, JSON.stringify(r.body)).toBe(201);
+        people[who].userId = r.body.user.userId;
+      });
+    }
+    const W = '/host/openwop-app/workspaces';
+    const ws = await as('admin', async () => (await api<{ workspaceId: string }>(W, { method: 'POST', body: JSON.stringify({ name: `Digest ${Date.now()}` }) })).body.workspaceId);
+    const enter = async (): Promise<void> => { expect((await post(`${W}/${encodeURIComponent(ws)}/switch`, {})).status).toBe(200); };
+    await as('admin', async () => {
+      await enter();
+      for (const who of ['starter', 'mate'] as const) expect((await post(`/host/openwop-app/test/orgs/${encodeURIComponent(ws)}/members`, { displayName: who, subject: people[who].userId, roles: ['editor'] })).status).toBe(201);
+    });
+    await as('mate', enter);
+    const { runId, conv } = await as('starter', async () => {
+      await enter();
+      const made = await post(S, { title: 'Shared', participants: [`user:${people.admin.userId}`, `user:${people.mate.userId}`] });
+      expect(made.status, JSON.stringify(made.body)).toBe(201);
+      const id = await slugRun(made.body.sessionId, 'starter only');
+      await recordBubble(made.body.sessionId, id);
+      const c = await post('/runs', { workflowId: 'openwop-app.conversation', inputs: { provider: 'mock', model: 'mock-1' }, metadata: { chatSessionId: made.body.sessionId } });
+      expect((await waitFor(c.body.runId, (s) => s.startsWith('waiting'))).startsWith('waiting')).toBe(true);
+      return { runId: id, conv: c.body.runId };
+    });
+    const modelSaw = (who: keyof typeof people): Promise<string> => as(who, async () => {
+      resetMockPrograms();
+      programMock('', [{ content: 'Noted.' }]);
+      const say = () => post(`/runs/${conv}/interrupts/gate`, { resumeValue: { operation: 'exchange', turn: { content: 'And the run?' } } });
+      let ex = await say();
+      for (let i = 0; i < 50 && ex.status === 404; i++) { await new Promise((r) => setTimeout(r, 20)); ex = await say(); }
+      expect(ex.status, `${who}: ${JSON.stringify(ex.body)}`).toBe(200);
+      return (lastReceivedMessages('') ?? []).map((m) => m.content).join('\n');
+    });
+
+    const mate = await modelSaw('mate');
+    expect(mate, 'everyone in the chat still learns how it went').toContain(`[Workflow run ${bareRunId(runId)} — completed]`);
+    expect(mate).toContain('Only the person who started this run and workspace admins can read them.');
+    expect(mate).not.toContain('STARTER ONLY');
+    expect(await modelSaw('starter')).toContain('STARTER ONLY');
+    expect(await modelSaw('admin')).toContain('STARTER ONLY');
+  });
+});
+
 describe('ADR 0764 — resolveRunDigests against a real store', () => {
+  const mayReadPayload = async (): Promise<boolean> => true;
   const T = 'tenant-digests';
   const mkRun = (runId: string, over: Partial<RunRecord> = {}): RunRecord => ({
     runId, workflowId: 'wf.x', tenantId: T, status: 'failed', inputs: null, metadata: {}, configurable: {},
@@ -190,11 +242,11 @@ describe('ADR 0764 — resolveRunDigests against a real store', () => {
     const storage = await openStorage('memory://');
     await storage.insertRun(mkRun('r-erase', { status: 'failed' }));
     const refs = [{ runId: 'r-erase', ts: 1, source: 'turn' as const }];
-    const first = await resolveRunDigests(storage, { tenantId: T, refs });
+    const first = await resolveRunDigests(storage, { tenantId: T, refs, mayReadPayload });
     expect(first.get('r-erase')?.headline).toBe('[Workflow run r-erase — failed]');
     expect(first.get('r-erase')?.detail).toContain('it broke');
     await storage.deleteRun('r-erase');
-    const second = await resolveRunDigests(storage, { tenantId: T, refs });
+    const second = await resolveRunDigests(storage, { tenantId: T, refs, mayReadPayload });
     expect(second.get('r-erase')?.headline).toBe('[Workflow run r-erase — status unavailable]');
     expect(second.get('r-erase')?.detail).toBeUndefined();
   });
@@ -214,7 +266,7 @@ describe('ADR 0764 — resolveRunDigests against a real store', () => {
       refs.push({ runId: `foreign-${i}`, ts: 1000 + i, source: 'session' });
       refs.push({ runId: `ghost-${i}`, ts: 2000 + i, source: 'session' });
     }
-    const out = await resolveRunDigests(storage, { tenantId: T, chatSessionId: 'mine', refs });
+    const out = await resolveRunDigests(storage, { tenantId: T, chatSessionId: 'mine', refs, mayReadPayload });
     expect([...out.keys()].some((k) => k.startsWith('foreign-') || k.startsWith('ghost-'))).toBe(false);
     const newest = `own-${RUN_DIGEST_MAX_RUNS + 1}`;
     expect(out.get(newest)?.detail).toBeTruthy();

@@ -368,6 +368,8 @@
   --app-focus-ring-width: initial;      /* unset = 2px; floored at 2px by every rule */
   --app-focus-ring-offset: initial;     /* unset = 2px */
   --app-control-height: initial;        /* unset = 36px; floored at 24px by every rule */
+  --app-footer-font: initial;           /* unset = the mono: the signed-in app's footer line */
+  --app-footer-case: initial;           /* unset = uppercase */
 
   /* ── Material 3 app look (ADR 1267) — brand-facing, SET by default.
    * Unlike the block above, these carry the stock values: the signed-in app

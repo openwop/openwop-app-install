@@ -139,6 +139,7 @@ export function NotificationsPage(): JSX.Element {
   // ADR 1125 D4 (issue 5909) — the approval queue reports its own item count, so the
   // Needs-you count is the cards that tab shows: open requests plus the queue.
   const [queueCount, setQueueCount] = useState(0);
+  const [queueFailed, setQueueFailed] = useState(false);
   const { search } = useLocation();
 
   useEffect(() => { void refresh(); }, [refresh]);
@@ -492,13 +493,13 @@ export function NotificationsPage(): JSX.Element {
       {/* ADR 1125 D4 — the approval queue is the first section of Needs you. It stays
           mounted on every tab so its count is always in the band above. */}
       <div hidden={tab !== 'needs-you' || snoozedOnly}>
-        <NeedsYouInbox onResolved={() => void refresh()} focusApprovalId={deepLink.approvalId} onApprovalFocused={onApprovalFocused} onCountChange={setQueueCount} />
+        <NeedsYouInbox onResolved={() => void refresh()} focusApprovalId={deepLink.approvalId} onApprovalFocused={onApprovalFocused} onCountChange={setQueueCount} onReadFailed={setQueueFailed} />
       </div>
 
       {loading && filtered.length === 0 && (
         <StateCard loading icon={<InboxIcon size={28} />} title={t('loadingInbox')} />
       )}
-      {!loading && !(error && notifications.length === 0) && filtered.length === 0 && (tab !== 'needs-you' || queueCount === 0) && (
+      {!loading && !(error && notifications.length === 0) && filtered.length === 0 && (tab !== 'needs-you' || (queueCount === 0 && !queueFailed)) && (
         tab === 'archived' ? (
           <StateCard
             icon={<InboxIcon size={28} />}

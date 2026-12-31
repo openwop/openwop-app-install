@@ -881,6 +881,14 @@
           "json"
         ]
       },
+      "community.openflow3d.canvas.twin3d": {
+        "validated": true,
+        "registrationSource": "pack",
+        "validation": "open",
+        "export": [
+          "json"
+        ]
+      },
       "doc.board-agenda": {
         "validated": true,
         "registrationSource": "host",

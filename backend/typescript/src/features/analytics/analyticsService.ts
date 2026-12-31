@@ -406,30 +406,49 @@ export interface AnalyticsSummary {
   /** ADR 0018 CWV fold-in — real-user Core Web Vitals, the p75 per metric over
    *  client-measured (approximate) samples. Absent when no `web-vital` events. */
   vitals?: { metric: string; p75: number; rating: VitalRating; count: number }[];
-  /** ADR 1370 D4 — the three Core Web Vitals by page and device, most measured first,
-   *  at most ten. A metric with fewer than `PAGE_VITAL_MIN` visits is null: too few to
-   *  say anything about the page. */
-  pageVitals?: { path: string; device: string; visits: number; metrics: Record<'LCP' | 'INP' | 'CLS', { p75: number; rating: VitalRating } | null> }[];
 }
 
-const PAGE_VITAL_MIN = 50;
-const PAGE_VITALS = ['LCP', 'INP', 'CLS'] as const;
+export const PAGE_VITAL_MIN = 50;
 
 export type VitalRating = 'good' | 'needs-improvement' | 'poor';
 
 /** web.dev "good / needs-improvement" thresholds; a value at-or-below the first
  *  is good, at-or-below the second is needs-improvement, else poor. CLS is
  *  unitless ×1000-free; the rest are milliseconds. */
-const VITAL_THRESHOLDS: Record<string, [number, number]> = {
+export const VITAL_THRESHOLDS: Record<string, [number, number]> = {
   LCP: [2500, 4000], INP: [200, 500], CLS: [0.1, 0.25], TTFB: [800, 1800], FCP: [1800, 3000],
 };
-function rateVital(metric: string, value: number): VitalRating {
+export function rateVital(metric: string, value: number): VitalRating {
   const t = VITAL_THRESHOLDS[metric];
   if (!t) return 'needs-improvement';
   return value <= t[0] ? 'good' : value <= t[1] ? 'needs-improvement' : 'poor';
 }
+/** The readings of a `web-vital` event: one a visit, `{ LCP, INP, CLS, … }`, or one metric
+ *  a row, `{ metric, value }`, as older copies of the site script send them. The beacon is
+ *  public, so only known metrics count and each value is bounded. A value no browser can
+ *  measure is dropped: nothing is drawn, answered or fetched in no time. So is the CLS of an
+ *  older script, which said 0 wherever the browser could not measure it. */
+export function vitalReadings(e: Pick<AnalyticsEvent, 'props'>): Array<[metric: string, value: number]> {
+  const props = e.props ?? {};
+  const said: Array<[string, unknown]> = typeof props.metric === 'string' ? [[props.metric, props.value]] : Object.entries(props);
+  return said.flatMap(([metric, value]) => {
+    if (!Object.prototype.hasOwnProperty.call(VITAL_THRESHOLDS, metric) || typeof value !== 'number' || !Number.isFinite(value)) return [];
+    if (metric === 'CLS' ? value < 0 || isOldVital(e) : value <= 0) return [];
+    return [[metric, Math.min(metric === 'CLS' ? 100 : 900_000, value)] as [string, number]];
+  });
+}
+/** One metric a row: sent by a site script from before 2026-12-26. */
+export const isOldVital = (e: Pick<AnalyticsEvent, 'props'>): boolean => typeof e.props?.metric === 'string';
+export const isVitalEvent = (e: Pick<AnalyticsEvent, 'type' | 'name'>): boolean => e.type === 'event' && e.name === 'web-vital';
+
+/** Every kept row of one org since `sinceIso`, web vitals included. For the reports beside
+ *  the summary; an exit to a client projects what it needs. */
+export async function orgEventsSince(tenantId: string, orgId: string, sinceIso?: string): Promise<AnalyticsEvent[]> {
+  return (await events.listForTenantIndexed(tenantId)).filter((e) => e.orgId === orgId && (!sinceIso || e.ts >= sinceIso));
+}
+
 /** Nearest-rank 75th percentile (web.dev RUM convention — no interpolation). */
-function p75(values: number[]): number {
+export function p75(values: number[]): number {
   const s = [...values].sort((a, b) => a - b);
   return s[Math.max(0, Math.ceil(0.75 * s.length) - 1)] ?? 0;
 }
@@ -636,27 +655,18 @@ function computeSummary(all: AnalyticsEvent[]): AnalyticsSummary {
   const sessions = new Set<string>();
   let keyedRows = 0;
   const vitalSamples = new Map<string, number[]>(); // metric → client-measured values
-  const pageSamples = new Map<string, { path: string; device: string; byMetric: Map<string, number[]> }>();
   let webVitalCount = 0;
   for (const e of all) {
-    // CWV fold-in: a web-vital rides `type:'event'`, `name:'web-vital'`, props
-    // { metric, value } (rating derived here from p75, never ingested). It is
+    // CWV fold-in: a web-vital rides `type:'event'`, `name:'web-vital'`, its readings in
+    // props (rating derived here from p75, never ingested). It is
     // TELEMETRY, not a business event — do NOT inflate byType/sessions/topPaths.
     // The public beacon is unauthenticated, so ALLOWLIST the metric name (an open
     // namespace would let a client inflate `vitals[]` with junk keys) and CLAMP the
     // client-measured value (nearest-rank p75 resists outliers, but bound anyway).
-    if (e.type === 'event' && e.name === 'web-vital') {
+    if (isVitalEvent(e)) {
       webVitalCount += 1;
-      const metric = e.props?.metric; const value = e.props?.value;
-      if (typeof metric === 'string' && Object.prototype.hasOwnProperty.call(VITAL_THRESHOLDS, metric) && typeof value === 'number' && Number.isFinite(value)) {
-        const clamped = Math.max(0, Math.min(metric === 'CLS' ? 100 : 900_000, value));
-        (vitalSamples.get(metric) ?? vitalSamples.set(metric, []).get(metric)!).push(clamped);
-        if (e.path) {
-          const device = e.device ?? 'unknown';
-          const key = `${device} ${e.path}`;
-          const page = pageSamples.get(key) ?? pageSamples.set(key, { path: e.path, device, byMetric: new Map() }).get(key)!;
-          (page.byMetric.get(metric) ?? page.byMetric.set(metric, []).get(metric)!).push(clamped);
-        }
+      for (const [metric, value] of vitalReadings(e)) {
+        (vitalSamples.get(metric) ?? vitalSamples.set(metric, []).get(metric)!).push(value);
       }
       continue;
     }
@@ -680,17 +690,6 @@ function computeSummary(all: AnalyticsEvent[]): AnalyticsSummary {
   const vitals = [...vitalSamples.entries()]
     .map(([metric, values]) => { const v = p75(values); return { metric, p75: Math.round(v * 1000) / 1000, rating: rateVital(metric, v), count: values.length }; })
     .sort((a, b) => a.metric.localeCompare(b.metric));
-  const round = (v: number): number => Math.round(v * 1000) / 1000;
-  const pageVitals = [...pageSamples.values()]
-    .map(({ path, device, byMetric }) => {
-      const at = (metric: string): { p75: number; rating: VitalRating } | null => {
-        const values = byMetric.get(metric) ?? [];
-        const v = p75(values);
-        return values.length < PAGE_VITAL_MIN ? null : { p75: round(v), rating: rateVital(metric, v) };
-      };
-      return { path, device, visits: Math.max(...PAGE_VITALS.map((m) => byMetric.get(m)?.length ?? 0)), metrics: { LCP: at('LCP'), INP: at('INP'), CLS: at('CLS') } };
-    })
-    .sort((a, b) => b.visits - a.visits || a.path.localeCompare(b.path)).slice(0, 10);
   // `total` counts BUSINESS events only — web-vitals are telemetry (CWV-2).
   // ADR 0569 — daily uniques over the same business rows (web-vital telemetry
   // carries no hash relevance either way; excluded for consistency with total).
@@ -713,7 +712,6 @@ function computeSummary(all: AnalyticsEvent[]): AnalyticsSummary {
     // the org's full history, may set it.
     ...(uniques > 0 ? { uniqueVisitors: uniques } : {}),
     ...(vitals.length ? { vitals } : {}),
-    ...(pageVitals.length ? { pageVitals } : {}),
   };
 }
 
@@ -1090,4 +1088,11 @@ export async function pageBreakdown(tenantId: string, orgId: string, path: strin
     source: finish(dims.source), device: finish(dims.device), location: finish(dims.location),
     variant: finish(dims.variant), visitorType: finish(dims.visitorType),
   };
+}
+
+/** ADR 1227 P5 (PRV-7) — one export page of the analytics events, through the tenant index with
+ *  the tenant re-checked on every row. Read only. */
+export async function exportAnalyticsEventsPage(tenantId: string, after: string | undefined, limit: number): Promise<{ items: AnalyticsEvent[]; lastId?: string }> {
+  const got = await events.listForTenantIndexedPage(tenantId, { limit, ...(after !== undefined ? { afterId: after } : {}) });
+  return { items: got.items.filter((r) => r.tenantId === tenantId), ...(got.lastId ? { lastId: got.lastId } : {}) };
 }

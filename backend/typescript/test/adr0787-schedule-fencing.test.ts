@@ -36,7 +36,7 @@
  * single-line sabotage exists).
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openStorage } from '../src/storage/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import type { StartRunDeps } from '../src/host/runStarter.js';
@@ -241,6 +241,23 @@ describe('ADR 0787 D1 — the fence is the row', () => {
     expect(runs).toHaveLength(1);
     expect(runs[0]!.runId).toMatch(/^schedule-run-[0-9a-f]{32}$/);
     expect(runs[0]!.runId).toBe(scheduledRunId('t1', 'j-rewind', SLOT));
+  });
+
+  it('a time the clocks repeat runs once: a second pass on the same slot, and one an hour later, fire nothing', async () => {
+    // 01:00 in New York on 1 November 2026 happens at 05:00Z and again at 06:00Z.
+    const first = Date.parse('2026-11-01T05:00:00Z');
+    const r = await registerJob({ jobId: 'j-repeat', tenantId: 't1', cronExpr: '0 1 1 * *', workflowId: 'wf-1', timezone: 'America/New_York' }, Date.parse('2026-10-31T12:00:00Z'));
+    expect(r.ok).toBe(true);
+    // The pass runs in real time as well as test time, so read the clock at the slot.
+    vi.useFakeTimers({ toFake: ['Date'], now: first + 30_000 });
+    try {
+      expect(await processDueSchedules(deps, first + 30_000)).toBe(1);
+      expect(await processDueSchedules(deps, first + 31_000)).toBe(0);
+      vi.setSystemTime(first + 60 * 60_000 + 30_000);
+      expect(await processDueSchedules(deps, first + 60 * 60_000 + 30_000)).toBe(0);
+    } finally { vi.useRealTimers(); }
+    expect(await runsFor('j-repeat')).toHaveLength(1);
+    expect((await getJob('j-repeat'))?.nextFireAt).toBe(Date.parse('2026-12-01T06:00:00Z'));
   });
 
   it('the run id is tenant-keyed: the same job id and slot in another tenant is a different run', () => {

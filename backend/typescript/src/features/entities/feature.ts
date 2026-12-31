@@ -20,6 +20,8 @@ import { registerToggleDefault } from '../../host/featureToggles/registry.js';
 import { registerSubjectDependent } from '../../host/subjectDependents.js';
 import { countEntityNamespace, purgeEntityNamespace } from '../../host/contentKernel/entitiesService.js';
 import { registerEntitiesRoutes } from './routes.js';
+import { registerFeatureDataPagedExporter } from '../../host/featureDataExport.js';
+import { exportEntitiesDataPage } from './exportData.js';
 import { registerEntitiesAgentTools } from './agentTools.js';
 import { registerEntityAssetGrantProvider, registerEntityContentResolvers } from './publicRead.js';
 import { buildEntitiesSurface } from './surface.js';
@@ -30,6 +32,7 @@ export const entitiesFeature: BackendFeature = {
     // ADR 0795 D3 — this feature's own key-scope grammar (`requireEntitiesScope`).
     registerMintableScopePattern(/^entities:(admin|[A-Za-z0-9_./-]+:(read|write))$/);
     registerEntitiesRoutes(deps);
+    registerFeatureDataPagedExporter('entities', exportEntitiesDataPage); // ADR 1227 P5
     registerEntitiesAgentTools(); // chat-time read tools (ADR 0308 seam)
     // ADR 0407 D3 — register the entityList/entityDetail server-side resolvers
     // into the core content-section registry so the publishing prerenderer can

@@ -12,7 +12,7 @@
  *  - an erasure pass over a tenant holding a stored scheduleSim past the section limit
  *    completes, and reaches the tenant's other page too (DG-1112-9).
  *
- * Sabotage, each restored, each red: drop `assertResolvedPageFits` from `transitionPage`;
+ * Sabotage, each restored, each red: drop `assertReadyForReaders` from `transitionPage`;
  * drop either `reason`; drop `currency(d)` from the scheduleSim builder; run the byte check in
  * the kernel's structure check (baseLocale '').
  */

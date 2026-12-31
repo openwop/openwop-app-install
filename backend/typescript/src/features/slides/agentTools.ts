@@ -262,7 +262,7 @@ export function registerSlidesAgentTools(): void {
   // ── The deliverable path: normalize → validate → persist → real reference. ─
   registerFeatureAgentTool({
     contentTrust: 'untrusted', contentOrigin: 'workspace',   // echoes the deck it rendered
-    effect: 'write',
+    effect: 'write', ownerCheckFirst: true, // an update loads the canvas as the acting person before it writes
     def: {
       name: SLIDES_RENDER_TOOL_ID,
       description:

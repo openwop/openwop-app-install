@@ -1148,3 +1148,18 @@ export async function __resetDocumentsStore(): Promise<void> {
   await versions.__clear();
   await templates.__clear();
 }
+
+/** ADR 1227 P5 (PRV-7) — the documents business export: every document, each one's
+ *  versions (keys begin with the document id) and the templates. Documents and
+ *  templates are narrowed in the database to rows naming the tenant, then matched
+ *  exactly; versions are re-checked for the tenant too. The canvas-to-document map
+ *  is a re-materialization guard derived from the documents' provenance, and
+ *  stays out. Read only. */
+export async function exportDocumentsData(tenantId: string): Promise<{ documents: DocumentRecord[]; versions: DocumentVersion[]; templates: DocumentTemplate[] }> {
+  if (!tenantId) return { documents: [], versions: [], templates: [] };
+  const own = await docs.listContainingText(tenantId, (d) => d.tenantId === tenantId);
+  const allVersions: DocumentVersion[] = [];
+  for (const d of own) allVersions.push(...(await versions.listByPrefix(`${d.documentId}:`)).filter((v) => v.tenantId === tenantId && v.documentId === d.documentId));
+  return { documents: own, versions: allVersions, templates: await templates.listContainingText(tenantId, (t) => t.tenantId === tenantId) };
+}
+

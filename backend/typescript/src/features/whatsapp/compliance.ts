@@ -18,6 +18,7 @@
  * Meta requires to be immediate and fail-closed.
  */
 import { DurableCollection } from '../../host/hostExtPersistence.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { createLogger } from '../../observability/logger.js';
 import { emitHostEvent } from '../../host/hostEventDispatcher.js';
@@ -153,4 +154,10 @@ export async function applyInboundKeyword(
 /** Test-only. */
 export async function __resetWhatsAppCompliance(): Promise<void> {
   await attestations.__clear();
+}
+
+/** ADR 1227 P5 — the workspace's no-training attestation, if one was recorded. */
+export async function exportWhatsAppAttestation(tenantId: string): Promise<FeatureDataSections> {
+  const a = await attestations.get(tenantId);
+  return { attestation: a && a.tenantId === tenantId ? [a] : [] };
 }

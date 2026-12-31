@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { sha256, validateRemoteGateResult } from './lib/remote-gate-result.mjs';
 
@@ -33,6 +34,17 @@ test('accepts a bound full gate and preserves an advisory browser failure', () =
   const verdict = validateRemoteGateResult(input(fixture()));
   assert.equal(verdict.requiredBrowser, 'pass');
   assert.equal(verdict.advisoryBrowser, 'FAIL');
+});
+const ledger = (f, outcome) => Buffer.from(`2026-10-28T00:34:00Z\t${f.request.commit.slice(0,9)}\t${outcome}\n`);
+test('accepts exactly the passing outcomes scripts/ci.sh writes', () => {
+  const ci = readFileSync(new URL('./ci.sh', import.meta.url), 'utf8');
+  const visual = [...new Set([...ci.matchAll(/e2e_visual_outcome="([^"$]+)"/g)].map(m => m[1]))].sort();
+  assert.deepEqual(visual, ['NOT-RUNNING', 'none', 'pinned', 'skipped'], 'ci.sh writes another visual outcome: decide whether the remote gate accepts it');
+  for (const v of visual) {
+    const f = fixture(); f.browserLedger = ledger(f, `ran:pass;serial=pass;visual=${v}`);
+    if (v === 'pinned' || v === 'none') assert.equal(validateRemoteGateResult(input(f)).advisoryBrowser, 'pass', v);
+    else assert.throws(() => validateRemoteGateResult(input(f)), /did not run and pass/, v);
+  }
 });
 for (const [name, mutate, pattern] of [
   ['another request', f => { f.result.id = '2'.repeat(32); }, /another request/],

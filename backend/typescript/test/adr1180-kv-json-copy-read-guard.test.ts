@@ -23,7 +23,9 @@
  *
  * The first read phase is ADR 1220 D3's declared indexes: `hostExtIndexDdl.ts`
  * builds `(v_json #>> '{…}')` index expressions. It is the one READ_PHASE file,
- * and only its `CREATE INDEX` expressions are let through. The namespace is
+ * and only that one expression template is let through: the `CREATE INDEX`
+ * columns and, since ADR 1220 P8b, the indexed read that matches them
+ * (`postgresHostExtIndexRead`; the adapter calls it and names no operator). The namespace is
  * routed through `kvJsonCopyReadable` at declaration (`dataCatalog.ts`
  * `validateIndexDeclarations`; `adr1180-kv-columns.test.ts` refuses
  * `workflow:revision` with "never read"). A query that filters on such an
@@ -64,7 +66,10 @@ const WRITERS = new Set([
 /** Read phases that route their namespace through `kvJsonCopyReadable` (see the header). */
 const READ_PHASE = new Map<string, RegExp>([
   // ADR 1220 D3: index expressions inside `postgresHostExtIndexDdl` only.
-  ['storage/hostExtIndexDdl.ts', /\(v_json #>> '\{\$\{p\.split\('\.'\)\.join\(','\)\}\}'\)|\(v_json #>> '\{a,b\}'\)/g],
+  // ADR 1220 P9a adds the projection template beside it (`'<path>', v_json #> '{…}'`
+  // inside `jsonb_build_object` in `postgresHostExtIndexRead`): same file, same
+  // declaration gate, and it reads only the declared projection paths.
+  ['storage/hostExtIndexDdl.ts', /\(v_json #>> '\{\$\{p\.split\('\.'\)\.join\(','\)\}\}'\)|\(v_json #>> '\{a,b\}'\)|v_json #> '\{\$\{p\.split\('\.'\)\.join\(','\)\}\}'/g],
 ]);
 
 describe('ADR 1180 W3WF-4 — v_json is never read for definitions or hashes', () => {

@@ -165,8 +165,10 @@ describe('recommendations — no organization, no write (ORG-HON-2)', () => {
     // card replaces it, "the first form" is the PREVIEW form, and submitting
     // that fired `resolvePreview('')` — a different org-less call, counted
     // against the assertion for this one.
-    const submit = screen.queryByRole('button', { name: 'Add placement' });
-    const form = submit?.closest('form');
+    // It opens from a button (issue 5921), which is gone with it in those states.
+    const open = screen.queryAllByRole('button', { name: 'Add placement' })[0];
+    if (open) fireEvent.click(open);
+    const form = screen.queryByRole('dialog', { name: 'Add placement' })?.querySelector('form');
     if (form) await act(async () => { fireEvent.submit(form); });
   };
 

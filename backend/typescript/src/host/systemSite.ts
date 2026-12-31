@@ -20,7 +20,7 @@ import { declareCollection } from './dataCatalog.js';
 import { createLogger } from '../observability/logger.js';
 import { getOrg, createOrg } from './accessControlService.js';
 import {
-  createPage, getPage, listPages, transitionPage, updatePage,
+  blockersOf, createPage, getPage, listPages, transitionPage, updatePage,
   type Page, type Section,
 } from '../features/cms/cmsService.js';
 import { StorageScopedOnce } from './storageScopedOnce.js';
@@ -31,6 +31,9 @@ const log = createLogger('host.systemSite');
  *  `user:` / `anon:` / `ws:`), so this org is invisible to every real caller. */
 export const SYSTEM_SITE_TENANT = 'host:site';
 export const SYSTEM_SITE_ORG = 'host-site';
+/** The app itself answers at this organization's site, at `/chat`, `/docs` and the like beside its pages:
+ *  the built-in front page, and the one the operator chose with `OPENWOP_PUBLIC_SITE_ORG_ID`. */
+export const appAnswersFor = (orgId: string): boolean => orgId === SYSTEM_SITE_ORG || orgId === process.env.OPENWOP_PUBLIC_SITE_ORG_ID?.trim();
 export const SYSTEM_SITE_SLUG = 'home';
 /** Deterministic page id ⇒ the seed is idempotent even across a concurrent
  *  multi-instance first boot (no `home` + `home-2` duplicate). */
@@ -556,21 +559,28 @@ async function findHomePage(): Promise<Page | null> {
   return pages.find((p) => p.slug === SYSTEM_SITE_SLUG) ?? null;
 }
 
-/** Apply DEFAULT_SECTIONS to the live page + republish (system authority). Keeps
- *  `updatedBy = system` so the page stays "unedited". DEFAULT_SECTIONS is static,
- *  in-repo, and known-valid, so this skips validation — it cannot fail
- *  `validateSections` (a human edit through CMS is validated by the CMS routes).
- *  The only failure
- *  mode is a storage error mid-sequence, which self-heals: the page is left
- *  `draft` and the next `doEnsure` (same SEED_VERSION mismatch) re-publishes it. */
-async function applyDefault(): Promise<void> {
-  const p = await getPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, SYSTEM_SITE_PAGE_ID);
-  if (!p) return;
-  if (p.status === 'published' || p.status === 'archived') {
-    await transitionPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, SYSTEM_SITE_PAGE_ID, 'unpublish', SYSTEM_ACTOR);
+/**
+ * ADR 1377 — put a seed's page live, with `content` when the seed is newer than the page. A page
+ * that is up changes in ONE write: it used to be taken down first, so newer content that the
+ * publish gate refuses (a note, a picture without a description) left the site without the page,
+ * on every start again. Now such a page keeps what it says, a new one stays a draft, the log names
+ * both, and `false` tells the caller to leave its marker, so the next start tries again. Written
+ * as `system`, so the page stays "unedited". An archived page comes back, as it always did.
+ */
+export async function putSeedLive(pageId: string, content?: Parameters<typeof updatePage>[3]): Promise<boolean> {
+  const at = [SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, pageId] as const;
+  try {
+    if (content) await updatePage(...at, content, SYSTEM_ACTOR, { longText: 'keep' });
+    const page = await getPage(...at);
+    if (page?.status === 'archived') await transitionPage(...at, 'unpublish', SYSTEM_ACTOR);
+    if (page && page.status !== 'published') await transitionPage(...at, 'publish', SYSTEM_ACTOR);
+    return true;
+  } catch (err) {
+    const blockers = blockersOf(err);
+    if (!blockers) throw err;
+    log.warn('system_site_seed_refused', { pageId, blockers });
+    return false;
   }
-  await updatePage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, SYSTEM_SITE_PAGE_ID, { title: 'Home', sections: DEFAULT_SECTIONS }, SYSTEM_ACTOR);
-  await transitionPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, SYSTEM_SITE_PAGE_ID, 'publish', SYSTEM_ACTOR);
 }
 
 /** Ensure the reserved host-site org exists (fixed id ⇒ idempotent upsert; no owner
@@ -592,19 +602,18 @@ async function doEnsure(): Promise<SystemSite> {
   if (!page) {
     page = await createPage({
       tenantId: SYSTEM_SITE_TENANT, orgId: SYSTEM_SITE_ORG, pageId: SYSTEM_SITE_PAGE_ID,
-      title: 'Home', slug: SYSTEM_SITE_SLUG, sections: DEFAULT_SECTIONS, createdBy: SYSTEM_ACTOR,
+      title: 'Home', slug: SYSTEM_SITE_SLUG, sections: DEFAULT_SECTIONS, createdBy: SYSTEM_ACTOR, longText: 'keep',
     });
-    const published = await transitionPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, page.pageId, 'publish', SYSTEM_ACTOR);
-    page = published ?? page;
-    await seedMarker.put({ id: 'seed', version: SEED_VERSION });
-    log.info('system_site_home_seeded', { pageId: page.pageId, seedVersion: SEED_VERSION });
+    if (await putSeedLive(page.pageId)) {
+      await seedMarker.put({ id: 'seed', version: SEED_VERSION });
+      log.info('system_site_home_seeded', { pageId: page.pageId, seedVersion: SEED_VERSION });
+    }
   } else if (page.updatedBy === SYSTEM_ACTOR) {
     // 3. Refresh the built-in default on a redeploy with newer seed content —
     //    BUT only while the page has never been human-edited (a real edit sets
     //    updatedBy to the super-admin principal and freezes the page forever).
     const marker = await seedMarker.get('seed');
-    if (marker?.version !== SEED_VERSION) {
-      await applyDefault();
+    if (marker?.version !== SEED_VERSION && await putSeedLive(SYSTEM_SITE_PAGE_ID, { title: 'Home', sections: DEFAULT_SECTIONS })) {
       await seedMarker.put({ id: 'seed', version: SEED_VERSION });
       log.info('system_site_default_refreshed', { from: marker?.version ?? null, to: SEED_VERSION });
     }

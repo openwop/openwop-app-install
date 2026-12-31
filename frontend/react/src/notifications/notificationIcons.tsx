@@ -20,6 +20,7 @@ export function notificationTypeIcon(type: string, size = 14): JSX.Element {
     case 'system.alert':
       return <MegaphoneIcon size={size} />;
     case 'chat.channel_post':
+    case 'chat.reply_waiting':
     case 'comment.added':
     case 'comment.reply':
     case 'comment.mention':

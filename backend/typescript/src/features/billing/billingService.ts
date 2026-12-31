@@ -2184,3 +2184,27 @@ export async function __resetBilling(): Promise<void> {
   await billingCoupons.__clear();
   await invoices.__clear();
 }
+
+/** ADR 1227 P5 (PRV-7) — the billing business export: the workspace's plan
+ *  subscription, prepaid AI token balance, purchased bundles, coupons and invoices.
+ *  The first three are keyed by the tenant itself; coupons by `${tenantId}:<code>`
+ *  and invoices through the tenant index, each re-checked for the tenant.
+ *
+ *  Left out: checkout sessions (in-flight, each carrying a hosted payment URL),
+ *  and the host-global Stripe webhook dedup and erased-subscription records (not
+ *  any one workspace's). Read only; nothing here calls Stripe. */
+export async function exportBillingData(tenantId: string): Promise<{
+  subscription: Subscription[]; tokenBalance: TokenBalance[]; bundles: BundleEntitlements[];
+  coupons: Array<BillingCoupon & { tenantId: string }>; invoices: Invoice[];
+}> {
+  if (!tenantId) return { subscription: [], tokenBalance: [], bundles: [], coupons: [], invoices: [] };
+  const one = <T extends { tenantId: string }>(row: T | null | undefined): T[] => (row && row.tenantId === tenantId ? [row] : []);
+  return {
+    subscription: one(await subscriptions.get(tenantId)),
+    tokenBalance: one(await balances.get(tenantId)),
+    bundles: one(await bundleEntitlements.get(tenantId)),
+    coupons: (await billingCoupons.listByPrefix(`${tenantId}:`)).filter((c) => c.tenantId === tenantId),
+    invoices: (await invoices.listForTenantIndexed(tenantId)).filter((i) => i.tenantId === tenantId),
+  };
+}
+

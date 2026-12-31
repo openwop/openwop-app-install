@@ -15,7 +15,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { __putCanvasForTest } from '../src/host/canvasSurface.js';
+import { __putCanvasForTest, createCanvasForTenant } from '../src/host/canvasSurface.js';
 import { generate, EXPORT_TARGETS } from '../src/features/app-builder/export/generators.js';
 import { buildAppBuilderSurface } from '../src/features/app-builder/surface.js';
 import type { BundleScope } from '../src/host/inMemorySurfaces.js';
@@ -186,5 +186,20 @@ describe('ctx.features[app-builder].export surface (ADR 0173 Phase 2)', () => {
   it('rejects an unknown target', async () => {
     const surface = buildAppBuilderSurface(DEFAULT_SCOPE);
     await expect(surface.export({ target: 'cobol', app: SAMPLE })).rejects.toMatchObject({ code: 'validation_error' });
+  });
+  it("refuses a person's own canvas, for its owner too; one without a private owner still exports", async () => {
+    const own = await createCanvasForTenant('default', { canvasTypeId: 'canvas.app-builder', initialState: SAMPLE, ownerSubject: { kind: 'user', id: 'user:ann' } });
+    await seedCanvas('default', 'cv-shared');
+    const asAnn = buildAppBuilderSurface({ ...DEFAULT_SCOPE, actingUserId: 'user:ann' });
+    // The owner can read it in the run, so the refusal below is about the link, not access.
+    expect(await asAnn.getDesign({ canvasId: own.canvasId })).toMatchObject({ version: 1 });
+    await expect(asAnn.export({ target: 'html-css', canvasId: own.canvasId })).rejects.toMatchObject({
+      code: 'forbidden', details: { reason: 'private_canvas_export_in_run' },
+    });
+    // Anyone else still learns nothing about it.
+    const asBob = buildAppBuilderSurface({ ...DEFAULT_SCOPE, actingUserId: 'user:bob' });
+    await expect(asBob.export({ target: 'html-css', canvasId: own.canvasId })).rejects.toMatchObject({ code: 'not_found' });
+    const system = buildAppBuilderSurface(DEFAULT_SCOPE);
+    expect(await system.export({ target: 'html-css', canvasId: 'cv-shared' })).toMatchObject({ assetToken: expect.any(String) });
   });
 });

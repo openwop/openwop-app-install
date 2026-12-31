@@ -13,6 +13,7 @@
  *   POST   …/experiments/:id/launch      launch (idempotent)
  *   POST   …/experiments/:id/stop        stop
  *   POST   …/experiments/:id/abandon     abandon
+ *   POST   …/experiments/:id/dismiss-rollback-note  take off the word that the page changed since its rollback
  *   POST   …/experiments/:id/epoch       the next Optimize epoch
  *   GET    …/experiments/:id/gates       the ADR 0950 promotion gate checklist
  *   POST   …/experiments/:id/promote     start the ADR 0950 governed promotion (sub-toggle `experiments.auto-promote`)
@@ -29,11 +30,12 @@ import { authorizeOrgScope, launchSubjectOf, requireFeatureEnabled } from '../fe
 import { forwardedPlanExemption, planExemptScopeOfRequest } from '../../host/operatorPlanExemption.js';
 import { AUTO_PROMOTE_TOGGLE, startPromotion } from './promotionService.js';
 import { featureAccessRefusal, type LaunchSubject } from '../../host/workflowFeatureGate.js';
+import { readableOutcome, readableOutcomes } from './outcomeAccess.js';
 import { powerPlan } from '../../host/experiments/decide.js';
 import { checkPromotionGates } from '../../host/experiments/promotion.js';
 import { getServeDefaults, setServeDefaults } from '../../host/experiments/serveDefaults.js';
 import {
-  abandon, createDraft, deleteDraft, getExperiment, launch, listExperiments, lockPlan, optimizeEpoch, results, stop, updateDraft, measuredTraffic } from './experimentsService.js';
+  abandon, createDraft, deleteDraft, dismissRollbackNote, getExperiment, launch, listExperiments, lockPlan, optimizeEpoch, results, stop, updateDraft, measuredTraffic } from './experimentsService.js';
 
 export const EXPERIMENTS_FEATURE = { toggleId: 'experiments', label: 'Experiments' };
 const BASE = '/host/openwop-app/experiments/orgs/:orgId';
@@ -104,7 +106,8 @@ export function registerExperimentsRoutes(deps: RouteDeps): void {
   app.get(`${BASE}/experiments`, async (req: Request, res: Response, next) => {
     try {
       const { orgId, tenantId } = await authorizeOrgScope(req, EXPERIMENTS_FEATURE, 'workspace:read');
-      res.json({ experiments: await listExperiments(tenantId, orgId, { kind: q(req.query.kind), ref: q(req.query.ref), status: q(req.query.status) }) });
+      const rows = await listExperiments(tenantId, orgId, { kind: q(req.query.kind), ref: q(req.query.ref), status: q(req.query.status) });
+      res.json({ experiments: await readableOutcomes(tenantId, launchSubjectOf(req), rows) });
     } catch (err) { next(err); }
   });
 
@@ -118,7 +121,8 @@ export function registerExperimentsRoutes(deps: RouteDeps): void {
   app.get(`${BASE}/experiments/:experimentId`, async (req: Request, res: Response, next) => {
     try {
       const { orgId, tenantId } = await authorizeOrgScope(req, EXPERIMENTS_FEATURE, 'workspace:read');
-      res.json({ experiment: (await getExperiment(tenantId, orgId, req.params.experimentId)) ?? notFound() });
+      const row = (await getExperiment(tenantId, orgId, req.params.experimentId)) ?? notFound();
+      res.json({ experiment: await readableOutcome(tenantId, launchSubjectOf(req), row) });
     } catch (err) { next(err); }
   });
 
@@ -144,11 +148,12 @@ export function registerExperimentsRoutes(deps: RouteDeps): void {
     } catch (err) { next(err); }
   });
 
-  for (const [verb, fn] of [['launch', launch], ['stop', stop], ['abandon', abandon]] as const) {
+  for (const [verb, fn] of [['launch', launch], ['stop', stop], ['abandon', abandon], ['dismiss-rollback-note', dismissRollbackNote]] as const) {
     app.post(`${BASE}/experiments/:experimentId/${verb}`, async (req: Request, res: Response, next) => {
       try {
         const { orgId, tenantId, user } = await authorizeOrgScope(req, EXPERIMENTS_FEATURE, 'workspace:write');
-        res.json({ experiment: await fn(tenantId, orgId, req.params.experimentId, user.userId) });
+        const row = await fn(tenantId, orgId, req.params.experimentId, user.userId);
+        res.json({ experiment: await readableOutcome(tenantId, launchSubjectOf(req), row) });
       } catch (err) { next(err); }
     });
   }

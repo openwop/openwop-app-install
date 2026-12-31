@@ -12,12 +12,14 @@ import { requestWalkthroughLaunch } from '../../walkthroughs/walkthroughBus.js';
 import { getWorkflowDefinitionRaw } from '../../client/workflowsClient.js';
 import { onAuthChange } from '../../client/config.js';
 import { useFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
-import { Link, useParams } from 'react-router-dom';
+import { Link, Navigate, useLocation, useParams } from 'react-router-dom';
 import { PageHeader } from '../../ui/PageHeader.js';
 import { Notice } from '../../ui/Notice.js';
 import { StateCard } from '../../ui/StateCard.js';
 import { CheckIcon, CheckSquareIcon } from '../../ui/icons/index.js';
-import { TUTORIALS, getTutorial } from './registry.js';
+import { ADOPTER_TUTORIALS_CONFIG, tutorialPaths } from './adopterTutorials.js';
+import { READER_LIBRARY } from './adopterLibrary.js';
+import { tutorialHref } from './placement.js';
 import { fetchTutorial, fetchTutorials, fetchTutorialProgress, saveTutorialProgress } from './tutorialsClient.js';
 import type { TutorialData, TutorialStepContent } from './tutorialTypes.js';
 
@@ -232,6 +234,9 @@ function useTutorialCatalog(): { tutorials: TutorialData[]; degraded: boolean } 
   const [server, setServer] = useState<Map<string, Partial<TutorialData>> | null>(null);
   const [degraded, setDegraded] = useState(false);
   useEffect(() => {
+    // ADR 1378 D1 — an adopter's library is not on the server; its catalog would
+    // only lay stock metadata over a tutorial that happens to share an id.
+    if (READER_LIBRARY.adopterOwned) return;
     let cancelled = false;
     void fetchTutorials().then((res) => {
       if (cancelled || !res.ok) return; // failed read ⇒ keep the floor, silently
@@ -243,8 +248,9 @@ function useTutorialCatalog(): { tutorials: TutorialData[]; degraded: boolean } 
   // Server order/metadata wins where present; the in-tree entry supplies the
   // phases the catalog route deliberately does not send (it is a card list).
   const tutorials = useMemo(() => {
-    if (!server) return TUTORIALS;
-    const bySlug = new Map(TUTORIALS.map((t) => [t.id, t]));
+    const library = READER_LIBRARY.tutorials;
+    if (!server) return [...library];
+    const bySlug = new Map(library.map((t) => [t.id, t]));
     const merged: TutorialData[] = [];
     for (const [id, meta] of server) {
       const local = bySlug.get(id);
@@ -252,7 +258,7 @@ function useTutorialCatalog(): { tutorials: TutorialData[]; degraded: boolean } 
     }
     // A tutorial the server does not know about is still shown from the floor —
     // dropping it would hide content the reader can legitimately open.
-    for (const t of TUTORIALS) if (!server.has(t.id)) merged.push(t);
+    for (const t of library) if (!server.has(t.id)) merged.push(t);
     return merged;
   }, [server]);
   return { tutorials, degraded };
@@ -260,11 +266,13 @@ function useTutorialCatalog(): { tutorials: TutorialData[]; degraded: boolean } 
 
 /** One tutorial, server-first with the in-tree copy as the floor (see above). */
 function useTutorialDetail(tutorialId: string | undefined): TutorialData | null {
-  const local = tutorialId ? getTutorial(tutorialId) : null;
+  const local = tutorialId ? READER_LIBRARY.tutorials.find((t) => t.id === tutorialId) ?? null : null;
   const [server, setServer] = useState<TutorialData | null>(null);
   useEffect(() => {
     setServer(null);
-    if (!tutorialId) return;
+    // ADR 1378 D1 — an adopter's library REPLACES the stock one: the server's
+    // copy of a stock tutorial must not bring it back at its old address.
+    if (!tutorialId || READER_LIBRARY.adopterOwned) return;
     let cancelled = false;
     void fetchTutorial(tutorialId).then((res) => {
       if (cancelled || !res.tutorial) return;
@@ -329,18 +337,51 @@ function ContentBlock({ block }: { block: TutorialStepContent }): JSX.Element {
   }
 }
 
+/**
+ * ADR 1378 D3 — a `#phase-N` address opens the tutorial AT that phase.
+ *
+ * The hint links a page to the phase that teaches it, so the reader has to land
+ * there: the phase heading is scrolled to and takes focus, which is what carries
+ * a keyboard or screen-reader user to it (a scroll alone leaves them at the top).
+ *
+ * It runs once per address. The detail renders from the in-tree copy and again
+ * when the server's copy arrives; an address already honoured is remembered, so
+ * that second render (or any later one: ticking a step, a progress merge) never
+ * pulls focus back to the heading. A phase that only the later copy has is
+ * still found, because an address is remembered only once its heading existed.
+ */
+function usePhaseDeepLink(tutorial: TutorialData): void {
+  const { hash } = useLocation();
+  const honoured = useRef<string | null>(null);
+  useEffect(() => {
+    if (!/^#phase-\d+$/.test(hash)) { honoured.current = null; return; }
+    if (honoured.current === hash) return;
+    // After this commit's other effects: the shell moves focus to <main> on a
+    // route change, and it would take the focus back from the heading.
+    const timer = window.setTimeout(() => {
+      const heading = document.getElementById(hash.slice(1));
+      if (!heading) return;
+      honoured.current = hash;
+      if (typeof heading.scrollIntoView === 'function') heading.scrollIntoView({ block: 'start' });
+      heading.focus({ preventScroll: true });
+    }, 0);
+    return () => { window.clearTimeout(timer); };
+  }, [hash, tutorial]);
+}
+
 function TutorialDetail({ tutorial }: { tutorial: TutorialData }): JSX.Element {
   const { t } = useTranslation('tutorials');
   const walkthroughsEnabled = useFeatureAccess('walkthroughs').enabled;
   const { done, toggle, reset, mode } = useTutorialProgress(tutorial.id);
   const totalSteps = useMemo(() => tutorial.phases.reduce((sum, p) => sum + p.steps.length, 0), [tutorial]);
   const doneCount = [...done].filter((id) => tutorial.phases.some((p) => p.steps.some((s) => s.id === id))).length;
+  usePhaseDeepLink(tutorial);
 
   return (
     <section className="u-grid u-gap-4" data-walkthrough="tutorials.page">
       <PageHeader eyebrow={t('eyebrow')} title={tutorial.hero.title} lede={tutorial.hero.subtitle} />
       <p className="u-m-0">
-        <Link className="btn-link" to="/tutorials">← {t('backToAll')}</Link>
+        <Link className="btn-link" to={tutorialPaths(ADOPTER_TUTORIALS_CONFIG).index}>← {t('backToAll')}</Link>
       </p>
 
       <div className="surface-card u-p-4 u-grid u-gap-2">
@@ -403,7 +444,8 @@ function TutorialDetail({ tutorial }: { tutorial: TutorialData }): JSX.Element {
         return (
         <section key={phase.number} className="surface-card u-p-4 u-grid u-gap-3" aria-labelledby={`phase-${phase.number}`}>
           <header>
-            <h2 id={`phase-${phase.number}`} className="u-m-0">
+            {/* tabIndex -1: a `#phase-N` address moves focus here (usePhaseDeepLink). */}
+            <h2 id={`phase-${phase.number}`} className="u-m-0" tabIndex={-1}>
               {t('phaseHeading', { number: phase.number, title: phase.title })}{' '}
               <span className={phaseDone === phase.steps.length && phase.steps.length > 0 ? 'chip chip--success' : 'chip chip--muted'}>
                 {t('progressChip', { done: phaseDone, total: phase.steps.length })}
@@ -489,7 +531,9 @@ export function TutorialsPage(): JSX.Element {
 function TutorialsPageEnabled(): JSX.Element {
   const { t } = useTranslation('tutorials');
   const { tutorialId } = useParams();
+  const { pathname } = useLocation();
   const tutorial = useTutorialDetail(tutorialId);
+  const paths = tutorialPaths(ADOPTER_TUTORIALS_CONFIG);
 
   // §4.5 collection kit (DESIGN.md rule 13): gated search + category/difficulty
   // facets over the catalog. Hooks stay above the detail early-return so the
@@ -515,7 +559,7 @@ function TutorialsPageEnabled(): JSX.Element {
         <section className="u-grid u-gap-4" data-walkthrough="tutorials.page">
           <PageHeader eyebrow={t('eyebrow')} title={t('title')} />
           <StateCard title={t('notFoundTitle')} body={t('notFoundBody')} />
-          <p className="u-m-0"><Link className="btn-link" to="/tutorials">← {t('backToAll')}</Link></p>
+          <p className="u-m-0"><Link className="btn-link" to={paths.index}>← {t('backToAll')}</Link></p>
         </section>
       );
     }
@@ -524,6 +568,9 @@ function TutorialsPageEnabled(): JSX.Element {
     // previous tutorial's done-set into the new tutorial's storage key.
     return <TutorialDetail key={tutorial.id} tutorial={tutorial} />;
   }
+  // ADR 1378 D1 — an adopter with its own index owns the list: the stock list
+  // route leads there. Not when this page IS mounted at that address.
+  if (paths.index !== pathname && ADOPTER_TUTORIALS_CONFIG?.indexPath) return <Navigate to={paths.index} replace />;
 
   return (
     <section className="u-grid u-gap-4" data-walkthrough="tutorials.page">
@@ -564,7 +611,7 @@ function TutorialsPageEnabled(): JSX.Element {
                   result count is announced politely rather than left visual-only. */}
               <p className="sr-only" role="status" aria-live="polite">{t('resultCount', { count: visibleTuts.length })}</p>
               {visibleTuts.map((tut) => (
-                <Link key={tut.id} to={`/tutorials/${encodeURIComponent(tut.id)}`} className="surface-card u-p-4 u-grid u-gap-1">
+                <Link key={tut.id} to={tutorialHref(paths.reader, tut.id)} className="surface-card u-p-4 u-grid u-gap-1">
                   <strong>{tut.title}</strong>
                   <p className="u-m-0">{tut.description}</p>
                   <p className="u-m-0">

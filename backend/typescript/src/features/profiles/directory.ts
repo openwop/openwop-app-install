@@ -243,3 +243,10 @@ export async function exportWorkspaceShare(tenantId: string, subjectKey: string)
   return out.length ? { workspaceDirectoryShare: out } : {};
 }
 registerSubjectExporter(exportWorkspaceShare, { mirrors: ['eraseWorkspaceShare'] });
+
+/** ADR 1227 P5 (PRV-7) — this workspace's directory: who opted in to be listed in
+ *  it. The index is the workspace, and each row is re-checked for it. Read only. */
+export async function exportWorkspaceShares(tenantId: string): Promise<WorkspaceShare[]> {
+  if (!tenantId) return [];
+  return (await shares.listForTenantIndexed(tenantId)).filter((s) => s.workspaceId === tenantId);
+}

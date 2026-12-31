@@ -61,8 +61,14 @@ release_bus_acquire_hold() { _release_bus_hold acquire "$@"; }
 
 _release_bus_hold() {
   local verb="$1"; shift
+  # 1 only when an acquire got its turn with no live lease left on its targets;
+  # 0 when it went ahead past its bound, without the bus, or with the queue off.
+  RELEASE_BUS_CLEAN_TURN=0
+  local turn=""
   _RELEASE_BUS_ID="$1"; _RELEASE_BUS_END_FN="$3"
   local kind="$2"; shift 3
+  [ "$verb" = acquire ] && turn="$(mktemp "${TMPDIR:-/tmp}/release-bus-turn.XXXXXX" 2>/dev/null || true)"
+  [ -n "$turn" ] && set -- "$@" --turn-file "$turn"
   # The EXIT hook goes in BEFORE the claim: an acquire can wait, and a deploy
   # interrupted while queued must still take its waiting entry off the bus.
   local prev
@@ -76,9 +82,13 @@ _release_bus_hold() {
      && [ "${OPENWOP_RELEASE_BUS:-on}" != off ] && command -v node >/dev/null 2>&1; then
     local rc=0
     node "$_RELEASE_BUS_MJS" "$verb" --id "$_RELEASE_BUS_ID" --kind "$kind" "$@" >&2 2>&1 || rc=$?
-    [ "$rc" -eq 75 ] && return 75   # refused: no heartbeat, the EXIT hook takes our entry off
+    [ "$rc" -eq 75 ] && { rm -f "$turn"; return 75; }   # refused: no heartbeat, the EXIT hook takes our entry off
   else
     release_bus "$verb" --id "$_RELEASE_BUS_ID" --kind "$kind" "$@"
+  fi
+  if [ -n "$turn" ]; then
+    [ -s "$turn" ] && RELEASE_BUS_CLEAN_TURN=1
+    rm -f "$turn"
   fi
   _release_bus_heartbeat
 }

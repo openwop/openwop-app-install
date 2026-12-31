@@ -27,6 +27,8 @@ import { getConversationMeta, setConversationCapabilityScope } from '../../host/
 import { intersectScopes } from '../../host/conversationTools/scopeResolver.js';
 import { PAIR_TOOL_SCOPE } from './pairToolScope.js';
 import { createLogger } from '../../observability/logger.js';
+import { mayActingUserReadRunPayload } from '../../host/runPayloadAccess.js';
+import { runUserReader } from '../../host/runClientAccess.js';
 import { workflowClientReaderForScope } from '../../host/workflowClientAccess.js';
 
 const log = createLogger('builder-pair');
@@ -103,7 +105,8 @@ const uniqStrings = (v: unknown, cap: number): string[] =>
 /**
  * ADR 0773 D2 — record what the builder is showing. Ids the head does not
  * contain are DROPPED and reported, never trusted; `lastRunId` must be a run of
- * this workflow in this tenant (else dropped).
+ * this workflow in this tenant that the user may open (its client, ADR 1121; its
+ * private project, ADR 1133), else dropped.
  */
 export async function writePairContext(
   storage: Storage,
@@ -127,7 +130,7 @@ export async function writePairContext(
   let lastRunId: string | undefined;
   if (typeof body.lastRunId === 'string' && body.lastRunId) {
     const run = await storage.getRun(body.lastRunId).catch(() => null);
-    if (run && run.tenantId === who.tenantId && run.workflowId === body.workflowId) lastRunId = run.runId;
+    if (run && run.tenantId === who.tenantId && run.workflowId === body.workflowId && (await runUserReader(run)(who.actingUserId))) lastRunId = run.runId;
   }
   // CR-4 — keep the run binding across sends; the client re-binds only to the
   // run it actually holds (a fork's run id is never one a client holds).
@@ -202,6 +205,22 @@ export interface CanvasRead {
   lastRun?: { runId: string; digest: string };
 }
 
+/**
+ * #4543 — may this person open the run the pairing remembers? Asked on every read, not
+ * only when the pairing was saved: they may have left the run's client since. A check
+ * that fails drops the run, as a missing one is.
+ */
+async function mayOpenLastRun(storage: Storage, who: PairWho, runId: string): Promise<boolean> {
+  if (!who.actingUserId) return false;
+  try {
+    const run = await storage.getRun(runId);
+    return !!run && run.tenantId === who.tenantId && (await runUserReader(run)(who.actingUserId));
+  } catch (err) {
+    log.warn('pair_last_run_check_failed', { runId, error: err instanceof Error ? err.message : String(err) });
+    return false;
+  }
+}
+
 /** ADR 0773 D2 — `read-canvas`: the head (fresh, with its revision) + the selection. */
 export async function readCanvas(storage: Storage, who: PairWho, conversationId: string | undefined, runId?: string): Promise<CanvasRead | PairRefusal> {
   const ctx = await toolPreamble(who, conversationId, runId);
@@ -211,8 +230,8 @@ export async function readCanvas(storage: Storage, who: PairWho, conversationId:
   if (!head) return refuse('not_found', 'The paired workflow no longer exists.');
   const name = typeof head.def.metadata?.name === 'string' ? head.def.metadata.name : undefined;
   let lastRun: CanvasRead['lastRun'];
-  if (ctx.lastRunId) {
-    const digests = await resolveRunDigests(storage, { tenantId: who.tenantId, refs: [{ runId: ctx.lastRunId, ts: Date.now(), source: 'turn' }] });
+  if (ctx.lastRunId && (await mayOpenLastRun(storage, who, ctx.lastRunId))) {
+    const digests = await resolveRunDigests(storage, { tenantId: who.tenantId, refs: [{ runId: ctx.lastRunId, ts: Date.now(), source: 'turn' }], mayReadPayload: (run) => mayActingUserReadRunPayload(who, run) });
     const rendered = renderRunDigests(digests, [ctx.lastRunId]).get(ctx.lastRunId);
     if (rendered) lastRun = { runId: ctx.lastRunId, digest: rendered };
   }

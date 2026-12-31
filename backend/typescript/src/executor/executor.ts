@@ -97,6 +97,7 @@ import {
   recordRunStarted,
 } from '../observability/metricSeams.js';
 import { markRunUntrustedContext } from '../host/approvalTrust.js';
+import { startedByOtherAtStep } from '../host/runOwnerActor.js';
 import { runWithEffectContext, ReplayEffectError, LeaseLostError, markDispatchLeaseLost, hasLostDispatchLease, beginLocalExecution, type EffectKind, type RunEffectContext } from '../host/runEffectContext.js';
 import { isolationMode, resolveIsolationPlan } from '../host/packIsolationPolicy.js';
 import { isPackRevoked } from '../host/packRevocations.js';
@@ -601,6 +602,9 @@ async function runOneNodeBody(input: {
        *  re-run): the replay retries exactly when the source did. Absent when the node was
        *  refused before `node.started`, which is not an execution. */
       execution?: number;
+      /** ADR 0787 D5 — a recovered step that did not start. Only this attempt is protected
+       *  by the cut-off one's records, so another would run live and could repeat its effects. */
+      noRetry?: true;
     }
   // ADR 0632 — the attempt was aborted by an `immediate` pause: not a failure,
   // no `node.failed` in the log (it would be a false history AND replay poison —
@@ -620,11 +624,6 @@ async function runOneNodeBody(input: {
   const eventLog = getEventLog();
 
   const { storage, run, nodeRef, inputsByPort, policyResolver } = input;
-  // Issue #5897 — the config this node runs with, resolved ONCE from the run's
-  // variable bag (a deferred copy's `provider`/`model` are variable-sourced
-  // PortValues, RFC 0124 row 3). The capability gate below and `ctx.config` read
-  // the same value, so the gate checks the model the call will actually use.
-  const nodeConfig = resolveNodeConfig(nodeRef.config, snapshotRunVariables(run.runId));
   // ADR 0554 P2 — filled by `assertEffectAllowed`'s allow branch during this
   // node's execution, so the compensation obligation is classified by what the
   // node DID rather than by a second typeId allowlist beside sideEffects.ts.
@@ -640,6 +639,11 @@ async function runOneNodeBody(input: {
     });
     return { kind: 'failure', error };
   }
+  // Issue #5897 — the config this node runs with, resolved ONCE from the run's
+  // variable bag (a deferred copy's `provider`/`model` are variable-sourced
+  // PortValues, RFC 0124 row 3). The capability gate below and `ctx.config` read
+  // the same value, so the gate checks the model the call will actually use.
+  const nodeConfig = resolveNodeConfig(nodeRef.config, snapshotRunVariables(run.runId), module.keepUnsetConfig);
 
   // Capability gating per spec/v1/host-capabilities.md §"Refuse on missing".
   // Error code per `rest-endpoints.md §"Common error codes"` +
@@ -1381,7 +1385,15 @@ async function runOneNodeBody(input: {
     // cut-off execution's memory reaches this one, only what it recorded.
     ...(input.recovering && !input.replayInvocationsFromRunId ? { recovery: { active: true } } : {}),
   };
+  let ownerChecked = false;
   try {
+    // ADR 0787 D5 — who is behind this run, from its row, not this execution's copy of it:
+    // somebody else may have closed one of the run's gates since it was loaded. Settled
+    // before anything of the step runs; a read that keeps failing is this node's ordinary
+    // failure, so its retry policy applies, except to a recovered step (`noRetry`). Not asked
+    // for a step whose body will not run.
+    const stepCtx: RunEffectContext = replayServed || executionRefusal ? effectCtx : { ...effectCtx, ...await startedByOtherAtStep(storage, run, input.recovering === true) };
+    ownerChecked = true;
     // ADR 0531 — establish the run-scoped effect context around EVERY node
     // execution (live and replay alike, so an absent context unambiguously
     // means "not inside a run" rather than "not replaying"). Host effect seams
@@ -1418,11 +1430,11 @@ async function runOneNodeBody(input: {
               ctx,
               module,
               origin: isolationPlan.origin,
-              effectCtx,
+              effectCtx: stepCtx,
               runMetadata: run.metadata as Record<string, unknown> | undefined,
               ...(input.suspendResolution ? { suspendResolution: input.suspendResolution } : {}),
             })
-          : await runWithEffectContext(effectCtx, () => module.execute(ctx))
+          : await runWithEffectContext(stepCtx, () => module.execute(ctx))
     );
     span.setStatus({ code: SpanStatusCode.OK });
   } catch (err) {
@@ -1690,13 +1702,14 @@ async function runOneNodeBody(input: {
       log.info('node_pause_interrupted', { runId: run.runId, nodeId: nodeRef.nodeId, code: outcome.error.code });
       return { kind: 'interrupted' };
     }
+    const noRetry = input.recovering === true && !ownerChecked;
     await eventLog.append({
       runId: run.runId,
       nodeId: nodeRef.nodeId,
       type: 'node.failed',
-      payload: stripSecretsFromPersisted({ nodeId: nodeRef.nodeId, error: outcome.error }),
+      payload: stripSecretsFromPersisted({ nodeId: nodeRef.nodeId, error: { ...outcome.error, ...(noRetry ? { retryable: false } : {}) } }),
     });
-    return failedExecution(outcome.error);
+    return { ...failedExecution(outcome.error), ...(noRetry ? { noRetry: true as const } : {}) };
   }
 
   // Suspended.
@@ -3035,9 +3048,10 @@ async function executeRunBody(input: ExecuteRunBodyInput): Promise<ExecuteRunRes
         // (which restarts per segment) nor today's code set may re-decide them; the
         // code can even differ here (`replay_source_missing`). A loop revisit also
         // starts `n+1`, and is not a retry.
-        const retry = replaySourceRunId
+        // A recovered step that did not start is never tried again (ADR 0787 D5, `noRetry`).
+        const retry = !out.noRetry && (replaySourceRunId
           ? out.execution !== undefined && sourceRetries?.get(nodeId)?.has(out.execution) === true
-          : attempt < maxAttempts && !NON_RETRYABLE_NODE_ERRORS.has(out.error.code) && childInDoubt === undefined && !(await failedChildInDoubt(nodeId));
+          : attempt < maxAttempts && !NON_RETRYABLE_NODE_ERRORS.has(out.error.code) && childInDoubt === undefined && !(await failedChildInDoubt(nodeId)));
         if (retry) {
           nodeAttempts.set(nodeId, attempt + 1);
           log.info('node_retry_scheduled', { runId: run.runId, nodeId, attempt: attempt + 1, maxAttempts, code: out.error.code });
@@ -3482,12 +3496,12 @@ async function pauseRun(input: {
   // scrub reads the registered values; before any other await.
   clearRunSecrets(run.runId);
   const pausedAt = new Date().toISOString();
-  const row = await storage.getRun(run.runId);
-  const meta = { ...((row?.metadata as Record<string, unknown> | undefined) ?? {}) };
-  delete meta.pauseRequest;
-  meta.pausedAt = pausedAt;
-  meta.pausedNodeIds = pausedNodeIds;
-  await storage.updateRun(run.runId, { status: 'paused', metadata: meta as never });
+  // Each write names only its own keys, so a mark or stamp another request makes meanwhile
+  // is kept. The request goes last: a crash between the writes leaves a run that is still
+  // asked to pause, or one that is paused, and `:resume` clears the request either way.
+  await storage.mergeRunMetadata(run.runId, { pausedAt, pausedNodeIds });
+  await storage.updateRun(run.runId, { status: 'paused' });
+  await storage.mergeRunMetadata(run.runId, { pauseRequest: null });
   // Registry spelling (`schemas/v2/run-event-payloads.schema.json`, closed):
   // `drain` | `interrupt`; the request keeps the openapi spelling.
   await getEventLog().append({

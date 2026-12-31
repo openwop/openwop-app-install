@@ -34,6 +34,7 @@
 import { createHash } from 'node:crypto';
 import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
 import { resolveFeatureToggle, untrustedToolError } from '../../host/agentToolKit.js';
+import { inRunStartedByOther } from '../../host/runOwnerActor.js';
 import { listOrgs, resolveEffectiveAccess } from '../../host/accessControlService.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { getNodeRegistry } from '../../executor/nodeRegistry.js';
@@ -166,8 +167,10 @@ export function registerCadAgentTools(): void {
       const explicit = str(input.canvasId);
       const canvasId = await resolveAuthorizedFocus(scope, 'canvas', explicit);
       if (!canvasId) {
-        return explicit
-          ? untrustedToolError('not_found', 'That CAD model (id below) was not found in this workspace.', explicit)
+        if (explicit) return untrustedToolError('not_found', 'That CAD model (id below) was not found in this workspace.', explicit);
+        // The person looking may have one open: it is their colleague who cannot reach it.
+        return inRunStartedByOther()
+          ? toolError('not_found', 'No CAD model this turn may open is open beside this chat.')
           : toolError('validation_error', '`canvasId` is required (no model is open beside this chat).');
       }
       const canvas = await getCanvasForCaller(scope.tenantId, canvasId, { subject: scope.actingUserId });
@@ -188,7 +191,7 @@ export function registerCadAgentTools(): void {
   // ── The deliverable path: normalize → validate → persist → real reference. ─
   registerFeatureAgentTool({
     contentTrust: 'untrusted', contentOrigin: 'workspace',
-    effect: 'write',
+    effect: 'write', ownerCheckFirst: true, // an update loads the canvas as the acting person before it writes
     def: {
       name: CAD_RENDER_TOOL_ID,
       description:

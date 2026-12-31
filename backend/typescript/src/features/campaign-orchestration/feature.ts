@@ -16,9 +16,11 @@ import { campaignOrchestrationParallel } from './orchestrationWorkflow.js';
 import { registerWorkflowsFeature } from '../../host/workflowFeatureGate.js';
 import { registerChainBackedWorkflow } from '../../host/chainBackedWorkflows.js';
 import { registerCampaignStudioRoutes } from './routes.js';
+import { registerCampaignCalendarFeature } from './calendarRoutes.js';
 import { registerCampaignProjectHooks } from './campaignProject.js';
 import { registerCampaignRunTagHooks } from './campaignRunTag.js';
 import { registerCampaignLinkHooks } from './campaignLinks.js';
+import { registerCampaignCommentTargets } from './commentTargets.js';
 import { registerCampaignOrchestrationAgentTools } from './agentTools.js';
 import { buildCampaignStudioSurface } from './surface.js';
 import { setChannelRunDeps } from './channelRetry.js';
@@ -72,6 +74,7 @@ export const campaignOrchestrationFeature: BackendFeature = {
     // ADR 1154 D4 — a rejected draft fails its run, so the host records the rejection.
     onAnyRunTerminal('campaign-channel-rejection', onChannelRunTerminal);
     registerCampaignStudioRoutes(deps);
+    registerCampaignCalendarFeature(deps); // ADR-1302 P1 — the campaign calendar read and the campaign's own dates
     // ADR 0945 × 0942 — the publish gate's "did a person approve this asset at this verdict?"
     registerCreativeReviewApproval(isCreativeReviewApproved);
     // ADR 0946 P0 — VariantSets (versioned creative rounds) under each campaign;
@@ -86,6 +89,7 @@ export const campaignOrchestrationFeature: BackendFeature = {
     registerCampaignRunTagHooks();
     // ADR 0941 D3 — a deleted catalog product detaches and flags the campaign.
     registerCampaignLinkHooks();
+    registerCampaignCommentTargets(); // ADR-1307 D1 — comments on a campaign and its channels
     // ADR 0942 D4 — freeze the campaign's autonomy policy into each campaign run;
     // children inherit it, forks copy it, branch forks and redrives are attended.
     registerCampaignAutonomyStamp();

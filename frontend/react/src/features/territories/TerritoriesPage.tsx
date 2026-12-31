@@ -7,6 +7,7 @@
  * Localized 2026-07-10 (the last zero-i18n feature page — `territories` ns).
  */
 import { Button } from '../../ui/Button.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
 import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
@@ -250,7 +251,7 @@ function ModelDetail({ orgId, model, isActive, busy, onActivate, onArchive, onDe
   const [name, setName] = useState('');
   const [parentId, setParentId] = useState('');
   const [regionId, setRegionId] = useState('');
-  const [saving, setSaving] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
   const [confirm, setConfirm] = useState<null | 'activate' | 'archive' | 'delete'>(null);
   const editable = model.state === 'planning' && !isActive;
   const access = useOrgScopes(orgId);
@@ -265,12 +266,9 @@ function ModelDetail({ orgId, model, isActive, busy, onActivate, onArchive, onDe
   useEffect(() => { setName(''); setParentId(''); setRegionId(''); load(); }, [load]);
 
   const addTerritory = async (): Promise<void> => {
-    if (!name.trim() || saving) return;
-    setSaving(true);
-    try {
-      await createTerritory(orgId, model.modelId, { name: name.trim(), ...(parentId ? { parentTerritoryId: parentId } : {}), ...(regionId ? { regionId } : {}) });
-      setName(''); setParentId(''); setRegionId(''); toast.success(t('territoryAdded')); load();
-    } catch (e) { toast.error(e instanceof Error ? e.message : t('addFailed')); } finally { setSaving(false); }
+    if (!name.trim()) return;
+    await createTerritory(orgId, model.modelId, { name: name.trim(), ...(parentId ? { parentTerritoryId: parentId } : {}), ...(regionId ? { regionId } : {}) });
+    setName(''); setParentId(''); setRegionId(''); toast.success(t('territoryAdded')); load();
   };
   // Sales-map region mapping (ADR 0282 §8) — PATCHable while the model is in
   // planning (the backend guard); '' clears the mapping.
@@ -385,7 +383,10 @@ function ModelDetail({ orgId, model, isActive, busy, onActivate, onArchive, onDe
           </ul>
         )}
         {editable ? (
-          <form className="u-flex u-gap-2 u-items-end u-flex-wrap" onSubmit={(e) => { e.preventDefault(); void addTerritory(); }}>
+          <>
+            <div><Button variant="primary" onClick={() => setAddOpen(true)}>{t('addTerritory')}</Button></div>
+            {addOpen ? (
+              <CreateDialog title={t('addTerritory')} submitLabel={t('addTerritory')} canSubmit={!!name.trim()} onSubmit={addTerritory} onClose={() => setAddOpen(false)} errorFallback={t('addFailed')}>
             <TextField label={t('territoryNameLabel')} value={name} onChange={(e) => setName(e.target.value)} placeholder={t('territoryNamePlaceholder')} />
             <SelectField label={t('parentLabel')} value={parentId} onChange={(e) => setParentId(e.target.value)}>
               <option value="">{t('topLevelOption')}</option>
@@ -395,8 +396,9 @@ function ModelDetail({ orgId, model, isActive, busy, onActivate, onArchive, onDe
               <option value="">{t('regionNoneOption')}</option>
               {REGION_CATALOG.map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
             </SelectField>
-            <Button type="submit" variant="primary" disabled={!name.trim() || saving}>{t('addTerritory')}</Button>
-          </form>
+              </CreateDialog>
+            ) : null}
+          </>
         ) : <p className="u-text-muted">{t('planningOnly')}</p>}
       </Panel>
 

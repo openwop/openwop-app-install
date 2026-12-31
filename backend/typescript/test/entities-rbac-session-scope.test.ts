@@ -16,7 +16,7 @@
  * Red when (sabotage-witnessed, wave 70): the entities or environments route
  * stops checking `access.scopes.includes(scope)`; `resolveTenantLevelScopes`
  * grants a shared `ws:` non-member owner scopes; the single-principal exit
- * (`anon:` / `user:` / `default`) stops being self-owned.
+ * (`anon:` / `default`, and a `user:` workspace's own person) stops being self-owned.
  */
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -271,8 +271,10 @@ describe('ADR 0731 D5 — the CLASS ratchet: a route helper must not resolve aut
 });
 
 describe('ADR 0731 D6 — the single-principal sandbox keeps its exit (ADR 0372)', () => {
-  it('an anon/personal tenant with NO member row is its OWN owner', async () => {
-    for (const t of ['anon:sandbox-1', 'user:personal-1', 'default']) {
+  it('an anon tenant and `default` are their OWN owner with no member row; a personal one is its person\'s', async () => {
+    expect((await resolveTenantLevelScopes('user:personal-1', 'nobody-in-particular')).basis).toBe('none');
+    expect((await resolveTenantLevelScopes('user:personal-1', 'user:personal-1')).scopes).toContain('host:members:manage');
+    for (const t of ['anon:sandbox-1', 'default']) {
       const r = await resolveTenantLevelScopes(t, 'nobody-in-particular');
       expect(r.basis, `${t} must stay self-owned`).toBe('tenant-owner');
       expect(r.scopes, t).toContain('host:members:manage');

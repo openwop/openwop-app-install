@@ -26,6 +26,8 @@ import { updateRosterEntry } from '../src/host/rosterService.js';
 import { upsertAgentProfile } from '../src/host/agentProfileService.js';
 import { listApprovals } from '../src/host/approvalService.js';
 import type { StartRunDeps } from '../src/host/runStarter.js';
+import { STARTED_BY_OTHER_KEY } from '../src/host/runOwnerActor.js';
+import { bareRunId } from './support/bareRunId.js';
 
 let server: http.Server;
 let BASE: string;
@@ -68,9 +70,9 @@ async function member(): Promise<string> {
   return r.body.rosterId as string;
 }
 
-async function job(rosterId: string): Promise<string> {
+async function job(rosterId: string, actingUserId?: string): Promise<string> {
   const jobId = `j-p3b-${n++}`;
-  const reg = await registerJob({ jobId, tenantId, cronExpr: '* * * * *', rosterId, workflowId: WF });
+  const reg = await registerJob({ jobId, tenantId, cronExpr: '* * * * *', rosterId, workflowId: WF, ...(actingUserId ? { metadata: { actingUserId } } : {}) });
   if (!reg.ok) throw new Error('fixture: registerJob refused');
   return jobId;
 }
@@ -103,6 +105,26 @@ describe('explicit per-workflow rules on a schedule', () => {
     expect(typeof claimed.body.runId).toBe('string');
     expect((await getJob(jobId))?.lastRunId).toBe(claimed.body.runId);
     expect(await pendingFor(jobId)).toHaveLength(0);
+  });
+
+  it('the approver starts the run: it counts as its person\'s own only when they are the approver', async () => {
+    const rosterId = await member();
+    await upsertAgentProfile(tenantId, rosterId, { roleKey: 'p3b', autonomy: { specLevel: 'recommend' }, hitl: [WF] });
+    const approve = async (actor: string) => {
+      const jobId = await job(rosterId, actor);
+      await fire(jobId);
+      const [held] = await pendingFor(jobId);
+      const claimed = await call('POST', `/host/openwop-app/approvals/${encodeURIComponent(held!.approvalId)}/claim`, {});
+      expect(claimed.status, JSON.stringify(claimed.body)).toBe(200);
+      const metadata = (await deps.storage.getRun(bareRunId(claimed.body.runId as string)))?.metadata;
+      expect(metadata?.actingUserId).toBe(actor);
+      const approver = (await listApprovals(tenantId, 'approved')).find((a) => a.approvalId === held!.approvalId)?.decidedBy;
+      return { metadata, approver };
+    };
+    const other = await approve('user:somebody-else');
+    expect(other.metadata?.[STARTED_BY_OTHER_KEY]).toBe(true);
+    expect(other.approver).toBeTruthy();
+    expect((await approve(other.approver!)).metadata).not.toHaveProperty([STARTED_BY_OTHER_KEY]);
   });
 
   it('a held approval whose agent was paused since is refused and stays pending', async () => {

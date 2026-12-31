@@ -186,7 +186,7 @@ async function doEnsure(): Promise<{ created: number }> {
     if (await getPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, pageId)) continue; // idempotent
     await createPage({
       tenantId: SYSTEM_SITE_TENANT, orgId: SYSTEM_SITE_ORG, pageId,
-      title: spec.title, slug: spec.slug, sections: spec.sections, createdBy: SYSTEM_ACTOR,
+      title: spec.title, slug: spec.slug, sections: spec.sections, createdBy: SYSTEM_ACTOR, longText: 'keep',
     });
     // Deliberately NOT published — the operator reviews + publishes (ADR 0391 (c)).
     created += 1;

@@ -464,3 +464,10 @@ async function exportScheduleSubject(tenantId: string, subjectKey: string): Prom
   return { ...(scheduled.length ? { emailSchedules: scheduled } : {}), ...(tests.length ? { emailTestSends: tests } : {}) };
 }
 registerSubjectExporter(exportScheduleSubject, { mirrors: ['eraseScheduleSubject'] });
+
+/** ADR 1227 P5 (PRV-7) — the schedule of each approved campaign. Through the tenant index, tenant re-checked on
+ *  every row. Read only. */
+export async function exportEmailSchedules(tenantId: string): Promise<ScheduledSend[]> {
+  if (!tenantId) return [];
+  return (await schedules.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
+}

@@ -40,6 +40,7 @@ vi.mock('../campaignIntelClient.js', async orig => ({
   listPredictions: (...args: unknown[]) => listPredictions(...args),
 }));
 vi.mock('../MultiTouchSection.js', () => ({ MultiTouchSection: () => null }));
+vi.mock('../CampaignRevenueSection.js', () => ({ CampaignRevenueSection: () => null }));
 vi.mock('../ReconciliationSection.js', () => ({ ReconciliationSection: () => null }));
 vi.mock('../CustomerCohortsSection.js', () => ({ CustomerCohortsSection: () => null }));
 vi.mock('../AdMapSection.js', () => ({ AdMapSection: () => null }));

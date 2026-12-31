@@ -24,7 +24,7 @@
 import type { Request } from 'express';
 import type { RunRecord } from '../types.js';
 import { opaquePrincipal, runOwner } from './runOwner.js';
-import { callerSubject, isOwnPersonalWorkspace, tenantOf } from './requestSubject.js';
+import { callerSubject, isOwnPersonalWorkspace, isPersonalTenantId, tenantOf } from './requestSubject.js';
 import { membershipDefinesPresence } from './accessControlService.js';
 import { decideProtocolAuthorization } from './protocolAuthorization.js';
 import { runStreamTokenGrant } from './runStreamToken.js';
@@ -59,9 +59,14 @@ export type RunPayloadAccess =
 
 export async function runPayloadAccess(req: Request, tenantId: string = tenantOf(req)): Promise<RunPayloadAccess> {
   if (req.principal?.tenants?.includes('*')) return { all: true, grant: 'wildcard' };
-  if (isOwnPersonalWorkspace(req) && tenantId === tenantOf(req)) return { all: true, grant: 'personal' };
+  return accessOf(tenantId, callerSubject(req), isOwnPersonalWorkspace(req) && tenantId === tenantOf(req));
+}
+
+/** The grants below `wildcard`, for a caller already resolved to its subject: the ONE
+ *  body behind the request lane above and the agent-tool lane below. */
+async function accessOf(tenantId: string, subject: string | undefined, ownPersonal: boolean): Promise<RunPayloadAccess> {
+  if (ownPersonal) return { all: true, grant: 'personal' };
   if (!membershipDefinesPresence(tenantId)) return { all: true, grant: 'no-presence' };
-  const subject = callerSubject(req);
   if ((await decideProtocolAuthorization(tenantId, subject, 'host:members:manage')).allowed) return { all: true, grant: 'admin' };
   return { all: false, principals: new Set(subject !== undefined ? [opaquePrincipal(subject)] : []) };
 }
@@ -69,12 +74,30 @@ export async function runPayloadAccess(req: Request, tenantId: string = tenantOf
 /** Decide, once per request, which runs in `tenantId` the caller may read the
  *  payload of. Defaults to the caller's active tenant. */
 export async function runPayloadReader(req: Request, tenantId: string = tenantOf(req)): Promise<(run: Pick<RunRecord, 'tenantId' | 'metadata'>) => boolean> {
-  const access = await runPayloadAccess(req, tenantId);
+  return readerOf(await runPayloadAccess(req, tenantId));
+}
+
+function readerOf(access: RunPayloadAccess): (run: Pick<RunRecord, 'tenantId' | 'metadata'>) => boolean {
   if (access.all) return () => true;
   return (run) => {
     const owner = runOwner(run)?.principal;
     return owner !== undefined && access.principals.has(owner);
   };
+}
+
+/**
+ * The same rule for ONE run on a lane with no request: an agent tool, deciding for the
+ * person the turn acts for. `actingUserId` is stamped from the same spelling as the
+ * owner stamp (`callerSubject`), and `personalTenant` is the host-stamped personal
+ * tenant of that person (ADR 0627 D3), so both lanes answer alike. A wildcard
+ * principal has no grant here: a tool acts for a person, never for an operator key.
+ */
+export async function mayActingUserReadRunPayload(
+  scope: { actingUserId?: string | undefined; personalTenant?: string | undefined },
+  run: Pick<RunRecord, 'tenantId' | 'metadata'>,
+): Promise<boolean> {
+  const ownPersonal = isPersonalTenantId(scope.personalTenant) && scope.personalTenant === run.tenantId;
+  return readerOf(await accessOf(run.tenantId, scope.actingUserId, ownPersonal))(run);
 }
 
 /** A copy of `snapshot` without the payload fields. */

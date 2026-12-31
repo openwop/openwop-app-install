@@ -13,19 +13,30 @@
  */
 
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataPagedExporter } from '../../host/featureDataExport.js';
+import { exportAnalyticsDataPage } from './exportData.js';
 import { registerAnalyticsRoutes } from './routes.js';
 import { buildAnalyticsSurface } from './surface.js';
 import { registerAnalyticsAgentTools } from './agentTools.js';
+import { onOrgDeleted } from '../../host/accessControlService.js';
+import { deleteAiCrawlerDaysOf } from '../../host/traffic/aiCrawlers.js';
 import { registerAnalyticsClientSetupCheck } from './clientSetupCheck.js';
 import { onFormDeleted } from '../../host/formLifecycle.js';
 import { deleteFormBehavior } from './formBehavior.js';
 
+/** ADR 1377 item 19 — the crawler counts go with their organisation. */
+export function registerAiCrawlerOrgDeletedHook(): void {
+  onOrgDeleted('analytics.ai-crawlers', (d) => deleteAiCrawlerDaysOf(d.tenantId, d.orgId), { collections: ['traffic:ai-crawler-daily'] });
+}
+
 export const analyticsFeature: BackendFeature = {
   id: 'analytics',
   registerRoutes: (deps) => {
+    registerFeatureDataPagedExporter('analytics', exportAnalyticsDataPage); // ADR 1227 P5
     registerAnalyticsRoutes(deps);
     // ADR 1278 (PLT-01) — this feature's area of the client guided setup.
     registerAnalyticsClientSetupCheck();
+    registerAiCrawlerOrgDeletedHook();
     // CFP-1 — the Analytics Insights agent's real summary read tool. Process-wide
     // + inert until the pack allowlists the id; per-tenant toggle honesty lives
     // inside the tool's run().

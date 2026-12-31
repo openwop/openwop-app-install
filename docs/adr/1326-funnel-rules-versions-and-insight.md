@@ -70,6 +70,20 @@ FunnelStep.whenUnavailable?: string;           // a stepId
   `currentOfferStep` (`offerDecisions.ts`), which walks the same rules after payment, passes the same context. Both
   are in P1, or the publish gate and the buyer's offer would disagree with the router.
 
+> **CORRECTED 2026-12-25 (P1, #7327) — what shipped differs from the text above.**
+> - A checkout **refuses** a named fallback (`checkout_not_skippable`), so nothing can send
+>   a visitor round a payment. An upsell, downsell or application step may name one. There is
+>   no booking step kind.
+> - The first step takes no fallback (`first_step_no_fallback`): visitors enter there.
+> - `route` is `{ rule, to }`. It has no `version`; versions arrive with P2.
+> - `resultBand` and `tags` are not built. The band waits for form scoring (form P5), tags
+>   are P8.
+> - The event also carries the visit's link tags and device class, as every step event does
+>   (ADR 1322 D3). `route` itself still holds no answer, tag or device.
+> - A returning visitor who consented is routed by the submission their kept visit names (D2).
+> - A multiple-choice answer is a list, so a rule on one takes only `contains`, with one of
+>   its options (`answer_takes_several`). Form conditions follow the same rule.
+
 ### D2 — A kept visit (FUN-03)
 
 With analytics consent, the server keeps one row per funnel and visitor:
@@ -185,7 +199,7 @@ Host-extension. No RFC. Collected events are host records, not run events.
 
 | Phase | Scope and files | Acceptance | Tests to extend, and the sabotage |
 |---|---|---|---|
-| P1 | D1 answers, band, device, fallback, record: `funnelRouting.ts`, `funnelStructure.ts`, `stepOutcome.ts`, `routes.ts`, rule editor | An answer picks the branch; a forged query does not; a checkout is never skipped | `funnels-phase2.test.ts`, `funnel-structure-check.test.ts`, `adr0948-p2c-money-steps.test.ts`. Read an answer from the query; skip a money step |
+| P1 | D1 answers, band, device, fallback, record: `funnelRouting.ts`, `funnelStructure.ts`, `stepOutcome.ts`, `routes.ts`, rule editor | An answer picks the branch; a forged query does not; a checkout is never skipped | `funnels-phase2.test.ts`, `funnel-structure-check.test.ts`, `adr0948-p2c-money-steps.test.ts`. Read an answer from the query; skip a money step. Shipped in #7327 without the band: see the correction in D1 |
 | P2 | D3 working copy and versions: `funnelsService.ts`, `funnelPublishApproval.ts`, Versions tab | An edit to a live funnel changes nothing until publish; restore works; a promoted winner survives | `funnels-phase1.test.ts`, `adr0950-funnel-promotion-receipt.test.ts`, `adr0948-p1b-request-publish.test.ts`. Serve the working copy; drop the promotion write to it |
 | P3 | D4: `funnelStats.ts`, `FunnelFlowCanvas.tsx` | Arrow counts add up to completions; source filter works | `funnels-phase3.test.ts`, `funnel-stats-period.test.ts`, `adr1023-funnels-honesty.test.ts`. Count an unconsented visit in a rate |
 | P4 | D7: `funnelTestRun.ts`, `FunnelTestRunPanel.tsx` | A draft walk writes no event, contact or order | `funnel-test-run.test.ts`, `testRunPanel.test.tsx`. Submit the form for real |

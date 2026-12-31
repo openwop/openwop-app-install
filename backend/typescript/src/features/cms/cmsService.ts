@@ -20,9 +20,11 @@ import { isValidUploadDate } from '../../host/videoUploadDate.js';
 // Same-feature sibling (cms/). Used only inside `deletePage` (call-time), so the
 // pageExperiments→cms import cycle stays runtime-safe — never referenced at module init.
 import { listExperiments, deleteExperiment, erasePageExperimentSubject, findRunningExperiment } from './pageExperimentsService.js';
-import { cleanContent, cleanOpaqueToken, cleanString, cleanTagList, contentUrl, optionalCleanContent, optionalCleanString } from '../../host/boundedStrings.js';
+import { cleanOpaqueToken, cleanString, cleanTagList, optionalCleanString } from '../../host/boundedStrings.js';
+import { picturesOf, pictureWords, withoutWords } from './pictureAlt.js';
+import { asSeed, asStored, cleanContent, contentUrl, keeping, leftOut, listsFit, longTexts, optionalCleanContent, inLanguage, tooLongAt, tooLongIn, translating, type LeftOut, type LongText } from './cmsText.js';
 import { uniqueSlug, slugify } from '../../host/slug.js';
-import { LOCALE_RE, negotiateLocale, resolveSection } from '../../host/i18n/index.js';
+import { LOCALE_RE, negotiateLocale, resolveSection, servedLocalizationTags } from '../../host/i18n/index.js';
 import { registerFieldKindValidator } from '../../host/customFields/index.js';
 // ADR 0408 Phase C — the CMS façade composes the CONTENT KERNEL (the entities
 // engine) for page storage. A DECLARED one-directional feature dependency
@@ -30,7 +32,7 @@ import { registerFieldKindValidator } from '../../host/customFields/index.js';
 // imports cms back (guard-tested in cms-kernel-pages.test.ts).
 import { listAllSystemRowsBounded, mintSystemType } from '../../host/contentKernel/entitiesService.js';
 import { makeKernelAdapter } from '../../host/contentKernel/kernelAdapter.js';
-import { clearUsageForRef, syncUsageRefs } from '../media/mediaService.js';
+import { assertNotHeld, clearUsageForRef, syncUsageRefs } from '../media/mediaService.js';
 // ADR 0592 §4 (CMSLWF-1) — CMS lifecycle events ride the ADR 0208 dispatcher
 // (`emitHostEvent`), NOT `deliverHostExtEvent` directly: the dispatcher's
 // webhook leg rides the same delivery seam (delivery stays single), and its
@@ -41,7 +43,7 @@ import { clearUsageForRef, syncUsageRefs } from '../media/mediaService.js';
 import { emitHostEvent } from '../../host/hostEventDispatcher.js';
 // ADR 0593 D2 — the pending-review cascade. Direction is feature → core (core
 // never imports back), the same edge `contentApproval.ts` already uses.
-import { deleteResolvedContentApprovalsForPage, rejectPendingApprovalForPage } from '../../host/approvalService.js';
+import { ERASED_SUBJECT_SENTINEL, contentApprovalIdsOfPage, deleteResolvedContentApprovalsForPage, rejectPendingApprovalForPage } from '../../host/approvalService.js';
 import type { PageChecks } from '../../host/pageCheckPort.js';
 import { fireCmsPageLifecycle, type CmsContentCollection } from '../../host/cmsPageLifecycle.js';
 import { bumpSiteContent } from '../../host/siteState.js';
@@ -51,10 +53,10 @@ import type { SubjectEraseReport } from '../../host/subjectErasure.js';
 import type { SubjectExportSections } from '../../host/subjectExport.js';
 import { readDesignPolicy, type MayDesign } from '../../host/designPolicy.js';
 import { assertDesignKept } from './designLock.js';
-import { withoutDesign } from './cmsSectionFields.js';
-import { COMPONENT_MAX } from './componentDesign.js';
+import { longLists, withoutDesign } from './cmsSectionFields.js';
 import { assertComponentsExist, componentDesignOf, componentsOfSubject, eraseComponentSubject } from './componentStore.js';
 import { deleteProposalsWhere, proposalsOfSubject } from './proposalStore.js';
+import { deleteSimulatedVisitsWhere } from './simulatedVisitStore.js';
 import { assertNotInRelease, assertNotSwitching, committedReleases, eraseReleaseSubject, frozenOf, pageAfter, pagesForVisitors, releasesOfSubject, versionAfter, type FrozenItem, type PageContent } from './releaseStore.js';
 import { contentLanguageSettingsUpdatedBy, eraseContentLanguageSettingsSubject } from '../../host/contentLocales.js';
 import { createLogger } from '../../observability/logger.js';
@@ -68,6 +70,10 @@ export { VIDEO_LENGTH_RE };
 const log = createLogger('feature.cms');
 
 const MAX = {
+  // How many items a list holds is in the field table (`cmsSectionFields.ts`). The two counts below
+  // are what the page import fills a section to before it starts the next one.
+  columns: 16, // ADR 1080 D11 — was 12
+  faqItems: 20, // UX_UPGRADE-site R2-G10
   title: 160,
   tag: 40,
   tags: 12,
@@ -84,12 +90,6 @@ const MAX = {
   slugChars: 64,  // ADR 0748 — `slugify`'s own cap, stated so the protocol 400 can name it
   slug: 40,       // a short opaque token, e.g. a card `icon` slug (ADR 0027)
   sections: 50,
-  columns: 16, // ADR 1080 D11 — was 12
-  logos: 24, // ADR 1243 D6 — a `logos` strip's marks
-  compareCols: 8,   // named products/families a `comparison` matrix may span (ADR 0485)
-  compareRows: 24,  // capability rows a `comparison` matrix may hold (ADR 0485)
-  faqItems: 20,     // Q/A pairs a `faq` section may hold (UX_UPGRADE-site R2-G10)
-  quoteItems: 12,   // testimonials a `quotes` section may hold (R2-G10)
   answer: 2000,     // one FAQ answer (plain text, richText model)
   quote: 600,       // one testimonial quote (plain text)
   cell: 80,         // one comparison cell — a short authored status token, e.g. "✓" / "Leaders only" (ADR 0485)
@@ -100,24 +100,15 @@ const MAX = {
   sectionNote: 280, // a footnote under a `columns` grid (D4)
   badge: 40,        // a short card badge (D4)
   itemMeta: 80,     // a `list` row's right-aligned meta, e.g. "12 min" (D4); also a bento inset card's detail line (ADR 1032)
-  listItems: 8,     // rows a `list`-layout card may hold (D4)
-  toggles: 6,       // ADR 1032 — switches a `rows` section's try-it panel may hold
-  diagramNodes: 8,  // ADR 1068 D2 — boxes a `rows` section's workflow diagram may hold
   planText: 80,     // every hero `plan` string except `lines[].text` (D3)
   planLine: 160,    // one hero `plan` line's text (D3)
-  planLines: 3,
-  planChips: 5,
-  activityItems: 6,   // rows an activity card may hold (ADR 1029 D5)
   activityText: 80,   // an activity card's title, a row's actor and meta (ADR 1029 D5)
   activityAction: 160, // one activity row's action text (ADR 1029 D5)
   chatText: 120,    // every `chat` string except a message body (D5)
   chatMessage: 400, // one `chat` message's text (D5)
-  chatMessages: 6,
   // ADR 1047 — the `features` card layout and the hero `hub` picture.
-  featureTags: 6,       // labelled status pills one feature card may hold
   featureTag: 60,       // one pill's label
   featureMore: 2000,    // a card's "How you use it" disclosure body (markdown)
-  hubSpokes: 8,         // places around the hub's centre
   hubText: 40,          // the centre label/eyebrow and each spoke's label
   hubIndex: 8,          // a spoke's short index, e.g. "01"
   flowNodes: 6,         // nodes in a flow (ADR 1038 D8): six fit one row at desktop width
@@ -126,7 +117,6 @@ const MAX = {
   flowCaption: 80,      // the hero flow's accessible caption
   perOrgPages: 2000,
   // ADR 1069 D4 — authored `pricing.plans` (named plans, no prices).
-  plans: 8,         // plans one pricing section may name
   planName: 80,     // a plan's name, e.g. "Pilot"
   planBlurb: 600,   // a plan's one-paragraph description
 } as const;
@@ -193,8 +183,11 @@ export const HERO_EMPHASES = ['accent', 'strike', 'underline', 'highlight'] as c
  * `validateSection` so every lane that builds base data (pages, shared sections)
  * keeps it; a locale overlay never carries it, so the base value stands.
  */
-function buildSectionData(type: SectionType, d: Record<string, unknown>, partial: boolean, stored = false): Record<string, unknown> {
+function buildSectionData(type: SectionType, d: Record<string, unknown>, partial: boolean, { stored = false, base }: { stored?: boolean; base?: Record<string, unknown> | undefined } = {}): Record<string, unknown> {
   const data = buildTypedSectionData(type, d, partial, stored);
+  // Counted here and nowhere before: the cleaners have dropped the empty entries, so a row
+  // nobody wrote in never fills a list, and one that holds something is never cut unseen.
+  listsFit(longLists(type, data, base));
   if (partial || type === 'fields') return data;
   const motion = pickEnum(SECTION_MOTIONS, d.motion);
   // Only the activity card plays today; a leftover `play` on another visual would be
@@ -259,12 +252,11 @@ function cleanHeroPlan(v: unknown): Record<string, unknown> | undefined {
   const p = asObject(v);
   if (!p) return undefined;
   const t = (x: unknown): string | undefined => optionalCleanContent(x, MAX.planText, 'plan');
-  const lines = (Array.isArray(p.lines) ? p.lines : []).slice(0, MAX.planLines).map((l) => {
+  const lines = (Array.isArray(p.lines) ? p.lines : []).map((l) => {
     const ll = asObject(l) ?? {};
     return defined({ label: t(ll.label), text: optionalCleanContent(ll.text, MAX.planLine, 'text') });
   }).filter((l) => l.text !== undefined || l.label !== undefined);
-  const chips = (Array.isArray(p.chips) ? p.chips : []).slice(0, MAX.planChips)
-    .map((c) => (typeof c === 'string' ? cleanContent(c, MAX.planText, 'chips') : ''))
+  const chips = (Array.isArray(p.chips) ? p.chips : []).map((c) => (typeof c === 'string' ? cleanContent(c, MAX.planText, 'chips') : ''))
     .filter((c) => c.length > 0);
   const out = defined({
     eyebrow: t(p.eyebrow),
@@ -296,7 +288,7 @@ function cleanActivity(v: unknown): Record<string, unknown> | undefined {
   const a = asObject(v);
   if (!a) return undefined;
   const t = (x: unknown): string | undefined => optionalCleanContent(x, MAX.activityText, 'activity');
-  const items = (Array.isArray(a.items) ? a.items : []).slice(0, MAX.activityItems).map((i) => {
+  const items = (Array.isArray(a.items) ? a.items : []).map((i) => {
     const ii = asObject(i) ?? {};
     return defined({
       actor: t(ii.actor),
@@ -331,16 +323,13 @@ function cleanHub(v: unknown): Record<string, unknown> | undefined {
   const c = asObject(h.center) ?? {};
   const label = t(c.label);
   const imageToken = cleanOpaqueToken(c.imageToken, MAX.token) || undefined;
-  const alt = optionalCleanContent(c.alt, MAX.alt, 'alt');
-  if (imageToken && !alt) {
-    throw new OpenwopError('validation_error', 'hub.center.alt is required when hub.center.imageToken is set.', 400, {});
-  }
-  const spokes = (Array.isArray(h.spokes) ? h.spokes : []).slice(0, MAX.hubSpokes).map((sp) => {
+  const words = pictureWords(imageToken, c, 'alt', 'hub.center.alt is required when hub.center.imageToken is set.');
+  const spokes = (Array.isArray(h.spokes) ? h.spokes : []).map((sp) => {
     const ss = asObject(sp) ?? {};
     return defined({ label: t(ss.label), index: optionalCleanContent(ss.index, MAX.hubIndex, 'index'), icon: optionalCleanString(ss.icon, MAX.slug) });
   }).filter((sp) => sp.label !== undefined);
   if (!label || spokes.length < 2) return undefined;
-  return { center: defined({ eyebrow: t(c.eyebrow), label, ...(imageToken ? { imageToken, alt } : {}) }), spokes };
+  return { center: defined({ eyebrow: t(c.eyebrow), label, ...(imageToken ? { imageToken, ...words } : {}) }), spokes };
 }
 
 /**
@@ -358,7 +347,7 @@ function cleanFlow(v: unknown): Record<string, unknown> | undefined {
   // A node with no label is KEPT (as an empty label), so a step being written
   // survives the editor's autosave round trip; renderers show only labelled
   // nodes, and only when two are labelled.
-  const nodes = (Array.isArray(f.nodes) ? f.nodes : []).slice(0, MAX.flowNodes).map((n) => {
+  const nodes = (Array.isArray(f.nodes) ? f.nodes : []).map((n) => {
     const nn = asObject(n) ?? {};
     return defined({
       label: optionalCleanContent(nn.label, MAX.flowLabel, 'label') ?? '',
@@ -383,7 +372,7 @@ function cleanChat(v: unknown): Record<string, unknown> | undefined {
   const c = asObject(v);
   if (!c) return undefined;
   const t = (x: unknown): string | undefined => optionalCleanContent(x, MAX.chatText, 'chat');
-  const messages = (Array.isArray(c.messages) ? c.messages : []).slice(0, MAX.chatMessages).map((m) => {
+  const messages = (Array.isArray(c.messages) ? c.messages : []).map((m) => {
     const mm = asObject(m) ?? {};
     return { from: pickEnum(CHAT_FROM, mm.from), text: typeof mm.text === 'string' ? cleanContent(mm.text, MAX.chatMessage, 'text') : '' };
   }).filter((m): m is { from: typeof CHAT_FROM[number]; text: string } => m.from !== undefined && m.text.length > 0);
@@ -495,12 +484,22 @@ export interface PagePromotionReceipt {
   ownedStatus: PageStatus;
   phase: 'prepared' | 'restored' | 'submitted' | 'finalized' | 'rolling_back' | 'rollback_restored' | 'rollback_submitted' | 'rolled_back' | 'superseded';
   pendingApproval?: boolean;
+  /** Who asked for what is under way: first the one who began, then whoever is behind them or went on with it.
+   *  The review names them all, whoever files it. Gone once there is a review, or nothing left to ask. */
+  askedBy?: string[];
 }
+/** A receipt with nothing under way names nobody. */
+const settled = ({ askedBy: _over, ...receipt }: PagePromotionReceipt): PagePromotionReceipt => receipt;
+const UNDER_WAY = { finalize: ['prepared', 'restored', 'submitted'], rollback: ['rolling_back', 'rollback_restored', 'rollback_submitted'] };
 export interface PagePromotionGuard {
   experimentId: string;
   from: PagePromotionReceipt['phase'];
   to: PagePromotionReceipt['phase'];
   pendingApproval?: boolean;
+  /** The receipt the writer decided on. A review that was answered since leaves the phase as it was. */
+  read?: PagePromotionReceipt;
+  /** Set by the write that begins something else than what the receipt was asked for. */
+  askedBy?: readonly string[];
 }
 
 export interface PageImportSource { url: string; confirmedBy: string; at: string }
@@ -545,6 +544,8 @@ export interface Page {
    *  sweep publishes only that version; any other content cancels the schedule.
    *  Absent on a schedule set before ADR 0836 (fires unpinned, logged). */
   scheduledPublishVersion?: number;
+  /** Who set that time: the person who is told when it could not be kept. */
+  scheduledPublishBy?: string;
   /** One-shot scheduled UNPUBLISH time (ISO, ADR 0204 C2b — the embargo-end
    *  half of the Contentful/Sanity publish-at/unpublish-at pair). Set while
    *  published, or alongside a pending publish schedule (then it must be
@@ -559,6 +560,8 @@ export interface Page {
    * existing RFC 0103 chain (already-normative fallback — no wire change).
    */
   localePublishState?: Record<string, 'draft' | 'published'>;
+  /** ADR 1377 item 27 — list items a run's draft had no room for. The checklist says so. */
+  leftOut?: LeftOut[];
   /**
    * Content collection discriminator (ADR 0392). Absent = a regular marketing/
    * site page (the default, backward-compatible). `'docs'` marks a reference-docs
@@ -588,6 +591,8 @@ export interface Page {
    *  content). Absent on drafts opened before the field existed: those publish as
    *  they always did. */
   draftBase?: LiveDraftBase;
+  /** ADR 1377 — on such a draft: the promotion (its receipt on the live page) that asks for this content. */
+  promotes?: string;
   version: number;
   /** ADR-1316 D3 — the last pre-publish check result; it names the version it checked. */
   checks?: PageChecks;
@@ -657,7 +662,7 @@ const PAGE_TYPE_FIELDS = [
 // and resolved overlays WITHOUT the page's withheld set, a second delivery
 // resolver waiting for a caller. Delivery is `localizePage`, only.
 registerFieldKindValidator('blocks', {
-  validate: (value) => validateSections(value, ''),
+  validate: (value) => asStored(() => validateSections(value, '')),
 });
 
 async function ensurePageType(tenantId: string): Promise<void> {
@@ -740,6 +745,7 @@ const pages = makeKernelAdapter<Page>({
  * race `put` used to hide.
  */
 async function casPage(expected: Page, next: Page, opts?: { throughLock?: boolean }): Promise<void> {
+  keepPromotions(expected, next);
   if (!opts?.throughLock) await assertNotSwitching(expected);
   if (await pages.cas(expected, next)) return;
   let cur = await pages.get(expected.tenantId, expected.pageId);
@@ -759,6 +765,12 @@ async function casPage(expected: Page, next: Page, opts?: { throughLock?: boolea
     409,
     { pageId: expected.pageId, currentVersion: cur.version },
   );
+}
+
+/** A receipt speaks of the words on the page. A write that leaves them alone (a tag, an address) takes it along. */
+function keepPromotions(page: Page, next: Page): void {
+  if (!next.promotionReceipts || next.version === page.version || next.status !== page.status || contentDigest(next) !== contentDigest(page)) return;
+  next.promotionReceipts = Object.fromEntries(Object.entries(next.promotionReceipts).map(([id, r]) => [id, r.ownedVersion === page.version ? { ...r, ownedVersion: next.version } : r]));
 }
 
 function samePageButChecks(a: Page, b: Page): boolean {
@@ -794,6 +806,7 @@ export async function migratePagesToKernel(): Promise<{ migrated: number; skippe
       continue;
     }
     await pages.put(page);
+    warnLongTexts(page);
     if (page.scheduledPublishAt && (page.status === 'draft' || page.status === 'in_review')) {
       await scheduledMarkers.put({ pageId: page.pageId, tenantId: page.tenantId, orgId: page.orgId, at: page.scheduledPublishAt });
     }
@@ -847,16 +860,15 @@ function nowIso(): string {
 /** ADR 1064 — the form card's person: a name, a short note ("Read by a person,
  *  not a bot") and an optional picture with required alt text. Null when it
  *  has neither a name nor a note. */
-function cleanFormPerson(raw: unknown): { name?: string; note?: string; imageToken?: string; alt?: string } | undefined {
+function cleanFormPerson(raw: unknown): { name?: string; note?: string; imageToken?: string; alt?: string; decorative?: true } | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const p = raw as Record<string, unknown>;
   const name = optionalCleanContent(p.name, MAX.label, 'person.name');
   const note = optionalCleanContent(p.note, MAX.label, 'person.note');
   const imageToken = cleanOpaqueToken(p.imageToken, MAX.token);
-  const alt = optionalCleanContent(p.alt, MAX.alt, 'person.alt');
-  if (imageToken && !alt) throw new OpenwopError('validation_error', 'form.person.alt is required when form.person.imageToken is set.', 400, {});
+  const words = pictureWords(imageToken, p, 'person.alt', 'form.person.alt is required when form.person.imageToken is set.');
   if (!name && !note) return undefined;
-  return { ...(name ? { name } : {}), ...(note ? { note } : {}), ...(imageToken ? { imageToken, alt } : {}) };
+  return { ...(name ? { name } : {}), ...(note ? { note } : {}), ...(imageToken ? { imageToken, ...words } : {}) };
 }
 
 const CHIP_CORNERS = ['tl', 'tr', 'bl', 'br'] as const;
@@ -865,13 +877,13 @@ const CHIP_CORNERS = ['tl', 'tr', 'bl', 'br'] as const;
  *  dropped; a fifth is refused. Decoration: the hero copy carries the words. */
 function heroImageChips(raw: unknown): { chips?: Array<{ text: string; at: string }> } {
   if (!Array.isArray(raw)) return {};
-  if (raw.length > 4) throw new OpenwopError('validation_error', 'hero.chips holds at most 4 chips.', 400, { field: 'chips' });
   const chips = raw.map((c) => {
     const cc = asObject(c) ?? {};
     const text = optionalCleanContent(cc.text, 40, 'chips.text');
     const at = pickEnum(CHIP_CORNERS, cc.at);
     return text && at ? { text, at: at as string } : null;
   }).filter((c): c is { text: string; at: string } => c !== null);
+  if (chips.length > 4) throw new OpenwopError('validation_error', 'hero.chips holds at most 4 chips.', 400, { field: 'chips' });
   return chips.length > 0 ? { chips } : {};
 }
 
@@ -890,23 +902,21 @@ function cleanSectionStat(v: unknown): { value: number; label: string } | undefi
 
 /** ADR 1074 D1 — a richText's screenshot: a token, its alt (required with it),
  *  the frame's window-bar label and a caption. */
-function richTextShot(d: Record<string, unknown>): Record<string, string> {
+function richTextShot(d: Record<string, unknown>): Record<string, string | true> {
   const imageToken = cleanOpaqueToken(d.imageToken, MAX.token);
   if (!imageToken) return {};
-  const alt = optionalCleanContent(d.alt, MAX.alt, 'alt');
-  if (!alt) throw new OpenwopError('validation_error', 'richText.alt is required when it has an imageToken.', 400, {});
+  const words = pictureWords(imageToken, d, 'alt', 'richText.alt is required when it has an imageToken.');
   const frameUrl = optionalCleanContent(d.frameUrl, MAX.label, 'frameUrl');
   const caption = optionalCleanContent(d.caption, MAX.caption, 'caption');
-  return { imageToken, alt, ...(frameUrl ? { frameUrl } : {}), ...(caption ? { caption } : {}) };
+  return { imageToken, ...words, ...(frameUrl ? { frameUrl } : {}), ...(caption ? { caption } : {}) };
 }
 
 /** #6150 — a photo behind a `cta` band. Alt text is required with a token. */
-function ctaPicture(d: Record<string, unknown>): Record<string, string> {
+function ctaPicture(d: Record<string, unknown>): Record<string, string | true> {
   const imageToken = cleanOpaqueToken(d.imageToken, MAX.token);
   if (!imageToken) return {};
-  const alt = optionalCleanContent(d.alt, MAX.alt, 'alt');
-  if (!alt) throw new OpenwopError('validation_error', 'cta.alt is required when it has an imageToken.', 400, {});
-  return { imageToken, alt };
+  const words = pictureWords(imageToken, d, 'alt', 'cta.alt is required when it has an imageToken.');
+  return { imageToken, ...words };
 }
 
 /** ADR 1243 D5 — a `cta` band's background film: `videoSrc` + `posterSrc`, both paths on
@@ -921,24 +931,22 @@ function ctaVideo(d: Record<string, unknown>, partial: boolean): { videoSrc?: st
 }
 
 /** ADR 1080 D12 — a photo beside a `card` form. Alt text is required with a token. */
-function formPicture(d: Record<string, unknown>): Record<string, string> {
+function formPicture(d: Record<string, unknown>): Record<string, string | true> {
   if (d.layout !== 'card') return {};
   const imageToken = cleanOpaqueToken(d.imageToken, MAX.token);
   if (!imageToken) return {};
-  const alt = optionalCleanContent(d.alt, MAX.alt, 'alt');
-  if (!alt) throw new OpenwopError('validation_error', 'form.alt is required when it has an imageToken.', 400, {});
-  return { imageToken, alt };
+  const words = pictureWords(imageToken, d, 'alt', 'form.alt is required when it has an imageToken.');
+  return { imageToken, ...words };
 }
 
-function timelineShot(layout: string, d: Record<string, unknown>, featureHead = false): Record<string, string> {
+function timelineShot(layout: string, d: Record<string, unknown>, featureHead = false): Record<string, string | true> {
   // ADR 1071 D1 — a section with a headline stat may carry the same picture, beside its head.
   if (layout !== 'timeline' && !featureHead) return {};
   const imageToken = cleanOpaqueToken(d.imageToken, MAX.token);
   if (!imageToken) return {};
-  const alt = optionalCleanContent(d.alt, MAX.alt, 'alt');
-  if (!alt) throw new OpenwopError('validation_error', layout === 'timeline' ? 'columns.alt is required when a timeline has an imageToken.' : 'columns.alt is required when a section with a stat has an imageToken.', 400, {});
+  const words = pictureWords(imageToken, d, 'alt', layout === 'timeline' ? 'columns.alt is required when a timeline has an imageToken.' : 'columns.alt is required when a section with a stat has an imageToken.');
   const frameUrl = optionalCleanContent(d.frameUrl, MAX.label, 'frameUrl');
-  return { imageToken, alt, ...(frameUrl ? { frameUrl } : {}) };
+  return { imageToken, ...words, ...(frameUrl ? { frameUrl } : {}) };
 }
 
 /** A CTA target: a same-page fragment (`#faq`, ADR 0920 D6), an internal app path (`/agents`) — a single leading slash, NOT
@@ -1068,7 +1076,7 @@ function cleanSecondFilm(raw: unknown, partial: boolean): Record<string, string>
 function cleanToggles(raw: unknown): { title?: string; items: { label: string; on?: true }[] } | undefined {
   const t = asObject(raw);
   if (!t) return undefined;
-  const items = (Array.isArray(t.items) ? t.items : []).slice(0, MAX.toggles).map((it) => {
+  const items = (Array.isArray(t.items) ? t.items : []).map((it) => {
     const ii = asObject(it) ?? {};
     const label = typeof ii.label === 'string' ? cleanContent(ii.label, MAX.label, 'label') : '';
     return { label, ...(ii.on === true ? { on: true as const } : {}) };
@@ -1086,7 +1094,7 @@ function cleanDiagram(raw: unknown): { nodes: { label: string; text?: string; wa
   const g = asObject(raw);
   if (!g) return undefined;
   let waitingSeen = false;
-  const nodes = (Array.isArray(g.nodes) ? g.nodes : []).slice(0, MAX.diagramNodes).map((n) => {
+  const nodes = (Array.isArray(g.nodes) ? g.nodes : []).map((n) => {
     const nn = asObject(n) ?? {};
     const label = typeof nn.label === 'string' ? cleanContent(nn.label, MAX.eyebrow, 'diagram.label') : '';
     const text = optionalCleanContent(nn.text, MAX.label, 'diagram.text');
@@ -1161,7 +1169,7 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
         // Opaque media REFERENCE — charset-validated, NOT secret-scrubbed
         // (cleanString redacts 40+-char blobs, destroying serve tokens; ADR 0206).
         ...(cleanOpaqueToken(d.imageToken, MAX.token) ? { imageToken: cleanOpaqueToken(d.imageToken, MAX.token) } : {}),
-        ...(optionalCleanContent(d.alt, MAX.alt, 'alt') ? { alt: optionalCleanContent(d.alt, MAX.alt, 'alt') } : {}),
+        ...pictureWords(d.imageToken, d, 'alt'),
         ...(visual ? { visual } : {}),
         // ADR 1064 P3f(d) — up to four short notes pinned to the picture's corners.
         ...heroImageChips(d.chips),
@@ -1189,7 +1197,7 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
       // Structural validation here (bounded id list, one org's storefront);
       // existence is a render-time concern by design (products churn under pages).
       const productIds = Array.isArray(d.productIds)
-        ? (d.productIds as unknown[]).filter((x): x is string => typeof x === 'string' && x.length > 0 && x.length <= 80).slice(0, 24)
+        ? (d.productIds as unknown[]).filter((x): x is string => typeof x === 'string' && x.length > 0 && x.length <= 80)
         : [];
       if (!partial && productIds.length === 0) throw new OpenwopError('validation_error', 'productGrid.productIds needs at least one product id.', 400, {});
       const storeOrgId = optionalCleanString(d.storeOrgId, 120);
@@ -1249,8 +1257,8 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
       const titleField = optionalCleanString(d.titleField, 80);
       if (!partial && !titleField) throw new OpenwopError('validation_error', 'entityList.titleField is required (which field titles each card).', 400, {});
       const limitRaw = typeof d.limit === 'number' && Number.isFinite(d.limit) ? Math.floor(d.limit) : undefined;
-      const metaFields = (Array.isArray(d.metaFields) ? d.metaFields : []).slice(0, 3).flatMap((k) => optionalCleanString(k, 80) ?? []);
-      const filters = (Array.isArray(d.filters) ? d.filters : []).slice(0, 3).flatMap((f) => {
+      const metaFields = (Array.isArray(d.metaFields) ? d.metaFields : []).flatMap((k) => optionalCleanString(k, 80) ?? []);
+      const filters = (Array.isArray(d.filters) ? d.filters : []).flatMap((f) => {
         const { key, value } = (f ?? {}) as { key?: unknown; value?: unknown };
         const k = optionalCleanString(key, 80);
         const v = optionalCleanString(value, 200);
@@ -1298,7 +1306,7 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
       if (!partial && !entityId) throw new OpenwopError('validation_error', 'entityDetail.entityId is required (which entity to render).', 400, {});
       const titleField = optionalCleanString(d.titleField, 80);
       if (!partial && !titleField) throw new OpenwopError('validation_error', 'entityDetail.titleField is required.', 400, {});
-      const metaFields = (Array.isArray(d.metaFields) ? d.metaFields : []).slice(0, 3).flatMap((k) => optionalCleanString(k, 80) ?? []);
+      const metaFields = (Array.isArray(d.metaFields) ? d.metaFields : []).flatMap((k) => optionalCleanString(k, 80) ?? []);
       return {
         ...opt('eyebrow', MAX.eyebrow),
         ...opt('heading', MAX.heading),
@@ -1321,9 +1329,13 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
       // in a browser frame. Kept like `chat` when the author switches visuals.
       const rtShot = richTextShot(d);
       const labels = Array.isArray(d.sourceLabels) ? d.sourceLabels : Array.isArray(d.sources) ? d.sources : [];
-      const sourceLabels = labels.slice(0, 6)
+      const sourceLabels = labels
         .map((value: unknown) => typeof value === 'string' ? optionalCleanContent(value, MAX.label, 'sourceLabels') : undefined)
         .filter((value): value is string => Boolean(value));
+      // `sources` is the older name of this list; a refusal names what was sent.
+      if (labels === d.sources && sourceLabels.length > 6) {
+        listsFit([{ field: 'sources', count: sourceLabels.length, max: 6, items: sourceLabels }]);
+      }
       return {
         ...opt('eyebrow', MAX.eyebrow),
         ...opt('heading', MAX.heading),
@@ -1359,7 +1371,7 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
         ...(frame ? { frame } : {}),
         ...(frameUrl ? { frameUrl } : {}),
         ...(token ? { token } : {}),
-        ...(optionalCleanContent(d.alt, MAX.alt, 'alt') ? { alt: optionalCleanContent(d.alt, MAX.alt, 'alt') } : {}),
+        ...pictureWords(token, d, 'alt'),
         ...(optionalCleanContent(d.caption, MAX.caption, 'caption') ? { caption: optionalCleanContent(d.caption, MAX.caption, 'caption') } : {}),
         ...tone(), // ADR 1050 D5 — the same band as the other sections
       };
@@ -1391,8 +1403,7 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
     case 'columns': {
       const cols = Array.isArray(d.columns) ? d.columns : [];
       const layout = COLUMN_LAYOUTS.includes(d.layout as typeof COLUMN_LAYOUTS[number]) ? (d.layout as string) : 'cards';
-      // ADR 1243 D6 — a logo strip holds more marks than a card grid holds cards.
-      const mapped = cols.slice(0, layout === 'logos' ? MAX.logos : MAX.columns).map((c) => {
+      const mapped = cols.map((c) => {
         const cc = c as { status?: unknown; state?: unknown; title?: unknown; text?: unknown; href?: unknown; icon?: unknown; optional?: unknown; eyebrow?: unknown; progress?: unknown; badge?: unknown; future?: unknown; partial?: unknown; count?: unknown; tone?: unknown; gauge?: unknown; art?: unknown; items?: unknown; wide?: unknown; imageToken?: unknown; alt?: unknown; frameUrl?: unknown; highlight?: unknown; callout?: unknown; tags?: unknown; more?: unknown; unit?: unknown; ctaLabel?: unknown; ctaUrl?: unknown; tall?: unknown; countLabel?: unknown; imagePosition?: unknown; tag?: unknown };
         const title = optionalCleanContent(cc.title, MAX.label, 'title');
         // Optional per-card link target → the whole card renders as a link
@@ -1408,7 +1419,7 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
         const progress = unitFraction(cc.progress);
         const badge = optionalCleanContent(cc.badge, MAX.badge, 'badge');
         const art = pickEnum(COLUMN_ART, cc.art);
-        const items = (Array.isArray(cc.items) ? cc.items : []).slice(0, MAX.listItems).map((it) => {
+        const items = (Array.isArray(cc.items) ? cc.items : []).map((it) => {
           const ii = asObject(it) ?? {};
           const meta = optionalCleanContent(ii.meta, MAX.itemMeta, 'meta');
           // ADR 1071 D3 — a short note on the row's other side ("your-app.com").
@@ -1421,10 +1432,7 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
         // image without one is refused, never published unlabelled. `frameUrl`
         // is the ADR 1032 browser frame's plain-text address label (never a link).
         const imageToken = cleanOpaqueToken(cc.imageToken, MAX.token);
-        const itemAlt = optionalCleanContent(cc.alt, MAX.alt, 'alt');
-        if (imageToken && !itemAlt) {
-          throw new OpenwopError('validation_error', 'columns[].alt is required when columns[].imageToken is set.', 400, {});
-        }
+        const words = pictureWords(imageToken, cc, 'alt', 'columns[].alt is required when columns[].imageToken is set.');
         const frameUrl = imageToken ? optionalCleanContent(cc.frameUrl, MAX.label, 'frameUrl') : undefined;
         // ADR 1047 — a feature card's callout ("The problem it solves"), its
         // status pills, and its folded "How you use it". Kept on any layout (a
@@ -1433,7 +1441,7 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
         const co = asObject(cc.callout) ?? {};
         const calloutText = optionalCleanContent(co.text, MAX.lede, 'callout');
         const callout = calloutText ? defined({ label: optionalCleanContent(co.label, MAX.eyebrow, 'callout'), text: calloutText }) : undefined;
-        const tags = (Array.isArray(cc.tags) ? cc.tags : []).slice(0, MAX.featureTags).map((tg) => {
+        const tags = (Array.isArray(cc.tags) ? cc.tags : []).map((tg) => {
           const tt = asObject(tg) ?? {};
           return defined({ label: optionalCleanContent(tt.label, MAX.featureTag, 'tag'), state: pickEnum(FEATURE_TAG_STATES, tt.state) });
         }).filter((tg) => tg.label !== undefined);
@@ -1476,7 +1484,7 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
           ...(optionalCleanContent(cc.gauge, MAX.badge, 'gauge') ? { gauge: optionalCleanContent(cc.gauge, MAX.badge, 'gauge') } : {}),
           ...(art ? { art } : {}),
           ...(items.length > 0 ? { items } : {}),
-          ...(imageToken ? { imageToken, alt: itemAlt } : {}),
+          ...(imageToken ? { imageToken, ...words } : {}),
           ...(frameUrl ? { frameUrl } : {}),
           // ADR 1037 — the item the section singles out (a featured plan, a
           // standout tile). Presentation only.
@@ -1497,10 +1505,12 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
       // ADR 1038 D8 — a flow holds at most six nodes; refuse rather than cut an
       // author's seventh step silently (a longer process is a timeline).
       // ADR 1243 D6 — a logo strip is its pictures: a mark without one is a 400 on the base.
-      if (!partial && layout === 'logos' && mapped.some((c) => !c.imageToken)) {
+      if (!partial && layout === 'logos' && mapped.some((c) => !c.imageToken || c.decorative)) {
         throw new OpenwopError('validation_error', 'columns: every item of a logos strip needs an imageToken and its alt text.', 400, {});
       }
-      if (!partial && layout === 'flow' && cols.length > MAX.flowNodes) {
+      // A row nobody wrote in is not a step.
+      const steps = !partial && layout === 'flow' && mapped.length > MAX.flowNodes ? mapped.filter((c) => Object.values(c).some((x) => x !== '')) : mapped;
+      if (!partial && layout === 'flow' && steps.length > MAX.flowNodes) {
         throw new OpenwopError('validation_error', `columns: a flow holds at most ${MAX.flowNodes} steps; use the timeline layout for a longer process.`, 400, {});
       }
       const colNote = optionalCleanContent(d.note, MAX.sectionNote, 'note');
@@ -1525,7 +1535,7 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
         ...opt('heading', MAX.heading),
         ...opt('lede', MAX.lede),
         ...(!partial || has('layout') ? { layout } : {}),
-        ...(!partial || has('columns') ? { columns: mapped } : {}),
+        ...(!partial || has('columns') ? { columns: steps } : {}),
         ...(colNote ? { note: colNote } : {}),
         // ADR 1243 D10 — the label is copy (an overlay may translate it); the link is the base's.
         ...(sectionCtaLabel && (partial || sectionCtaUrl) ? { ctaLabel: sectionCtaLabel } : {}),
@@ -1577,7 +1587,7 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
       // billing tier ids and an overlay must never read one field two ways.
       // A locale overlay (partial) drops a nameless plan instead of failing,
       // like every other overlay field; a saved section refuses it.
-      const plans = (Array.isArray(d.plans) ? d.plans : []).slice(0, MAX.plans).flatMap((p, i) => {
+      const plans = (Array.isArray(d.plans) ? d.plans : []).flatMap((p, i) => {
         const pp = (p ?? {}) as Record<string, unknown>;
         const name = optionalCleanContent(pp.name, MAX.planName, 'name');
         if (!name) {
@@ -1615,17 +1625,16 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
       // resolve). `highlightColumn` marks the column the renderer emphasizes
       // (our own column); `legend`/`note` carry the key + a dated methodology line.
       const rawCols = Array.isArray(d.columns) ? d.columns : [];
-      const columns = rawCols.slice(0, MAX.compareCols)
+      const columns = rawCols
         .map((c) => cleanContent(c, MAX.label, 'columns'))
         .filter((c) => c.length > 0);
       if (!partial && columns.length === 0) {
         throw new OpenwopError('validation_error', 'comparison.columns needs at least one column header.', 400, {});
       }
       const rawRows = Array.isArray(d.rows) ? d.rows : [];
-      const rows = rawRows.slice(0, MAX.compareRows).map((r) => {
+      const rows = rawRows.map((r) => {
         const rr = r as { label?: unknown; cells?: unknown };
         const cells = (Array.isArray(rr.cells) ? rr.cells : [])
-          .slice(0, MAX.compareCols)
           // Non-string cells coerce to empty (never "[object Object]"): cells are
           // short authored status tokens, not arbitrary data.
           .map((x) => (typeof x === 'string' ? cleanContent(x, MAX.cell, 'cell') : ''));
@@ -1667,7 +1676,7 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
       // the prerender additionally emits a FAQPage JSON-LD block from the SAME
       // validated data.
       const rawItems = Array.isArray(d.items) ? d.items : [];
-      const items = rawItems.slice(0, MAX.faqItems).map((it) => {
+      const items = rawItems.map((it) => {
         const ii = it as { q?: unknown; a?: unknown };
         // Non-string fields coerce to empty (never "[object Object]") — the
         // comparison-cell rule.
@@ -1683,8 +1692,7 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
       // an optional picture under the head. A picture always carries its alt
       // text (the columns rule): an image without one is refused.
       const faqImage = cleanOpaqueToken(d.imageToken, MAX.token);
-      const faqAlt = optionalCleanContent(d.alt, MAX.alt, 'alt');
-      if (faqImage && !faqAlt) throw new OpenwopError('validation_error', 'faq.alt is required when faq.imageToken is set.', 400, {});
+      const words = pictureWords(faqImage, d, 'alt', 'faq.alt is required when faq.imageToken is set.');
       const faqFrame = faqImage ? optionalCleanContent(d.frameUrl, MAX.label, 'frameUrl') : undefined;
       return {
         ...opt('eyebrow', MAX.eyebrow),
@@ -1693,7 +1701,7 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
         ...(!partial || has('items') ? { items } : {}),
         ...(d.columns === 2 ? { columns: 2 } : {}),
         ...(d.openFirst === true ? { openFirst: true } : {}),
-        ...(faqImage ? { imageToken: faqImage, alt: faqAlt, ...(faqFrame ? { frameUrl: faqFrame } : {}) } : {}),
+        ...(faqImage ? { imageToken: faqImage, ...words, ...(faqFrame ? { frameUrl: faqFrame } : {}) } : {}),
         ...tone(),
         ...headStyle(),
       };
@@ -1704,28 +1712,28 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
       const componentRef = cleanOpaqueToken(d.ref, 120);
       const version = Number.isInteger(d.version) && (d.version as number) >= 1 && (d.version as number) <= 9999 ? d.version : undefined;
       if (!partial && (!componentRef || version === undefined)) throw new OpenwopError('validation_error', 'component.ref and component.version are required (which component to draw).', 400, { field: 'ref' });
-      const each = <T>(raw: unknown, max: number, make: (key: string, o: Record<string, unknown>) => T | null): T[] => (Array.isArray(raw) ? raw : []).slice(0, max).flatMap((x) => {
+      const each = <T>(raw: unknown, make: (key: string, o: Record<string, unknown>) => T | null): T[] => (Array.isArray(raw) ? raw : []).flatMap((x) => {
         const o = asObject(x) ?? {};
         const key = cleanOpaqueToken(o.key, 40);
         const made = key ? make(key, o) : null;
         return made ? [made] : [];
       });
-      const words = (raw: unknown, max: number): { key: string; text: string }[] => each(raw, max, (key, o) => {
+      const words = (raw: unknown): { key: string; text: string }[] => each(raw, (key, o) => {
         const text = cleanContent(typeof o.text === 'string' ? o.text : '', MAX.text, 'text');
         return text ? { key, text } : null;
       });
-      const items = (Array.isArray(d.items) ? d.items : []).slice(0, 12).map((raw) => {
+      const items = (Array.isArray(d.items) ? d.items : []).map((raw) => {
         const it = asObject(raw) ?? {};
         const variant = cleanOpaqueToken(it.variant, 40);
         const lists = {
-          texts: words(it.texts, COMPONENT_MAX.texts),
-          prose: words(it.prose, COMPONENT_MAX.prose),
-          links: each(it.links, COMPONENT_MAX.links, (key, o) => {
+          texts: words(it.texts),
+          prose: words(it.prose),
+          links: each(it.links, (key, o) => {
             const label = optionalCleanContent(o.label, MAX.label, 'label');
             const href = safeLink(o.href, MAX.url);
             return href ? { key, ...(label ? { label } : {}), href } : null;
           }),
-          images: each(it.images, COMPONENT_MAX.images, (key, o) => {
+          images: each(it.images, (key, o) => {
             const imageToken = cleanOpaqueToken(o.imageToken, MAX.token);
             const alt = imageToken ? cleanContent(typeof o.alt === 'string' ? o.alt : '', MAX.alt, 'alt') : '';
             if (imageToken && !alt) throw new OpenwopError('validation_error', 'A component picture needs a description (alt).', 400, { field: 'alt' });
@@ -1752,7 +1760,7 @@ function buildTypedSectionData(type: SectionType, d: Record<string, unknown>, pa
       // toward attribution (name/role) without inventing it — an unattributed
       // quote still renders, it just carries no byline. Plain text, bounded.
       const rawItems = Array.isArray(d.items) ? d.items : [];
-      const items = rawItems.slice(0, MAX.quoteItems).map((it) => {
+      const items = rawItems.map((it) => {
         const ii = it as { quote?: unknown; name?: unknown; role?: unknown };
         const name = typeof ii.name === 'string' ? optionalCleanContent(ii.name, MAX.label, 'name') : undefined;
         const role = typeof ii.role === 'string' ? optionalCleanContent(ii.role, MAX.label, 'role') : undefined;
@@ -1991,7 +1999,7 @@ function validateLocalizations(type: SectionType, raw: unknown, baseLocale: stri
     assertSectionTenant(type, overlay as Record<string, unknown>, pageTenantId);
     // ADR 1038 D8 — list-item states follow the base (see restoreItemStates).
     const raw = baseData ? restoreItemStates(baseData, overlay as Record<string, unknown>, type) : (overlay as Record<string, unknown>);
-    out[locale] = buildSectionData(type, raw, true);
+    out[locale] = inLanguage(locale, () => translating(() => buildSectionData(type, baseData ?? {}, true, { base: baseData }), () => buildSectionData(type, raw, true, { base: baseData })));
   }
   // ADR 1112 D5 — here too, so a shared section's writes are held to the same bytes.
   if (type === 'scheduleSim' && baseData && baseLocale !== '') assertSimSectionBytes(baseData, out);
@@ -2000,9 +2008,12 @@ function validateLocalizations(type: SectionType, raw: unknown, baseLocale: stri
 
 /** Sanitize an arbitrary object as a per-locale overlay (ADR 0064 Phase 3) —
  *  the same partial-mode field cleaning as a stored localization, so an AI
- *  translation's output can never carry stored-XSS or an open-redirect. */
-export function sanitizeSectionOverlay(type: SectionType, raw: Record<string, unknown>): Record<string, unknown> {
-  return buildSectionData(type, raw, true);
+ *  translation's output can never carry stored-XSS or an open-redirect. `from` is what it
+ *  is made from: `stored` text may come back as it is, and a field of a translation may be
+ *  over its limit when its `source` is (`cmsText.ts`). */
+export function sanitizeSectionOverlay(type: SectionType, raw: Record<string, unknown>, from: { stored?: Record<string, unknown> | undefined; source?: Record<string, unknown> | undefined } = {}): Record<string, unknown> {
+  const read = (d: Record<string, unknown> = {}) => () => buildSectionData(type, d, true, { base: from.source ?? from.stored });
+  return keeping(read(from.stored), () => translating(read(from.source), read(raw)));
 }
 
 /** Validate + clean one section against its type schema. Throws on an unknown
@@ -2031,7 +2042,7 @@ export function validateSection(raw: unknown, baseLocale = 'en', pageTenantId?: 
   const d = (typeof r.data === 'object' && r.data !== null ? r.data : {}) as Record<string, unknown>;
   assertSectionTenant(type, d, pageTenantId); // ADR 0593 §C9 (CMSA-12)
   // The kernel's structure check of a stored row (baseLocale '') keeps its references as they are (ADR 1112 D8).
-  const data = buildSectionData(type, d, false, baseLocale === '');
+  const data = buildSectionData(type, d, false, { stored: baseLocale === '' });
   const localizations = validateLocalizations(type, r.localizations, baseLocale, pageTenantId, data);
   const hasLoc = !!localizations && Object.keys(localizations).length > 0;
   // ADR 1112 D5 (corrected by the P2 measurement): a page saves as one request under the
@@ -2127,7 +2138,7 @@ export function translationStatus(
 /** A stored overlay put through the write path's restore and cleaner, against a base. */
 function realignedOverlay(type: SectionType, base: Record<string, unknown>, overlay: Record<string, unknown>): unknown {
   try {
-    return buildSectionData(type, restoreItemStates(base, overlay, type), true);
+    return buildSectionData(type, restoreItemStates(base, overlay, type), true, { base });
   } catch {
     return undefined; // an old overlay the cleaner refuses is not "unchanged"
   }
@@ -2191,7 +2202,9 @@ function cleanAiDrafted(
 export function validateSections(raw: unknown, baseLocale = 'en', pageTenantId?: string): Section[] {
   if (raw === undefined) return [];
   if (!Array.isArray(raw)) throw new OpenwopError('validation_error', '`sections` must be an array.', 400, { field: 'sections' });
-  const sections = raw.slice(0, MAX.sections).map((s) => validateSection(s, baseLocale, pageTenantId));
+  const given: unknown[] = [...raw];
+  if (given.length > MAX.sections) listsFit([{ field: 'sections', count: given.length, max: MAX.sections, items: given }]);
+  const sections = given.map((s, i) => placed(`sections[${i}]`, s as Partial<Section> | null, () => validateSection(s, baseLocale, pageTenantId)));
   // ADR 1112 D5 — a page saves as one request under the 1 MB JSON limit. Restoring base keys
   // into translations can make the stored page larger than the request that wrote it, so a
   // page over the limit is refused with its size here, before a later save fails as a bare 413.
@@ -2201,6 +2214,57 @@ export function validateSections(raw: unknown, baseLocale = 'en', pageTenantId?:
   }
   return sections;
 }
+/** Read one section; a refusal of its words says which section and which item of which list it is about. */
+function placed<T>(at: string, s: Partial<Section> | null, read: () => T): T {
+  try { return read(); } catch (err) { throw tooLongAt(err, at, { type: String(s?.type), data: s?.data, localizations: s?.localizations, name: sectionName({ type: s?.type ?? 'fields', data: { ...s?.data } }) }); }
+}
+/** What a page or a shared section says, for a look at its long texts. */
+interface Said { title?: string; name?: string; siteNav?: unknown; tags?: unknown; sections: ReadonlyArray<Pick<Section, 'type' | 'data' | 'localizations'>> }
+const sharedSays = (s: SharedSection): Said => ({ name: s.name, sections: [s] });
+/** Read stored content back through the checks. A row that fails one for another reason holds no text to keep. */
+function readBack(row: Said): void {
+  const reads = [
+    () => cleanContent(row.title, MAX.title, 'title'),
+    () => cleanContent(row.name, MAX.title, 'name'),
+    () => cleanSiteNav(row.siteNav),
+    () => cleanPageTags(row.tags),
+    ...row.sections.map((s) => () => validateSection(s, '')),
+  ];
+  for (const read of reads) { try { read(); } catch { /* see above */ } }
+}
+/** The texts of a page that are longer than their fields hold. */
+export const longTextsIn = (page: Said): LongText[] => longTexts(() => readBack(page));
+/** ADR 1377 item 27 — a seed or a migration keeps its words whole and starts; the log says what to shorten. */
+function warnLongTexts(page: Page): void {
+  const texts = longTextsIn(page);
+  if (texts.length > 0) log.warn('cms_long_text_kept', { page: page.slug, pageId: page.pageId, texts });
+  if (page.leftOut) log.warn('cms_list_items_left_out', { page: page.slug, pageId: page.pageId, lists: page.leftOut });
+}
+/** What a write that keeps what fits left out: by section, in the order they were given. */
+function leftOutOf(raw: unknown, kept: readonly Section[], tenantId: string): LeftOut[] {
+  if (!Array.isArray(raw)) return [];
+  return [
+    ...(raw.length > MAX.sections ? [{ field: 'sections', count: raw.length, max: MAX.sections }] : []),
+    ...kept.flatMap((s, i) => leftOut(() => validateSection(raw[i], '', tenantId)).map((x) => ({ sectionId: s.sectionId, ...x }))),
+  ];
+}
+/** What was left out of a section is said until somebody changes that section. */
+const stillLeftOut = (was: Page, now: readonly Section[]): LeftOut[] => (was.leftOut ?? []).filter((x) => {
+  const [before, after] = [was.sections, now].map((all) => (x.sectionId ? all.find((s) => s.sectionId === x.sectionId)?.data : all.map((s) => s.sectionId)));
+  return after !== undefined && canonicalJson(before) === canonicalJson(after);
+});
+/** Read a write. Words the workspace already stores in the same field may stay as long as they
+ *  are, wherever they are copied from; other pages are looked at only when a text is too long. */
+async function keepingStored<T>(at: { tenantId: string; orgId: string }, own: readonly Said[], read: () => T): Promise<T> {
+  try { return keeping(() => own.forEach(readBack), read); } catch (err) {
+    if (tooLongIn(err) === null) throw err;
+    const all: Said[] = [...await listPages(at.tenantId, at.orgId), ...(await listSharedSections(at.tenantId, at.orgId)).map(sharedSays)];
+    return keeping(() => all.forEach(readBack), read);
+  }
+}
+/** `'keep'`: a seed, or a run's new draft. Text over a limit is stored whole and logged, not refused. */
+type LongTextRule = 'keep' | undefined;
+
 /** Room under the 1 MB request body for the rest of a page write (title, SEO, settings). */
 export const PAGE_SECTIONS_MAX_BYTES = 975_000;
 
@@ -2289,7 +2353,9 @@ export async function listLivePages(tenantId: string, orgId: string, filter?: Om
 /** Clean an incoming `tags` value like the media library does (shared cleaner):
  *  lowercased, bounded, deduped, capped. */
 export function cleanPageTags(raw: unknown): string[] {
-  return cleanTagList(raw, { maxTags: MAX.tags, maxLen: MAX.tag });
+  const tags = cleanTagList(raw, { maxTags: Infinity, maxLen: MAX.tag });
+  if (tags.length > MAX.tags) listsFit([{ field: 'tags', count: tags.length, max: MAX.tags, items: tags }]);
+  return tags;
 }
 
 /** ADR 1049 — the closed set of public-site nav groups a page may join.
@@ -2542,7 +2608,8 @@ async function keepDesign(tenantId: string, orgId: string, before: readonly Sect
   if (!policy || (mayDesign && (await mayDesign()))) return;
   await assertDesignKept({
     policy, before, after,
-    plain: (type, data) => buildSectionData(type, withoutDesign(type, data), true),
+    // Asked about the look alone: these words were let in, or are stored, and are not judged again.
+    plain: (type, data) => asStored(() => buildSectionData(type, withoutDesign(type, data), true, { base: data })),
     siteSections: async () => [
       ...(await listPages(tenantId, orgId)).flatMap((p) => p.sections),
       ...(await listSharedSections(tenantId, orgId)),
@@ -2550,7 +2617,7 @@ async function keepDesign(tenantId: string, orgId: string, before: readonly Sect
   });
 }
 
-export async function createPage(input: { tenantId: string; orgId: string; title: string; slug?: string; sections?: unknown; tags?: unknown; createdBy: string; pageId?: string; baseLocale?: string; kind?: unknown; authorId?: unknown; category?: unknown; collection?: 'docs'; docsNav?: string; siteNav?: unknown; createOnly?: boolean; agent?: AgentWriter; mayDesign?: MayDesign; importedFrom?: PageImportSource }): Promise<Page> {
+export async function createPage(input: { tenantId: string; orgId: string; title: string; slug?: string; sections?: unknown; tags?: unknown; createdBy: string; pageId?: string; baseLocale?: string; kind?: unknown; authorId?: unknown; category?: unknown; collection?: 'docs'; docsNav?: string; siteNav?: unknown; createOnly?: boolean; agent?: AgentWriter; mayDesign?: MayDesign; longText?: LongTextRule; importedFrom?: PageImportSource; /** ADR-1320 — serve tokens of pictures the caller itself holds for this page. */ ownPictures?: readonly string[] }): Promise<Page> {
   // A FIXED pageId (host-level seeds, ADR 0027) makes creation idempotent: if the
   // row already exists, return it — so a concurrent cross-instance first-boot seed
   // converges on ONE page instead of a `home` + `home-2` duplicate.
@@ -2575,13 +2642,16 @@ export async function createPage(input: { tenantId: string; orgId: string; title
   if (existing.length >= MAX.perOrgPages) {
     throw new OpenwopError('validation_error', `This org has the maximum ${MAX.perOrgPages} pages.`, 409, { max: MAX.perOrgPages });
   }
-  const title = cleanContent(input.title, MAX.title, 'title', 'Untitled page');
+  const read = <T>(words: () => T): T | Promise<T> => (input.longText === 'keep' ? asSeed(words) : keepingStored(input, [], words));
+  const title = await read(() => cleanContent(input.title, MAX.title, 'title', 'Untitled page'));
   const taken = new Set(existing.map((p) => p.slug));
   const slug = uniqueSlug(input.slug ? slugify(input.slug) : title, taken, 'page');
   const ts = nowIso();
-  const tags = cleanPageTags(input.tags);
+  const tags = await read(() => cleanPageTags(input.tags));
   const facets = cleanPostFacets(input);
-  const siteNav = cleanSiteNav(input.siteNav); // ADR 1049
+  const siteNav = await read(() => cleanSiteNav(input.siteNav)); // ADR 1049
+  const sections = await read(() => validateSections(input.sections, input.baseLocale ?? 'en', input.tenantId));
+  const left = input.longText === 'keep' ? leftOutOf(input.sections, sections, input.tenantId) : [];
   const page: Page = {
     pageId: input.pageId ?? `page:${randomUUID()}`,
     tenantId: input.tenantId,
@@ -2589,8 +2659,9 @@ export async function createPage(input: { tenantId: string; orgId: string; title
     title,
     slug,
     status: 'draft',
-    sections: stampAgentEdits(undefined, stampSourceDigests(undefined, validateSections(input.sections, input.baseLocale ?? 'en', input.tenantId)), input.agent),
+    sections: stampAgentEdits(undefined, stampSourceDigests(undefined, sections), input.agent),
     ...(tags.length > 0 ? { tags } : {}),
+    ...(left.length > 0 ? { leftOut: left } : {}),
     ...facets,
     ...(input.collection === 'docs' ? { collection: 'docs' as const } : {}),
     ...(input.collection === 'docs' && typeof input.docsNav === 'string' && input.docsNav ? { docsNav: cleanString(input.docsNav, MAX.slug, '') } : {}),
@@ -2602,6 +2673,7 @@ export async function createPage(input: { tenantId: string; orgId: string; title
     createdAt: ts,
     updatedAt: ts,
   };
+  await assertNotHeld(input.tenantId, collectMediaTokens(page.sections), input.ownPictures ?? []);
   if (page.sections.length > 0) await keepDesign(input.tenantId, input.orgId, [], page.sections, input.mayDesign);
   // ADR 0754 — the protocol lane creates, never overwrites: a row that appeared
   // under this id after the caller's checks is a 409 here, not a silent update.
@@ -2616,6 +2688,7 @@ export async function createPage(input: { tenantId: string; orgId: string; title
     if (!raced) throw err;
     return ownedOrConflict(raced);
   }
+  if (input.longText === 'keep') warnLongTexts(page);
   await syncPageUsage(page);
   auditCms('page-created', page, page.pageId, input.createdBy);
   return page;
@@ -2647,7 +2720,7 @@ export async function updatePage(
   // accurate") in the same validated, version-bumping write.
   // `expectedStatus` is checked before `authorize`, or a writer who may not publish would read
   // "no permission" where the truth is that the page went live while they were writing.
-  opts?: { expectedVersion?: number; expectedStatus?: PageStatus | undefined; authorize?: (current: Page) => Promise<void>; keepSchedule?: boolean | ((current: Page) => Promise<boolean>); confirmSource?: { sectionId: string; locale: string }; agent?: AgentWriter; mayDesign?: MayDesign },
+  opts?: { expectedVersion?: number; expectedStatus?: PageStatus | undefined; authorize?: (current: Page) => Promise<void>; keepSchedule?: boolean | ((current: Page) => Promise<boolean>); confirmSource?: { sectionId: string; locale: string }; agent?: AgentWriter; mayDesign?: MayDesign; longText?: LongTextRule },
 ): Promise<Page | null> {
   const p = await getPage(tenantId, orgId, pageId);
   if (!p) return null;
@@ -2661,6 +2734,7 @@ export async function updatePage(
       { pageId, currentVersion: p.version, expectedVersion: opts.expectedVersion },
     );
   }
+  const read = <T>(words: () => T): T | Promise<T> => (opts?.longText === 'keep' ? asSeed(words) : keepingStored(p, [p], words));
   const next: Page = { ...p, updatedBy, updatedAt: nowIso(), version: p.version + 1 };
   // ADR 0391 post facets — validated; explicit null clears (facet removal).
   const facets = cleanPostFacets(patch);
@@ -2669,17 +2743,22 @@ export async function updatePage(
   else if (facets.authorId !== undefined) next.authorId = facets.authorId;
   if (patch.category === null) delete next.category;
   else if (facets.category !== undefined) next.category = facets.category;
-  if (patch.title !== undefined) next.title = cleanContent(patch.title, MAX.title, 'title', p.title);
+  if (patch.title !== undefined) next.title = await read(() => cleanContent(patch.title, MAX.title, 'title', p.title));
   if (patch.slug !== undefined) {
     const desired = slugify(patch.slug);
     const taken = await slugSet(tenantId, orgId, pageId);
     next.slug = uniqueSlug(desired, taken, 'page');
   }
   // ADR 1368 D4 — `agent` marks what a run changed; any other save clears the mark of what it changed.
-  if (patch.sections !== undefined) next.sections = stampAgentEdits(p.sections, stampSourceDigests(p.sections, validateSections(patch.sections, patch.baseLocale ?? 'en', tenantId), opts?.confirmSource), opts?.agent);
+  if (patch.sections !== undefined) next.sections = stampAgentEdits(p.sections, stampSourceDigests(p.sections, await read(() => validateSections(patch.sections, patch.baseLocale ?? 'en', tenantId)), opts?.confirmSource), opts?.agent);
+  if (patch.sections !== undefined) {
+    const left = opts?.longText === 'keep' ? leftOutOf(patch.sections, next.sections, tenantId) : stillLeftOut(p, next.sections);
+    if (left.length > 0) next.leftOut = left; else delete next.leftOut;
+  }
+  if (next.sections !== p.sections) await assertNotHeld(tenantId, collectMediaTokens(next.sections), collectMediaTokens(p.sections));
   if (patch.sections !== undefined) await keepDesign(tenantId, orgId, p.sections, next.sections, opts?.mayDesign);
   if (patch.tags !== undefined) {
-    const tags = cleanPageTags(patch.tags);
+    const tags = await read(() => cleanPageTags(patch.tags));
     if (tags.length > 0) next.tags = tags;
     else delete next.tags;
   }
@@ -2691,7 +2770,7 @@ export async function updatePage(
   // ADR 1049 — public-site nav placement; explicit null (or an object that
   // cleans to nothing) clears it, like `category`.
   if (patch.siteNav !== undefined) {
-    const siteNav = cleanSiteNav(patch.siteNav);
+    const siteNav = await read(() => cleanSiteNav(patch.siteNav));
     if (siteNav) next.siteNav = siteNav; else delete next.siteNav;
   }
   // ADR 0836 D3 — a pending scheduled publish was set against `p.version`.
@@ -2703,6 +2782,7 @@ export async function updatePage(
     } else {
       delete next.scheduledPublishAt;
       delete next.scheduledPublishVersion;
+      delete next.scheduledPublishBy;
       scheduleCleared = true;
     }
   }
@@ -2714,11 +2794,12 @@ export async function updatePage(
   // ADR 0836 D9 — an in-place edit of a PUBLISHED page is a publish of the new
   // content without a transition, so it meets the same blockers.
   if (p.status === 'published') {
-    assertNoPublishBlockers(next); await assertResolvedPageFits(next);
+    await assertReadyForReaders(next);
     // ADR 1280 D1 (PAG-07) — these sections are what readers get from now on, so
     // this version IS the published one (a heat map or a rollback names it).
     next.publishedVersion = next.version;
   }
+  if (opts?.longText === 'keep') warnLongTexts(next);
   // ADR 1368 D5 — before the write, so no run's change can land without a way back.
   if (opts?.agent?.runId) await keepBeforeAgentRun(p, next, opts.agent.runId);
   await casPage(p, next);
@@ -2971,13 +3052,20 @@ export async function deletePage(
   // the delete.
   // `moveCommentsTo` — this page is a draft that was published into that one: a comment
   // posted since its threads were moved goes there too instead of being deleted below.
-  opts?: { authorize?: (page: Page) => Promise<void>; actor?: string; moveCommentsTo?: Page },
+  // `only` — this very draft: the id is fixed, so another one can stand there by now.
+  // `expectedStatus` is what the person was told they delete: a list read before the page went
+  // live says "draft". Checked before `authorize`, as in `updatePage`.
+  opts?: { authorize?: (page: Page) => Promise<void>; actor?: string; moveCommentsTo?: Page; only?: Page; expectedStatus?: PageStatus | undefined },
 ): Promise<boolean> {
   const p = await getPage(tenantId, orgId, pageId);
   if (!p) return false;
+  assertExpectedStatus(p, opts?.expectedStatus);
   if (opts?.authorize) await opts.authorize(p);
   await assertNotSwitching(p);
-  await pages.delete(tenantId, pageId);
+  const only = opts?.only;
+  const ownVersions = async (): Promise<PageVersion[]> => (await versions.list()).filter((v) => v.tenantId === tenantId && v.orgId === orgId && v.pageId === pageId);
+  const [itsReviews, itsVersions] = only ? [await contentApprovalIdsOfPage(tenantId, pageId), await ownVersions()] : [];
+  if (!await pages.delete(tenantId, pageId, only ? (cur) => sameDraft(cur, only) : undefined) && only) return false;
   auditCms('page-deleted', p, pageId, opts?.actor ?? 'system:cms', { status: p.status });
   // ADR 1356 — a live page's draft of changes goes with it (a draft of a page that
   // no longer exists could never be published). Best-effort, never silent.
@@ -3032,13 +3120,17 @@ export async function deletePage(
   await deleteProposalsWhere(tenantId, (p) => p.pageId === pageId).catch((err: unknown) => {
     log.warn('cms_proposal_cascade_failed', { pageId, error: err instanceof Error ? err.message : String(err) });
   });
+  // ADR 1377 item 20 — what simulated visitors did on it. Best-effort, for the same reason.
+  await deleteSimulatedVisitsWhere(tenantId, (v) => v.pageId === pageId).catch((err: unknown) => {
+    log.warn('cms_simulated_visit_cascade_failed', { pageId, error: err instanceof Error ? err.message : String(err) });
+  });
   // RI/content-scout — cascade the page's own CMS children (page FIRST so a mid-cascade
   // failure leaves inert orphans, never a live page with half its versions). Best-effort
   // + logged, like the usage clear above. All three live in the cms feature (intra-feature).
   try {
     // The authoritative scan, not the index: a row the index has not marked yet must
     // not outlive its page. Page deletes are rare.
-    for (const v of (await versions.list()).filter((v) => v.tenantId === tenantId && v.orgId === orgId && v.pageId === pageId)) {
+    for (const v of itsVersions ?? await ownVersions()) {
       await versions.delete(v.versionId);
     }
     // Redirects are slug-keyed: a redirect FROM this page's slug is dead, and an inbound
@@ -3062,10 +3154,10 @@ export async function deletePage(
   // Best-effort like every cascade above, but never silent (CMSGAP-2); the
   // decide-arm backstop in `contentApproval.ts` covers a failure here.
   try {
-    await rejectPendingApprovalForPage(tenantId, pageId, 'Closed automatically — the page was deleted.', true);
+    await rejectPendingApprovalForPage(tenantId, pageId, 'Closed automatically — the page was deleted.', true, itsReviews);
     // ADR 0859 D6 — pruning now keeps each page's newest resolved review; a deleted
     // page must not keep one (the governance chain holds the decision).
-    await deleteResolvedContentApprovalsForPage(tenantId, pageId);
+    await deleteResolvedContentApprovalsForPage(tenantId, pageId, itsReviews);
   } catch (err) {
     log.warn('cms pending approval cascade failed', { pageId, error: err instanceof Error ? err.message : String(err) });
   }
@@ -3184,6 +3276,9 @@ type VersionMeta = {
   /** ADR 1290 — what a one-change version changed, so pickers can name it. */
   variantOf?: PageVersion['variantOf'];
 };
+/** ADR 1220 P9 — what the `by_page` projection reads off a version row: every field
+ *  `versionMeta` uses, with only the title and slug of the snapshot. */
+const VERSION_META_PATHS = ['versionId', 'tenantId', 'orgId', 'pageId', 'version', 'origin', 'publishedAt', 'seq', 'promotionBaseline.experimentId', 'snapshot.title', 'snapshot.slug', 'publishedBy', 'variantOf'] as const;
 const versionMeta = (v: PageVersion): VersionMeta => ({
   versionId: v.versionId, tenantId: v.tenantId, orgId: v.orgId, pageId: v.pageId, version: v.version,
   ...(v.origin ? { origin: v.origin } : {}), publishedAt: v.publishedAt, seq: v.seq, baseline: !!v.promotionBaseline,
@@ -3196,17 +3291,44 @@ const isVersionMeta = (m: Record<string, unknown>): m is Record<string, unknown>
 const versions = new DurableCollection<PageVersion>('cms:pageversion', (v) => v.versionId, undefined, (v) => v.tenantId, versionMeta);
 declareCollection('cms:pageversion', { // ADR 1169 P2
   owner: 'cms', description: 'One published snapshot of a CMS page: title, slug, sections, origin, publisher and time', tenantKey: 'indexed', pii: ['publishedBy'], erasure: 'eraser', eraser: 'eraseCmsSubject', retention: { kind: 'permanent', reason: 'the newest 50 non-baseline versions per page are kept; every version of a deleted page is deleted' }, references: [{ field: 'pageId', target: 'entity:record', onDelete: 'cascade' }],
+  // ADR 1220 P9 — one page's history, as metadata built from the rows (never the
+  // snapshot's sections, never a tenant-index marker).
+  indexes: [{ name: 'by_page', fields: ['orgId', 'pageId'], projection: [...VERSION_META_PATHS] }],
 });
 // ADR 0866 — the index gains `tenantOf` in a deploy, so reads stay on the full scan
 // until the hourly reconcile has verified it.
 registerTenantIndexAdoption('cms:pageversion', versions);
 
-/** DG-1112-11 — one page's history, newest first, as metadata. Through the tenant
- *  index once it is verified; the full scan before that. */
+/** ADR 1220 P9 — a `by_page` projection as metadata; `null` when it lacks what
+ *  every entry needs. */
+function metaFromProjection(p: Record<string, unknown>): VersionMeta | null {
+  const snap = (typeof p.snapshot === 'object' && p.snapshot !== null ? p.snapshot : {}) as { title?: unknown; slug?: unknown };
+  const m = {
+    versionId: p.versionId, tenantId: p.tenantId, orgId: p.orgId, pageId: p.pageId, version: p.version,
+    ...(typeof p.origin === 'string' ? { origin: p.origin } : {}), publishedAt: p.publishedAt, seq: p.seq, baseline: p.promotionBaseline !== undefined,
+    ...(typeof snap.title === 'string' ? { title: snap.title } : {}), ...(typeof snap.slug === 'string' ? { slug: snap.slug } : {}),
+    ...(typeof p.publishedBy === 'string' ? { publishedBy: p.publishedBy } : {}),
+    ...(typeof p.variantOf === 'object' && p.variantOf !== null ? { variantOf: p.variantOf } : {}),
+  } as Record<string, unknown>;
+  return isVersionMeta(m) && typeof m.seq === 'number' ? (m as unknown as VersionMeta) : null;
+}
+
+/** DG-1112-11 — one page's history, newest first, as metadata. Once the tenant
+ *  index is verified, through the declared `by_page` index (ADR 1220 P9): the
+ *  metadata is read off the version rows themselves, so a tenant-index marker
+ *  whose row is gone, or is another tenant's, is never listed. The full scan
+ *  before that. */
 async function pageVersionMetas(tenantId: string, orgId: string, pageId: string): Promise<VersionMeta[]> {
-  const all = await versions.tenantIndexVerified()
-    ? (await versions.listForTenantProjected(tenantId)).filter(isVersionMeta)
-    : (await versions.list()).filter((v) => v.tenantId === tenantId).map(versionMeta);
+  if (!(await versions.tenantIndexVerified())) {
+    return (await versions.list()).filter((v) => v.tenantId === tenantId && v.orgId === orgId && v.pageId === pageId).map(versionMeta).sort(byNewest);
+  }
+  const all: VersionMeta[] = [];
+  let after: string | undefined;
+  do {
+    const page = await versions.listByIndexProjected('by_page', { tenantId, equals: [orgId, pageId], limit: 500, ...(after ? { after } : {}) });
+    for (const p of page.items) { const m = metaFromProjection(p); if (m) all.push(m); }
+    after = page.next;
+  } while (after);
   return all.filter((m) => m.tenantId === tenantId && m.orgId === orgId && m.pageId === pageId).sort(byNewest);
 }
 
@@ -3364,7 +3486,7 @@ export async function offerSeedVersion(
 ): Promise<PageVersion | null> {
   // The page's own write path validates (ADR 0009 content safety, minted
   // `sec:` ids) and Restore copies the snapshot verbatim, so validate here.
-  const sections = validateSections(snapshot.sections, baseLocale, page.tenantId);
+  const sections = asStored(() => validateSections(snapshot.sections, baseLocale, page.tenantId));
   // Ids are minted per validation, so compare content without them.
   const content = (ss: readonly Section[]): string => JSON.stringify(ss.map(({ sectionId: _id, ...rest }) => rest));
   const lastOffer = await firstRow((await pageVersionMetas(page.tenantId, page.orgId, page.pageId)).filter((x) => x.origin === 'seed'));
@@ -3383,6 +3505,7 @@ export async function offerSeedVersion(
     seq: ++versionSeq,
   };
   await versions.put(v);
+  warnLongTexts({ ...page, title: snapshot.title, sections });
   await capPageVersions(page.tenantId, page.orgId, page.pageId);
   return v;
 }
@@ -3408,7 +3531,8 @@ export async function captureOneChangeVersion(
   actor: string,
   mayDesign: MayDesign | undefined,
 ): Promise<PageVersion> {
-  const clean = validateSections(sections, 'en', page.tenantId);
+  const clean = await keepingStored(page, [page], () => validateSections(sections, 'en', page.tenantId));
+  await assertNotHeld(page.tenantId, collectMediaTokens(clean), collectMediaTokens(page.sections));
   await keepDesign(page.tenantId, page.orgId, page.sections, clean, mayDesign);
   const own = (await versionRows((await pageVersionMetas(page.tenantId, page.orgId, page.pageId)).filter((m) => m.origin === 'variant'))).sort(byNewest);
   if (own.length >= MAX_ONE_CHANGE_VERSIONS) {
@@ -3449,9 +3573,9 @@ export type PageVersionSummary = Pick<PageVersion, 'versionId' | 'tenantId' | 'o
 
 /** `listVersions` without the sections, from the index markers. A marker written
  *  before it carried title/slug/publishedBy falls back to its row (and a row that is
- *  gone drops the entry). Residue: a marker whose row write never landed (a crash
- *  inside `put`) stays listed; Compare and Restore on it
- *  answer 404. */
+ *  gone drops the entry). Since ADR 1220 P9 the metadata is read off the rows, so a
+ *  marker whose row write never landed (a crash inside `put`) is no longer listed;
+ *  before the tenant index is verified the full scan reads rows too. */
 export async function listVersionSummaries(tenantId: string, orgId: string, pageId: string): Promise<PageVersionSummary[]> {
   const out: PageVersionSummary[] = [];
   for (const m of (await pageVersionMetas(tenantId, orgId, pageId)).filter((x) => !x.baseline)) {
@@ -3485,7 +3609,7 @@ export async function getVersion(tenantId: string, orgId: string, pageId: string
  * retention. An interrupted cleanup retries on the next receipt reconciliation. */
 async function discardClosedPromotionBaselines(page: Page): Promise<void> {
   for (const receipt of Object.values(page.promotionReceipts ?? {})) {
-    if (receipt.phase === 'rolled_back' || receipt.phase === 'superseded') await versions.delete(receipt.restoreRef);
+    if ((receipt.phase === 'rolled_back' && !receipt.pendingApproval) || receipt.phase === 'superseded') await versions.delete(receipt.restoreRef);
   }
 }
 
@@ -3494,11 +3618,14 @@ function applyPromotionGuard(page: Page, next: Page, guard: PagePromotionGuard |
   if (!guard) return;
   const receipt = page.promotionReceipts?.[guard.experimentId];
   const approved = receipt?.pendingApproval && receipt.ownedStatus === 'in_review' && page.status === 'published';
-  if (!receipt || receipt.phase !== guard.from || receipt.ownedVersion !== page.version
+  const answered = guard.read && (guard.read.ownedVersion !== receipt?.ownedVersion || guard.read.pendingApproval !== receipt.pendingApproval
+    || JSON.stringify(guard.read.askedBy) !== JSON.stringify(receipt.askedBy)); // somebody joined: the review has to name them too
+  if (!receipt || answered || receipt.phase !== guard.from || receipt.ownedVersion !== page.version
     || (receipt.ownedStatus !== page.status && !approved)) {
     throw new OpenwopError('conflict', 'The promotion or its page changed before this write.', 409, { reason: 'promotion_changed' });
   }
-  next.promotionReceipts = { ...page.promotionReceipts, [guard.experimentId]: { ...receipt,
+  const kept = ['finalized', 'rolled_back', 'superseded'].includes(guard.to) ? settled(receipt) : receipt;
+  next.promotionReceipts = { ...page.promotionReceipts, [guard.experimentId]: { ...kept, ...(guard.askedBy ? { askedBy: [...guard.askedBy] } : {}),
     phase: guard.to, ownedVersion: next.version, ownedStatus: next.status, ...(guard.pendingApproval === undefined ? {} : { pendingApproval: guard.pendingApproval }) } };
 }
 
@@ -3507,6 +3634,8 @@ function applyPromotionGuard(page: Page, next: Page, guard: PagePromotionGuard |
 export async function preparePagePromotion(
   tenantId: string, orgId: string, pageId: string, experimentId: string, winnerRef: string | null, actor: string,
   operation: 'finalize' | 'rollback',
+  /** The person who asks now and everyone behind them. Nobody, when the sweep goes on. */
+  askers: readonly string[],
 ): Promise<Page> {
   for (let attempt = 0; attempt < 8; attempt++) {
     const page = await getPage(tenantId, orgId, pageId);
@@ -3520,7 +3649,16 @@ export async function preparePagePromotion(
       if (operation === 'finalize' && ['rolling_back', 'rollback_restored', 'rollback_submitted', 'rolled_back', 'superseded'].includes(existing.phase)) {
         throw new OpenwopError('conflict', 'The promotion has been closed.', 409, { reason: 'promotion_rolled_back' });
       }
-      return page;
+      const all = [...new Set([...(existing.askedBy ?? []), ...askers])];
+      if (!UNDER_WAY[operation].includes(existing.phase) || all.length === (existing.askedBy?.length ?? 0)) return page;
+      const joined: Page = { ...page, promotionReceipts: { ...page.promotionReceipts, [experimentId]: { ...existing, askedBy: all } } };
+      try {
+        await casPage(page, joined);
+      } catch (err) {
+        if (err instanceof OpenwopError && err.httpStatus === 409) continue;
+        throw err;
+      }
+      return joined;
     }
     const restoreRef = `pver:${createHash('sha256').update(JSON.stringify([tenantId, orgId, pageId, experimentId])).digest('hex')}`;
     const capsule: PageVersion = { versionId: restoreRef, tenantId, orgId, pageId, version: page.version,
@@ -3537,14 +3675,17 @@ export async function preparePagePromotion(
     const receipts = { ...page.promotionReceipts };
     for (const [id, prior] of Object.entries(receipts)) {
       if (prior.phase !== 'rolled_back' && prior.phase !== 'superseded') {
-        if (prior.phase !== 'finalized' && prior.ownedVersion === page.version) {
+        // By hand, two people can ask for one test at once: the second goes on with the first one's receipt.
+        const sameTest = id.startsWith('by-hand:') && id.slice(0, id.lastIndexOf(':')) === experimentId.slice(0, experimentId.lastIndexOf(':'));
+        if ((prior.phase !== 'finalized' || sameTest) && prior.ownedVersion === page.version) {
           throw new OpenwopError('conflict', 'Another promotion is changing this page.', 409, { reason: 'promotion_in_progress' });
         }
-        receipts[id] = { ...prior, phase: 'superseded' };
+        receipts[id] = { ...settled(prior), phase: 'superseded' };
       }
     }
     const receipt: PagePromotionReceipt = { winnerRef, baselineRef, restoreRef, baselinePublished: page.status === 'published',
-      ownedVersion: page.version, ownedStatus: page.status, phase: operation === 'rollback' ? 'rolled_back' : 'prepared' };
+      ownedVersion: page.version, ownedStatus: page.status, phase: operation === 'rollback' ? 'rolled_back' : 'prepared',
+      ...(operation === 'finalize' && askers.length > 0 ? { askedBy: [...askers] } : {}) };
     try {
       await casPage(page, { ...page, promotionReceipts: { ...receipts, [experimentId]: receipt } });
     } catch (err) {
@@ -3592,7 +3733,7 @@ export async function restoreVersion(
   // the page never leaves the public surface from a reader's point of view, and a
   // fire-and-forget `unpublished` racing the `published` could evict a live docs
   // page from the KB.
-  opts?: { expectedVersion?: number; republishing?: boolean; promotion?: PagePromotionGuard; mayDesign?: MayDesign },
+  opts?: { expectedVersion?: number; republishing?: boolean; promotion?: PagePromotionGuard; mayDesign?: MayDesign},
 ): Promise<Page | null> {
   const p = await getPage(tenantId, orgId, pageId);
   if (!p) return null;
@@ -3616,6 +3757,7 @@ export async function restoreVersion(
   // (publish) or a page that is no longer live (unpublish).
   delete next.scheduledPublishAt;
   delete next.scheduledPublishVersion;
+  delete next.scheduledPublishBy;
   delete next.scheduledUnpublishAt;
   applyPromotionGuard(p, next, opts?.promotion);
   // Keep what the restore replaces: History holds submitted and published content only, so
@@ -3663,7 +3805,9 @@ export async function rollbackLiveVersion(
   pageId: string,
   versionId: string,
   actor: string,
-  opts?: { expectedVersion?: number },
+  // `promotion` — the experiment lanes put a version live here too, and may name a baseline capture.
+  // `announce` — readers get a test's winner, or the page from before it: that is a publish, and is told as one.
+  opts?: { expectedVersion?: number; closeReviewNote?: string; promotion?: PagePromotionGuard; announce?: true },
 ): Promise<Page | null> {
   const p = await getPage(tenantId, orgId, pageId);
   if (!p) return null;
@@ -3680,12 +3824,14 @@ export async function rollbackLiveVersion(
   }
   const v = await versions.get(versionId);
   // An internal promotion baseline is not history a person chose (it is hidden from the list).
-  if (!v || v.pageId !== pageId || v.tenantId !== tenantId || v.orgId !== orgId || v.promotionBaseline) {
+  if (!v || v.pageId !== pageId || v.tenantId !== tenantId || v.orgId !== orgId || (v.promotionBaseline && !opts?.promotion)) {
     throw new OpenwopError('not_found', 'Version not found for this page.', 404, { versionId });
   }
   return writeLiveContent(p, { title: v.snapshot.title, sections: v.snapshot.sections }, actor, {
-    closeReviewNote: 'Closed automatically — the live page was rolled back to an earlier version.',
+    closeReviewNote: opts?.closeReviewNote ?? 'Closed automatically — the live page was rolled back to an earlier version.',
     detail: { restoredVersion: v.version, live: true },
+    ...(opts?.promotion ? { promotion: opts.promotion } : {}),
+    ...(opts?.announce ? { announce: true as const } : {}),
   });
 }
 
@@ -3699,7 +3845,9 @@ async function writeLiveContent(
   p: Page,
   content: { title: string; sections: Section[] },
   actor: string,
-  opts: { closeReviewNote: string; detail: Record<string, unknown> },
+  opts: { closeReviewNote: string; detail: Record<string, unknown>; promotion?: PagePromotionGuard; announce?: true;
+    /** A published draft (of this promotion, or of nobody's) answers a rollback that waited for it. */
+    ends?: string },
 ): Promise<Page> {
   const { tenantId, orgId, pageId } = p;
   const now = nowIso();
@@ -3709,9 +3857,13 @@ async function writeLiveContent(
   // (the end of an embargo) still applies to the live page and stays.
   delete next.scheduledPublishAt;
   delete next.scheduledPublishVersion;
+  delete next.scheduledPublishBy;
   await assertNotInRelease(p);
-  assertNoPublishBlockers(next);
-  await assertResolvedPageFits(next);
+  await assertReadyForReaders(next);
+  applyPromotionGuard(p, next, opts.promotion);
+  if (opts.ends !== undefined) endHeldRollbacks(next, opts.ends);
+  // What this replaces stays in History. A page changed before live edits were kept has no row of it.
+  await snapshotPage(p, actor, 'submit');
   await casPage(p, next);
   if (p.scheduledPublishAt) await dropMarker(scheduledMarkers, tenantId, orgId, pageId).catch((err: unknown) => log.warn('cms_marker_drop_failed', { pageId, error: err instanceof Error ? err.message : String(err) }));
   try { await snapshotPage(next, actor, 'publish'); } catch (err) {
@@ -3726,6 +3878,7 @@ async function writeLiveContent(
   // The existing `restored` event (a new `host.cms.page.*` type is an operator-catalog
   // change, ADR 0617 D4); `live: true` tells it apart from a restore into the draft.
   recordCmsAction('restore', next, actor, opts.detail);
+  if (opts.announce) void emitHostEvent({ type: 'host.cms.page.published', tenantId, payload: { ...eventFacts(next, actor), title: next.title } });
   // Readers' content changed without a transition: re-fire the lifecycle (the live-edit rule).
   void fireCmsPageLifecycle({
     tenantId: next.tenantId, orgId: next.orgId, pageId: next.pageId, slug: next.slug,
@@ -3753,6 +3906,12 @@ export async function unlockPage(tenantId: string, orgId: string, pageId: string
   throw new OpenwopError('conflict', 'The page changed while a launch was being undone.', 409, { pageId });
 }
 
+/** A draft that is published over the page answers a rollback that waited for it (not one of its own). */
+function endHeldRollbacks(next: Page, own?: string): void {
+  if (!next.promotionReceipts) return;
+  next.promotionReceipts = Object.fromEntries(Object.entries(next.promotionReceipts).map(([id, r]) => [id, r.phase === 'rolling_back' && id !== own ? { ...settled(r), phase: 'superseded' as const } : r]));
+}
+
 /**
  * Store one page of a release that has gone live, and everything a publish leaves behind:
  * history, picture use, closed reviews, events. Safe to repeat, so a launch that stopped
@@ -3767,6 +3926,7 @@ export async function settleReleasePage(item: FrozenItem, replaced: PageContent)
     if (!cur) return;
     if (cur.release?.releaseId === releaseId && cur.release.locked) {
       const next = pageAfter(cur, item);
+      if (item.draftId) endHeldRollbacks(next);
       if (await pages.cas(cur, next)) stored = next;
     } else if (cur.version === after && cur.updatedAt === item.at) {
       stored = cur; // stored by an attempt that stopped before the rest
@@ -3789,7 +3949,7 @@ export async function settleReleasePage(item: FrozenItem, replaced: PageContent)
   if (item.draftId) {
     try {
       const draft = await getPage(tenantId, orgId, item.draftId);
-      if (draft && draft.version === item.draftVersion) await removePublishedDraft(tenantId, orgId, draft.pageId, stored);
+      if (draft && draft.version === item.draftVersion) await removePublishedDraft(tenantId, orgId, draft, stored);
     } catch (err) {
       log.warn('cms_live_draft_cleanup_failed', { tenantId, pageId: item.draftId, error: err instanceof Error ? err.message : String(err) });
     }
@@ -3801,12 +3961,23 @@ export async function settleReleasePage(item: FrozenItem, replaced: PageContent)
 /** Remove a draft whose content is now the live page, alone or with a release (ADR 1366).
  *  Deleting a page deletes its comments, so the draft's threads move to the live page
  *  first; if they cannot, this throws and the draft stays.
+ *  Only this draft: one that was opened under its id since, or written in since, stays.
  *  Dynamic import: comments imports THIS module (the `deletePage` cascade's reason). */
-async function removePublishedDraft(tenantId: string, orgId: string, draftId: string, live: Page): Promise<void> {
+async function removePublishedDraft(tenantId: string, orgId: string, draft: Page, live: Page): Promise<void> {
   const { moveThreads } = await import('../comments/commentsService.js');
-  await moveThreads(tenantId, orgId, 'cms_page', draftId, live.pageId, String(live.version));
-  await deletePage(tenantId, orgId, draftId, { moveCommentsTo: live });
+  for (let i = 0; i < 4; i += 1) {
+    const cur = await getPage(tenantId, orgId, draft.pageId);
+    if (!cur || !sameDraft(cur, draft)) {
+      if (cur) await syncPageUsage(cur); // the removal below cleared it by its id
+      return;
+    }
+    await moveThreads(tenantId, orgId, 'cms_page', draft.pageId, live.pageId, String(live.version));
+    await deletePage(tenantId, orgId, draft.pageId, { moveCommentsTo: live, only: draft });
+  }
+  throw new OpenwopError('conflict', 'The published draft kept changing while it was removed.', 409, { pageId: draft.pageId });
 }
+const sameDraft = (a: Page, b: Page): boolean =>
+  a.createdAt === b.createdAt && a.version === b.version && a.promotes === b.promotes && a.draftBase?.contentDigest === b.draftBase?.contentDigest;
 
 /** The one draft a live page can have: a fixed id, so two "edit as draft" clicks,
  *  or two people, open the SAME draft (the create below is create-only). */
@@ -3819,10 +3990,14 @@ export function liveDraftIdFor(pageId: string): string {
  *  a conflict); the version is what the refusal names. */
 export interface LiveDraftBase { version: number; contentDigest: string }
 
-function liveDraftBaseOf(live: Page): LiveDraftBase {
+/** What a page says, whatever its version, tags or address. */
+export function contentDigest(of: Pick<Page, 'title' | 'sections'>): string {
   // Through JSON first, so an `undefined` property and an absent one digest alike.
-  const content: unknown = JSON.parse(JSON.stringify([live.title, live.sections]));
-  return { version: live.version, contentDigest: createHash('sha256').update(canonicalJson(content)).digest('hex') };
+  const content: unknown = JSON.parse(JSON.stringify([of.title, of.sections]));
+  return createHash('sha256').update(canonicalJson(content)).digest('hex');
+}
+function liveDraftBaseOf(live: Page): LiveDraftBase {
+  return { version: live.version, contentDigest: contentDigest(live) };
 }
 
 function liveMoved(draft: Page, live: Page, baseVersion: number): OpenwopError {
@@ -3836,7 +4011,7 @@ function liveMoved(draft: Page, live: Page, baseVersion: number): OpenwopError {
 
 /** Refuse to put a draft over live content its author never saw. */
 export function assertLiveUnmoved(draft: Page, live: Page): void {
-  if (draft.draftBase && draft.draftBase.contentDigest !== liveDraftBaseOf(live).contentDigest) throw liveMoved(draft, live, draft.draftBase.version);
+  if (draft.draftBase && draft.draftBase.contentDigest !== contentDigest(live)) throw liveMoved(draft, live, draft.draftBase.version);
 }
 
 /**
@@ -3869,18 +4044,36 @@ export async function keepLiveDraft(tenantId: string, orgId: string, draftId: st
  * keep seeing the live page. Returns the existing draft when there is one.
  * Slug, SEO, navigation and tags stay on the live page and are edited there.
  */
-export async function openLiveDraft(tenantId: string, orgId: string, pageId: string, actor: string): Promise<{ draft: Page; created: boolean }> {
+export async function openLiveDraft(tenantId: string, orgId: string, pageId: string, actor: string, proposed?: { title: string; sections: Section[]; promotes: string }): Promise<{ draft: Page; created: boolean }> {
   const live = await getPage(tenantId, orgId, pageId);
   if (!live) throw new OpenwopError('not_found', 'Page not found.', 404, { pageId });
   if (live.draftOf) throw new OpenwopError('conflict', 'This page is already a draft of a live page.', 409, { pageId, reason: 'is_draft', draftOf: live.draftOf });
   if (live.status !== 'published') {
     throw new OpenwopError('conflict', 'Only a live page has a separate draft. Edit this page directly.', 409, { pageId, status: live.status, reason: 'not_live' });
   }
+  // A promotion asks for the page its receipt speaks of: one that was answered in the meantime is not asked for again.
+  const asks = proposed ? live.promotionReceipts?.[proposed.promotes] : undefined;
+  if (proposed && (asks?.ownedVersion !== live.version || (asks.phase === 'finalized' && !asks.pendingApproval))) {
+    throw new OpenwopError('conflict', 'The promotion or its page changed before this write.', 409, { reason: 'promotion_changed' });
+  }
   const draftId = liveDraftIdFor(pageId);
   const prior = await pages.get(tenantId, draftId);
   if (prior) {
     if (prior.orgId !== orgId || prior.draftOf !== pageId) throw new OpenwopError('conflict', 'That id is already in use.', 409, { pageId: draftId });
-    return { draft: prior, created: false };
+    // A promotion and its rollback share a receipt. What is asked for now is what was opened over the page as it is now.
+    const current = prior.draftBase?.contentDigest === contentDigest(live);
+    if (!proposed || (current && prior.promotes === proposed.promotes && prior.status === 'in_review')) return { draft: prior, created: false };
+    if (!current && contentDigest(prior) === contentDigest(live)) { // published already, and not removed yet
+      await removePublishedDraft(tenantId, orgId, prior, live);
+      return openLiveDraft(tenantId, orgId, pageId, actor, proposed);
+    }
+    // Somebody's changes are never written over. A draft that already says the same is asked for again.
+    if (prior.status !== 'draft' || contentDigest(prior) !== contentDigest(proposed)) {
+      throw new OpenwopError('conflict', 'This page has a draft with other changes. Publish or discard that draft first.', 409, { pageId, draftId, reason: 'draft_exists' });
+    }
+    const draft: Page = { ...prior, promotes: proposed.promotes, draftBase: liveDraftBaseOf(live), updatedBy: actor, updatedAt: nowIso() };
+    await casPage(prior, draft);
+    return { draft, created: false };
   }
   const existing = await listPages(tenantId, orgId);
   if (existing.length >= MAX.perOrgPages) {
@@ -3891,12 +4084,13 @@ export async function openLiveDraft(tenantId: string, orgId: string, pageId: str
     pageId: draftId,
     tenantId,
     orgId,
-    title: live.title,
+    title: proposed?.title ?? live.title,
     // A slug of its own so it never collides with a live address; a draft is never
     // served publicly, so the slug is only a label in the page list.
     slug: uniqueSlug(slugify(`${live.slug}-draft`), new Set(existing.map((x) => x.slug)), 'page'),
     status: 'draft',
-    sections: live.sections,
+    sections: proposed?.sections ?? live.sections,
+    ...(proposed ? { promotes: proposed.promotes } : {}),
     ...(live.kind !== undefined ? { kind: live.kind } : {}),
     ...(live.collection !== undefined ? { collection: live.collection } : {}),
     draftOf: pageId,
@@ -3912,12 +4106,47 @@ export async function openLiveDraft(tenantId: string, orgId: string, pageId: str
   } catch (err) {
     if (!(err instanceof OpenwopError && err.code === 'conflict')) throw err;
     const raced = await pages.get(tenantId, draftId);
-    if (raced && raced.orgId === orgId && raced.draftOf === pageId) return { draft: raced, created: false };
+    if (raced && raced.orgId === orgId && raced.draftOf === pageId && (!proposed || raced.promotes === proposed.promotes)) return { draft: raced, created: false };
     throw err;
   }
   await syncPageUsage(draft);
   recordCmsAction('create', draft, actor, { draftOf: pageId });
   return { draft, created: true };
+}
+
+/** What the answer to a promotion's review writes in its receipt, when the receipt still speaks of this page. */
+function promotionAnswer(receiptId: string, live: Page, approved: boolean): { promotion?: PagePromotionGuard } {
+  const r = live.promotionReceipts?.[receiptId];
+  if (!r || r.ownedVersion !== live.version || (r.phase === 'rolled_back' && !r.pendingApproval)) return {};
+  const winner = r.phase === 'prepared' || r.phase === 'finalized';
+  if (!winner && r.phase !== 'rolling_back' && r.phase !== 'rolled_back') return {};
+  return { promotion: { experimentId: receiptId, from: r.phase, to: approved && winner ? 'finalized' : 'rolled_back', pendingApproval: false } };
+}
+/** A promotion that was turned down is over. The live page was never touched. */
+async function closeTurnedDown(tenantId: string, orgId: string, pageId: string, receiptId: string): Promise<void> {
+  try {
+    const live = await getPage(tenantId, orgId, pageId);
+    const { promotion } = live ? promotionAnswer(receiptId, live, false) : {};
+    if (promotion) await advancePagePromotion(tenantId, orgId, pageId, promotion);
+  } catch (err) {
+    log.warn('cms_promotion_close_failed', { tenantId, pageId, error: err instanceof Error ? err.message : String(err) });
+  }
+}
+/** Takes back a promotion's draft. One that a person changed stays, as an ordinary draft of theirs. */
+export async function withdrawProposal(tenantId: string, orgId: string, pageId: string, receiptId: string, note: string): Promise<void> {
+  const draft = await getPage(tenantId, orgId, liveDraftIdFor(pageId));
+  if (draft?.promotes !== receiptId) return;
+  if (draft.version === 1) {
+    await rejectPendingApprovalForPage(tenantId, draft.pageId, note, true);
+    // Only the draft that was read: an edit saved since then is somebody's, and the caller reads again.
+    if (!await deletePage(tenantId, orgId, draft.pageId, { only: draft })) throw new OpenwopError('conflict', 'The draft changed while it was taken back.', 409, { reason: 'promotion_changed' });
+    return;
+  }
+  await rejectPendingApprovalForPage(tenantId, draft.pageId, `${note} It had been changed since, so it stays as a draft.`, true);
+  const { promotes: _closed, ...own } = draft;
+  const theirs: Page = { ...own, status: 'draft', updatedAt: nowIso() };
+  await casPage(draft, theirs);
+  recordCmsAction('update', theirs, draft.updatedBy, { draftOf: pageId, promotionClosed: true });
 }
 
 /**
@@ -3958,14 +4187,21 @@ export async function publishLiveDraft(
     );
   }
   assertLiveUnmoved(draft, live);
+  // Read again after the live page: a rollback takes the draft back first and then says so on the live page,
+  // so either it is gone here, or the write below finds the live page changed.
+  const again = await getPage(tenantId, orgId, draftId);
+  if (!again) return null;
+  if (!sameDraft(again, draft)) throw new OpenwopError('conflict', 'The draft changed while it was published. Re-open it and try again.', 409, { reason: 'stale_review', pageId: draftId, currentVersion: again.version });
   const next = await writeLiveContent(live, { title: draft.title, sections: draft.sections }, actor, {
     closeReviewNote: 'Closed automatically — new changes from a draft were published to the live page.',
     detail: { fromDraft: draftId, live: true },
+    ends: draft.promotes ?? '',
+    ...(draft.promotes ? { announce: true as const, ...promotionAnswer(draft.promotes, live, true) } : {}),
   });
   // The changes are live; the draft has done its job. Removing it is best-effort
   // and logged: a draft left behind is inert (it never publishes at its own slug).
   try {
-    await removePublishedDraft(tenantId, orgId, draftId, next);
+    await removePublishedDraft(tenantId, orgId, draft, next);
   } catch (err) {
     log.warn('cms_live_draft_cleanup_failed', { tenantId, pageId: draftId, error: err instanceof Error ? err.message : String(err) });
     if (await getPage(tenantId, orgId, draftId).catch(() => draft)) return { ...next, draftKept: true };
@@ -3974,9 +4210,8 @@ export async function publishLiveDraft(
 }
 
 /** ADR 0836 D8 — the `unpublish` event + lifecycle a restore of a live page owes.
- *  Exported for the one caller that suppresses it (`republishing`) and must still
- *  emit it when its republish then fails. */
-export function recordPageUnpublishedByRestore(page: Page): void {
+ *  A caller that republishes in the same breath suppresses it (`republishing`). */
+function recordPageUnpublishedByRestore(page: Page): void {
   recordCmsAction('unpublish', page, page.updatedBy, { cause: 'restore' });
 }
 
@@ -4023,12 +4258,13 @@ function changedFields(before: Page, after: Page): string[] {
  * `extra`, so the AUDIT row has carried a locale since ADR 0205. A host-ext
  * lifecycle payload may carry the locale it describes; a run event log may not.
  */
+const eventFacts = (page: Page, actor: string): Record<string, unknown> => ({ tenantId: page.tenantId, orgId: page.orgId, pageId: page.pageId, slug: page.slug, status: page.status, version: page.version, actor, at: nowIso() });
 function recordCmsAction(action: string, page: Page, actor: string, extra?: Record<string, unknown>): void {
   // ADR 1122 P1 — every recorded action follows a durable write: a transition, a
   // restore, a locale flip or a schedule can each change what the page shows publicly.
   schedulePublicAssetResync('cms-page', page.tenantId, page.pageId);
   const at = nowIso();
-  const base = { tenantId: page.tenantId, orgId: page.orgId, pageId: page.pageId, slug: page.slug, status: page.status, version: page.version, actor, at, ...extra };
+  const base = { ...eventFacts(page, actor), at, ...extra };
   try {
     void hostExtStorage()
       .appendAudit({ timestamp: at, principalId: actor, action: `cms.${action}`, resource: page.pageId, outcome: 'success', payload: base })
@@ -4118,43 +4354,246 @@ function collectStrings(v: unknown, out: string[] = []): string[] {
   return out;
 }
 
+/** A note in what readers would get: which section, which stored language when it is not the
+ *  base text, and which shared section when it is written there. `name` is for a sentence. */
+export interface NoteBlocker { rule: 'todo'; sectionId: string; name: string; /** A picture nobody has described. */ words?: true; locale?: string; sharedSectionId?: string }
 export type PublishBlocker =
-  | { rule: 'todo'; sectionId: string }
+  | NoteBlocker
   // DG-1112-5 — the page as readers get it, its shared sections resolved, is over the page limit.
   | { rule: 'too_large'; bytes: number; limit: number };
 
-/** ADR 0836 D9 — what stops content reaching readers, decided on the server.
- *  Own-section `data` only, like the browser: a shared-section ref has no own
- *  content and overlays are translations of what is checked here. */
-export function publishBlockers(page: Pick<Page, 'sections'>): PublishBlocker[] {
-  return page.sections
-    .filter((s) => !s.ref && collectStrings(s.data).some((x) => TODO_MARKER.test(x)))
-    .map((s) => ({ rule: 'todo' as const, sectionId: s.sectionId }));
+/** Each note in these words, `[TODO: …]` up to its bracket. */
+const notesIn = (v: unknown): string[] => collectStrings(v).flatMap((x) => x.match(new RegExp(`${TODO_MARKER.source}[^\\]]*\\]?`, 'gi')) ?? []);
+/** What a section is called in a message: its first title without a note in it, else its type. */
+function sectionName(s: Pick<Section, 'type' | 'data'>): string {
+  const titles = [s.data.heading, s.data.title, s.data.eyebrow, s.data.label];
+  return titles.find((x): x is string => typeof x === 'string' && x.trim() !== '' && !TODO_MARKER.test(x))?.trim().slice(0, 80) ?? s.type;
 }
 
+/** ADR 0836 D9, corrected by ADR 1364 — the notes left in these sections, in the base text and
+ *  in every stored language readers can get (`servedLocalizationTags`): a stored `pt` is what a
+ *  `pt-BR` reader gets, and one that is withheld reaches nobody (releasing it asks again). A
+ *  shared-section reference holds nothing here, so a caller that decides whether content may
+ *  go live passes RESOLVED sections (`assertReadyForReaders` does). */
+export const publishBlockers = (page: Noted, offered?: Offered): NoteBlocker[] => notesOf(page, offered).map((x) => x.at);
+type Noted = Pick<Page, 'sections' | 'localePublishState'>;
+/** The languages the organisation offers its readers. */
+type Offered = Pick<ContentLanguageSettings, 'supportedLocales' | 'baseLocale'>;
+const servedTags = (s: Pick<Section, 'localizations'>, page: Pick<Page, 'localePublishState'>, offered: Offered): ReadonlySet<string> =>
+  servedLocalizationTags(s.localizations, offered.supportedLocales, withheldLocales(page), offered.baseLocale);
+/** The same with the notes themselves. Without `offered`, in every stored language that is not withheld. */
+function notesOf(page: Noted, offered?: Offered): Array<{ at: NoteBlocker; notes: string[] }> {
+  const withheld = new Set(withheldLocales(page));
+  return page.sections.filter((s) => !s.ref).flatMap((s) => {
+    const at = (words: unknown, locale?: string): Array<{ at: NoteBlocker; notes: string[] }> => {
+      const notes = notesIn(words);
+      return notes.length > 0 ? [{ at: { rule: 'todo', sectionId: s.sectionId, name: sectionName(s), ...(locale ? { locale } : {}) }, notes }] : [];
+    };
+    // A component's design holds no words readers see: its samples are for whoever arranges it.
+    const { design: _design, ...data } = s.data;
+    const served = offered && servedTags(s, page, offered);
+    return [...at(s.type === 'component' ? data : s.data), ...Object.entries(s.localizations ?? {})
+      .flatMap(([locale, words]) => ((served ? served.has(locale) : !withheld.has(locale)) ? at(words, locale) : []))];
+  });
+}
+/** How often each note stands in each language. */
+export type NoteCounts = ReadonlyMap<string, number>;
+const noteKey = (at: NoteBlocker, note: string): string => `${at.locale ?? ''}\n${note}`;
+function countNotes(page: Noted, offered: Offered): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const { at, notes } of notesOf(page, offered)) for (const n of notes) out.set(noteKey(at, n), (out.get(noteKey(at, n)) ?? 0) + 1);
+  return out;
+}
+/** The places whose notes are not all among `had`: another note, or the same one more often. */
+export function newNotes(page: Noted, had: NoteCounts, offered: Offered): NoteBlocker[] {
+  const now = countNotes(page, offered);
+  return notesOf(page, offered).filter(({ at, notes }) => notes.some((n) => (now.get(noteKey(at, n)) ?? 0) > (had.get(noteKey(at, n)) ?? 0))).map((x) => x.at);
+}
+
+/** The notes that a change of languages would show: those in a stored language that readers of
+ *  these (resolved) sections are served after it and are not served before it. */
+function notesReleased(sections: readonly Section[], before: Pick<Page, 'localePublishState'> & { offered: Offered }, after: Pick<Page, 'localePublishState'> & { offered: Offered }): NoteBlocker[] {
+  const found = sections.flatMap((s) => {
+    const had = servedTags(s, before, before.offered);
+    return publishBlockers({ ...after, sections: [s] }, after.offered).filter((b) => b.locale !== undefined && !had.has(b.locale));
+  });
+  return [...new Map(found.map((b) => [`${b.sectionId}\n${b.locale}`, b])).values()]; // a test's version holds the page's sections again
+}
+
+/** The pictures of these (resolved) sections with neither a description nor the word that they are decoration. */
+export const undescribedPictures = (sections: readonly Section[]): ReadonlySet<string> =>
+  new Set(sections.flatMap((s) => picturesOf(s, HERO_VISUALS).filter(withoutWords).map((p) => p.token)));
+/** Such pictures that readers do not see yet. One that is live stays: a page from before this
+ *  rule can still be edited and published, and the checks warn about it. */
+export function pictureBlockers(sections: readonly Section[], live: ReadonlySet<string>): NoteBlocker[] {
+  return sections.filter((s) => picturesOf(s, HERO_VISUALS).some((p) => withoutWords(p) && !live.has(p.token)))
+    .map((s) => ({ rule: 'todo' as const, sectionId: s.sectionId, name: sectionName(s), words: true as const }));
+}
+/** What readers of a page have had from it. */
+export interface SeenByReaders {
+  /** Undescribed pictures they were shown. `null`: the page was live, and that version is no
+   *  longer kept, so nobody can say; such a picture is a warning and not a refusal. */
+  pictures: ReadonlySet<string> | null;
+  /** The notes they see now, or saw until the promotion that is under way took the page over. */
+  notes: NoteCounts;
+}
 /**
- * DG-1112-5 (ADR 1112 D5) — the page limit, applied to the page readers get. A save measures
- * the stored sections; a shared-section ref is resolved only at delivery, and each shared
- * scheduleSim may hold 850 kB, so a page of refs could go out at several MB with no check.
- * Measured where content reaches readers (publish, and an edit of a published page), with
- * the same `publish_blocked` refusal every publish lane already handles. A page with no
- * refs is what its save measured, so it costs no read.
+ * Judged by the last PUBLISHED content of the page (or of the page it is a draft of), not by
+ * its status today: a page that is taken down, archived, restored or waiting for an approval
+ * was still shown with these pictures. A promotion takes the page through a draft on its way,
+ * so while one is under way the page as it was before counts too.
  */
-export async function assertResolvedPageFits(page: Page, pending?: SharedSection): Promise<void> {
-  if (!page.sections.some((s) => s.ref || s.type === 'component')) return;
-  const bytes = resolvedPageOversize(page, (await resolveSharedRefs(page, pending)).sections);
+export async function seenByReaders(page: Pick<Page, 'tenantId' | 'orgId' | 'pageId' | 'draftOf'>): Promise<SeenByReaders> {
+  const { tenantId, orgId } = page;
+  const row = await getPage(tenantId, orgId, page.draftOf ?? page.pageId);
+  if (!row) return { pictures: new Set(), notes: new Map() };
+  const shown: Page[] = row.status === 'published' ? [await resolveSharedRefs(row)] : [];
+  const pictured: Section[] = shown.flatMap((p) => p.sections);
+  // A picture in a shared section that was on the page counts as it is now: saving that section
+  // asked about its new pictures where it was live, and a new name must not keep a page off.
+  const show = async (v: PageVersion): Promise<void> => { pictured.push(...(await resolveSharedRefs({ ...row, sections: v.snapshot.sections })).sections); };
+  let known = true;
+  for (const r of Object.values(row.promotionReceipts ?? {})) {
+    if (!r.baselinePublished || r.ownedVersion !== row.version) continue;
+    const before = await getVersion(tenantId, orgId, row.pageId, r.restoreRef) ?? (r.baselineRef ? await getVersion(tenantId, orgId, row.pageId, r.baselineRef) : null);
+    if (before) { shown.push(await asShown(row, before)); await show(before); } else known = false;
+  }
+  const notes = new Map<string, number>();
+  const offered = await getContentLanguageSettings(tenantId, orgId);
+  for (const p of shown) for (const [note, count] of countNotes(p, offered)) notes.set(note, Math.max(count, notes.get(note) ?? 0));
+  if (row.status !== 'published' && (row.publishedVersion !== undefined || row.publishedAt !== undefined || row.status === 'archived')) {
+    const last = row.publishedVersion === undefined ? undefined : await firstRow((await pageVersionMetas(tenantId, orgId, row.pageId))
+      .filter((v) => v.version === row.publishedVersion && v.origin !== 'seed' && v.origin !== 'variant')); // those two hold other content under the page's number
+    if (last) await show(last); else known = false;
+  }
+  return { pictures: known ? undescribedPictures(pictured) : null, notes };
+}
+/** The words of a kept version as readers had them. A shared section that has changed since is left out: what it says now was not shown with it. */
+async function asShown(row: Page, v: PageVersion): Promise<Page> {
+  const kept = await Promise.all(v.snapshot.sections.map(async (s) => {
+    const shared = s.ref ? await getSharedSection(row.tenantId, row.orgId, s.ref.sharedSectionId) : null;
+    return !s.ref || (shared && shared.updatedAt <= v.publishedAt) ? [s] : [];
+  }));
+  return resolveSharedRefs({ ...row, sections: kept.flat() });
+}
+
+const whereOf = (b: NoteBlocker): string => `“${b.name}”${b.sharedSectionId ? ' (shared section)' : ''}${b.locale ? ` in ${b.locale}` : ''}`;
+const stillToDo = (blockers: readonly NoteBlocker[]): string => ([
+  ['notes to replace in', (b) => !b.words],
+  ['pictures to describe, or to mark as decorative, in', (b) => b.words],
+] as Array<[string, (b: NoteBlocker) => boolean | undefined]>).flatMap(([what, of]) => {
+  const list = blockers.filter(of);
+  return list.length > 0 ? [`${what} ${list.map(whereOf).join(', ')}`] : [];
+}).join('; ');
+// `validation_error` + `details.reason` rather than a new code: a new code is a wire-registry
+// change (v2 vendor-namespaces it) for what is one more refusal of the existing shape; the
+// reason is what the editor keys on.
+const publishBlocked = (message: string, details: Record<string, unknown>, blockers: PublishBlocker[]): OpenwopError =>
+  new OpenwopError('validation_error', message, 422, { reason: 'publish_blocked', ...details, blockers });
+
+/**
+ * The one gate in front of readers (ADR 0836 D9, ADR 1112 D5). Every road that puts content
+ * in front of them calls it: publish, approval, schedule, release, a live edit, a draft or an
+ * earlier version going live, and a test variant. It reads the page as readers get it, its
+ * shared sections and components resolved:
+ *  - a note left in any section or language is refused, and named, unless readers see it already;
+ *  - so is a picture that is new to readers and has no description;
+ *  - so is a page over the limit. A save measures the stored sections, and each shared
+ *    section may hold 850 kB, so a page of references could go out at several MB.
+ * `updateSharedSection` asks the same two questions of the live pages an edit there reaches.
+ */
+export async function assertReadyForReaders(page: Page): Promise<void> {
+  const resolved = await resolveSharedRefs(page);
+  const offered = await getContentLanguageSettings(page.tenantId, page.orgId);
+  if (publishBlockers(resolved, offered).length > 0 || undescribedPictures(resolved.sections).size > 0) {
+    const seen = await seenByReaders(page);
+    const found = [...newNotes(resolved, seen.notes, offered), ...(seen.pictures ? pictureBlockers(resolved.sections, seen.pictures) : [])];
+    if (found.length > 0) throw await notFinished(page, found);
+  }
+  assertPageFits(page, resolved.sections);
+}
+/** What would stop this page going to readers today, for a person who is still working on it. */
+export async function blockersToday(page: Page): Promise<PublishBlocker[]> {
+  try { await assertReadyForReaders(page); return []; } catch (err) {
+    const blockers = blockersOf(err);
+    if (!blockers) throw err;
+    return blockers;
+  }
+}
+/** What a refusal of the gate above found; undefined for any other error. */
+export const blockersOf = (err: unknown): PublishBlocker[] | undefined =>
+  (err instanceof OpenwopError ? (err.details as { blockers?: PublishBlocker[] } | undefined)?.blockers : undefined);
+
+/** The refusal that names what is left on this page, and the shared section it is in. */
+async function notFinished(page: Page, found: readonly NoteBlocker[]): Promise<OpenwopError> {
+  const blockers = await namingShared(page, found);
+  return publishBlocked(`This page is not finished: ${stillToDo(blockers)}. Finish them, or remove them, before it goes to readers.`, { pageId: page.pageId }, blockers);
+}
+
+const namingShared = (page: Page, found: readonly NoteBlocker[]): Promise<NoteBlocker[]> => Promise.all(found.map(async (b) => {
+  const ref = page.sections.find((s) => s.sectionId === b.sectionId)?.ref;
+  const shared = ref ? await getSharedSection(page.tenantId, page.orgId, ref.sharedSectionId) : null;
+  return shared ? { ...b, sharedSectionId: shared.sharedSectionId, name: shared.name } : b;
+}));
+
+/** ADR 1377 — a language the organisation adds goes live on every published page at once, with what
+ *  is stored in it or in the one it falls back on. So the gate is asked about those words, also in
+ *  shared sections and in the versions of a running test. What readers see already is not asked. */
+export async function assertLanguagesReady(tenantId: string, orgId: string, before: Offered, after: Offered): Promise<void> {
+  const found: Array<{ page: Page; blockers: NoteBlocker[] }> = [];
+  for (const page of await listPages(tenantId, orgId)) {
+    if (page.status !== 'published') continue;
+    const read = { ...page, sections: await deliverableSectionsForPage(page) };
+    const { localePublishState } = page;
+    const at = localePublishState ? { localePublishState } : {};
+    const released = notesReleased((await resolveSharedRefs(read)).sections, { ...at, offered: before }, { ...at, offered: after });
+    if (released.length > 0) found.push({ page, blockers: await namingShared(read, released) });
+  }
+  if (found.length === 0) return;
+  throw publishBlocked(
+    `This change of languages would show pages that are not finished: ${found.map(({ page, blockers }) => `“${page.title}” (${stillToDo(blockers)})`).join('; ')}. Finish or remove those translations, or withhold them on the pages, first.`,
+    // `onlyShared` — nothing on the page itself is unfinished: its editor has no place to fix it.
+    { pages: found.map(({ page, blockers }) => ({ title: page.title, slug: page.slug, ...(blockers.every((b) => b.sharedSectionId !== undefined) ? { onlyShared: true } : {}) })) }, found.flatMap((x) => x.blockers),
+  );
+}
+
+/** `changing` — an edit of a shared section is what brings this live page over the limit. */
+function assertPageFits(page: Page, resolved: readonly Section[], changing = false): void {
+  const bytes = resolvedPageOversize(page, resolved);
   if (bytes === null) return;
-  throw new OpenwopError(
-    'validation_error',
-    pending
+  throw publishBlocked(
+    changing
       ? `This change would bring the published page "${page.title}" to ${Math.ceil(bytes / 1000)} kB; a published page is at most ${PAGE_SECTIONS_MAX_BYTES / 1000} kB. Make the shared section smaller, or move it off that page first.`
       : `With its shared sections, this page comes to ${Math.ceil(bytes / 1000)} kB; a published page is at most ${PAGE_SECTIONS_MAX_BYTES / 1000} kB. Replace a large shared section with a smaller one, or move it to its own page.`,
-    422,
-    {
-      reason: 'publish_blocked', pageId: page.pageId, ...(pending ? { pageTitle: page.title } : {}),
-      blockers: [{ rule: 'too_large', bytes, limit: PAGE_SECTIONS_MAX_BYTES }] satisfies PublishBlocker[],
-    },
+    { pageId: page.pageId, ...(changing ? { pageTitle: page.title } : {}) },
+    [{ rule: 'too_large', bytes, limit: PAGE_SECTIONS_MAX_BYTES }],
   );
+}
+
+/** An edit of a shared section reaches its live pages at once, so it meets the gate above.
+ *  A note that was there before the edit does not stop it: that would lock the way out. */
+async function assertSharedEditReady(cur: SharedSection, next: SharedSection): Promise<void> {
+  const live = (await listPagesUsingSharedSection(cur.tenantId, cur.orgId, cur.sharedSectionId)).filter((p) => p.status === 'published');
+  if (live.length === 0) return;
+  const pages = (await Promise.all(live.map((use) => getPage(cur.tenantId, cur.orgId, use.pageId)))).filter((p): p is Page => p !== null);
+  const offered = await getContentLanguageSettings(cur.tenantId, cur.orgId);
+  const asSection = (s: SharedSection): Section => ({ sectionId: s.sharedSectionId, type: s.type, data: s.data, ...(s.localizations ? { localizations: s.localizations } : {}) });
+  // Asked per page: each has its own withheld languages, and releasing one asks again.
+  const notes = pages.flatMap((p) => {
+    const on = (s: SharedSection): Noted => ({ sections: [asSection(s)], ...(p.localePublishState ? { localePublishState: p.localePublishState } : {}) });
+    return newNotes(on(next), countNotes(on(cur), offered), offered);
+  });
+  const found = [
+    ...new Map(notes.map((b) => [b.locale, b])).values(),
+    ...pictureBlockers([asSection(next)], undescribedPictures([asSection(cur)])),
+  ];
+  if (found.length > 0) {
+    const blockers = found.map((b) => ({ ...b, sharedSectionId: next.sharedSectionId, name: next.name }));
+    throw publishBlocked(`Published pages show this shared section (${live.map((p) => `“${p.title}”`).join(', ')}), and it would not be finished: ${stillToDo(blockers)}. Finish them first.`, { pageId: live[0]!.pageId, pageTitle: live[0]!.title }, blockers);
+  }
+  for (const page of pages) {
+    assertPageFits(page, (await resolveSharedRefs(page, next)).sections, true);
+  }
 }
 
 /** The size of a page readers would get when it is over the limit, else null. The one rule
@@ -4163,21 +4602,6 @@ export function resolvedPageOversize(page: { sections: readonly Section[] }, res
   if (!page.sections.some((s) => s.ref || s.type === 'component')) return null;
   const bytes = Buffer.byteLength(JSON.stringify(resolved));
   return bytes > PAGE_SECTIONS_MAX_BYTES ? bytes : null;
-}
-
-/** Throws the typed `422 validation_error` (`details.reason: 'publish_blocked'`). */
-export function assertNoPublishBlockers(page: Pick<Page, 'pageId' | 'sections'>): void {
-  const blockers = publishBlockers(page);
-  if (blockers.length === 0) return;
-  // `validation_error` + `details.reason` rather than a new code: a new code is a
-  // wire-registry change (v2 vendor-namespaces it) for what is one more refusal
-  // of the existing shape; the reason is what the editor keys on.
-  throw new OpenwopError(
-    'validation_error',
-    `This page still has ${blockers.length === 1 ? 'a [TODO …] marker' : `${blockers.length} sections with [TODO …] markers`} — finish or remove ${blockers.length === 1 ? 'it' : 'them'} before it goes to readers.`,
-    422,
-    { reason: 'publish_blocked', pageId: page.pageId, blockers },
-  );
 }
 
 export async function transitionPage(
@@ -4236,7 +4660,7 @@ export async function transitionPage(
   // submit open with blockers on purpose ("a reviewer can help finish the
   // page"), and the approve that follows is checked here. (The pre-code review's
   // AR-M5 asked for submit too; that would have overturned 0828's product call.)
-  if (rule.to === 'published') { assertNoPublishBlockers(p); await assertResolvedPageFits(p); }
+  if (rule.to === 'published') await assertReadyForReaders(p);
   const next: Page = { ...p, status: rule.to, updatedBy: actor, updatedAt: nowIso() };
   // ADR 0859 D2 — a NEW submission (draft → in_review) opens a new review cycle; a
   // resubmit of an in_review page stays in the cycle it is in (it re-pins that row).
@@ -4246,6 +4670,7 @@ export async function transitionPage(
     next.publishedAt = next.updatedAt; // ADR 0391 (a) — the publish instant (blog order + RSS pubDate)
     delete next.scheduledPublishAt; // any publish consumes a pending schedule (ADR 0204 C2)
     delete next.scheduledPublishVersion;
+    delete next.scheduledPublishBy;
     // A pending scheduledUnpublishAt deliberately SURVIVES publish — it is the
     // embargo-end half of the pair (ADR 0204 C2b).
   } else if (p.status === 'published' || p.status === 'archived') {
@@ -4279,6 +4704,7 @@ export async function transitionPage(
     log.error('cms_snapshot_failed_after_commit', { tenantId, pageId, action, error: err instanceof Error ? err.message : String(err) });
   }
   recordCmsAction(action, next, actor); // ADR 0204 C1/C5 — event + audit, best-effort
+  if (action === 'reject' && p.draftOf && p.promotes) await closeTurnedDown(p.tenantId, p.orgId, p.draftOf, p.promotes);
   return next;
 }
 
@@ -4451,14 +4877,19 @@ export async function createSharedSection(
   // `localizations` into every page that references this section, so one poisoned shared
   // section is served everywhere it is used — the same defect as the page lane, wider.
   assertSectionTenant(type, d, tenantId);
-  const data = buildSectionData(type, d, false);
-  const localizations = validateLocalizations(type, input.localizations, baseLocale, tenantId, data);
+  const { name, data, localizations } = await keepingStored({ tenantId, orgId }, existing.map(sharedSays), () => {
+    const base = placed('', { type, data: d }, () => buildSectionData(type, d, false));
+    return {
+      name: cleanContent(input.name, MAX.title, 'name', 'Untitled shared section'), data: base,
+      localizations: placed('', { type, localizations: input.localizations as Section['localizations'] }, () => validateLocalizations(type, input.localizations, baseLocale, tenantId, base)),
+    };
+  });
   const ts = nowIso();
   const row: SharedSection = {
     sharedSectionId: `shsec:${randomUUID()}`,
     tenantId,
     orgId,
-    name: cleanString(input.name, MAX.title, 'Untitled shared section'),
+    name,
     type,
     data,
     ...(localizations && Object.keys(localizations).length > 0 ? { localizations } : {}),
@@ -4471,6 +4902,7 @@ export async function createSharedSection(
   const [stamped] = stampSourceDigests(undefined, [{ ...row, sectionId: row.sharedSectionId }]);
   if (stamped?.sourceDigest) row.sourceDigest = stamped.sourceDigest;
   const asSection = { sectionId: row.sharedSectionId, type, data, ...(localizations ? { localizations } : {}) } as Section;
+  await assertNotHeld(tenantId, collectMediaTokens([asSection]), []);
   await keepDesign(tenantId, orgId, [], [asSection], mayDesign);
   await sharedSections.put(row);
   auditCms('shared-section-created', row, row.sharedSectionId, createdBy);
@@ -4492,16 +4924,18 @@ export async function updateSharedSection(
   // `updatedBy`. The route refuses such a body with a 400; this keeps an
   // in-process caller from recording an edit that did not happen.
   if (patch.name === undefined && patch.data === undefined && patch.localizations === undefined) return cur;
+  const read = <T>(words: () => T): Promise<T> => keepingStored(cur, [sharedSays(cur)], words);
   const next: SharedSection = { ...cur, updatedBy, updatedAt: nowIso(), version: cur.version + 1 };
-  if (patch.name !== undefined) next.name = cleanString(patch.name, MAX.title, cur.name);
+  if (patch.name !== undefined) next.name = await read(() => cleanContent(patch.name, MAX.title, 'name', cur.name));
   if (patch.data !== undefined) {
     const d = (typeof patch.data === 'object' && patch.data !== null ? patch.data : {}) as Record<string, unknown>;
     assertSectionTenant(cur.type, d, tenantId); // ADR 0668 D1 — see createSharedSection
-    next.data = buildSectionData(cur.type, d, false);
+    next.data = await read(() => placed('', { type: cur.type, data: d }, () => buildSectionData(cur.type, d, false)));
   }
   if (patch.localizations !== undefined || (patch.data !== undefined && next.localizations)) {
     // A base edit re-syncs the stored overlays' item states too (ADR 1038 D8).
-    const loc = validateLocalizations(cur.type, patch.localizations !== undefined ? patch.localizations : next.localizations, baseLocale, tenantId, next.data);
+    const words = patch.localizations !== undefined ? patch.localizations : next.localizations;
+    const loc = await read(() => placed('', { type: cur.type, localizations: words as Section['localizations'] }, () => validateLocalizations(cur.type, words, baseLocale, tenantId, next.data)));
     if (loc && Object.keys(loc).length > 0) next.localizations = loc;
     else delete next.localizations;
   }
@@ -4514,15 +4948,12 @@ export async function updateSharedSection(
   );
   if (stamped?.sourceDigest) next.sourceDigest = stamped.sourceDigest;
   else delete next.sourceDigest;
-  // ADR 1112 Phase E — a published page reads this section at delivery, so growing it
-  // can take that page past the page limit with no publish to catch it. Measured with
-  // the edit applied, before it is stored. Drafts meet the check when they publish.
+  // ADR 1112 Phase E — a published page reads this section at delivery, so there is no publish
+  // to catch what an edit does to it. Asked before the edit is stored. Drafts are asked when they publish.
   if (patch.data !== undefined || patch.localizations !== undefined) {
-    for (const ref of await listPagesUsingSharedSection(tenantId, orgId, sharedSectionId)) {
-      if (ref.status !== 'published') continue;
-      const page = await getPage(tenantId, orgId, ref.pageId);
-      if (page) await assertResolvedPageFits(page, next);
-    }
+    await assertSharedEditReady(cur, next);
+    const pictures = (s: SharedSection): string[] => collectMediaTokens([{ ...s, sectionId: s.sharedSectionId }]);
+    await assertNotHeld(tenantId, pictures(next), pictures(cur));
   }
   await sharedSections.put(next);
   await bumpSiteContent(tenantId, orgId, 'shared-section'); // ADR 1370 — no page row is written
@@ -4753,13 +5184,19 @@ async function withComponents(page: Page): Promise<Page> {
 
 // ── Scheduled publishing (ADR 0204 C2) ──────────────────────────────────────
 
+/** The page states in which a publish time may be set or moved. */
+export const canSchedulePublish = (p: Pick<Page, 'status'>): boolean => p.status === 'draft' || p.status === 'in_review';
+/** The same for an unpublish time: a published page, or one with a publish time pending. */
+export const canScheduleUnpublish = (p: Pick<Page, 'status' | 'scheduledPublishAt'>): boolean =>
+  p.status === 'published' || (canSchedulePublish(p) && Boolean(p.scheduledPublishAt));
+
 /** Set (or replace) a page's one-shot scheduled publish time. Caller (route)
  *  enforces admin scope + the approval-gate 409; here we validate the page is
  *  in a publishable status and the time parses to the future. */
 export async function setScheduledPublish(tenantId: string, orgId: string, pageId: string, atIso: string, actor: string): Promise<Page | null> {
   const p = await getPage(tenantId, orgId, pageId);
   if (!p) return null;
-  if (p.status !== 'draft' && p.status !== 'in_review') {
+  if (!canSchedulePublish(p)) {
     throw new OpenwopError('validation_error', `Cannot schedule a page in status \`${p.status}\` — only draft/in_review pages can be scheduled.`, 409, { status: p.status });
   }
   const at = Date.parse(atIso);
@@ -4770,7 +5207,7 @@ export async function setScheduledPublish(tenantId: string, orgId: string, pageI
     throw new OpenwopError('conflict', 'This is a draft of a live page and cannot be scheduled on its own. Publish its changes to that page instead.', 409, { pageId, reason: 'draft_of_live' });
   }
   await assertNotInRelease(p);
-  const next: Page = { ...p, scheduledPublishAt: new Date(at).toISOString(), scheduledPublishVersion: p.version, updatedBy: actor, updatedAt: nowIso() };
+  const next: Page = { ...p, scheduledPublishAt: new Date(at).toISOString(), scheduledPublishVersion: p.version, scheduledPublishBy: actor, updatedBy: actor, updatedAt: nowIso() };
   await casPage(p, next);
   // ADR 0408 — the sweep reads MARKERS, never the page store (see the sweep).
   await dropMarker(scheduledMarkers, tenantId, orgId, pageId); // a legacy bare-pageId row, if any
@@ -4787,6 +5224,7 @@ export async function clearScheduledPublish(tenantId: string, orgId: string, pag
   const next: Page = { ...p, updatedBy: actor, updatedAt: nowIso() };
   delete next.scheduledPublishAt;
   delete next.scheduledPublishVersion;
+  delete next.scheduledPublishBy;
   await casPage(p, next);
   await dropMarker(scheduledMarkers, tenantId, orgId, pageId);
   recordCmsAction('schedule-cleared', next, actor, { reason });
@@ -4822,8 +5260,8 @@ export async function listScheduledDuePages(nowIso_: string): Promise<Page[]> {
 export async function setScheduledUnpublish(tenantId: string, orgId: string, pageId: string, atIso: string, actor: string): Promise<Page | null> {
   const p = await getPage(tenantId, orgId, pageId);
   if (!p) return null;
-  const pairedWithPendingPublish = (p.status === 'draft' || p.status === 'in_review') && Boolean(p.scheduledPublishAt);
-  if (p.status !== 'published' && !pairedWithPendingPublish) {
+  const pairedWithPendingPublish = canSchedulePublish(p) && Boolean(p.scheduledPublishAt);
+  if (!canScheduleUnpublish(p)) {
     throw new OpenwopError('validation_error', `Cannot schedule an unpublish for a page in status \`${p.status}\` — the page must be published, or have a pending scheduled publish.`, 409, { status: p.status });
   }
   const at = Date.parse(atIso);
@@ -4879,6 +5317,14 @@ export async function listScheduledDueUnpublishPages(nowIso_: string): Promise<P
     }
   }
   return out;
+}
+
+/** ADR-1302 — a tenant's pending page schedules (the campaign calendar): the markers only,
+ *  never a page scan. The caller filters by client access and reads the page. */
+export async function listPageScheduleMarkers(tenantId: string): Promise<Array<ScheduledMarker & { lane: 'publish' | 'unpublish' }>> {
+  const prefix = markerKey(tenantId, '');
+  const [publish, unpublish] = await Promise.all([scheduledMarkers.listByPrefix(prefix), scheduledUnpublishMarkers.listByPrefix(prefix)]);
+  return [...publish.map((m) => ({ ...m, lane: 'publish' as const })), ...unpublish.map((m) => ({ ...m, lane: 'unpublish' as const }))].filter((m) => m.tenantId === tenantId);
 }
 
 /** Resolve a slug to a PUBLISHED page, following at most one redirect hop. Drafts
@@ -4992,7 +5438,8 @@ export async function setLocalePublishState(
   // ADR 0861 D2 — runs on THIS read, the one the CAS compares (the ADR 0836
   // `updatePage` shape). The release route's live-edit gate lives here.
   opts?: { authorize?: (current: Page) => Promise<void> },
-): Promise<Page | null> {
+  // `alsoWithheld` — on the answer only: the languages that went with it (ADR 1377).
+): Promise<(Page & { alsoWithheld?: string[] }) | null> {
   const p = await getPage(tenantId, orgId, pageId);
   if (!p) return null;
   if (opts?.authorize) await opts.authorize(p);
@@ -5007,7 +5454,10 @@ export async function setLocalePublishState(
   // that held an overlay. Withholding removes content from delivery, so opening
   // it is the same fail-safe direction `unpublish` and the widening/narrowing
   // split already turn on.
-  if (state === 'published' && !settings.supportedLocales.includes(locale)) {
+  // ADR 1377 — and to the languages its readers fall back to: `zh` is served where `zh-Hant-TW` is
+  // offered, it can be withheld together with `zh-Hant`, and so it can be released.
+  if (state === 'published' && !settings.supportedLocales.includes(locale)
+    && !servedLocalizationTags({ [locale]: {} }, settings.supportedLocales, [], settings.baseLocale).has(locale)) {
     throw new OpenwopError('validation_error', `\`${locale}\` is not a configured translation locale for this org.`, 400, { locale });
   }
   if (!LOCALE_RE.test(locale) || locale === settings.baseLocale) {
@@ -5025,6 +5475,26 @@ export async function setLocalePublishState(
   else map[locale] = 'draft';
   if (Object.keys(map).length > 0) next.localePublishState = map;
   else delete next.localePublishState;
+  // ADR 1377 — the gate left this language out while it was withheld, so it is asked now, about
+  // the words its readers get: they can be stored under `pt`, or in a version of a running test.
+  // Only about those: what else is on the live page is not this action's to refuse.
+  const alsoWithheld: string[] = [];
+  if (p.status === 'published') {
+    const read = { ...next, sections: await deliverableSectionsForPage(next) };
+    const { sections } = await resolveSharedRefs(read);
+    const shown = (): NoteBlocker[] => notesReleased(sections, { ...p, offered: settings }, { ...next, offered: settings });
+    if (state === 'published') {
+      const found = shown();
+      if (found.length > 0) throw await notFinished(read, found);
+    } else {
+      // Withholding is never refused: it is how a wrong text is taken down at once. Without
+      // `zh-Hant` a `zh-Hant-TW` reader gets what is under `zh`, so a `zh` with a note goes too.
+      for (let more = shown(); more.length > 0; more = shown()) {
+        for (const { locale: l } of more) if (l && !alsoWithheld.includes(l)) alsoWithheld.push(l);
+        next.localePublishState = { ...map, ...Object.fromEntries(alsoWithheld.map((l) => [l, 'draft' as const])) };
+      }
+    }
+  }
   // ADR 0836 D3 — admin tier (the route requires `host:members:manage`), so a
   // pending scheduled publish follows this version rather than dying at fire time.
   if (next.scheduledPublishAt) next.scheduledPublishVersion = next.version;
@@ -5032,8 +5502,8 @@ export async function setLocalePublishState(
   // ADR 1370 — the lifecycle seam deliberately stays silent for a language flip (it
   // would evict the page from the docs KB), so the page cache is told here.
   if (next.status === 'published') await bumpSiteContent(tenantId, orgId, 'locale');
-  recordCmsAction('locale-publish-state', next, actor, { locale, state });
-  return next;
+  recordCmsAction('locale-publish-state', next, actor, { locale, state, ...(alsoWithheld.length > 0 ? { alsoWithheld } : {}) });
+  return alsoWithheld.length > 0 ? { ...next, alsoWithheld } : next;
 }
 
 // ── Test-only reset ─────────────────────────────────────────────────────────
@@ -5089,6 +5559,9 @@ export interface OverlayRealignReport {
   invalidPageIds: string[];
 }
 
+/** Is the person one of those who asked for a promotion or a rollback of this page that is still under way? */
+const askedFor = (p: Page, hit: (v: unknown) => boolean): boolean => Object.values(p.promotionReceipts ?? {}).some((r) => r.askedBy?.some(hit));
+
 /** DG-1112-6 — one pass over every tenant's pages. `report` counts and writes nothing;
  *  `apply` CASes each stale page (same version and author, like the erasure rewrite),
  *  retrying once on a concurrent edit. */
@@ -5143,6 +5616,10 @@ export async function eraseCmsSubject(tenantId: string, subjectKey: string): Pro
     if (hit(p.authorId)) next = { ...(next ?? p), authorId: ERASED_SUBJECT };
     if (hit(p.createdBy)) next = { ...(next ?? p), createdBy: ERASED_SUBJECT };
     if (hit(p.updatedBy)) next = { ...(next ?? p), updatedBy: ERASED_SUBJECT };
+    if (hit(p.scheduledPublishBy)) next = { ...(next ?? p), scheduledPublishBy: ERASED_SUBJECT };
+    // The mark of the approvals, because these ids go into one: an erased asker names nobody and the request stays somebody's.
+    if (askedFor(p, hit)) next = { ...(next ?? p), promotionReceipts: Object.fromEntries(Object.entries(p.promotionReceipts ?? {}).map(([id, r]) => [id,
+      r.askedBy ? { ...r, askedBy: [...new Set(r.askedBy.map((s) => (hit(s) ? ERASED_SUBJECT_SENTINEL : s)))] } : r])) };
     const marks = eraseAcceptedBy(p.sections, hit, ERASED_SUBJECT); // ADR 1368 D4
     if (marks) next = { ...(next ?? p), sections: marks };
     if (p.importedFrom && hit(p.importedFrom.confirmedBy)) next = { ...(next ?? p), importedFrom: { ...p.importedFrom, confirmedBy: ERASED_SUBJECT } };
@@ -5207,6 +5684,7 @@ export async function eraseCmsSubject(tenantId: string, subjectKey: string): Pro
  *    updated: id, title, slug, status, kind and times, plus which of the three
  *    roles are theirs; the other roles' ids become `other-participant`;
  *    `acceptedSuggestions` says the page, or the version, holds a suggestion they accepted;
+ *    `askedForPromotion` says they asked for a promotion or rollback of the page that still waits;
  *  - `cmsVersionsPublished`: page versions the person published (id, page,
  *    version, time), without the snapshot;
  *  - `cmsSharedSections`: shared sections they created or last updated (id,
@@ -5233,13 +5711,15 @@ export async function exportCmsSubject(tenantId: string, subjectKey: string): Pr
   const pageRows: unknown[] = [];
   for (const p of await pages.listForTenant(tenantId)) {
     if (p.tenantId !== tenantId) continue;
-    if (!hit(p.authorId) && !hit(p.createdBy) && !hit(p.updatedBy) && !hit(p.importedFrom?.confirmedBy) && !acceptedAnyOf(p.sections, hit)) continue;
+    if (!hit(p.authorId) && !hit(p.createdBy) && !hit(p.updatedBy) && !hit(p.scheduledPublishBy) && !hit(p.importedFrom?.confirmedBy) && !askedFor(p, hit) && !acceptedAnyOf(p.sections, hit)) continue;
     pageRows.push({
       pageId: p.pageId, orgId: p.orgId, title: p.title, slug: p.slug, status: p.status, kind: p.kind ?? 'page',
       createdAt: p.createdAt, updatedAt: p.updatedAt,
       ...(p.authorId !== undefined ? { authorId: mask(p.authorId) } : {}),
       createdBy: mask(p.createdBy), updatedBy: mask(p.updatedBy),
+      ...(p.scheduledPublishBy !== undefined ? { scheduledPublishBy: mask(p.scheduledPublishBy) } : {}),
       ...(acceptedAnyOf(p.sections, hit) ? { acceptedSuggestions: true } : {}),
+      ...(askedFor(p, hit) ? { askedForPromotion: true } : {}),
       ...(p.importedFrom ? { importedFrom: { ...p.importedFrom, confirmedBy: mask(p.importedFrom.confirmedBy) } } : {}),
     });
   }
@@ -5274,3 +5754,18 @@ export async function exportCmsSubject(tenantId: string, subjectKey: string): Pr
     ...(releaseRows.length ? { cmsReleases: releaseRows } : {}),
   };
 }
+
+/** ADR 1227 P5 (PRV-7) — the CMS rows only this module can read, for the
+ *  business export: every kept page version (through `tenantVersions`, which
+ *  falls back to the full scan until the tenant index is verified), the reusable
+ *  sections and the translator grants. The two unindexed stores are narrowed in the
+ *  database to rows naming the tenant, then matched exactly. Read only. */
+export async function exportCmsServiceRows(tenantId: string): Promise<{ pageVersions: PageVersion[]; sharedSections: SharedSection[]; localeGrants: CmsLocaleGrant[] }> {
+  if (!tenantId) return { pageVersions: [], sharedSections: [], localeGrants: [] };
+  return {
+    pageVersions: (await tenantVersions(tenantId)).filter((v) => v.tenantId === tenantId),
+    sharedSections: await sharedSections.listContainingText(tenantId, (x) => x.tenantId === tenantId),
+    localeGrants: await localeGrants.listContainingText(tenantId, (g) => g.tenantId === tenantId),
+  };
+}
+

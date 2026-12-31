@@ -39,6 +39,7 @@ import { join } from 'node:path';
 import { authMiddleware, _resetOidcVerifier } from '../src/middleware/auth.js';
 import { registerPersonalTenantSessionAuthority, registerSessionAuthority } from '../src/host/sessionAuthority.js';
 import { usersSessionAuthority } from '../src/features/users/feature.js';
+import { movedVisitorStamp } from '../src/host/movedVisitor.js';
 import { registerMigrateRoute } from '../src/routes/migrate.js';
 import { openStorage } from '../src/storage/index.js';
 import {
@@ -255,6 +256,22 @@ describe('P3.5 anon → user migration', () => {
     expect((await storage.getRun('r-2'))?.tenantId).toBe(userTenantId);
     const userRunIds = (await storage.listRuns({ tenantId: userTenantId })).map((r) => r.runId).sort();
     expect(userRunIds).toEqual(['r-1', 'r-2']);
+  });
+
+  it('records the move a schedule saved before sign-up is matched by', async () => {
+    const sid = 'sid-with-schedule';
+    const res = await callMigrate(issuer.mint({ sub: 'firebase-uid-schedule' }), mintAnonCookie(sid));
+    expect(res.status).toBe(200);
+    const home = destinationTenantOf(res);
+    const saved = { actingUserId: `session:${sid}`, personalTenant: `anon:${sid}` };
+    registerPersonalTenantSessionAuthority(async () => ({ userId: 'user:the-account', status: 'active', sessionEpoch: 0 }));
+    try {
+      expect(await movedVisitorStamp(storage, home, saved)).toEqual({ actingUserId: 'user:the-account', personalTenant: home });
+      expect(await movedVisitorStamp(storage, home, { actingUserId: 'session:sid-never-moved' })).toBeUndefined();
+      expect(await movedVisitorStamp(storage, 'user:another-home', saved)).toBeUndefined();
+    } finally {
+      registerPersonalTenantSessionAuthority(async () => null);
+    }
   });
 
   it('migrates ephemeral BYOK secrets when KMS is configured', async () => {

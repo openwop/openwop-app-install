@@ -441,7 +441,13 @@ describe('ADR 1372 — the cert side service: teardown rail, env derivation, sig
 echo "gcloud $*" >> "$LOG"
 case "$*" in
   "auth print-access-token"*) echo TOKEN-SECRET-123;;
+  "sql databases delete"*) echo DROP >> "$STATE/drops";;
+  "sql databases create"*) [ -n "$FAIL_DBCREATE" ] && { echo "ERROR: create failed" >&2; exit 1; }; echo "$4" >> "$STATE/dbs";;
+  "secrets versions access latest --secret openwop-cert-storage-dsn"*) printf '%s' 'postgres://postgres:PG-PASS-SECRET@/openwop?host=/cloudsql/p:r:i';;
   "secrets versions access"*) cat "$DIR/signing.pem";;
+  "secrets versions add openwop-cert-storage-dsn --data-file=/"*) [ -n "$FAIL_REPOINT" ] && { echo "ERROR: add failed" >&2; exit 1; }; f="\${5#--data-file=}"; cp "$f" "$STATE/dsn-added"; (stat -c %a "$f" 2>/dev/null || stat -f %Lp "$f") > "$STATE/dsn-mode"; echo "projects/1/secrets/openwop-cert-storage-dsn/versions/7";;
+  "run services update openwop-app-cert-side"*--update-secrets*) [ -n "$FAIL_UPDATE" ] && exit 1; touch "$STATE/updated";;
+  "run services describe openwop-app-cert-side"*--format=json*) v=7; [ -n "$STALE_DSN" ] && v=6; e=""; for n in OPENWOP_STORAGE_DSN OPENWOP_SQL_PG_DSN OPENWOP_VECTOR_PG_DSN; do e="$e{\\"name\\":\\"$n\\",\\"valueFrom\\":{\\"secretKeyRef\\":{\\"name\\":\\"openwop-cert-storage-dsn\\",\\"key\\":\\"$v\\"}}},"; done; printf '{"status":{"traffic":[{"revisionName":"c-2","percent":100}],"latestReadyRevisionName":"c-2","latestCreatedRevisionName":"c-2"},"spec":{"template":{"spec":{"containers":[{"env":[%s]}]}}}}' "\${e%,}";;
   "run services describe openwop-app-backend"*"value(status.url)"*) echo https://prod.example;;
   "run services describe openwop-app-backend"*) [ -n "$SPLIT" ] && { printf '%s' '{"status":{"traffic":[{"revisionName":"r-a","percent":90},{"revisionName":"r-b","percent":10}]}}'; exit 0; }; printf '%s' '{"spec":{"template":{"spec":{"containers":[{"image":"gcr.io/x/y@sha256:NEWEST-AT-ZERO"}]}}},"status":{"traffic":[{"revisionName":"r-new","percent":0},{"revisionName":"r-serving","percent":100}]}}';;
   "run revisions describe r-serving"*) printf '%s' '{"metadata":{"name":"r-serving"},"spec":{"containers":[{"image":"gcr.io/x/y@sha256:SERVING","env":[{"name":"OPENWOP_BUNDLE_SIGNING_KEYS","value":"[{}]"},{"name":"OPENWOP_OIDC_ISSUER","value":"https://i"}]}]}}';;
@@ -450,7 +456,13 @@ case "$*" in
   "sql instances describe"*) [ -f "$STATE/sql" ];;
   "sql instances create"*) touch "$STATE/sql";;
   "sql instances delete"*) rm -f "$STATE/sql";;
-  "iam service-accounts describe"*) [ -f "$STATE/sa" ];;
+  # SA_LAG=N: a new SA stays invisible to describe for N calls (IAM propagation).
+  "iam service-accounts describe"*) [ -f "$STATE/sa" ] || exit 1; [ -z "$SA_LAG" ] && exit 0; n=$(( $(cat "$STATE/salag" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STATE/salag"; [ "$n" -gt "$SA_LAG" ];;
+  # IAM_NOTFOUND=N: the first N bindings answer IAM's propagation-lag error; IAM_OTHER_ERR: a real refusal.
+  "projects add-iam-policy-binding"*|"secrets add-iam-policy-binding"*) n=$(( $(cat "$STATE/iamn" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STATE/iamn"
+    [ -n "$IAM_OTHER_ERR" ] && { echo "ERROR: (gcloud.projects.add-iam-policy-binding) PERMISSION_DENIED: Policy update access denied." >&2; exit 1; }
+    [ -n "$IAM_NOTFOUND" ] && [ "$n" -le "$IAM_NOTFOUND" ] && { echo "ERROR: (gcloud.projects.add-iam-policy-binding) INVALID_ARGUMENT: Service account openwop-cert-side@p.iam.gserviceaccount.com does not exist." >&2; exit 1; }
+    exit 0;;
   "iam service-accounts create"*) touch "$STATE/sa";;
   "iam service-accounts delete"*) rm -f "$STATE/sa";;
   "secrets describe"*) exit 1;;
@@ -460,6 +472,8 @@ case "$*" in
   "secrets versions add"*) cat > /dev/null;;
 esac
 `, { mode: 0o755 });
+      // FAST_SLEEP: the IAM retries' backoff is logged, not slept, so a bounded wait is cheap to test.
+      writeFileSync(join(bin, 'sleep'), '#!/bin/bash\nif [ -n "$FAST_SLEEP" ]; then echo "sleep $*" >> "$LOG"; exit 0; fi\nexec /bin/sleep "$@"\n', { mode: 0o755 });
       writeFileSync(join(bin, 'curl'), `#!/bin/bash
 echo "curl $*" >> "$LOG"
 o=""; w=""; ref=""; prev=""
@@ -558,6 +572,60 @@ exit 0
       nothingCreated(t, r);
     });
 
+    // Step C (attempt 5 died here: a swallowed DROP of a database the live service held).
+    const switchDb = (extra: Record<string, string> = {}) => { const t = stub(); return { t, r: run({ ...t.env, ...extra }, 'switch-db') }; };
+    const stateOf = (t: { dir: string }, f: string): string => { try { return readFileSync(join(t.dir, 'state', f), 'utf8'); } catch { return ''; } };
+
+    it('switch-db: a NEW database, the DSN repointed to it as a new version, the fresh revision pinned to that version, and no DROP', () => {
+      const { t, r } = switchDb();
+      expect(r.status, r.stderr).toBe(0);
+      const db = stateOf(t, 'dbs').trim();
+      expect(db).toMatch(/^openwop_[0-9]{14}_[0-9a-f]{6}$/);
+      // ONLY the database path moved; the password rode a file, never argv or the log.
+      expect(stateOf(t, 'dsn-added')).toBe(`postgres://postgres:PG-PASS-SECRET@/${db}?host=/cloudsql/p:r:i`);
+      expect(t.log()).not.toContain('PG-PASS-SECRET');
+      expect(r.stdout + r.stderr).not.toContain('PG-PASS-SECRET');
+      // The file gcloud reads the password-bearing DSN from is owner-only when gcloud reads it.
+      expect(stateOf(t, 'dsn-mode').trim()).toBe('600');
+      const pin = 'openwop-cert-storage-dsn:7';
+      expect(t.log()).toContain(`--update-secrets OPENWOP_STORAGE_DSN=${pin},OPENWOP_SQL_PG_DSN=${pin},OPENWOP_VECTOR_PG_DSN=${pin}`);
+      expect(r.stdout).toContain(`database ${db}; DSN secret version 7`);
+      expect(stateOf(t, 'drops')).toBe('');
+      expect(t.log()).not.toMatch(/sql databases delete/);
+      // …and nothing in the script can drop a database: `down` deletes the whole instance.
+      expect(readFileSync(SH, 'utf8')).not.toMatch(/databases delete/);
+    });
+
+    it('switch-db: a failed database create stops before the DSN or the revision is touched', () => {
+      const { t, r } = switchDb({ FAIL_DBCREATE: '1' });
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/could not create the database openwop_[0-9]{14}_[0-9a-f]{6} on openwop-app-cert-pg; stopping/);
+      expect(t.log()).not.toMatch(/secrets versions add openwop-cert-storage-dsn/);
+      expect(stateOf(t, 'updated')).toBe('');
+    });
+
+    it('switch-db: a failed DSN repoint stops before the fresh revision is minted', () => {
+      const { t, r } = switchDb({ FAIL_REPOINT: '1' });
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/could not add a DSN secret version for openwop_[0-9]{14}_[0-9a-f]{6}; stopping/);
+      expect(t.log()).not.toMatch(/run services update openwop-app-cert-side/);
+      expect(stateOf(t, 'updated')).toBe('');
+    });
+
+    it('switch-db: a failed revision update stops, and the DSN version is never trusted as served', () => {
+      const { t, r } = switchDb({ FAIL_UPDATE: '1' });
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/could not mint the fresh revision on DSN version 7; stopping/);
+      expect(t.log()).not.toMatch(/run services describe openwop-app-cert-side.*--format=json/);
+      expect(r.stdout).not.toMatch(/real cut/);
+    });
+
+    it('switch-db: a serving revision still on the old DSN version is refused', () => {
+      const { r } = switchDb({ STALE_DSN: '1' });
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/the serving revision uses DSN version '6', not 7; refusing to run the real cut on the old database/);
+    });
+
     it('preflight: more than one suite worker is refused before anything is created (a pinned receiver port needs one)', () => {
       const t = stub();
       const r = run({ ...t.env, OPENWOP_CERT_MAX_WORKERS: '2' }, 'up');
@@ -592,6 +660,52 @@ exit 0
       expect(r.status).not.toBe(0);
       expect(r.stderr).toMatch(/preflight: could not read prod's discovery/);
       nothingCreated(t, r);
+    });
+
+    // Attempt 6 (2026-12-28): the cloudsql.client binding right after the SA create answered
+    // "Service account … does not exist" (IAM propagation). Retry ONLY that, bounded, loudly.
+    const iamCalls = (t: { env: NodeJS.ProcessEnv }): number => { try { return Number(readFileSync(join(t.env.STATE!, 'iamn'), 'utf8')); } catch { return 0; } };
+    const slept = (t: { log: () => string }): number => t.log().split('\n').filter((l) => l.startsWith('sleep ')).reduce((a, l) => a + Number(l.slice(6)), 0);
+
+    it('up waits for a new service account to become visible, and retries a binding that says it does not exist', () => {
+      const t = stub();
+      const r = run({ ...t.env, FAST_SLEEP: '1', SA_LAG: '2', IAM_NOTFOUND: '2' }, 'up');
+      expect(r.status, r.stderr).toBe(0);
+      expect(iamCalls(t)).toBe(2 + 1 + 5); // two lags, the project binding, five secret bindings
+      expect(r.stderr).toMatch(/IAM has not seen the service account yet; retrying/);
+      expect(t.log()).not.toContain('gcloud iam service-accounts delete');
+    });
+
+    it('a binding error that is NOT the propagation lag is not retried: up stops at once and tears down', () => {
+      const t = stub();
+      const r = run({ ...t.env, FAST_SLEEP: '1', IAM_OTHER_ERR: '1' }, 'up');
+      expect(r.status).not.toBe(0);
+      expect(iamCalls(t)).toBe(1);
+      expect(r.stderr).toMatch(/PERMISSION_DENIED/);
+      expect(r.stderr).toMatch(/cloudsql\.client binding .* failed \(not an IAM propagation lag; not retried\)/);
+      expect(t.log()).toContain('gcloud iam service-accounts delete');
+    });
+
+    it('the propagation retry is bounded (~60 s) and then fails loudly, never forever', () => {
+      const t = stub();
+      const r = run({ ...t.env, FAST_SLEEP: '1', IAM_NOTFOUND: '1000' }, 'up');
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/still failed after \d+s of IAM propagation retries/);
+      expect(r.stderr).toMatch(/does not exist/);
+      expect(slept(t)).toBeGreaterThanOrEqual(55);
+      expect(slept(t)).toBeLessThanOrEqual(70);
+      expect(iamCalls(t)).toBeLessThan(15);
+      expect(t.log()).toContain('gcloud iam service-accounts delete');
+    });
+
+    it('a service account that never becomes visible stops up after the bound, and tears down', () => {
+      const t = stub();
+      const r = run({ ...t.env, FAST_SLEEP: '1', SA_LAG: '1000' }, 'up');
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toMatch(/still not visible after \d+s/);
+      expect(slept(t)).toBeLessThanOrEqual(70);
+      expect(iamCalls(t)).toBe(0);
+      expect(r.stderr).toMatch(/up failed .* tearing down/);
     });
 
     it('a down whose account step fails at the network level (curl exit 7) still deletes everything that bills', () => {
@@ -665,6 +779,7 @@ exit 0
     // carrying a foreign Referer or Origin).
     const seen: Array<{ path: string; referer?: string; origin?: string }> = [];
     const sessions = new Map<string, string>();
+    let rootCreated = true;
     const server = createServer((req, res) => {
       let body = '';
       req.on('data', (c) => { body += String(c); });
@@ -681,7 +796,7 @@ exit 0
             : send(403, { error: { code: 403, message: 'Permission denied on the service.' } });
         }
         if (path.endsWith('/accounts:lookup') || path.endsWith('/accounts')) return send(200, {});
-        if (path === '/host/openwop-app/workspaces/default/ensure-root') return send(201, { created: true });
+        if (path === '/host/openwop-app/workspaces/default/ensure-root') return rootCreated ? send(201, { created: true }) : send(200, { created: false });
         if (path === '/host/openwop-app/me/workspaces') {
           if (auth.startsWith('Bearer id:')) { const c = `c-${auth.slice('Bearer id:'.length)}`; sessions.set(c, 'personal'); return send(200, { active: 'personal' }, { 'set-cookie': `__session=${c}; Path=/; HttpOnly; Secure` }); }
           return cookie && sessions.has(cookie) ? send(200, { active: sessions.get(cookie), selectionToken: 'sel' }) : send(401, {});
@@ -699,16 +814,18 @@ exit 0
     const addr = server.address();
     const origin = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
     const out = join(work, `bound-${Math.random()}.env`);
+    const drive = (extra: string[] = []) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+      const c = spawn('node', [join(ROOT, 'scripts', 'cert-side-driver.mjs'), '--base', origin, '--firebase-api-key', 'web-key',
+        '--emails', 'cert-approver@openwop-cert.invalid,cert-second@openwop-cert.invalid', '--out', out, '--operator-tenant', 'default',
+        '--set-passwords', 'p-test', '--admin-token-cmd', 'echo admin-token', ...extra],
+      { env: { ...process.env, OPENWOP_CERT_OPERATOR_KEY: 'op-key', OPENWOP_CERT_IDT_ORIGIN: origin } });
+      let so = ''; let se = '';
+      c.stdout.on('data', (d) => { so += String(d); }); c.stderr.on('data', (d) => { se += String(d); });
+      c.on('close', (cd) => resolve({ code: cd, stdout: so, stderr: se }));
+    });
     try {
-      const { code, stdout, stderr } = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
-        const c = spawn('node', [join(ROOT, 'scripts', 'cert-side-driver.mjs'), '--base', origin, '--firebase-api-key', 'web-key',
-          '--emails', 'cert-approver@openwop-cert.invalid,cert-second@openwop-cert.invalid', '--out', out, '--operator-tenant', 'default',
-          '--set-passwords', 'p-test', '--admin-token-cmd', 'echo admin-token'],
-        { env: { ...process.env, OPENWOP_CERT_OPERATOR_KEY: 'op-key', OPENWOP_CERT_IDT_ORIGIN: origin } });
-        let so = ''; let se = '';
-        c.stdout.on('data', (d) => { so += String(d); }); c.stderr.on('data', (d) => { se += String(d); });
-        c.on('close', (cd) => resolve({ code: cd, stdout: so, stderr: se }));
-      });
+      // The real cut passes --expect-fresh-db: on a new database the root is created.
+      const { code, stdout, stderr } = await drive(['--expect-fresh-db']);
       expect(code, stderr).toBe(0);
       expect(stdout).toMatch(/carry Referer https:\/\/app\.openwop\.dev\//);
       const signIns = seen.filter((x) => x.path.endsWith('/accounts:signInWithPassword'));
@@ -718,6 +835,15 @@ exit 0
       expect(side.length).toBeGreaterThanOrEqual(10);
       for (const x of side) { expect(x.referer, x.path).toBeUndefined(); expect(x.origin, x.path).toBeUndefined(); }
       expect(readFileSync(out, 'utf8')).toMatch(/OPENWOP_TEST_LOW_SCOPE_KEY='owk_low'/);
+      // A root that already existed means the revision is still on the OLD database.
+      rootCreated = false;
+      const stale = await drive(['--expect-fresh-db']);
+      expect(stale.code).not.toBe(0);
+      expect(stale.stderr).toMatch(/--expect-fresh-db: default's workspace root already existed, so this revision is NOT on the new database/);
+      // …and the cut wires the flag into the real run only.
+      const src = readFileSync(SH, 'utf8');
+      expect(src).toContain('CERT_EXPECT_FRESH_DB=1 run_one "$url" "$keyA" "$keyB" "$sha" "$real" real');
+      expect(src).toContain('${CERT_EXPECT_FRESH_DB:+--expect-fresh-db}');
     } finally {
       server.close();
     }
@@ -731,6 +857,22 @@ exit 0
     expect(r.status).not.toBe(0);
     expect(r.stderr).toMatch(/OPENWOP_CERT_IDT_ORIGIN must be Google's origin or loopback; refusing https:\/\/evil\.example/);
     expect(() => readFileSync(marker)).toThrow();
+  });
+
+  it('db: the DSN swap moves only the database path, and the serving-version read refuses anything but one pinned number', async () => {
+    const m = await import(lib('cert-side-db.mjs')) as { swapDatabase(d: unknown, n: unknown): string | null; servingDsnVersion(s: unknown): string | null; DSN_ENVS: string[]; DSN_SECRET: string };
+    const n = 'openwop_20261228010203_0a1b2c';
+    expect(m.swapDatabase('postgres://postgres:p%40ss@/openwop?host=/cloudsql/a:b:c', n)).toBe(`postgres://postgres:p%40ss@/${n}?host=/cloudsql/a:b:c`);
+    for (const [d, name] of [['postgres://u:p@/a/b?h=1', n], ['mysql://u:p@h/openwop', n], ['postgres://u:p@h/openwop', 'x; DROP'], ['postgres://u:p@h/', n]] as const) expect(m.swapDatabase(d, name), d).toBeNull();
+    const svc = (keys: string[], st: Record<string, unknown> = {}) => ({
+      status: { traffic: [{ revisionName: 'r2', percent: 100 }], latestReadyRevisionName: 'r2', latestCreatedRevisionName: 'r2', ...st },
+      spec: { template: { spec: { containers: [{ env: m.DSN_ENVS.map((name, i) => ({ name, valueFrom: { secretKeyRef: { name: m.DSN_SECRET, key: keys[i] } } })) }] } } },
+    });
+    expect(m.servingDsnVersion(svc(['7', '7', '7']))).toBe('7');
+    expect(m.servingDsnVersion(svc(['7', '6', '7']))).toBeNull();
+    expect(m.servingDsnVersion(svc(['latest', 'latest', 'latest']))).toBeNull();
+    expect(m.servingDsnVersion(svc(['7', '7', '7'], { latestCreatedRevisionName: 'r3' }))).toBeNull(); // the new revision never became ready
+    expect(m.servingDsnVersion(svc(['7', '7', '7'], { traffic: [{ revisionName: 'r2', percent: 50 }, { revisionName: 'r1', percent: 50 }] }))).toBeNull();
   });
 
   it('durability: the observation ceiling is the host\'s longest declared recovery bound plus margin, and an unreadable bound is refused', async () => {

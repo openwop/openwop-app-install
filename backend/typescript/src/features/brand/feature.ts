@@ -32,10 +32,13 @@ import { registerBrandPlaybookContent } from './playbookContent.js';
 import { registerBrandClientSetupCheck } from './clientSetupCheck.js';
 import { registerOrgBrandDirectory } from '../../host/orgBrandDirectory.js';
 import { createBrand, getBrand, listBrands } from './brandService.js';
+import { exportBrandData } from './exportData.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 
 export const brandFeature: BackendFeature = {
   id: 'brand',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('brand', exportBrandData); // ADR 1227 P5
     registerBrandPlaybookContent(); // ADR 0959 D5 — this feature owns its playbook content kind
     registerBrandRoutes(deps);
     registerReleaseBrands({ get: getBrand, create: createBrand, mayEdit: requireGovernanceAuthority }); // ADR 1366 — a release that restyles a site obeys the brand's lock

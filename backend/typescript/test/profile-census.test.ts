@@ -38,6 +38,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { createApp } from '../src/index.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
+import { requireProtocolScopeIn } from '../src/host/protocolAuthorization.js';
 import { isSuperadmin } from '../src/host/superadmin.js';
 import {
   _resetProfileCensusForTesting,
@@ -162,6 +163,15 @@ describe('ADR 0981 P2 — membership census (strict profile, enforcement off)', 
     expect((await solo.get('/runs')).status).toBe(200);
     const report = await census();
     expect(report.membership.wouldDeny.entries).toEqual([]);
+  });
+
+  it('does not record an operator key in the tenant it is bound to, and records it in another', async () => {
+    const key = { principalId: 'bearer:00000000000census', tenants: ['census-home'], token: '', auth: { kind: 'env-key' } };
+    const req = { tenantId: 'census-home', principal: key } as unknown as Request;
+    vi.stubEnv('OPENWOP_DEPLOY_POSTURE', 'auth');
+    await requireProtocolScopeIn(req, 'census-home', 'runs:read');
+    await requireProtocolScopeIn(req, 'census-other', 'runs:read');
+    expect((await census()).membership.wouldDeny.entries.map((e) => [e.subject, e.tenantId])).toEqual([[key.principalId, 'census-other']]);
   });
 
   it('asks the same (tenant, subject, scope) once per sampling window', async () => {

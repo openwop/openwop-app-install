@@ -272,6 +272,7 @@ A′, accepted by the user on 2026-11-11.
 | D10 | (Added 2026-11-26, P4, asked for by CasaVoga CV-0245 P4b.) A feature may add READ-ONLY **sections** to a collaborator's view of a granted resource: a server reader (`registerGrantViewSection`) plus a display component (`FeatureLazyExtensions.portalSections`). The scope comes from the grant only. The list and every read pass the per-use check and the kind's switch. Output is closed and bounded. |
 | D11 | (Added 2026-12-26, issue 7216, asked for by CasaVoga CV-0121 P2.) A section may name library files (`assets(scope)`); the host serves those, and only those, on the grant. |
 | D12 | (Added 2026-12-26, issue 7218, asked for by CasaVoga CV-0245 D4.) A section may have buttons. A button runs one registered propose tool on typed input, without the model; the firm still approves. |
+| D13 | (Added 2026-12-27, issue 7925, asked for by CasaVoga.) A client's message may say which item it is about: `{ kind, id }`, set by where the person started, never by the model. The feature that owns the item names it, for one reader at a time. |
 
 ## Phases and the witness each needs
 
@@ -559,3 +560,62 @@ phase is the other two.
 - **Frontend.** `PortalSectionProps` gains optional `actions`, `onAction` and `assetUrl`.
   The section is read again after a press.
 - **Witness:** `adr1099-p4-sections.test.ts` and `projectPortal.test.tsx`.
+- **Added 2026-12-27 (issue 7924): `ask`.** `PortalSectionProps` gains an optional `ask(text)`,
+  which adds a question to the portal chat's composer, below anything typed, and focuses it.
+  It never sends, and is absent when the page has no chat or the chat did not load. No
+  server change.
+
+### Implementation record: D13, server half (2026-12-27, issue 7925)
+
+- **How it travels.** `POST …/collab/grants/:grantId/turn` takes an optional
+  `about: { kind, id }`. The host resolves it on the grant, puts it on `scope.turn`, and a
+  propose tool asks for it with `linkAbout`. A tool can ask for the link but not choose
+  one, and no input schema names it, so the model cannot either.
+- **Seam.** `registerMessageAboutKind({ kind, featureId, resourceKind, resolve(reader, id) })`
+  (`host/messageAbout.ts`). `reader` is the collaborator's grant scope or a member of the firm,
+  and each may get its own `href`: a path in this app or an anchor, nothing else.
+- **Fails closed.** An item the reader may not see, an unknown kind and a fault are the same
+  `null`. The message still goes, without the link. A malformed `about` is a 400.
+- **Asked again** at approval (for the person who sent it) and on every read (for whoever
+  reads): the thread, the person's own messages and the review card. Only `kind` and `id` are
+  stored. An id is opaque: no spaces and no `@`. (Corrected 2026-12-28: a label can outlive
+  its item in one place. The agent reads it, and its remembered reply may repeat it.)
+- **Who the firm's reader is (2026-12-28, review of PR 7945).** Always a durable user id; an
+  API key reads as its issuer, and a caller with no person behind it reads the thread without
+  links. The review card reaches everyone who may write in the org, so the host checks access
+  to the project before it asks the item's owner. `resolve` has three seconds.
+- **Rejected and erased approvals keep the kind and id.** Their text is redacted. An opaque id
+  names no one, so nothing more is erased.
+- **The same words about two items are two messages:** the link is in the idempotency key.
+- **It lasts one turn.** The answer says `aboutSent: true` when a message went with it, so the
+  page can keep offering the link until then, where the person can see it and remove it.
+- **The pages (added 2026-12-28).** `ask(text, { about: { kind, id, label } })` shows "About:
+  <label>" above the chat box, where the person can remove it. The label is the section's own
+  words and is never sent. The link goes with each turn until one answers `aboutSent`; a later
+  question replaces it, or drops it when it names no item. The firm sees "About:" on the review
+  card and in the thread, with a link only to a path in this app. One inbox read asks about an
+  item once and starts no new lookup after five seconds.
+- **A member may change the link while approving (added 2026-12-28, agreed with CasaVoga).**
+  A kind may add `list(reader, { query?, limit, sharedWith })`: the items this member and the
+  message's author may both see, searched by name, 50 at a time. The card searches them through
+  `GET …/reviews/:id/about-options`. An approve carries `about: { kind, id }`, `null` for no link,
+  or nothing to keep the client's own.
+- **A choice is checked, not trusted.** The member must read the project and see the item, and so
+  must the author, whose thread will show it. Otherwise it is a 422 (`about_not_found`,
+  `about_not_shared`) and the message stays waiting. The client's own link is still dropped
+  quietly; here someone just picked it and is told.
+- **What is kept.** The approval holds the client's `about` and the member's `aboutChosen`, and
+  the audit entry names the choice. Where an approval needs several votes, only the last vote's
+  choice counts.
+- **Witness:** `adr1099-p3c-client-thread.test.ts`.
+
+### Implementation record: D13, review follow-ups (2026-12-28, issue 7925)
+
+- **A decision stops when its first read finds the row decided.** Before, a failed `apply`
+  could reopen the row between that read and the compare-and-swap, which then succeeded
+  without the decider, grant and item checks. The gap was older than D13.
+- The member's choice and the redaction of a rejected proposal are saved with a
+  compare-and-swap, so neither can overwrite an erasure.
+- A kind without `list` can't be chosen, by a hand-written request either.
+- `aboutHidden` tells a member that the message has an item they can't be shown. They may
+  remove or replace it; leaving it alone keeps it.

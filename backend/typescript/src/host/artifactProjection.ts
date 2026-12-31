@@ -40,6 +40,7 @@ import {
 import { assetReadFilter, filterReadableAssets, getAssetByIdForTenant, viewAsset, listAssetsForTenant, type MediaAsset } from '../features/media/mediaService.js';
 import { getRunArtifact, listRunArtifactsForTenant, type RunArtifactRecord, listRunArtifactsForRun, displayRunArtifactTitle } from './runArtifactStore.js';
 import type { Subject } from './subject.js';
+import { mayReadGatePreview, type GateReadCtx } from './interruptAuthority.js';
 import { canReadChatArtifact, chatArtifactRunId, type ChatArtifactLane } from './chatArtifactScope.js';
 import { hostExtStorage } from './hostExtPersistence.js';
 import { runProjectReader } from './runProjectAccess.js';
@@ -238,7 +239,7 @@ function runArtifactToRevision(row: RunArtifactRecord, includeContent = false): 
 }
 
 /** Resolve a run-event artifact, enforcing org access FROM the stored row. */
-async function resolveRunArtifact(tenantId: string, subject: string | undefined, artifactId: string): Promise<RunArtifactRecord | null> {
+async function resolveRunArtifact(tenantId: string, subject: string | undefined, artifactId: string, gates?: GateReadCtx): Promise<RunArtifactRecord | null> {
   const parsed = parseArtifactId(artifactId);
   if (!parsed || parsed.source !== 'run-event') return null;
   const row = await getRunArtifact(parsed.sourceId);
@@ -250,8 +251,16 @@ async function resolveRunArtifact(tenantId: string, subject: string | undefined,
   if (!access.scopes.includes('workspace:read')) return null;
   // ADR 0996 — a chat-tool artifact is as private as its conversation.
   if (!(await canReadChatArtifact(row, subject))) return null;
+  // #4543 — a gate's preview is what the gate asks.
+  if (!(await canReadGateRow(row, subject, gates))) return null;
   // ADR 1133 — and a run's output is as private as the project the run worked on.
   return (await runOutputProjectReadable(tenantId, subject)(row)) ? row : null;
+}
+
+/** #4543 — every row but a gate's preview, and a preview for whoever may read its gate. A
+ *  route passes its request's context; without one, `subject` is asked as a person. */
+async function canReadGateRow(row: RunArtifactRecord, subject: string | undefined, gates: GateReadCtx | undefined): Promise<boolean> {
+  return row.role !== 'gate-preview' || mayReadGatePreview(hostExtStorage(), row, gates ?? { subject });
 }
 
 /** ADR 1133 — the run-event lane's project check, the same reader the run doors
@@ -327,12 +336,12 @@ async function projectReadableAssets(tenantId: string, subject: string | undefin
   }));
 }
 
-export async function getArtifact(tenantId: string, subject: string | undefined, artifactId: string): Promise<ArtifactProjection | null> {
+export async function getArtifact(tenantId: string, subject: string | undefined, artifactId: string, gates?: GateReadCtx): Promise<ArtifactProjection | null> {
   const doc = await resolveDocumentArtifact(tenantId, subject, artifactId);
   if (doc) return documentToArtifact(doc);
   const asset = await resolveMediaArtifact(tenantId, subject, artifactId);
   if (asset) return mediaToArtifact(asset);
-  const run = await resolveRunArtifact(tenantId, subject, artifactId);
+  const run = await resolveRunArtifact(tenantId, subject, artifactId, gates);
   return run ? runArtifactToArtifact(run) : null;
 }
 
@@ -349,6 +358,7 @@ export async function listArtifactsForRun(
   tenantId: string,
   subject: string | undefined,
   runId: string,
+  gates?: GateReadCtx,
 ): Promise<Array<ArtifactProjection & { runNodeId: string }>> {
   const rows = (await listRunArtifactsForRun(runId)).filter((r) => r.tenantId === tenantId && r.runId === runId);
   const seen = new Set<string>();
@@ -357,7 +367,7 @@ export async function listArtifactsForRun(
     const id = row.linkedArtifactId ?? `run-event:${row.artifactKey}`;
     if (seen.has(id)) continue;
     seen.add(id);
-    const artifact = await getArtifact(tenantId, subject, id);
+    const artifact = await getArtifact(tenantId, subject, id, gates);
     if (artifact) out.push({ ...artifact, runNodeId: row.nodeId });
   }
   return out;
@@ -458,7 +468,7 @@ export async function listArtifactsForChatTurn(
   return out;
 }
 
-export async function listArtifactRevisions(tenantId: string, subject: string | undefined, artifactId: string): Promise<ArtifactRevisionProjection[] | null> {
+export async function listArtifactRevisions(tenantId: string, subject: string | undefined, artifactId: string, gates?: GateReadCtx): Promise<ArtifactRevisionProjection[] | null> {
   const doc = await resolveDocumentArtifact(tenantId, subject, artifactId);
   if (doc) {
     const versions = await listArtifactDocumentVersions(tenantId, doc.orgId, doc.documentId);
@@ -466,11 +476,11 @@ export async function listArtifactRevisions(tenantId: string, subject: string | 
   }
   const asset = await resolveMediaArtifact(tenantId, subject, artifactId);
   if (asset) return [mediaToRevision(asset)]; // a media blob is a single immutable revision
-  const run = await resolveRunArtifact(tenantId, subject, artifactId);
+  const run = await resolveRunArtifact(tenantId, subject, artifactId, gates);
   return run ? [runArtifactToRevision(run)] : null; // a run output is a single immutable revision
 }
 
-export async function getArtifactRevision(tenantId: string, subject: string | undefined, artifactId: string, revisionId: string): Promise<ArtifactRevisionProjection | null> {
+export async function getArtifactRevision(tenantId: string, subject: string | undefined, artifactId: string, revisionId: string, gates?: GateReadCtx): Promise<ArtifactRevisionProjection | null> {
   const doc = await resolveDocumentArtifact(tenantId, subject, artifactId);
   if (doc) {
     const v = await getArtifactDocumentVersion(tenantId, doc.orgId, doc.documentId, revisionId);
@@ -478,7 +488,7 @@ export async function getArtifactRevision(tenantId: string, subject: string | un
   }
   const asset = await resolveMediaArtifact(tenantId, subject, artifactId);
   if (asset) return revisionId === mediaRevisionId(asset.assetId) ? mediaToRevision(asset, true) : null;
-  const run = await resolveRunArtifact(tenantId, subject, artifactId);
+  const run = await resolveRunArtifact(tenantId, subject, artifactId, gates);
   if (!run) return null;
   return revisionId === runArtifactRevisionId(run.artifactKey) ? runArtifactToRevision(run, true) : null;
 }
@@ -508,7 +518,7 @@ export function isLibraryAsset(a: ArtifactProjection): boolean {
   return Boolean(a.artifactTypeId) || a.kind === 'file';
 }
 
-export async function listArtifacts(tenantId: string, subject: string | undefined): Promise<ArtifactProjection[]> {
+export async function listArtifacts(tenantId: string, subject: string | undefined, gates?: GateReadCtx): Promise<ArtifactProjection[]> {
   const [docs, assets, runs] = await Promise.all([
     listArtifactDocumentsForTenant(tenantId),
     listAssetsForTenant(tenantId).then((rows) => projectReadableAssets(tenantId, subject, rows)),
@@ -554,6 +564,8 @@ export async function listArtifacts(tenantId: string, subject: string | undefine
     if (!canRead.get(r.orgId)) return null;
     try {
       if (!(await canReadChatArtifact(r, subject, chatMemo))) return null;
+      // A row the Library would not list anyway needs no gate lookup.
+      if (!isLibraryAsset(runArtifactToArtifact(r)) || !(await canReadGateRow(r, subject, gates))) return null;
       // ADR 1133 — the GET's project check, so the list cannot enumerate what the GET refuses.
       return (await projectReadable(r)) ? r : null;
     } catch (err) {
@@ -597,9 +609,9 @@ export interface ListArtifactsPage { artifacts: ArtifactProjection[]; nextCursor
 export async function listArtifactsPage(
   tenantId: string,
   subject: string | undefined,
-  opts: { limit?: number; cursor?: string } = {},
+  opts: { limit?: number; cursor?: string; gates?: GateReadCtx } = {},
 ): Promise<ListArtifactsPage> {
-  const all = await listArtifacts(tenantId, subject);
+  const all = await listArtifacts(tenantId, subject, opts.gates);
   const limit = Math.max(1, Math.min(MAX_LIBRARY_LIMIT, Math.trunc(opts.limit ?? DEFAULT_LIBRARY_LIMIT)));
   const start = opts.cursor ? all.findIndex((a) => artifactCursor(a) < opts.cursor!) : 0;
   const from = start < 0 ? all.length : start; // cursor past the end ⇒ empty page
@@ -627,13 +639,14 @@ export async function diffArtifact(
   artifactId: string,
   fromId: string,
   toId: string,
+  gates?: GateReadCtx,
 ): Promise<ArtifactDiffResult | null> {
   const doc = await resolveDocumentArtifact(tenantId, subject, artifactId);
   if (!doc) {
     // Media + run-event artifacts are single immutable revisions — nothing to diff.
     const asset = await resolveMediaArtifact(tenantId, subject, artifactId);
     if (asset) throw new OpenwopError('validation_error', 'media artifacts have a single revision; there is nothing to diff.', 422, { artifactId });
-    const run = await resolveRunArtifact(tenantId, subject, artifactId);
+    const run = await resolveRunArtifact(tenantId, subject, artifactId, gates);
     if (run) throw new OpenwopError('validation_error', 'run-output artifacts have a single revision; there is nothing to diff.', 422, { artifactId });
     return null;
   }

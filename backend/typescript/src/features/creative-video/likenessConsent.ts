@@ -102,3 +102,12 @@ export async function listLikenessConsentsForSubjectExport(tenantId: string, sub
     .filter((r) => r.tenantId === tenantId && forms.has(r.userId))
     .map((r) => ({ orgId: r.orgId, userId: r.userId, avatarId: r.avatarId, ...(r.voiceId ? { voiceId: r.voiceId } : {}), textVersion: r.textVersion, attestedAt: r.attestedAt }));
 }
+
+/** ADR 1227 P5 (PRV-7) — the workspace's likeness-consent affirmations: the record
+ *  that a member stated they hold a depicted person's consent, kept as the
+ *  workspace's standing for each avatar and voice. Tenant re-checked on every row.
+ *  Read only. */
+export async function exportLikenessConsents(tenantId: string): Promise<ConsentRecord[]> {
+  if (!tenantId) return [];
+  return (await records.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
+}

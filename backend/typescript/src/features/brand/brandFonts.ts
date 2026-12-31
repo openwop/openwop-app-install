@@ -189,3 +189,9 @@ export async function listBrandFontAttestationsForSubjectExport(tenantId: string
     .filter((row) => row.tenantId === tenantId && forms.has(row.attestedBy))
     .map((row) => ({ brandId: row.brandId, role: row.role, family: row.family, attestedBy: row.attestedBy, createdAt: row.createdAt }));
 }
+
+/** ADR 1227 P5 — the workspace's custom fonts, bytes included (each is at most
+ *  MAX_FONT_BYTES, and this row is the only copy). Tenant re-checked per row. */
+export async function exportBrandFonts(tenantId: string): Promise<BrandFont[]> {
+  return (await fonts.listByPrefix(`${tenantId}:`)).filter((f) => f.tenantId === tenantId);
+}

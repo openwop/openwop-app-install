@@ -118,7 +118,8 @@ function declaredFor(entry: StorageMethodScopeEntry, args: readonly unknown[]): 
   }
   if (s.kind === 'tenant-arg') {
     const tenantId = s.tenant(args);
-    return tenantId ? { tenantId } : {};
+    if (tenantId) return { tenantId };
+    return s.hostWhenNone ? { hostJob: s.hostWhenNone } : {};
   }
   return {};
 }

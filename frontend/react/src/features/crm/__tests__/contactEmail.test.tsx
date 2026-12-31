@@ -195,4 +195,19 @@ describe('CRM contacts per client (ADR 1256 P1)', () => {
     fireEvent.click(screen.getByRole('button', { name: /^assign$/i }));
     expect(await screen.findByText('1 contact assigned to Alpha. 1 was not assigned: Alpha already has a contact with the same email. Merge the two instead.')).toBeTruthy();
   });
+
+  it('a contact whose no did not fit on a full suppression list is reported as not moved, with what to do', async () => {
+    access.value = { canAssign: true, canAddUnassigned: true, clients, writableClients: null };
+    listContacts.mockResolvedValue([contact('c1', 'Ada Devine'), contact('c4', 'Cy Devine')]);
+    assignContacts.mockResolvedValue([{ contactId: 'c1', outcome: 'assigned' }, { contactId: 'c4', outcome: 'refusal_not_kept' }]);
+    render(<MemoryRouter><ContactsTab /><Toaster /></MemoryRouter>);
+    for (const n of ['Ada Devine', 'Cy Devine']) fireEvent.click(within((await screen.findByText(n)).closest('tr')!).getByRole('checkbox'));
+    fireEvent.change(await screen.findByRole('combobox', { name: /assign 2 contacts to/i }), { target: { value: 'org:a' } });
+    fireEvent.click(screen.getByRole('button', { name: /^assign$/i }));
+    expect(await screen.findByText(/^1 contact assigned to Alpha\. 1 was not moved: it asked not to be contacted, and the suppression list .* is full\./)).toBeTruthy();
+    // The one that did not move stays selected, so the person can see which it is.
+    await screen.findByRole('combobox', { name: /assign 1 contact to/i });
+    const ticked = (n: string): boolean => (within(screen.getByText(n).closest('tr')!).getByRole('checkbox') as HTMLInputElement).checked;
+    expect([ticked('Ada Devine'), ticked('Cy Devine')]).toEqual([false, true]);
+  });
 });

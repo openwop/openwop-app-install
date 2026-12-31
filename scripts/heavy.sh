@@ -213,7 +213,11 @@ utc() { date -u '+%Y-%m-%dT%H:%M:%SZ'; }
 host_name() { hostname -s 2>/dev/null || hostname; }
 
 # mtime in epoch seconds, BSD or GNU stat.
-mtime() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0; }
+# GNU stat first: on Linux `stat -f %m f` is a file-SYSTEM query that prints the
+# volume's status for f to stdout before failing on "%m", so the BSD-first order
+# returned junk there and an ownerless slot never read as old (remote gate VM,
+# 2026-12-29). BSD stat rejects -c on stderr alone, so the fallback stays clean.
+mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
 
 # --- classes -----------------------------------------------------------------
 class_for_owner() {

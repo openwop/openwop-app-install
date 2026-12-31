@@ -15,7 +15,7 @@
  * `revealable`, or rendering the value instead of the mask.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, within } from '@testing-library/react';
 
 const { MockForbiddenError } = vi.hoisted(() => {
   class MockForbiddenError extends Error {}
@@ -32,8 +32,9 @@ vi.mock('../connectionsClient.js', () => ({
   vaultDeleteSecret: vi.fn(),
 }));
 import { VaultAdminPanel } from '../VaultAdminPanel.js';
-import { getVaultInventory } from '../connectionsClient.js';
+import { getVaultInventory, vaultAddSecret } from '../connectionsClient.js';
 const mInv = vi.mocked(getVaultInventory);
+const mAdd = vi.mocked(vaultAddSecret);
 
 beforeEach(() => { mInv.mockReset(); });
 
@@ -69,5 +70,27 @@ describe('VaultAdminPanel', () => {
     expect(screen.getAllByRole('button', { name: /^Reveal — /i })).toHaveLength(1); // per-row aria-label (grade-ux UX-7)
     // Values are masked.
     expect(screen.getAllByText('••••••••').length).toBe(2);
+  });
+
+  it('stores a secret from a dialog; a refusal stays in it, and closing forgets the typed value', async () => {
+    mInv.mockResolvedValue({ tenantSecrets: [], hostSecrets: [], connections: [], oauthClients: [], apiKeys: [] });
+    mAdd.mockReset(); mAdd.mockRejectedValueOnce(new Error('That name is taken.')).mockResolvedValue(undefined);
+    render(<VaultAdminPanel />);
+    const open = async () => { fireEvent.click(await screen.findByRole('button', { name: 'Store secret' })); return screen.getByRole('dialog', { name: 'Store secret' }); };
+    const type = (dialog: HTMLElement) => {
+      fireEvent.change(dialog.querySelector('input:not([type="password"])')!, { target: { value: 'my-key' } });
+      fireEvent.change(dialog.querySelector('input[type="password"]')!, { target: { value: 's3cret' } });
+    };
+    let dialog = await open();
+    type(dialog);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Store secret' }));
+    await waitFor(() => expect(dialog.textContent).toContain('That name is taken.'));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    dialog = await open();
+    expect((dialog.querySelector('input[type="password"]') as HTMLInputElement).value).toBe('');
+    type(dialog);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Store secret' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(mAdd).toHaveBeenLastCalledWith('my-key', 's3cret', 'tenant');
   });
 });

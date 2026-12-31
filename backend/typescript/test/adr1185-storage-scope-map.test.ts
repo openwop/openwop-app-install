@@ -135,7 +135,9 @@ describe('ADR 1185 — every method on a tenant table has a scope decision', () 
     // method cannot be classified while none of its tables is bound; declaring them
     // host-scoped would be false (the DSAR eraser calls them for one tenant). No
     // existing method lost its classification.
-    expect(Object.keys(RLS_UNCLASSIFIED_METHODS).length).toBeLessThanOrEqual(155);
+    // LOWERED to 121 on 2026-12-29 (ADR 1185 group 2, step one): the 34 methods
+    // on the seven group-2 tables are classified.
+    expect(Object.keys(RLS_UNCLASSIFIED_METHODS).length).toBeLessThanOrEqual(121);
   });
 
   it('every group-1 table has classified methods, and no unclassified one', () => {
@@ -151,9 +153,11 @@ describe('ADR 1185 — the cross-tenant statements are a reviewed, named set', (
   it('pins every host reason a storage method declares', () => {
     // A new reason is a new way to read across tenants: it is added here on purpose.
     expect(storageHostReasons()).toEqual([
-      'agent-activity-orphan-sweep', 'analytics-reconcile', 'dispatch-outbox-admin', 'dispatch-outbox-drain', 'dispatch-outbox-stats',
-      'hostext-index-reconciler', 'idempotency-prune', 'kv-expiry-stamp', 'kv-json-verify', 'notification-retention', 'orphan-cleanup', 'retention-class-sweep', 'retention-prune', 'run-admission-count', 'run-child-integrity-gauge', 'run-dispatch-recovery', 'run-removal-sweep',
-      'tenant-activity-report', 'tenant-fold', 'tenant-index-agreement', 'tenant-key-conversion', 'tenant-teardown', 'webhook-registrant', 'workflow-in-use-check',
+      'agent-activity-orphan-sweep', 'analytics-reconcile', 'audit-gauge', 'audit-host-row', 'dispatch-outbox-admin', 'dispatch-outbox-drain', 'dispatch-outbox-stats',
+      'hostext-index-reconciler', 'idempotency-prune', 'interrupt-token-lookup', 'kv-expiry-stamp', 'kv-json-verify', 'notification-retention',
+      'open-interrupt-sweep', 'orphan-cleanup', 'retention-class-sweep', 'retention-prune', 'run-admission-count', 'run-child-integrity-gauge',
+      'run-dispatch-recovery', 'run-removal-sweep', 'tenant-activity-report', 'tenant-fold', 'tenant-index-agreement', 'tenant-key-conversion',
+      'tenant-teardown', 'webhook-delivery-drain', 'webhook-registrant', 'webhook-secret-retire', 'workflow-in-use-check',
     ]);
   });
 
@@ -165,18 +169,21 @@ describe('ADR 1185 — the cross-tenant statements are a reviewed, named set', (
     }
     expect(byReason).toEqual({
       'agent-activity-orphan-sweep': ['deleteOrphanAgentRunActivity'],
+      'audit-gauge': ['countAuditRows'],
       'analytics-reconcile': ['listRunsCompletedBetween'],
       'dispatch-outbox-admin': ['listDispatchOutbox', 'redriveDispatchOutbox'],
       'dispatch-outbox-drain': ['claimDispatchOutbox'],
       'dispatch-outbox-stats': ['dispatchOutboxStats'],
-      'hostext-index-reconciler': ['buildHostExtIndex', 'dropHostExtIndex', 'listHostExtIndexes'],
+      'hostext-index-reconciler': ['buildHostExtIndex', 'dropHostExtIndex', 'ensureHostExtNoCopyIndex', 'listHostExtIndexes'],
       'idempotency-prune': ['pruneIdempotentResponses'],
+      'interrupt-token-lookup': ['getInterruptByToken'],
       'kv-expiry-stamp': ['kvClearExpiryBatch', 'kvCountExpiryUnstamped', 'kvListExpiryUnstamped', 'kvStampExpiryBatch'],
       'kv-json-verify': ['kvClearStaleJsonCopyBatch'],
       'notification-retention': ['deleteNotificationsForRetention', 'listNotificationRetentionCandidates'],
+      'open-interrupt-sweep': ['listOpenInterruptsAll'],
       'retention-class-sweep': ['kvCountExpired', 'kvExpiredPage'],
       'orphan-cleanup': ['cleanRunChildOrphans'],
-      'retention-prune': ['countPrunableEngineRows', 'pruneTerminalRuns'],
+      'retention-prune': ['countPrunableEngineRows', 'pruneTerminalRuns', 'pruneWebhookDeliveries'],
       'run-admission-count': ['countAdmissionHolding'],
       'run-child-integrity-gauge': ['walkRunChildRuns'],
       'run-dispatch-recovery': ['claimOrphanedRuns'],
@@ -184,11 +191,20 @@ describe('ADR 1185 — the cross-tenant statements are a reviewed, named set', (
       'tenant-activity-report': ['listHostExtTenantActivity', 'listTenantActivity'],
       'tenant-fold': ['reassignTenant'],
       'tenant-index-agreement': ['kvTenantCounts'],
-      'tenant-key-conversion': ['backfillParentTenant', 'backfillRunChildrenTenant', 'countRowsMissingTenant'],
+      'tenant-key-conversion': ['backfillAuditTenant', 'backfillParentTenant', 'backfillRunChildrenTenant', 'countRowsMissingTenant'],
       'tenant-teardown': ['countTenantData', 'deleteAllTenantData'],
+      'webhook-delivery-drain': ['claimDueWebhookDeliveries'],
       'webhook-registrant': ['listTenantsWithUnknownWebhookCreators', 'setWebhookCreator'],
+      'webhook-secret-retire': ['blankTerminalDeliverySecrets', 'retireExpiredWebhookSecrets'],
       'workflow-in-use-check': ['hasRunForWorkflow'],
     });
+    // A tenant argument that may name no tenant runs as a host job then (ADR 1185 D3).
+    const whenNone: Record<string, string[]> = {};
+    for (const m of classified) {
+      const e = STORAGE_METHOD_SCOPE[m as keyof typeof STORAGE_METHOD_SCOPE];
+      if (e?.scope.kind === 'tenant-arg' && e.scope.hostWhenNone) (whenNone[e.scope.hostWhenNone] ??= []).push(m);
+    }
+    expect(whenNone).toEqual({ 'audit-host-row': ['appendAudit'] });
   });
 
   it('pins every request-time host scope and rescope in src (ADR 1185 D2a)', () => {

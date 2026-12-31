@@ -11,7 +11,7 @@
  * and the gates that must be met before any call. There is no "significant"
  * flag anywhere. A legacy test is read-only here and links to where it lives.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { Button } from '../../ui/Button.js';
@@ -26,7 +26,7 @@ import { useFormat } from '../../i18n/useFormat.js';
 import { listPages, listVersions } from '../cms/cmsClient.js';
 import {
   ExperimentsRequestError, deleteExperiment, feasibilityEstimate, getExperiment, getGates, getResults, lockPlan, measuredTraffic, powerCalc, reallocate, transition, updateExperiment,
-  type DecideResults, type Experiment, type ExperimentRationale, type Feasibility, type MeasuredTraffic, type OptimizeConfig, type OptimizeResults, type PlanInput,
+  type DecideResults, type Experiment, type ExperimentRationale, type Feasibility, type MeasuredTraffic, type OptimizeConfig, type OptimizeResults, type PlanGuardrail, type PlanInput,
 } from './experimentsClient.js';
 import { armOutcome, isLoss, relativeLift, winnerFigures } from './resultReading.js';
 import { ExperimentStatusChip } from './ExperimentStatusChip.js';
@@ -51,9 +51,11 @@ function formFromPlan(p: PlanInput | undefined): PlanForm {
   };
 }
 
-function planFromForm(f: PlanForm): PlanInput {
+/** The form can remove a guardrail but not add or edit one, so the plan's own are passed
+ *  through: a save replaces the whole plan, and leaving them out erases limits set by the API. */
+function planFromForm(f: PlanForm, guardrails: PlanGuardrail[]): PlanInput {
   return {
-    primaryMetric: { kind: 'conversion', name: f.metric.trim() || 'conversion' }, guardrails: [],
+    primaryMetric: { kind: 'conversion', name: f.metric.trim() || 'conversion' }, guardrails,
     baselineRate: Number(f.baselinePct) / 100, mde: Number(f.mdePts) / 100,
     alpha: Number(f.alpha), power: Number(f.power), fdrQ: Number(f.fdrQ),
     minDays: Number(f.minDays), maxDays: Number(f.maxDays),
@@ -79,6 +81,11 @@ export function ExperimentDetailPage(): JSX.Element {
   /** ADR 0950 P0 — the promotion gates (Decide only); `failed` when unreadable. */
   const [gates, setGates] = useState<GateReport | 'failed' | null>(null);
   const [form, setForm] = useState<PlanForm>(DEFAULT_FORM);
+  /** The plan's guardrails less the ones the person removed; like the fields, not stored until a save or a lock. */
+  const [guardrails, setGuardrails] = useState<PlanGuardrail[]>([]);
+  /** Guardrail metrics the server refused because this page or step cannot count them. */
+  const [refused, setRefused] = useState<readonly string[]>([]);
+  const guardrailsRef = useRef<HTMLDivElement>(null);
   /** The live sample size: a number, `invalid` (the server refused the inputs) or `failed` (it could not be reached). */
   const [sample, setSample] = useState<number | 'invalid' | 'failed' | null>(null);
   const [busy, setBusy] = useState(false);
@@ -93,6 +100,8 @@ export function ExperimentDetailPage(): JSX.Element {
       const e = await getExperiment(orgId, experimentId);
       setExp(e);
       setForm(formFromPlan(e.plan ?? e.planDraft));
+      setGuardrails((e.plan ?? e.planDraft)?.guardrails ?? []);
+      setRefused([]);
       if (e.startedAt && !e.legacy) {
         try { setResults(await getResults(orgId, experimentId)); setResultsError(null); }
         catch (err) { setResultsError(err instanceof Error ? err.message : t('resultsFailed')); }
@@ -120,10 +129,13 @@ export function ExperimentDetailPage(): JSX.Element {
   const isOptimize = exp?.mode === 'optimize';
   const editable = !!exp && !exp.legacy && !isOptimize && exp.status === 'draft' && !exp.plan;
   const armCount = exp?.arms.length ?? 0;
+  const storedGuardrails = (exp?.plan ?? exp?.planDraft)?.guardrails ?? [];
+  const blocking = guardrails.map((g) => g.metric.name).filter((m) => refused.includes(m));
+  const blockedText = blocking.length > 0 ? t('guardrailsRefused', { metrics: blocking.join(', ') }) : '';
   const hypothesisMissing = exp ? missingHypothesis(exp) : [];
   useEffect(() => {
     if (!editable || !orgId) return;
-    const p = planFromForm(form);
+    const p = planFromForm(form, []); // only the numbers are read
     const timer = setTimeout(() => {
       void powerCalc(orgId, { baselineRate: p.baselineRate, mde: p.mde, alpha: p.alpha, power: p.power, fdrQ: p.fdrQ, arms: armCount })
         .then(setSample, (err: unknown) => setSample(err instanceof ExperimentsRequestError && err.status === 400 ? 'invalid' : 'failed'));
@@ -138,7 +150,7 @@ export function ExperimentDetailPage(): JSX.Element {
   const dailyUnits = /^\d+(\.\d+)?$/.test(daily.trim()) && Number(daily) > 0 ? Number(daily) : null;
   useEffect(() => {
     if (!editable || !orgId || dailyUnits === null) { setFeasibility(null); return; }
-    const p = planFromForm(form);
+    const p = planFromForm(form, []); // only the numbers are read
     let live = true;
     const timer = setTimeout(() => {
       void feasibilityEstimate(orgId, { baselineRate: p.baselineRate, mde: p.mde, alpha: p.alpha, power: p.power, fdrQ: p.fdrQ, arms: armCount, dailyUnits })
@@ -161,8 +173,11 @@ export function ExperimentDetailPage(): JSX.Element {
   const act = useCallback(async (fn: () => Promise<unknown>, ok: string) => {
     setBusy(true);
     try { await fn(); toast.success(ok); await load(); }
-    catch (e) { toast.error(e instanceof Error ? e.message : t('actionFailed')); }
-    finally { setBusy(false); }
+    catch (e) {
+      // Said beside the limits, where it can be acted on, and kept until it is.
+      if (e instanceof ExperimentsRequestError && e.reason === 'unsupported_metric' && e.metrics.length > 0) setRefused(e.metrics);
+      else toast.error(e instanceof Error ? e.message : t('actionFailed'));
+    } finally { setBusy(false); }
   }, [load, t]);
 
   const saveConfig = (config: OptimizeConfig): void => { void act(() => updateExperiment(orgId, experimentId, { optimize: config }), t('configSaved')); };
@@ -176,10 +191,15 @@ export function ExperimentDetailPage(): JSX.Element {
     finally { setBusy(false); }
   };
   const saveHypothesis = (hypothesis: string, rationale: ExperimentRationale): void => { void act(() => updateExperiment(orgId, experimentId, { hypothesis, rationale }), t('hypothesisSaved')); };
-  const savePlan = (): void => { void act(() => updateExperiment(orgId, experimentId, { plan: planFromForm(form) }), t('planSaved')); };
+  const savePlan = (): void => { void act(() => updateExperiment(orgId, experimentId, { plan: planFromForm(form, guardrails) }), t('planSaved')); };
+  const removeGuardrail = async (name: string): Promise<void> => {
+    if (!(await confirm({ title: t('guardrailRemoveTitle', { metric: name }), body: t('guardrailRemoveBody'), confirmLabel: t('guardrailRemove') }))) return;
+    setGuardrails((gs) => gs.filter((g) => g.metric.name !== name));
+    guardrailsRef.current?.focus(); // its button is gone
+  };
   const lock = async (): Promise<void> => {
     if (!(await confirm({ title: t('lockConfirmTitle'), body: t('lockConfirmBody'), confirmLabel: t('lockPlan') }))) return;
-    void act(() => lockPlan(orgId, experimentId, planFromForm(form)), t('planLocked'));
+    void act(() => lockPlan(orgId, experimentId, planFromForm(form, guardrails)), t('planLocked'));
   };
   const launch = async (): Promise<void> => {
     if (!(await confirm({ title: t('launchConfirmTitle'), body: t('launchConfirmBody'), confirmLabel: t('launch') }))) return;
@@ -291,6 +311,15 @@ export function ExperimentDetailPage(): JSX.Element {
         </div>
   ) : null;
 
+  // ADR 1377 — a rollback that waits for a draft, or that a change to the page has overtaken.
+  const held = exp.promotion?.rollbackHeld;
+  const heldNote = held ? (
+    <span data-testid="experiment-rollback-held">
+      {t(held.changed ? 'rollbackHeldChanged' : 'rollbackHeld', { when: fmt.dateTime(held.at) })}{' '}
+      <Link to={`/cms/p/${encodeURIComponent(exp.orgId)}/${encodeURIComponent(held.pageId)}`}>{t(held.changed ? 'rollbackHeldPageLink' : 'rollbackHeldLink')}</Link>
+    </span>
+  ) : null;
+
   return (
     <section className="u-grid u-gap-4">
       {back}
@@ -301,6 +330,8 @@ export function ExperimentDetailPage(): JSX.Element {
       </div>
 
       {exp.legacy ? <Notice variant="info">{t('legacyNotice')}</Notice> : null}
+      {held && !held.changed ? <Notice variant="warning">{heldNote}</Notice> : null}
+      {held?.changed ? <Notice variant="warning" dismissLabel={t('rollbackHeldDismiss')} onDismiss={() => { if (!busy) void act(() => transition(orgId, experimentId, 'dismiss-rollback-note'), t('rollbackHeldDismissed')); }}>{heldNote}</Notice> : null}
 
       {finished ? resultsCard : null}
 
@@ -333,6 +364,23 @@ export function ExperimentDetailPage(): JSX.Element {
           {field('fdrQ', t('fieldFdr'), t('fieldFdrHelp'))}
           {field('minDays', t('fieldMinDays'), t('fieldMinDaysHelp'))}
           {field('maxDays', t('fieldMaxDays'))}
+          {storedGuardrails.length > 0 ? (
+            <div ref={guardrailsRef} tabIndex={-1} className="u-grid u-gap-1" role="group" aria-label={t('guardrailsTitle')} data-testid="plan-guardrails">
+              <h3 className="u-label-sm u-m-0">{t('guardrailsTitle')}</h3>
+              {guardrails.length > 0 ? (
+                <ul className="u-m-0 list-plain u-grid u-gap-1">
+                  {guardrails.map((g) => (
+                    <li key={g.metric.name} className="u-flex u-items-center u-gap-2 u-wrap">
+                      <span>{t(g.direction === 'up_is_bad' ? 'guardrailUp' : 'guardrailDown', { metric: g.metric.name, points: fmt.number(asPct(g.niMargin)) })}</span>
+                      {editable ? <Button type="button" variant="quiet" disabled={busy} aria-label={t('guardrailRemoveNamed', { metric: g.metric.name })} onClick={() => void removeGuardrail(g.metric.name)}>{t('guardrailRemove')}</Button> : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              {editable ? <p className="u-label-sm muted u-m-0">{t(guardrails.length < storedGuardrails.length ? 'guardrailsRemovedPending' : 'guardrailsReadOnly')}</p> : null}
+              {blockedText ? <Notice variant="error" announce={blockedText}>{blockedText}</Notice> : null}
+            </div>
+          ) : null}
           <p className="u-m-0" aria-live="polite">
             {exp.plan
               ? t('sampleLocked', { n: fmt.number(exp.plan.minSamplePerArm) })

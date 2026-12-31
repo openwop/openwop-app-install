@@ -39,6 +39,7 @@ vi.mock('../campaignIntelClient.js', async (orig) => ({
 vi.mock('../../../ui/confirm.js', () => ({ confirm: h.confirm }));
 vi.mock('../../../ui/copyToClipboard.js', () => ({ copyToClipboard: h.copy }));
 vi.mock('../MultiTouchSection.js', () => ({ MultiTouchSection: () => null }));
+vi.mock('../CampaignRevenueSection.js', () => ({ CampaignRevenueSection: () => null }));
 vi.mock('../ReconciliationSection.js', () => ({ ReconciliationSection: () => null }));
 vi.mock('../CustomerCohortsSection.js', () => ({ CustomerCohortsSection: () => null }));
 vi.mock('../AdMapSection.js', () => ({ AdMapSection: () => null }));

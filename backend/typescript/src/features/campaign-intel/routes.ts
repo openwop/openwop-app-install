@@ -22,6 +22,7 @@ import { optimizeBudget, forecastCampaigns, recommendCampaigns } from './intelli
 import { buildAttribution, buildModelReport, landingByCampaign, loadAttributionContext } from './attribution.js';
 import { getAttributionSettings, parseAttributionSettings, setAttributionSettings, resolveReadModel, MULTI_TOUCH_TOGGLE } from './attributionSettings.js';
 import { isAttributionModel, ATTRIBUTION_MODELS, type AttributionModel } from './attributionModels.js';
+import { readCampaignRevenue } from './campaignRevenue.js';
 import { buildReconciliation } from './reconciliation.js';
 import { buildAdMap } from './adMap.js';
 import { readCustomerCohorts, COHORT_BASES, isValidTimeZone, type CohortBasis } from './customerCohorts.js';
@@ -530,6 +531,16 @@ export function registerCampaignIntelRoutes(deps: RouteDeps): void {
       await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
       await requireOrgScopeFor(req, req.params.orgId, 'workspace:read');
       res.json(await buildReconciliation(tenantOf(req), req.params.orgId, await modelFor(req)));
+    } catch (err) { next(err); }
+  });
+
+  // ADR 1296 (CRM-13) — won, lost and open deals per campaign. Deals are read as
+  // the caller, so a total never contains a deal the CRM list hides from them.
+  app.get(`${ORG}/revenue`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      await requireOrgScopeFor(req, req.params.orgId, 'workspace:read');
+      res.json(await readCampaignRevenue({ tenantId: tenantOf(req), orgId: req.params.orgId, viewerSubject: actingUserOf(req), model: await modelFor(req) }));
     } catch (err) { next(err); }
   });
 

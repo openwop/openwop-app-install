@@ -21,22 +21,32 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom';
 import type { RunEventDoc } from '@openwop/openwop';
 
-const h = vi.hoisted(() => ({ fork: vi.fn(), getRun: vi.fn(), diff: vi.fn(), poll: vi.fn(), confirm: vi.fn() }));
+const h = vi.hoisted(() => ({ fork: vi.fn(), getRun: vi.fn(), diff: vi.fn(), withheld: false, poll: vi.fn(), confirm: vi.fn() }));
 vi.mock('../../../ui/confirm.js', () => ({ confirm: (...a: unknown[]) => h.confirm(...a) }));
-vi.mock('../../../client/runsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), forkRun: h.fork, getRun: h.getRun, pollEvents: (...a: unknown[]) => h.poll(...a), client: { runs: { diff: (...a: unknown[]) => h.diff(...a) } }, bound: async (id: string) => id }));
+vi.mock('../../../client/runsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), forkRun: h.fork, getRun: h.getRun, pollEvents: (...a: unknown[]) => h.poll(...a), bound: async (id: string) => id }));
 
 import { ReplayPanel, replayMatched, resumePointOf } from '../ReplayPanel.js';
 
 const event = (type: string, runId: string, sequence = 0): RunEventDoc => ({ eventId: `${runId}-${sequence}`, runId, type, payload: {}, timestamp: '2026-10-20T10:00:00.000Z', sequence, schemaVersion: 1 });
 const START = { aEvent: event('run.started', 'r1'), bEvent: event('run.started', 'f1') };
 
+/** Answers `:diff` as the host does: the body from `h.diff`, and the header when the results are withheld. */
+async function hostFetch(input: RequestInfo | URL): Promise<Response> {
+  const url = input instanceof Request ? input.url : String(input);
+  const m = /\/runs\/([^/:?]+):diff\?against=([^&]+)$/.exec(url);
+  if (!m) throw new Error(`unexpected request: ${url}`);
+  return new Response(JSON.stringify(await h.diff(m[1], m[2])), { headers: { 'content-type': 'application/json', ...(h.withheld ? { 'X-Run-Results-Withheld': 'true' } : {}) } });
+}
+
 beforeEach(() => {
+  h.withheld = false;
+  vi.stubGlobal('fetch', vi.fn(hostFetch));
   for (const f of [h.fork, h.getRun, h.diff, h.poll, h.confirm]) f.mockReset();
   vi.useFakeTimers({ shouldAdvanceTime: true });
   h.fork.mockResolvedValue({ runId: 'f1', sourceRunId: 'r1' });
   h.getRun.mockResolvedValue({ status: 'completed' });
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 const mount = (status = 'completed') => render(<MemoryRouter><ReplayPanel runId="r1" runStatus={status} /></MemoryRouter>);
 
@@ -52,6 +62,18 @@ describe('ReplayPanel', () => {
     expect(h.fork).toHaveBeenCalledTimes(1);
     expect(h.fork).toHaveBeenCalledWith('r1', { fromSeq: 0, mode: 'replay' });
     expect(h.diff).toHaveBeenCalledWith('r1', 'f1');
+    expect(screen.getByRole('link', { name: 'Open the replay' }).getAttribute('href')).toBe('/runs/f1');
+  });
+
+  it('withheld results: the steps match, and the panel never says the results do', async () => {
+    h.withheld = true;
+    h.diff.mockResolvedValue({ a: 'r1', b: 'f1', divergedAtSeq: null, eventDiffs: [], stateDiff: {} });
+    mount();
+    fireEvent.click(screen.getByRole('button', { name: 'Replay this run' }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+    const said = await screen.findByText(/The steps match\. Their results aren't visible to you\./);
+    expect([...(said.closest('.alert')?.classList ?? [])], 'an info notice, not a green match').toContain('info');
+    expect(screen.queryByText(/The replay matched/)).toBeNull();
     expect(screen.getByRole('link', { name: 'Open the replay' }).getAttribute('href')).toBe('/runs/f1');
   });
 

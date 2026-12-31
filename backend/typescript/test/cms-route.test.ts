@@ -25,15 +25,26 @@ import { fetch as undiciFetch } from 'undici';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import { resolveHeadlessAi } from '../src/host/headlessAi.js';
-import { listAssets } from '../src/features/media/mediaService.js';
+import { assertReadablePicks, getAsset, getAssetByIdForTenant, getAssetByServeToken, HELD_ASSET_MS, listAssets, type MediaAsset } from '../src/features/media/mediaService.js';
+import { DurableCollection } from '../src/host/hostExtPersistence.js';
+import * as mediaStorage from '../src/features/media/mediaStorage.js';
+import { captureOneChangeVersion, getPage } from '../src/features/cms/cmsService.js';
 import { pageBodyHtml } from '../src/features/publishing/sectionHtml.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { MAX_REDIRECTS_PER_ORG } from '../src/features/cms/redirectService.js';
+import { addDomain, type CustomDomain } from '../src/host/customDomains.js';
+import { updateContentLanguageSettings } from '../src/host/contentLocales.js';
+import { pastedPath, withoutTracking } from '../src/features/cms/siteAddress.js';
 import { redirects as redirectRows } from '../src/features/cms/redirectStore.js';
 
 // Page import (ADR-1320) reads the web through undici; no other case here uses either double.
 vi.mock('undici', async (importOriginal) => ({ ...await importOriginal<typeof import('undici')>(), fetch: vi.fn() }));
+// Pass-through, so one case can make a store write fail.
+vi.mock('../src/features/media/mediaStorage.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../src/features/media/mediaStorage.js')>();
+  return { ...real, put: vi.fn(real.put) };
+});
 vi.mock('../src/host/headlessAi.js', async (importOriginal) => ({ ...await importOriginal<typeof import('../src/host/headlessAi.js')>(), resolveHeadlessAi: vi.fn(async () => null) }));
 
 let BASE: string;
@@ -104,6 +115,13 @@ async function ownerWithMember(role: string): Promise<{ owner: Client; member: C
   expect(add.status, JSON.stringify(add.body)).toBe(201);
   return { owner, member, orgId };
 }
+const PASTED: Array<[string, string | null]> = [
+  ['/a', '/a'], ['https://site.example/a', '/a'], ['https://WWW.site.example/a', '/a'], ['http://shop.example/a', '/a'], ['https://site.example/a?x=1#y', '/a?x=1#y'], ['https://site.example', '/'],
+  ['https://pages.example/org:1/a/b', '/a/b'], ['https://pages.example/org%3A1/a', '/a'], ['https://pages.example/org:1', '/'],
+  ['https://pages.example/org:2/a', null], ['https://pages.example/org:11/a', null], ['https://pages.example/', null], ['https://site.example:8443/a', null],
+  ['https://other.example/a', null], ['https://site.example.evil.example/a', null], ['https://blog.site.example/a', null],
+];
+const TRACKED: Array<[string, string]> = [['/a', '/a'], ['/a?', '/a'], ['/a?utm_source=x&utm_id=1', '/a'], ['/a?id=1&gclid=z&b=2', '/a?id=1&b=2'], ['/a?q', '/a?q'], ['/a?fbclid=1#top', '/a'], ['/a#/b', '/a#/b'], ['/a?utmost=1', '/a?utmost=1']];
 const u = (orgId: string, suffix = ''): string => `/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}${suffix}`;
 
 describe('cms — always-on (ADR 0027)', () => {
@@ -329,6 +347,19 @@ describe('cms — followup hardening', () => {
     expect((await member.post(u(orgId, `/pages/${pid}/unpublish`))).status).toBe(403);
   });
 
+  // ADR 1377. Sabotage: answer with the page alone in the schedule route.
+  it('setting a publish time says what would stop the page today, and sets it either way', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const page = (await owner.post(u(orgId, '/pages'), { title: 'Sale', sections: [{ type: 'hero', data: { heading: 'Prices', subheading: '[TODO: the offer]' } }] })).body;
+    const at = new Date(Date.now() + 3_600_000).toISOString();
+    const set = (): Promise<Res> => owner.post(u(orgId, `/pages/${encodeURIComponent(page.pageId)}/schedule`), { at });
+    const blocked = await set();
+    expect(blocked.status).toBe(200);
+    expect(blocked.body).toMatchObject({ scheduledPublishAt: at, blockers: [{ rule: 'todo', name: 'Prices' }] });
+    await owner.patch(u(orgId, `/pages/${encodeURIComponent(page.pageId)}`), { sections: [{ type: 'hero', data: { heading: 'Prices' } }] });
+    expect(await set().then((r) => [r.status, 'blockers' in (r.body as object)])).toEqual([200, false]);
+  });
+
   it('archived is not a dead-end: unpublish reopens an archived page', async () => {
     const { owner, orgId } = await ownerWithMember('viewer');
     const page = (await owner.post(u(orgId, '/pages'), { title: 'A' })).body;
@@ -494,6 +525,34 @@ describe('cms — page import (ADR-1320)', () => {
     expect(assets[0]!.lineage?.rightsNote).toContain('https://acme.example/team.png');
   });
 
+  // ADR 1377 item 27. Sabotage: keep a long text in one block (`inParts` in pageImportParse.ts).
+  it('a paragraph longer than a section holds comes in whole, in parts that end at a sentence', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const words = Array.from({ length: 700 }, (_, i) => `Sentence number ${i} says a little more.`).join(' ');
+    expect(words.length).toBeGreaterThan(25_000);
+    web.mockImplementation((async (input: unknown) => (new URL(String(input)).pathname === '/robots.txt' ? new Response('', { status: 404 })
+      : new Response(`<html><head><title>Terms</title></head><body><h1>Terms</h1><p>${words}</p><h2>After</h2><p>Short.</p></body></html>`, { headers: { 'content-type': 'text/html' } }))) as unknown as typeof undiciFetch);
+    const r = await owner.post(u(orgId, '/page-import'), page);
+    expect(r.status, JSON.stringify(r.body).slice(0, 300)).toBe(200);
+    const p = as<Proposal>(r.body);
+    const texts = p.sections.map((s) => String(s.data.text ?? ''));
+    expect(texts.join(' ').replace(/\s+/g, ' ')).toContain(words);
+    for (const t of texts.slice(0, 1)) expect(t.trimEnd().endsWith('.')).toBe(true);
+    expect((await owner.post(u(orgId, '/page-import/accept'), { ...page, title: p.title, sections: p.sections })).status).toBe(201);
+  });
+
+  // ADR 1377 item 27. Sabotage: cut either one to its limit, as before.
+  it('a title or a picture\'s words past the limit are refused by name, and nothing is made', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const p = as<Proposal>((await owner.post(u(orgId, '/page-import'), page)).body);
+    const send = (more: object): Promise<Res> => owner.post(u(orgId, '/page-import/accept'), { ...page, title: p.title, sections: p.sections, ...more });
+    for (const [more, field, max] of [[{ title: 'x'.repeat(161) }, 'title', 160], [{ pictures: [{ url: p.pictures[0]!.url, alt: 'x'.repeat(201) }] }, 'pictures[0].alt', 200]] as const) {
+      const r = await send(more);
+      expect([r.status, as<{ details?: unknown }>(r.body).details]).toEqual([400, { field, reason: 'too_long', length: max + 1, max }]);
+    }
+    expect(as<{ pages: unknown[] }>((await owner.get(u(orgId, '/pages'))).body).pages).toHaveLength(0);
+  });
+
   it('the same accept sent twice at once keeps one draft and only the pictures it uses', async () => {
     const { owner, orgId } = await ownerWithMember('viewer');
     // Four equal pictures fill the first batch; the fifth differs for each call, so each
@@ -519,12 +578,98 @@ describe('cms — page import (ADR-1320)', () => {
     expect([second.status, late.status], JSON.stringify(late.body)).toEqual([201, 200]);
     const made = as<Accepted>(second.body).page;
     expect(late.body).toMatchObject({ repeated: true, pictures: [], page: { pageId: made.pageId } });
-    // The page shows the first call's copy of the equal picture: that one must stay.
     const used = new Set(made.sections.filter((s) => s.type === 'image').map((s) => s.data.token));
     expect(used.size).toBe(2);
     const assets = await listAssets(as<{ tenantId: string }>(made).tenantId, orgId, {});
     expect(new Set(assets.map((a) => a.serveToken))).toEqual(used);
     expect(assets).toHaveLength(2);
+  });
+
+  /** An accept that has stored a.png to d.png and waits at 5.png until `release`. */
+  async function heldAccept(): Promise<{ owner: Client; orgId: string; tenantId: string; body: Record<string, unknown>; first: Promise<Res>; release: () => void; copies: MediaAsset[]; copiesNow: () => Promise<Array<MediaAsset | null>> }> {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    let release = (): void => undefined;
+    const held = new Promise<void>((done) => { release = done; });
+    let reached = (): void => undefined;
+    const waiting = new Promise<void>((done) => { reached = done; });
+    const seen = new Map<string, number>();
+    web.mockImplementation((async (input: unknown) => {
+      const name = new URL(String(input)).pathname;
+      const nth = (seen.get(name) ?? 0) + 1;
+      seen.set(name, nth);
+      if (name === '/5.png' && nth === 1) { reached(); await held; }
+      // `other.png` has the bytes of the first call's a.png; a repeat of the call gets new ones.
+      return new Response(Buffer.concat([PNG, Buffer.from(name === '/other.png' ? '/a.png1' : `${name}${nth}`)]));
+    }) as unknown as typeof undiciFetch);
+    const body = { ...page, title: 'Held', sections: [{ type: 'richText', data: { text: 'x' } }], pictures: ['a', 'b', 'c', 'd', '5'].map((name) => ({ url: `https://acme.example/${name}.png` })) };
+    const first = owner.post(u(orgId, '/page-import/accept'), body);
+    await waiting;
+    const rows = new DurableCollection<MediaAsset>('media:asset', (a) => a.assetId, undefined, (a) => a.tenantId);
+    const copies = (await rows.list()).filter((a) => a.orgId === orgId);
+    expect(copies).toHaveLength(4);
+    return { owner, orgId, tenantId: copies[0]!.tenantId, body, first, release, copies, copiesNow: () => Promise.all(copies.map((c) => rows.get(c.assetId))) };
+  }
+  const media = (orgId: string, id = ''): string => `/host/openwop-app/media/orgs/${encodeURIComponent(orgId)}/assets${id && `/${encodeURIComponent(id)}`}`;
+  const shown = async (c: Client, orgId: string): Promise<Array<Record<string, unknown>>> => as<{ assets: Array<Record<string, unknown>> }>((await c.get(media(orgId))).body).assets;
+
+  it.each(['repeated', 'failed'])('until its page is saved, a copy is hidden and nothing else can use it; a %s accept removes its copies', async (how) => {
+    const { owner, orgId, tenantId, body, first, release, copies, copiesNow } = await heldAccept();
+    const copy = copies[0]!;
+    expect(await shown(owner, orgId)).toEqual([]);
+    expect([await getAsset(tenantId, orgId, copy.assetId), await getAssetByIdForTenant(tenantId, copy.assetId), await getAssetByServeToken(tenantId, orgId, copy.serveToken)]).toEqual([null, null, null]);
+    expect((await owner.del(media(orgId, copy.assetId))).status).toBe(404);
+    // Another page, a saved page, a test version, a shared section and every other pick of a picture.
+    const image = { type: 'image', data: { token: copy.serveToken } };
+    expect((await owner.post(u(orgId, '/pages'), { title: 'By hand', sections: [image] })).status).toBe(404);
+    const mine = (await owner.post(u(orgId, '/pages'), { title: 'Mine' })).body;
+    expect((await owner.patch(u(orgId, `/pages/${encodeURIComponent(mine.pageId)}`), { sections: [image] })).status).toBe(404);
+    const minePage = (await getPage(tenantId, orgId, mine.pageId))!;
+    await expect(captureOneChangeVersion(minePage, [image], { sectionId: 's', fields: ['token'] }, new Set(), 'user:test', undefined)).rejects.toMatchObject({ httpStatus: 404 });
+    expect((await owner.post(u(orgId, '/shared-sections'), { name: 'Shared', ...image })).status).toBe(404);
+    await expect(assertReadablePicks(tenantId, orgId, [copy.serveToken], [], undefined)).rejects.toMatchObject({ httpStatus: 404 });
+    // Another import of the same bytes makes its own copy.
+    const other = await owner.post(u(orgId, '/page-import/accept'), { ...body, title: 'Other', pictures: [{ url: 'https://acme.example/other.png' }] });
+    expect(other.status, JSON.stringify(other.body)).toBe(201);
+
+    const twin = how === 'repeated' ? await owner.post(u(orgId, '/page-import/accept'), body) : undefined;
+    if (!twin) vi.mocked(mediaStorage.put).mockRejectedValueOnce(new Error('the store is down'));
+    release();
+    expect((await first).status).toBe(twin ? 200 : 500);
+    expect(await copiesNow()).toEqual([null, null, null, null]);
+    const used = [other, ...(twin ? [twin] : [])].flatMap((r) => as<Accepted>(r.body).page.sections).filter((x) => x.type === 'image').map((x) => x.data.token);
+    expect(used).toHaveLength(twin ? 6 : 1);
+    expect((await listAssets(tenantId, orgId, {})).map((a) => a.serveToken).sort(), 'every picture in use, and no other').toEqual([...used].sort());
+  });
+
+  it('once its page is saved, a copy is in the library and can be used', async () => {
+    const { owner, orgId, first, release, copies, copiesNow } = await heldAccept();
+    release();
+    expect((await first).status).toBe(201);
+    const listed = await shown(owner, orgId);
+    expect(listed.map((a) => a.assetId)).toEqual(expect.arrayContaining(copies.map((c) => c.assetId)));
+    expect(listed).toHaveLength(5);
+    expect((await copiesNow()).map((c) => [c?.heldUntil, typeof c?.contentHash])).toEqual(copies.map(() => [undefined, 'string']));
+    expect((await owner.post(u(orgId, '/pages'), { title: 'By hand', sections: [{ type: 'image', data: { token: copies[0]!.serveToken } }] })).status).toBe(201);
+  });
+
+  it('a server that stopped before the page was saved: the copies are hidden for one hour, then shown, and never removed after that', async () => {
+    const { owner, orgId, first, release, copies, copiesNow } = await heldAccept();
+    const made = Date.parse(copies[0]!.createdAt);
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      clock.mockReturnValue(made + HELD_ASSET_MS - 1_000);
+      expect(await shown(owner, orgId)).toEqual([]);
+      clock.mockReturnValue(made + HELD_ASSET_MS + 60_000);
+      const listed = await shown(owner, orgId);
+      expect(listed.map((a) => a.assetId).sort()).toEqual(copies.map((c) => c.assetId).sort());
+      expect(listed[0], 'an internal field').not.toHaveProperty('heldUntil');
+      expect((await owner.post(u(orgId, '/pages'), { title: 'By hand', sections: [{ type: 'image', data: { token: copies[0]!.serveToken } }] })).status).toBe(201);
+      // The stopped import was only slow: it ends without a page and leaves what the library shows.
+      vi.mocked(mediaStorage.put).mockRejectedValueOnce(new Error('the store is down'));
+      release();
+      expect((await first).status).toBe(500);
+      expect((await copiesNow()).map((c) => c?.assetId)).toEqual(copies.map((c) => c.assetId));
+    } finally { clock.mockRestore(); }
   });
 
   it('markdown in the source text never becomes a script or data link on the rendered page', async () => {
@@ -591,7 +736,7 @@ describe('cms — path redirects', () => {
     }
     for (const p of ['/p/live-one', '/p/live%2Done/', '/blog/live-one']) refused(await add(owner, orgId, p, { path: '/x' }), 400, 'live_page');
     for (const p of ['old', '', 7, '//evil.example', '/\\evil.example', '/a?b=1', '/a#b', '/a//b', '/a/../b', '/a/%2e%2e/b', '/a%2Fb', '/%zz']) {
-      refused(await add(owner, orgId, p, { path: '/x' }), 400, 'invalid_path');
+      if (p !== '/a#b') refused(await add(owner, orgId, p, { path: '/x' }), 400, p === '/a?b=1' ? 'query_in_address' : 'invalid_path'); // `#b`: see TRACKED
       refused(await add(owner, orgId, '/ok', { path: p }), 400, 'invalid_path');
     }
     refused(await add(owner, orgId, '/ok', { url: 'http://partner.example/' }), 400, 'not_https');
@@ -621,6 +766,31 @@ describe('cms — path redirects', () => {
     // A page cannot be the target of its own address, draft or not.
     const draft = (await owner.post(u(orgId, '/pages'), { title: 'Draft', slug: 'draft-one' })).body;
     refused(await add(owner, orgId, '/p/draft-one', { page: draft.pageId }), 400, 'redirect_loop');
+  });
+
+  // ADR 1377 item 6. A site also serves `/p/x` at `/es/p/x`. Sabotage: compare addresses as they are written → red.
+  it('refuses a loop through a language address or other capital letters, and keeps what is none', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    refused(await add(owner, orgId, '/p/x', { path: '/es/p/x' }), 400, 'redirect_loop');
+    refused(await add(owner, orgId, '/p/x', { path: '/P/X' }), 400, 'redirect_loop');
+    expect((await add(owner, orgId, '/p/y', { path: '/p/x' })).status).toBe(201);
+    refused(await add(owner, orgId, '/p/x', { path: '/pt-br/p/y' }), 400, 'redirect_loop');
+    // An old address that only looks like a language, and a language address of a live page.
+    const live = await livePage(owner, orgId, 'team');
+    expect(rule(await add(owner, orgId, '/old/p/team', { path: '/p/team' })).target).toEqual({ page: live.pageId });
+    expect(rule(await add(owner, orgId, '/equipo', { path: '/es/p/team' })).target, 'the language is kept').toEqual({ path: '/es/p/team' });
+  });
+
+  // Sabotage: drop the first line without a word; read on to the end of the file after an open quote.
+  it('a file says which first line it skipped, and a quote left open is refused by its line', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const load = (csv: string): Promise<Res> => owner.post(u(orgId, '/redirects/import'), { csv });
+    expect((await load('Old address,New address\n/a,/b')).body).toMatchObject({ skipped: 'Old address, New address', rows: [{ line: 2, from: '/a' }] });
+    expect((await load('/a,/b')).body).not.toHaveProperty('skipped');
+    const open = await load('/a,/b\n/c,"/d\n/e,/f\n');
+    refused(open, 400, 'unclosed_quote');
+    expect(open.body).toMatchObject({ details: { line: 2 } });
+    expect((await load('"/a, old","/b"\n')).status).toBe(200);
   });
 
   it('follows a renamed page, lists the rename redirect, and goes when the page is deleted', async () => {
@@ -741,5 +911,222 @@ describe('cms — path redirects', () => {
       await redirectRows.put({ redirectId: `redir:cap-${orgId}-${i}`, tenantId: seed.tenantId, orgId, fromSlug: `s${i}`, toSlug: 't', createdAt: seed.createdAt });
     }
     refused(await add(owner, orgId, '/one-too-many', { path: '/new' }), 400, 'redirect_limit');
+  });
+
+  // ADR 1315, the screen: what each saved redirect does today, in words a person can act on.
+  // Sabotage: drop `problem` from `viewOf` → red.
+  it('says what is wrong with a redirect: a page came to its address, or it leads nowhere', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const page = await livePage(owner, orgId, 'about');
+    const draft = (await owner.post(u(orgId, '/pages'), { title: 'Later', slug: 'later' })).body;
+    for (const [from, target] of [['/ok', { page: page.pageId }], ['/draft', { page: draft.pageId }], ['/typo', { path: '/about' }], ['/index', { path: '/blog' }],
+      ['/unknown', { path: '/pod/show' }], ['/away', { url: 'https://partner.example/x' }], ['/p/later', { path: '/blog' }]] as const) {
+      expect((await add(owner, orgId, from, target)).status, from).toBe(201);
+    }
+    await owner.post(u(orgId, `/pages/${encodeURIComponent(draft.pageId)}/publish`));
+    await owner.post(u(orgId, `/pages/${encodeURIComponent(page.pageId)}/unpublish`));
+    const seen = Object.fromEntries((await list(owner, orgId) as unknown as Array<{ fromPath: string; to: string; toTitle?: string; problem?: string; outside?: true }>)
+      .map((r) => [r.fromPath, [r.to, r.toTitle, r.problem, r.outside]]));
+    expect(seen).toEqual({
+      '/ok': ['/p/about', 'about', 'target_not_live', undefined],
+      '/draft': ['/p/later', 'Later', undefined, undefined],
+      '/typo': ['/about', undefined, 'target_missing', undefined],
+      '/index': ['/blog', undefined, undefined, undefined],
+      '/unknown': ['/pod/show', undefined, undefined, undefined],
+      '/away': ['https://partner.example/x', undefined, undefined, true],
+      '/p/later': ['/blog', undefined, 'page_here', undefined],
+    });
+  });
+
+  interface Import { rows: Array<{ line: number; from: string; outcome: string; reason?: string; straightTo?: string; was?: string; outside?: true; problem?: string }>; plan: string; applied: boolean }
+  const load = async (c: Client, orgId: string, csv: unknown, plan?: string): Promise<Res> => c.post(u(orgId, '/redirects/import'), { csv, ...(plan ? { plan } : {}) });
+  const rowsOf = (r: Res): Import => { expect(r.status, JSON.stringify(r.body)).toBe(200); return r.body as unknown as Import; };
+
+  // Sabotage: write during the preview, or check each row against the saved rules only → red.
+  it('a file is previewed line by line, saves nothing until agreed, and then does what it said', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const page = await livePage(owner, orgId, 'about');
+    await add(owner, orgId, '/kept', { path: '/blog' });
+    await add(owner, orgId, '/moves', { path: '/blog' });
+    const csv = ['\uFEFFOld,New,Type', '/a,/b,301', '"/b","/p/about",302', '/c,/c,', '/kept,/blog,301', '/moves,https://partner.example/x?y=1,', '', '/A b/,/p/about,temporary',
+      '/a/,/blog,', '/p/about,/blog,', '/robots.txt,/blog,', '/x,,', 'https://elsewhere.example/q,/blog,', '/q,http://partner.example,', '/r,/blog,307', '/s,/about,'].join('\r\n');
+    const seen = rowsOf(await load(owner, orgId, csv));
+    expect(seen.applied).toBe(false);
+    expect(seen.rows.map((r) => [r.line, r.from, r.outcome, r.reason ?? r.straightTo ?? r.was ?? r.problem])).toEqual([
+      [2, '/a', 'add', '/p/about'], // /b is sent on by the next line, so /a goes straight there
+      [3, '/b', 'add', undefined],
+      [4, '/c', 'refused', 'redirect_loop'],
+      [5, '/kept', 'same', undefined],
+      [6, '/moves', 'change', '/blog'],
+      [8, '/A b/', 'add', undefined],
+      [9, '/a/', 'refused', 'repeated_in_file'],
+      [10, '/p/about', 'refused', 'live_page'],
+      [11, '/robots.txt', 'refused', 'reserved_path'],
+      [12, '/x', 'refused', 'missing_cell'],
+      [13, 'https://elsewhere.example/q', 'refused', 'other_site_address'],
+      [14, '/q', 'refused', 'not_https'],
+      [15, '/r', 'refused', 'invalid_status'],
+      [16, '/s', 'add', 'target_missing'],
+    ]);
+    expect(seen.rows.find((r) => r.from === '/moves')?.outside).toBe(true);
+    expect((await list(owner, orgId)).map((r) => r.fromPath).sort()).toEqual(['/kept', '/moves']);
+
+    const done = rowsOf(await load(owner, orgId, csv, seen.plan));
+    expect([done.applied, done.rows]).toEqual([true, seen.rows]);
+    const saved = (await list(owner, orgId)).map((r) => [r.fromPath, r.target, r.status]).sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+    expect(saved).toEqual([
+      ['/a', { page: page.pageId }, 301], ['/A%20b', { page: page.pageId }, 302], ['/b', { page: page.pageId }, 302],
+      ['/kept', { path: '/blog' }, 301], ['/moves', { url: 'https://partner.example/x?y=1' }, 301], ['/s', { path: '/about' }, 301],
+    ]);
+  });
+
+  // Sabotage: save a file with U+FFFD in it → red.
+  it('a file with letters that were lost is refused by its line, and nobody can add such an address', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const lost = await load(owner, orgId, '/a,/b\n/caf\uFFFD,/p/menu');
+    refused(lost, 400, 'unreadable_letters');
+    expect(lost.body).toMatchObject({ details: { line: 2 } });
+    refused(await add(owner, orgId, '/caf\uFFFD', { path: '/blog' }), 400, 'invalid_path');
+    expect(rowsOf(await load(owner, orgId, '/café,/blog')).rows).toMatchObject([{ outcome: 'add' }]);
+  });
+
+  // Sabotage: read a blank type as 301 → red.
+  it('a line without a type keeps the one that is there, and the preview says each type and what changes', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    await add(owner, orgId, '/sale', { path: '/blog' }, 302);
+    await add(owner, orgId, '/moved', { path: '/blog' }, 302);
+    const { rows } = rowsOf(await load(owner, orgId, '/sale,/blog\n/moved,/pod/show,\n/new,/blog\n'));
+    expect(rows).toEqual([
+      { line: 1, from: '/sale', to: '/blog', outcome: 'same', status: 302 },
+      { line: 2, from: '/moved', to: '/pod/show', outcome: 'change', status: 302, was: '/blog' },
+      { line: 3, from: '/new', to: '/blog', outcome: 'add', status: 301 },
+    ]);
+    expect(rowsOf(await load(owner, orgId, '/sale,/blog,301')).rows).toEqual([{ line: 1, from: '/sale', to: '/blog', outcome: 'change', status: 301, wasStatus: 302 }]);
+  });
+
+  // Sabotage: take the separator from the first line → red.
+  it('the separator is the one that fits most lines', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const from = async (csv: string): Promise<unknown> => rowsOf(await load(owner, orgId, csv)).rows.map((r) => [r.from, r.outcome]);
+    expect(await from('Old, new; and type\n/a;x,/blog,301\n/b,/blog,302')).toEqual([['/a;x', 'add'], ['/b', 'add']]);
+    expect(await from('/c, old;/blog;301\n/d;/blog;302')).toEqual([['/c, old', 'add'], ['/d', 'add']]);
+    expect(await from('/e\t/blog\n/f\t/blog')).toEqual([['/e', 'add'], ['/f', 'add']]);
+  });
+
+  // Sabotage: compare new addresses as they are written → red.
+  it('one address has one redirect, whatever its capital letters', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    expect((await add(owner, orgId, '/old', { path: '/blog' })).status).toBe(201);
+    refused(await add(owner, orgId, '/OLD', { path: '/pod/show' }), 409, 'duplicate_path');
+    const { rows } = rowsOf(await load(owner, orgId, '/Old,/blog\n/OLD,/pod/show\n/Neu,/blog\n/neu,/pod/show'));
+    expect(rows.map((r) => [r.from, r.outcome, r.reason])).toEqual([['/Old', 'same', undefined], ['/OLD', 'refused', 'other_capitals'], ['/Neu', 'add', undefined], ['/neu', 'refused', 'other_capitals']]);
+    // Two people at the same moment.
+    const both = await Promise.all([add(owner, orgId, '/Twin', { path: '/blog' }), add(owner, orgId, '/twin', { path: '/pod/show' })]);
+    expect(both.map((r) => r.status).sort()).toEqual([201, 409]);
+  });
+
+  // Sabotage: look only at a page's address without a language → red.
+  it('a language address of a live page cannot be redirected once the site has that language', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const { tenantId } = (await livePage(owner, orgId, 'about')) as unknown as { tenantId: string };
+    expect((await add(owner, orgId, '/es/p/about', { path: '/blog' })).status, 'no Spanish yet: nothing answers there').toBe(201);
+    await updateContentLanguageSettings(tenantId, orgId, { baseLocale: 'en', supportedLocales: ['es', 'pt-BR'] }, 'u1');
+    expect((await list(owner, orgId) as unknown as Array<{ problem?: string }>).map((r) => r.problem), 'marked').toEqual(['page_here']);
+    refused(await add(owner, orgId, '/pt-br/p/about', { path: '/blog' }), 400, 'live_page');
+    refused(await add(owner, orgId, '/es/blog', { path: '/p/about' }), 400, 'reserved_path');
+    expect((await add(owner, orgId, '/fr/p/about', { path: '/blog' })).status, 'no French').toBe(201);
+    expect((await add(owner, orgId, '/es/p/gone', { path: '/blog' })).status, 'no such page').toBe(201);
+    expect(rowsOf(await load(owner, orgId, '/pt-br/p/about,/blog')).rows).toMatchObject([{ outcome: 'refused', reason: 'live_page' }]);
+  });
+
+  // LOCKSTEP with the same list in the frontend's `cmsWorkspace.test.tsx`, for `readPasted`.
+  it('a pasted address is read the same way here as in the form', () => {
+    const site = { domains: [{ hostname: 'site.example' }, { hostname: 'www.shop.example' }] as CustomDomain[], shared: { host: 'pages.example', orgId: 'org:1' } };
+    expect(PASTED.map(([text]) => [text, pastedPath(text, site)])).toEqual(PASTED);
+  });
+
+  // Sabotage: answer without `missing` → red (every redirect would be said to work).
+  it('says whether any address serves the site, and which step is missing when none does', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const { tenantId } = (await owner.post(u(orgId, '/pages'), { title: 'T' })).body as unknown as { tenantId: string };
+    const rows = new DurableCollection<CustomDomain>('custom-domains:domain', (d) => d.hostname, undefined, (d) => d.tenantId);
+    const site = async (): Promise<unknown> => ((await owner.get(u(orgId, '/redirects'))).body as unknown as { site: unknown }).site;
+    expect(await site()).toEqual({ hosts: [], own: [], missing: 'no_address' });
+    const hostname = `r-${Date.now()}.acme.test`;
+    const claimed = await addDomain({ tenantId, orgId, hostname, createdBy: 'u' });
+    expect(await site()).toEqual({ hosts: [], own: [hostname], missing: 'not_verified' });
+    await rows.put({ ...claimed, status: 'live', edge: { provider: 'gcp-certificate-manager', tls: 'provisioning', checkedAt: claimed.createdAt } });
+    expect(await site()).toEqual({ hosts: [], own: [hostname], missing: 'no_certificate' });
+    await rows.put({ ...claimed, status: 'live' });
+    expect(await site()).toEqual({ hosts: [hostname], own: [hostname] });
+  });
+
+  // Every line leads to the next, so each one moves all those before it: the most work a file can be.
+  // Work is counted, not timed: a busy machine must not turn this red.
+  // Sabotage: read the site again for every line, or save every rule each time one moves → red.
+  it('500 lines are planned, and saved, with the reads of one line and one write each', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const csv = Array.from({ length: 500 }, (_, i) => `/n${i},/n${i + 1}`).join('\n');
+    const work = async (plan?: string) => {
+      const reads = (['get', 'list', 'listByPrefix', 'listForTenant', 'listForTenantIndexed'] as const).map((m) => vi.spyOn(DurableCollection.prototype, m));
+      const saves = vi.spyOn(redirectRows, 'compareAndSwap');
+      const cpu = process.cpuUsage();
+      try {
+        const answer = rowsOf(await load(owner, orgId, csv, plan));
+        const used = process.cpuUsage(cpu);
+        return { answer, reads: reads.reduce((n, spy) => n + spy.mock.calls.length, 0), saves: saves.mock.calls.length, cpuMs: (used.user + used.system) / 1000 };
+      } finally { for (const spy of [...reads, saves]) spy.mockRestore(); }
+    };
+    const seen = await work();
+    expect(seen.answer.rows.every((r) => r.outcome === 'add')).toBe(true);
+    expect(seen.answer.rows[0]).toMatchObject({ straightTo: '/n500' });
+    // A timed job of the app can add a read or two, so not an exact number; one read a line would be 500.
+    expect([seen.reads < 100, seen.saves], `${seen.reads} reads`).toEqual([true, 0]);
+
+    const done = await work(seen.answer.plan);
+    expect([done.answer.applied, done.answer.rows.length, done.answer.rows.every((r) => r.outcome === 'add')]).toEqual([true, 500, true]);
+    expect([done.reads < 100, done.saves], `${done.reads} reads`).toEqual([true, 500]);
+    expect(seen.cpuMs + done.cpuMs, 'processor time, not waiting').toBeLessThan(30_000);
+    const saved = await rulesOf(owner, orgId);
+    expect(Object.keys(saved)).toHaveLength(500);
+    expect([saved['/n0'], saved['/n499']], 'every one straight to the end').toEqual([{ path: '/n500' }, { path: '/n500' }]);
+  }, 180_000);
+
+  // Sabotage: leave out everything after the "?" → red: whoever asks for product 13 gets the red page for good.
+  it('an old address keeps what says which page it is, and loses only what counts visits: by hand and from a file', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const domains = new DurableCollection<CustomDomain>('custom-domains:domain', (d) => d.hostname, undefined, (d) => d.tenantId);
+    const { tenantId } = (await owner.post(u(orgId, '/pages'), { title: 'T' })).body as unknown as { tenantId: string };
+    const claimed = await addDomain({ tenantId, orgId, hostname: `q-${Date.now()}.acme.test`, createdBy: 'u' });
+    await domains.put({ ...claimed, status: 'live' });
+    const site = `https://${claimed.hostname}`;
+    for (const start of ['', site]) {
+      refused(await add(owner, orgId, `${start}/product.php?id=12`, { path: '/p/red' }), 400, 'query_in_address');
+      refused(await add(owner, orgId, `${start}/product.php?utm_source=mail&id=13`, { path: '/p/blue' }), 400, 'query_in_address');
+      const seen = rowsOf(await load(owner, orgId, `${start}/product.php?id=12,/p/red\n${start}/product.php?id=13,/p/blue\n${start}/spring?utm_source=mail&GCLID=x,/p/red\n${start}/spring?fbclid=y,/p/blue`));
+      expect(seen.rows.map((r) => [r.outcome, r.reason, (r as { savedAs?: string }).savedAs])).toEqual([
+        ['refused', 'query_in_address', undefined], ['refused', 'query_in_address', undefined], ['add', undefined, '/spring'], ['refused', 'repeated_in_file', '/spring'],
+      ]);
+      expect((await add(owner, orgId, `${start}/hand${start ? 2 : 1}?utm_campaign=a&fbclid=b#team`, { path: '/p/red' })).status).toBe(201);
+    }
+    expect(Object.keys(await rulesOf(owner, orgId)).sort()).toEqual(['/hand1', '/hand2']);
+    // LOCKSTEP with the same list in the frontend's `cmsWorkspace.test.tsx`.
+    expect(TRACKED.map(([text]) => [text, withoutTracking(text)])).toEqual(TRACKED);
+  });
+
+  // Sabotage: ignore `plan` → red (the second person's file would be loaded unseen).
+  it('a file whose result changed since the preview is not loaded; a bad file and a member are refused', async () => {
+    const { owner, member, orgId } = await ownerWithMember('editor');
+    const seen = rowsOf(await load(owner, orgId, '/a,/b'));
+    await add(owner, orgId, '/a', { path: '/elsewhere' });
+    refused(await load(owner, orgId, '/a,/b', seen.plan), 409, 'plan_changed');
+    expect(await rulesOf(owner, orgId)).toEqual({ '/a': { path: '/elsewhere' } });
+    refused(await load(owner, orgId, '\n\n'), 400, 'empty_file');
+    refused(await load(owner, orgId, 7), 400, 'empty_file');
+    refused(await load(owner, orgId, Array.from({ length: 501 }, (_, i) => `/n${i},/b`).join('\n')), 400, 'too_many_rows');
+    expect((await load(member, orgId, '/z,/b')).status).toBe(403);
+    const stranger = client();
+    await signup(stranger);
+    expect((await load(stranger, orgId, '/z,/b')).status).toBe(404);
   });
 });

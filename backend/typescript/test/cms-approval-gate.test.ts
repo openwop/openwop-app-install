@@ -34,10 +34,11 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { deleteOrg } from '../src/host/accessControlService.js';
+import { createMember, createOrg, deleteOrg } from '../src/host/accessControlService.js';
 import { createContentApproval, deleteResolvedContentApprovalsForPage, getApproval, listApprovals, rejectPendingApprovalForPage, type PendingApproval } from '../src/host/approvalService.js';
 import { createComment, listWorkspaceComments } from '../src/features/comments/commentsService.js';
-import { getPage, getPublishedBySlug, liveDraftIdFor, openLiveDraft, transitionPage, updatePage, type Page } from '../src/features/cms/cmsService.js';
+import { createPage, getPage, getPublishedBySlug, liveDraftIdFor, openLiveDraft, preparePagePromotion, transitionPage, updatePage, type Page } from '../src/features/cms/cmsService.js';
+import { buildCmsSurface } from '../src/features/cms/surface.js';
 import { addLookToRelease, addToRelease, createRelease, processReleases, publishRelease, submitRelease, undoRelease } from '../src/features/cms/releaseService.js';
 import { frozenItems, frozenOf, getRelease, releases } from '../src/features/cms/releaseStore.js';
 import { seedDraftPageDescription, writeDraftSeoFields } from '../src/features/publishing/publishingService.js';
@@ -490,6 +491,109 @@ describe('ADR 1356 — draft changes beside the live page', () => {
     const stale = await owner.post<ErrBody>(u(orgId, `/pages/${encodeURIComponent(draft2)}/approve`));
     expect(stale.status).toBe(409);
     expect((await owner.get(u(orgId, `/pages/${pageId}`))).body.title).toBe('Offer v2');
+  });
+
+  // ADR 1377. Sabotage: file the missing review without `askersOfWaiting`.
+  it('a promotion whose review was never filed is not approved by the person who asked for it', async () => {
+    await setGate('off');
+    const { owner, member, orgId, tenantId } = await ownerWithMember('admin');
+    const pageId = await livePage(owner, orgId);
+    await setGate('on');
+    const live = (await getPage(tenantId, orgId, pageId))!;
+    // The server stops between the two writes: the draft is in review, and no review names anybody.
+    await preparePagePromotion(tenantId, orgId, pageId, 'by-hand:t:1', 'pver:w', live.createdBy, 'finalize', [live.createdBy, 'u-behind-it']);
+    const { draft: asked } = await openLiveDraft(tenantId, orgId, pageId, live.createdBy, { title: 'Winner', sections: live.sections, promotes: 'by-hand:t:1' });
+    await transitionPage(tenantId, orgId, asked.pageId, 'submit', live.createdBy);
+    expect(await pendingFor(owner, asked.pageId)).toBeUndefined();
+    const approve = (c: Client): Promise<Res<PageBody>> => c.post(u(orgId, `/pages/${encodeURIComponent(asked.pageId)}/approve`));
+    const own = await approve(owner);
+    expect([own.status, own.body.details?.reason]).toEqual([403, 'separation-of-duties']);
+    const other = await approve(member);
+    expect([other.status, other.body.title], JSON.stringify(other.body)).toEqual([200, 'Winner']);
+  });
+
+  // ADR 1377. Every answer has to hold the page's own words, so an empty one proves nothing.
+  // Sabotage: put `promotionReceipts` in the answer of `/content/pages`, or let a kept version or a copy take the whole page.
+  it('who asked for a promotion is kept in the row of the page and leaves the workspace nowhere', async () => {
+    await setGate('off');
+    const { owner, orgId, tenantId } = await ownerWithMember('admin');
+    const ask = (org: string, id: string): Promise<unknown> => preparePagePromotion(tenantId, org, id, 'by-hand:t:1', 'pver:w', 'u-owner', 'finalize', ['u-asked']);
+    const pageId = await livePage(owner, orgId);
+    const fresh = await draft(owner, orgId, 'Offer, not live'); // a release takes a page that is not live yet as it is
+    const ofTenant = await createPage({ tenantId, orgId: tenantId, title: 'Offer of the workspace', createdBy: 'u-owner' }); // `/content/pages` reads this one
+    for (const [org, id] of [[orgId, pageId], [orgId, fresh], [tenantId, ofTenant.pageId]] as const) await ask(org, id);
+    expect((await owner.patch(u(orgId, `/pages/${pageId}`), { title: 'Offer 2' })).status).toBe(200); // keeps a version of a page that names somebody
+    const live = (await getPage(tenantId, orgId, pageId))!;
+    await createOrg({ tenantId, orgId: tenantId, name: 'Root', createdBy: 'test' });
+    await createMember({ tenantId, orgId: tenantId, subject: live.createdBy, displayName: 'O', roles: ['editor'] });
+    const kv = hostExtStorage()!;
+    const rowsNaming = async (): Promise<number> => (await kv.kvList('hostext:')).filter((r) => r.value.includes('u-asked')).length;
+    expect(await rowsNaming(), 'the three pages').toBe(3);
+
+    const releases = getToggleDefault('cms-site-releases')!;
+    await saveConfig({ ...releases, status: 'on' }, 'test');
+    process.env.OPENWOP_PAGES_HOST = 'pages.example.test'; // the preview draws a page only for a site with an address
+    const locales = process.env.OPENWOP_I18N_LOCALES;
+    process.env.OPENWOP_I18N_LOCALES = 'en,es'; // `/content/pages` answers only on a host with languages
+    process.env.OPENWOP_PAGES_HOST_REPORT = 'https://example.test/report';
+    const told: Record<string, { status: number; body: unknown }> = {};
+    try {
+      const release = await createRelease(tenantId, orgId, { name: 'Offer in spring' }, live.createdBy);
+      await addToRelease(tenantId, orgId, release.releaseId, { pageId: fresh }, live.createdBy);
+      const nodes = buildCmsSurface({ tenantId, actingUserId: live.createdBy });
+      told.node = { status: 200, body: await nodes.getPage!({ orgId, slug: live.slug }) };
+      told.nodes = { status: 200, body: await nodes.listPages!({ orgId }) };
+      const [kept] = (await owner.get<{ versions: Array<{ versionId: string }> }>(u(orgId, `/pages/${pageId}/versions`))).body.versions;
+      for (const path of [u(orgId, `/pages/${pageId}/versions/${kept!.versionId}`), u(orgId, `/releases/${release.releaseId}`), u(orgId, `/releases/${release.releaseId}/items/${encodeURIComponent(fresh)}/content`), '/content/pages']) told[path] = await owner.get<unknown>(path);
+      const pub = `/host/openwop-app/public/${encodeURIComponent(orgId)}`;
+      for (const path of [`${pub}/pages`, `${pub}/pages/${live.slug}`, `${pub}/prerender/${live.slug}`]) {
+        const r = await fetch(`${BASE}${path}`);
+        told[path] = { status: r.status, body: await r.text() };
+      }
+      told.preview = await owner.post<unknown>(`/host/openwop-app/publishing/orgs/${encodeURIComponent(orgId)}/pages/${encodeURIComponent(pageId)}/render`, { title: live.title, sections: live.sections });
+      told.copy = await owner.post<unknown>(u(orgId, '/pages'), { ...live, slug: 'copied', title: 'Offer, copied' });
+    } finally {
+      delete process.env.OPENWOP_PAGES_HOST;
+      delete process.env.OPENWOP_PAGES_HOST_REPORT;
+      if (locales === undefined) delete process.env.OPENWOP_I18N_LOCALES; else process.env.OPENWOP_I18N_LOCALES = locales;
+      await saveConfig(releases, 'test');
+    }
+    expect(Object.entries(told).map(([where, r]) => [where, r.status < 300, JSON.stringify(r.body).includes('Offer'), /u-asked|askedBy/.test(JSON.stringify(r.body))]), JSON.stringify(told['/content/pages']))
+      .toEqual(Object.keys(told).map((where) => [where, true, true, false]));
+    expect(Object.keys(told)).toHaveLength(11);
+    expect(await rowsNaming(), 'no copy, version or release took them along').toBe(3);
+  });
+
+  // ADR 1377. Sabotage: submit without `askersOfWaiting`, in the route or in the node.
+  it.each([['in the editor', 'live'], ['by a node', 'live'], ['in the editor', 'not live']])('a promotion that stopped at its draft and is submitted %s names who asked for it too (page %s)', async (how, was) => {
+    await setGate('off');
+    const { owner, member, orgId, tenantId } = await ownerWithMember('admin');
+    const pageId = was === 'live' ? await livePage(owner, orgId) : await draft(owner, orgId, 'Offer');
+    await setGate('on');
+    const live = (await getPage(tenantId, orgId, pageId))!;
+    await preparePagePromotion(tenantId, orgId, pageId, 'by-hand:t:1', 'pver:w', live.createdBy, 'finalize', [live.createdBy]);
+    // A page nobody sees yet is its own draft.
+    const { draft: left } = was !== 'live' ? { draft: live } : await openLiveDraft(tenantId, orgId, pageId, live.createdBy, { title: 'Winner', sections: live.sections, promotes: 'by-hand:t:1' });
+    if (how === 'by a node') await buildCmsSurface({ tenantId, actingUserId: 'u-second' }).submitPage!({ orgId, pageId: left.pageId });
+    else expect((await member.post(u(orgId, `/pages/${encodeURIComponent(left.pageId)}/submit`))).status).toBe(200);
+    const [row] = (await listApprovals(tenantId, 'pending')).filter((a) => a.pageId === left.pageId);
+    expect(row).toMatchObject({ submitters: [expect.not.stringMatching(live.createdBy)], submitterCauses: [live.createdBy] });
+  });
+
+  // ADR 1377. Sabotage: count a receipt of an earlier version.
+  it('a promotion that was given up names nobody when other words are submitted later', async () => {
+    await setGate('off');
+    const { owner, orgId, tenantId } = await ownerWithMember('admin');
+    const pageId = await livePage(owner, orgId);
+    const live = (await getPage(tenantId, orgId, pageId))!;
+    await preparePagePromotion(tenantId, orgId, pageId, 'by-hand:t:1', 'pver:w', 'u-earlier', 'finalize', ['u-earlier']);
+    await transitionPage(tenantId, orgId, pageId, 'unpublish', live.createdBy);
+    await updatePage(tenantId, orgId, pageId, { title: 'Other words' }, live.createdBy);
+    expect(JSON.stringify((await getPage(tenantId, orgId, pageId))!.promotionReceipts), 'the old receipt is still there').toContain('u-earlier');
+    expect((await owner.post(u(orgId, `/pages/${encodeURIComponent(pageId)}/submit`))).status).toBe(200);
+    const [row] = (await listApprovals(tenantId, 'pending')).filter((a) => a.pageId === pageId);
+    expect(row!.submitters).toEqual([live.createdBy]);
+    expect(row!.submitterCauses ?? []).toEqual([]);
   });
 });
 
@@ -1052,6 +1156,9 @@ describe('ADR 1366 — a site release', () => {
     const picture = 'p'.repeat(43);
     await updatePage(tenantId, orgId, ids[3]!, { sections: [{ type: 'hero', data: { heading: 'New words', imageToken: picture } }] }, 'user:x');
     expect(await publicAssetTokensForLink(tenantId, tokenHash)).toEqual([picture]);
+    // Nobody has described it yet, so the release does not go live with it (ADR 1377 item 27).
+    expect(await owner.post(u(orgId, `/releases/${rel.releaseId}/publish`))).toMatchObject({ status: 409, body: { details: { reason: 'release_blocked', problems: [{ reason: 'publish_blocked' }] } } });
+    await updatePage(tenantId, orgId, ids[3]!, { sections: [{ type: 'hero', data: { heading: 'New words', imageToken: picture, alt: 'A red door' } }] }, 'user:x');
     // A link to one page is not a link to the release.
     const page = await owner.post<{ token: string }>(links, { resourceType: 'cms_page', resourceId: ids[0] });
     expect((await open(page.body.token)).status).toBe(404);

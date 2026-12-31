@@ -80,6 +80,29 @@ describe('ADR 1246 P5 — the Create workspace', () => {
     expect(screen.getAllByTestId('channel-out-of-date')).toHaveLength(1);
   });
 
+  // ADR 1274 D3 correction 2026-12-28 — the server says which approved drafts it will
+  // draft again; being out of date alone (an unapproved message, a live campaign) is not enough.
+  it('an approved, out-of-date draft can be run again only where the server says so, and the dialog says what happens to the old one', async () => {
+    const p = progress();
+    const create = p.steps.find((x) => x.step === 'create')!;
+    create.channels = create.channels!.map((c) => (c.channel === 'landing_page' ? { ...c, outOfDate: true as const } : c));
+    board(p);
+    expect(screen.queryByRole('button', { name: /^Run .* again$/ })).toBeNull();
+    cleanup();
+    p.detail.channelRuns = { status: 'ok', value: { ended: [], redraftable: ['landing_page'] } };
+    fetchMock.mockResolvedValue(answer(201, { runId: 'run-new', campaignId: 'camp 1', channel: 'landing_page', replaced: { runId: 'run-lp', how: 'out-of-date' } }));
+    board(p);
+    expect(screen.getAllByRole('button', { name: /^Run .* again$/ })).toHaveLength(1);
+    // Still an approved draft, not an ended run.
+    expect(within(card('Landing page')).getByText('Approved')).toBeTruthy();
+    fireEvent.click(within(card('Landing page')).getByRole('button', { name: 'Run Landing page again' }));
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByText(/Anything the first approval created, .* stays/)).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Start the run' }));
+    await waitFor(() => expect(onRetried).toHaveBeenCalledTimes(1));
+    expect(String(fetchMock.mock.calls[0]![0])).toMatch(/\/channels\/landing_page\/retry$/);
+  });
+
   it('a running channel links to its run as "Watch the run"; a waiting draft links to Review', () => {
     board(progress());
     expect(within(card('Creative briefs')).getByRole('link', { name: 'Watch the run' }).getAttribute('href')).toBe('/runs/run-cb');

@@ -5,6 +5,7 @@
  */
 import { authedHeaders, config, fetchOpts } from '../../client/config.js';
 import { CrmRequestError } from './crmRequestError.js';
+import type { PlanLimit } from '../../client/planLimit.js';
 
 export type ContactStage = 'lead' | 'qualified' | 'customer' | 'churned';
 export const CONTACT_STAGES: readonly ContactStage[] = ['lead', 'qualified', 'customer', 'churned'];
@@ -74,15 +75,17 @@ const jsonHeaders = (): Record<string, string> => authedHeaders({ 'content-type'
 async function asJson<T>(res: Response, ctx: string): Promise<T> {
   if (!res.ok) {
     let detail = '';
+    let details: Record<string, unknown> | undefined;
     try {
-      const body = (await res.json()) as { error?: string; message?: string };
+      const body = (await res.json()) as { error?: string; message?: string; details?: Record<string, unknown> };
       detail = body?.message ?? '';
+      details = body?.details;
     } catch {
       /* non-JSON */
     }
     // CRM-UX-14 — carry the status so the UI can say WHAT KIND of failure in
     // the user's language instead of handing over the wire string.
-    throw new CrmRequestError(detail || `${ctx} returned ${res.status}`, res.status);
+    throw new CrmRequestError(detail || `${ctx} returned ${res.status}`, res.status, details);
   }
   return (await res.json()) as T;
 }
@@ -128,16 +131,19 @@ export interface ContactAccess {
   clients: Array<{ orgId: string; name: string }>;
   /** The clients a new contact may name; null = every client in `clients`. */
   writableClients: string[] | null;
+  /** ADR-1346: set while the workspace has more contacts than its plan. */
+  overPlan?: PlanLimit;
 }
 export async function getContactAccess(): Promise<ContactAccess> {
   const res = await fetch(`${base}/contacts/access`, fetchOpts({ headers: authedHeaders() }));
-  const body = await asJson<{ canAssign?: boolean; canAddUnassigned?: boolean; clients?: Array<{ orgId: string; name: string }>; writableClients?: string[] }>(res, 'getContactAccess');
-  return { canAssign: body.canAssign === true, canAddUnassigned: body.canAddUnassigned === true, clients: body.clients ?? [], writableClients: body.writableClients ?? null };
+  const body = await asJson<{ canAssign?: boolean; canAddUnassigned?: boolean; clients?: Array<{ orgId: string; name: string }>; writableClients?: string[]; overPlan?: PlanLimit }>(res, 'getContactAccess');
+  return { canAssign: body.canAssign === true, canAddUnassigned: body.canAddUnassigned === true, clients: body.clients ?? [], writableClients: body.writableClients ?? null, ...(body.overPlan ? { overPlan: body.overPlan } : {}) };
 }
 
 /** `conflict` (ADR 1256 P3): the client already has a contact at this address, named in
- *  `existingContactId`; nothing changed. */
-export interface AssignResult { contactId: string; outcome: 'assigned' | 'moved' | 'unchanged' | 'not_found' | 'conflict'; from?: string; existingContactId?: string }
+ *  `existingContactId`; nothing changed. `refusal_not_kept`: it was not moved, because its no to
+ *  the client it would leave did not fit on a full suppression list. */
+export interface AssignResult { contactId: string; outcome: 'assigned' | 'moved' | 'unchanged' | 'not_found' | 'conflict' | 'refusal_not_kept'; from?: string; existingContactId?: string }
 
 /** ADR 1256 D5 — assign (or move) contacts to a client. Workspace admins only. */
 export async function assignContacts(contactIds: readonly string[], orgId: string): Promise<AssignResult[]> {
@@ -215,7 +221,15 @@ export async function deleteContactField(defId: string): Promise<void> {
 
 export async function deleteContact(contactId: string): Promise<void> {
   const res = await fetch(`${base}/contacts/${encodeURIComponent(contactId)}`, fetchOpts({ method: 'DELETE', headers: authedHeaders() }));
-  if (!res.ok && res.status !== 204) throw new CrmRequestError(`deleteContact returned ${res.status}`, res.status);
+  if (!res.ok && res.status !== 204) {
+    let details: Record<string, unknown> | undefined;
+    try {
+      details = ((await res.json()) as { details?: Record<string, unknown> } | null)?.details;
+    } catch {
+      /* non-JSON */
+    }
+    throw new CrmRequestError(`deleteContact returned ${res.status}`, res.status, details);
+  }
 }
 
 /** ADR 0837 CRM2UX-3 — a CRM-stamped run's status (the triage follow-up poll). */

@@ -184,7 +184,10 @@ export interface BrandIdentity {
   /** Three-part header wordmark (pre / emphasis / sub). */
   wordmark?: { pre: string; emphasis: string; sub: string };
   tagline?: string;
+  /** The public site's footer line. */
   footerText?: string;
+  /** ADR 1107 D4 — the signed-in app's footer line; empty or absent shows none. */
+  appFooterText?: string;
   instanceName?: string;
   assistantName?: string;
   documentTitle?: string;

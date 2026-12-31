@@ -2,7 +2,7 @@
  * ADR 0592 §5 (CMSLU-5) — preview-in-locale resolution for the editor's
  * Public preview. A CLIENT-SIDE mirror of the normative per-section merge
  * (`backend host/i18n/resolveSection.ts`, RFC 0103 §C): exact-locale
- * override → language-family override → base `data`, shallow field replace.
+ * override → script-family → language-family override → base `data`, shallow field replace.
  *
  * Mirror, not a fork: the semantics are pinned by the shared spec doc
  * (`openwop/spec/v1/localized-content.md §C`) and by the tests beside this
@@ -17,28 +17,33 @@ function primarySubtag(tag: string): string {
   return tag.toLowerCase().split('-')[0] ?? tag.toLowerCase();
 }
 
-/** Resolve one section's fields for the preview locale (exact → family → base). */
+/** The stored language a reader of `locale` gets, or null for the base text: exact, then the script
+ *  (`zh-Hant` for `zh-Hant-TW`), then the language. Twin of the server's `matchedLocalizationTag`. */
+function matchedOverlayTag(localizations: Section['localizations'], locale: string, baseLocale: string): string | null {
+  if (locale === baseLocale || !localizations || typeof localizations !== 'object') return null;
+  const usable = (tag: string): boolean => { const v: unknown = localizations[tag]; return !!v && typeof v === 'object'; };
+  const parts = locale.split('-');
+  const script = parts.length >= 3 && /^[A-Za-z]{4}$/.test(parts[1] ?? '') ? [`${parts[0]}-${parts[1]}`] : [];
+  return [locale, ...script, ...(parts.length > 1 ? [primarySubtag(locale)] : [])].find(usable) ?? null;
+}
+
+/** ADR 1377 — which stored languages readers get, given the ones the organisation offers and the
+ *  ones withheld on the page. Twin of the server's `servedLocalizationTags`. */
+export function servedOverlayTags(localizations: Section['localizations'], offered: readonly string[], withheld: readonly string[], baseLocale: string): ReadonlySet<string> {
+  const left = Object.fromEntries(Object.entries(localizations ?? {}).filter(([tag]) => !withheld.includes(tag)));
+  return new Set(offered.filter((l) => !withheld.includes(l)).flatMap((l) => matchedOverlayTag(left, l, baseLocale) ?? []));
+}
+
+/** Resolve one section's fields for the preview locale (exact → script → family → base). */
 export function resolvePreviewSection(
   section: Pick<Section, 'data' | 'localizations'>,
   locale: string,
   baseLocale: string,
 ): { data: Record<string, unknown>; fellBack: boolean } {
   const base = section.data ?? {};
-  const localizations = section.localizations;
-  if (locale === baseLocale || !localizations || typeof localizations !== 'object') {
-    return { data: { ...base }, fellBack: locale !== baseLocale };
-  }
-  const exact = localizations[locale];
-  if (exact && typeof exact === 'object') {
-    return { data: { ...base, ...exact }, fellBack: false };
-  }
-  if (locale.includes('-')) {
-    const fam = localizations[primarySubtag(locale)];
-    if (fam && typeof fam === 'object') {
-      return { data: { ...base, ...fam }, fellBack: false };
-    }
-  }
-  return { data: { ...base }, fellBack: true };
+  const tag = matchedOverlayTag(section.localizations, locale, baseLocale);
+  if (tag !== null) return { data: { ...base, ...section.localizations![tag] }, fellBack: false };
+  return { data: { ...base }, fellBack: locale !== baseLocale };
 }
 
 /**

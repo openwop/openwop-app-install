@@ -22,7 +22,7 @@ export const ANSWER_ENGINES: readonly AnswerEngine[] = [
   { id: 'perplexity', name: 'Perplexity', hosts: ['perplexity.ai'], utmSources: ['perplexity', 'perplexity.ai'] },
   { id: 'claude', name: 'Claude', hosts: ['claude.ai'], utmSources: ['claude.ai'] },
   { id: 'gemini', name: 'Gemini', hosts: ['gemini.google.com'], utmSources: ['gemini'] },
-  { id: 'copilot', name: 'Microsoft Copilot', hosts: ['copilot.microsoft.com'], utmSources: ['copilot'] },
+  { id: 'copilot', name: 'Microsoft Copilot', hosts: ['copilot.microsoft.com', 'copilot.cloud.microsoft', 'm365.cloud.microsoft'], utmSources: ['copilot'] },
   { id: 'meta-ai', name: 'Meta AI', hosts: ['meta.ai'], utmSources: [] },
   { id: 'grok', name: 'Grok', hosts: ['grok.com'], utmSources: [] },
   { id: 'deepseek', name: 'DeepSeek', hosts: ['chat.deepseek.com'], utmSources: [] },

@@ -11,7 +11,8 @@
  *   });
  *
  * With an `Idempotency-Key`, the work runs once; the same request again gets the same status
- * and `{ replayed: true }`. The ledger keeps no answer body, because it may hold people's
+ * and `{ replayed: true }`. A refusal, thrown or returned (400 and up), is not recorded, so it
+ * must have written nothing: the person can try again under the same key. The ledger keeps no answer body, because it may hold people's
  * data and has no eraser. Without a key it is an ordinary write.
  *
  * What it does not cover: a process that dies after the work and before the ledger is told.
@@ -70,14 +71,20 @@ export async function replaySafe(
   if (claim.outcome === 'mismatch') throw new OpenwopError('idempotency_key_mismatch', 'Idempotency-Key was used for a different request.', 409, {});
   if (claim.outcome === 'in-flight') throw new OpenwopError('idempotency_in_flight', 'This request is already being handled. Retry with the same key.', 409, { retryAfter: 1 });
   const row = { tenantId, endpoint: claim.claimedAs, key, claimToken: claim.claimToken };
+  const release = (): Promise<unknown> => storage.releaseIdempotentResponse(row).catch((e: unknown) => {
+    log.warn('replay_safe_release_failed', { key: redactKey(key), error: e instanceof Error ? e.name : 'unknown' });
+  });
   let out: { status: number; body: unknown };
   try {
     out = await work();
   } catch (err) {
-    await storage.releaseIdempotentResponse(row).catch((e: unknown) => {
-      log.warn('replay_safe_release_failed', { key: redactKey(key), error: e instanceof Error ? e.name : 'unknown' });
-    });
+    await release();
     throw err;
+  }
+  if (out.status >= 400) {
+    await release();
+    res.status(out.status).json(out.body);
+    return;
   }
   // The work is done: failing here would tell the caller it was not.
   await storage.completeIdempotentResponse({ ...row, responseStatus: out.status, responseBody: '{"replayed":true}', updatedAt: new Date().toISOString() }).catch((e: unknown) => {

@@ -83,9 +83,30 @@ export async function listMergeEvents(tenantId: string, limit = 100): Promise<Me
   return (await store.listForTenantIndexed(tenantId)).sort((a, b) => b.mergedAt.localeCompare(a.mergedAt)).slice(0, limit);
 }
 
+/** ADR 1296 D2 — every absorbed contact id → the contact that absorbed it, from the
+ *  merges still in force, in one read. Follow it repeatedly for a chain (A→B→C). */
+export async function mergedContactMap(tenantId: string): Promise<Map<string, string>> {
+  const live = (await store.listForTenantIndexed(tenantId)).filter((e) => e.tenantId === tenantId && !e.unmergedAt);
+  return new Map(live.sort((a, b) => a.mergedAt.localeCompare(b.mergedAt)).map((e) => [e.sourceId, e.survivorId] as const));
+}
+
 export async function getMergeEvent(tenantId: string, mergeEventId: string): Promise<MergeEvent | null> {
   const ev = await store.get(mergeEventId);
   return ev && ev.tenantId === tenantId ? ev : null;
+}
+
+/** ADR 0464 §11 — replace the owner one merge filled in, when that member was erased
+ *  while the merge ran. The key stays, because an unmerge reads it. */
+export async function eraseMergeEventOwner(tenantId: string, ids: { survivorId: string; sourceId: string }, owner: string, marker: string): Promise<void> {
+  for (const first of await store.listForTenantIndexed(tenantId)) {
+    if (first.survivorId !== ids.survivorId || first.sourceId !== ids.sourceId) continue;
+    let ev: MergeEvent | null = first;
+    for (let attempt = 0; ev && ev.filledFields.owner === owner; attempt += 1) {
+      if (attempt === 8) throw new Error('the merge record kept changing while its owner was erased');
+      if (await store.compareAndSwap(ev, { ...ev, filledFields: { ...ev.filledFields, owner: marker } })) break;
+      ev = await store.get(first.mergeEventId);
+    }
+  }
 }
 
 /** Mark a merge event consumed by an unmerge (idempotency: a second unmerge no-ops). */

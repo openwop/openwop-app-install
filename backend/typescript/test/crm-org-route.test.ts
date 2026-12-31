@@ -22,27 +22,30 @@ import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { getSetCookies } from './headerCookies.js';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import type { Request } from 'express';
 import { contactViewer, contactViewerForRequest } from '../src/features/crm/contactVisibility.js';
-import { ensureContact, findContactByEmail, getContact, getContactKeyClaim } from '../src/features/crm/contactsService.js';
+import { deleteContact, ensureContact, findContactByEmail, getContact, getContactKeyClaim, listContacts } from '../src/features/crm/contactsService.js';
+import { createForm, getSubmission, recordSubmission, setFormStatus, validateValues } from '../src/features/forms/formsService.js';
 import { addContactIdentifier, createContact, removeContactIdentifier } from '../src/features/crm/contactsService.js';
 import { mergeContacts } from '../src/features/crm/crmMergeService.js';
 import { exportCrmSubject } from '../src/features/crm/erasure.js';
 import { createSegment } from '../src/features/crm/segmentsService.js';
-import { createClient } from '../src/features/campaign-ops/clientService.js';
+import { createClient, deleteClient } from '../src/features/campaign-ops/clientService.js';
+import { ownYesTo } from '../src/features/consent/clientChannelConsent.js';
 import { campaignAudienceDetail, createCampaign, createTemplate, getCampaign, sendCampaign, setEmailSender, type EmailMessage } from '../src/features/email/emailService.js';
 import { resolveSegment } from '../src/features/campaign-journeys/journeyService.js';
 import { buildAudienceUpload } from '../src/features/campaign-connectors/audienceService.js';
+import { __hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { __withoutCampaignClientDirectoryForTest } from '../src/host/campaignClients.js';
 import { submitForReview } from '../src/features/email/sendApproval.js';
 import { consultRecipientEgressGuard } from '../src/host/recipientEgressGuard.js';
 import { mintToken } from '../src/features/email/engagementService.js';
-import { getConsent } from '../src/features/consent/consentService.js';
-import { isSuppressed, suppressionCheck } from '../src/features/crm/suppressionService.js';
+import { getConsent, mergeConsentCategories, recordClientChannelConsent, recordConsent, recordOwnYes } from '../src/features/consent/consentService.js';
+import { addSuppression, isSuppressed, listSuppressions, removeSuppression, suppressionCheck } from '../src/features/crm/suppressionService.js';
 import { resolveContactIdByIdentifier, resolveContactIdsByIdentifier } from '../src/features/crm/contactIdentityService.js';
 import { resolveIdentityWithAccess } from '../src/features/cdp/identityService.js';
 import { buildHostSurfaceBundle } from '../src/host/inMemorySurfaces.js';
@@ -1081,6 +1084,355 @@ describe('email consent per client (ADR 1256 P5, D7)', () => {
     expect([plainUp.size, plainUp.excluded.suppressed]).toEqual([0, 1]);
   });
 
+  // Consent is keyed by contact id, and importing a deleted contact's address makes a new one.
+  it('delete a contact who said no and import the address again: still no, for the client they said it to', async () => {
+    const { owner, tenantId, alpha, bravo, address, alphaContact } = await twoClientsOneAddress();
+    const phone = `+1555010${String(6000 + n++)}`;
+    const texter = (await createContact({ tenantId, orgId: alpha, name: 'Tex', phone, stage: 'lead' })).contactId;
+    await recordConsent({ tenantId, subjectKey: alphaContact, categories: { marketing: true, 'marketing.email': false }, source: 'preference-center' });
+    await recordClientChannelConsent({ tenantId, orgId: alpha, subjectKey: texter, channel: 'sms', granted: false, source: 'test' });
+    for (const id of [alphaContact, texter]) expect((await owner.del(`/host/openwop-app/crm/contacts/${encodeURIComponent(id)}`)).status).toBe(204);
+
+    const imported = await owner.post(c(alpha, '/import'), { entityType: 'contact', rows: [{ name: 'Pat', email: address }] });
+    expect(imported.body.created, JSON.stringify(imported.body)).toBe(1);
+    expect(await guard(tenantId, address, alpha)).toMatchObject({ ok: false, code: 'email_recipient_suppressed' });
+    expect(await guard(tenantId, address, bravo), 'Bravo was never told no').toEqual({ ok: true });
+    expect(await suppressionCheck(tenantId, { channel: 'sms', address: phone, senderOrgId: alpha })).toBe('suppressed');
+    expect(await suppressionCheck(tenantId, { channel: 'sms', address: phone, senderOrgId: bravo })).toBe('clear');
+    const { suppressions } = (await owner.get('/host/openwop-app/crm/suppressions')).body as unknown as { suppressions: Array<Record<string, unknown>> };
+    expect(suppressions.map((s) => [s.address, s.reason, s.actor, s.note]).sort(), 'nothing about the person but the address').toEqual([[address, 'unsubscribed', 'contact-deleted', undefined], [phone, 'unsubscribed', 'contact-deleted', undefined]].sort());
+  });
+
+  it('a no said to one client stays with it when the contact moves; deleting the contact later stops both', async () => {
+    const { owner, tenantId, alpha, bravo, address } = await twoClientsOneAddress();
+    const [said, texts] = [`mo-${address}`, `+1555010${String(6000 + n++)}`];
+    const mover = (await createContact({ tenantId, orgId: alpha, name: 'Mo', email: said, phone: texts, stage: 'lead' })).contactId;
+    await recordConsent({ tenantId, subjectKey: mover, categories: { marketing: true, 'marketing.email': false }, source: 'preference-center' });
+    await recordClientChannelConsent({ tenantId, orgId: alpha, subjectKey: mover, channel: 'sms', granted: false, source: 'test' });
+    const fan = (await createContact({ tenantId, orgId: alpha, name: 'Fan', email: `fan-${address}`, stage: 'lead' })).contactId;
+    await recordConsent({ tenantId, subjectKey: fan, categories: { 'marketing.email': true }, source: 'preference-center' });
+
+    const moved = await owner.post('/host/openwop-app/crm/contacts/assign', { contactIds: [mover, fan], orgId: bravo });
+    expect(moved.status, JSON.stringify(moved.body)).toBe(200);
+    const check = (channel: 'email' | 'sms', to: string, senderOrgId?: string) => suppressionCheck(tenantId, { channel, address: to, ...(senderOrgId ? { senderOrgId } : {}) });
+    expect([await check('email', said, alpha), await check('sms', texts, alpha)], 'Alpha was told no').toEqual(['suppressed', 'suppressed']);
+    expect(await check('email', `fan-${address}`, alpha), 'a yes leaves nothing behind').toBe('clear');
+
+    expect((await owner.del(`/host/openwop-app/crm/contacts/${encodeURIComponent(mover)}`)).status).toBe(204);
+    expect([await check('email', said, alpha), await check('email', said, bravo), await check('email', said)]).toEqual(['suppressed', 'suppressed', 'clear']);
+  });
+
+  it('a move that is refused leaves no row; one whose no cannot be kept is reported, and the others go on', async () => {
+    const { owner, tenantId, alpha, bravo, address, alphaContact } = await twoClientsOneAddress();
+    await recordConsent({ tenantId, subjectKey: alphaContact, categories: { 'marketing.email': false }, source: 'preference-center' });
+    const move = async (contactIds: string[]): Promise<unknown> => (await owner.post('/host/openwop-app/crm/contacts/assign', { contactIds, orgId: bravo })).body;
+    // Bravo already has this address, so the move is a conflict.
+    expect(JSON.stringify(await move([alphaContact]))).toContain('"conflict"');
+    expect(await listSuppressions(tenantId)).toEqual([]);
+
+    const named = async (name: string, no: boolean): Promise<string> => {
+      const id = (await createContact({ tenantId, orgId: alpha, name, email: `${name}-${address}`, stage: 'lead' })).contactId;
+      if (no) await recordConsent({ tenantId, subjectKey: id, categories: { 'marketing.email': false }, source: 'preference-center' });
+      return id;
+    };
+    const ids = [await named('one', false), await named('two', true), await named('three', false)];
+    await addSuppression(tenantId, 'filler@p5.test', 'manual', 'test');
+    process.env.OPENWOP_SUPPRESSION_MAX = '1';
+    try {
+      const { results = [] } = await move(ids) as { results?: Array<{ contactId: string; outcome: string }> };
+      expect(results.map((r) => [r.contactId, r.outcome])).toEqual([[ids[0], 'moved'], [ids[1], 'refusal_not_kept'], [ids[2], 'moved']]);
+      expect((await findContactByEmail(tenantId, `two-${address}`, { orgId: alpha }))?.contactId, 'still with Alpha').toBe(ids[1]);
+      expect(await getContactKeyClaim(tenantId, `two-${address}`, bravo), 'and Bravo holds no claim on it').toBeFalsy();
+    } finally { delete process.env.OPENWOP_SUPPRESSION_MAX; }
+    expect(JSON.stringify(await move([ids[1]!])), 'with room, the move works').toContain('"moved"');
+  });
+
+  describe('a contact that comes back to a client it said no to', () => {
+    async function backAgain(): Promise<{ tenantId: string; alpha: string; bravo: string; said: string; contactId: string; page: (form?: string) => Promise<{ status: number; html: string }> }> {
+      const { owner, tenantId, alpha, bravo, address } = await twoClientsOneAddress();
+      const said = `back-${address}`;
+      const contactId = (await createContact({ tenantId, orgId: alpha, name: 'Back', email: said, stage: 'lead' })).contactId;
+      await recordConsent({ tenantId, subjectKey: contactId, categories: { 'marketing.email': false }, source: 'preference-center' });
+      for (const orgId of [bravo, alpha]) expect((await owner.post('/host/openwop-app/crm/contacts/assign', { contactIds: [contactId], orgId })).status).toBe(200);
+      const token = await mintToken({ tenantId, orgId: alpha, campaignId: 'cmp-back', contactId, email: said, kind: 'preferences' });
+      const page = async (form?: string): Promise<{ status: number; html: string }> => {
+        const r = await fetch(`${BASE}/host/openwop-app/public-email/p/${encodeURIComponent(token)}`, form === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form });
+        return { status: r.status, html: await r.text() };
+      };
+      return { tenantId, alpha, bravo, said, contactId, page };
+    }
+    const SAVED = 'Your preferences have been saved.';
+
+    it('their own yes on the preference page lifts the kept no for that client; a workflow\'s does not', async () => {
+      const { tenantId, alpha, bravo, said, contactId, page } = await backAgain();
+      // Bravo keeps a no of its own from the move back; it is not Alpha's to lift.
+      const of = (senderOrgId: string) => suppressionCheck(tenantId, { channel: 'email', address: said, senderOrgId });
+      expect([await of(alpha), await of(bravo)]).toEqual(['suppressed', 'suppressed']);
+      await mergeConsentCategories({ tenantId, subjectKey: contactId, categories: { 'marketing.email': true }, source: 'workflow:run-1' });
+      expect(await of(alpha), 'a workflow is not the person').toBe('suppressed');
+      expect((await page()).html, 'so the page shows email as off').not.toContain('name="email" checked');
+
+      const saved = await page('email=on');
+      expect(saved.status, saved.html.slice(0, 200)).toBe(200);
+      expect(saved.html).toContain(SAVED);
+      expect([await of(alpha), await of(bravo)], 'for that client only').toEqual(['clear', 'suppressed']);
+      expect(await guard(tenantId, said, alpha)).toEqual({ ok: true });
+    });
+
+    it.each(['bounced', 'complaint', 'manual'] as const)('a %s row for that client is never lifted by it, and the page does not say saved', async (reason) => {
+      const { tenantId, alpha, said, contactId, page } = await backAgain();
+      await addSuppression(tenantId, said, reason, 'test', undefined, { channel: 'email', senderOrgId: alpha });
+      const refused = await page('email=on');
+      expect(refused.status).toBe(409);
+      expect(refused.html).not.toContain(SAVED);
+      expect((await listSuppressions(tenantId)).find((s) => s.senderOrgId === alpha), 'the no under it stays too').toMatchObject({ reason, unsubscribedBy: 'contact-changed' });
+      expect((await getConsent(tenantId, contactId))?.categories['marketing.email'], 'and nothing was written').toBe(false);
+    });
+
+    it('a yes they already gave, with a bounce on the client: the other choices land and the page says email is still stopped', async () => {
+      const { tenantId, alpha, address, alphaContact } = await twoClientsOneAddress();
+      await recordConsent({ tenantId, subjectKey: alphaContact, categories: { 'marketing.email': true, 'marketing.push': true }, source: 'test' });
+      await addSuppression(tenantId, address, 'bounced', 'test', undefined, { channel: 'email', senderOrgId: alpha });
+      const token = await mintToken({ tenantId, orgId: alpha, campaignId: 'cmp-b', contactId: alphaContact, email: address, kind: 'preferences' });
+      const r = await fetch(`${BASE}/host/openwop-app/public-email/p/${encodeURIComponent(token)}`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'email=on' });
+      const html = await r.text();
+      expect(html).not.toContain(SAVED);
+      expect(html).toContain('some of the messages you have on are still stopped');
+      expect((await getConsent(tenantId, alphaContact))?.categories['marketing.push']).toBe(false);
+    });
+  });
+
+  describe('a no kept from a contact outside any client', () => {
+    /** Said no by email and text as a contact of no client, then deleted: a workspace-wide copy. */
+    async function goneLoose() {
+      const f = await twoClientsOneAddress();
+      const phone = `+1555010${String(6000 + n++)}`;
+      const loose = (await createContact({ tenantId: f.tenantId, name: 'Pat', email: f.address, phone, stage: 'lead' })).contactId;
+      await recordConsent({ tenantId: f.tenantId, subjectKey: loose, categories: { 'marketing.email': false, 'marketing.sms': false }, source: 'preference-center:c1' });
+      expect((await f.owner.del(`/host/openwop-app/crm/contacts/${encodeURIComponent(loose)}`)).status).toBe(204);
+      const check = (channel: 'email' | 'sms', senderOrgId?: string) => suppressionCheck(f.tenantId, { channel, address: channel === 'sms' ? phone : f.address, ...(senderOrgId ? { senderOrgId } : {}) });
+      const page = async (orgId: string, contactId: string, form: string): Promise<string> => {
+        const token = await mintToken({ tenantId: f.tenantId, orgId, campaignId: 'cmp-gone', contactId, email: f.address, kind: 'preferences' });
+        return (await fetch(`${BASE}/host/openwop-app/public-email/p/${encodeURIComponent(token)}`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form })).text();
+      };
+      return { ...f, phone, check, page };
+    }
+
+    it('stops a client whose contact only says yes, and not one the person said yes to on a fresh link', async () => {
+      const { owner, tenantId, alpha, bravo, plain, address, phone, bravoContact, check, page } = await goneLoose();
+      expect((await owner.patch(`/host/openwop-app/crm/contacts/${encodeURIComponent(bravoContact)}`, { phone })).status).toBe(200);
+      // A consent record, whoever wrote it, is not the person's own yes at this address.
+      await mergeConsentCategories({ tenantId, subjectKey: bravoContact, categories: { 'marketing.email': true }, source: 'preference-center:old' });
+      expect([await check('email', alpha), await check('email', bravo), await check('sms', bravo), await check('email')]).toEqual(['suppressed', 'suppressed', 'suppressed', 'suppressed']);
+
+      await page(bravo, bravoContact, 'email=on&sms=on');
+      expect(await guard(tenantId, address, bravo)).toEqual({ ok: true });
+      expect([await check('email', alpha), await check('email', plain), await check('email')], 'nobody else was told yes').toEqual(['suppressed', 'suppressed', 'suppressed']);
+      expect(await check('sms', bravo), 'an email link proves no phone number').toBe('suppressed');
+
+      // Bravo's own row still stops Bravo, and so does any workspace-wide row that is not a copy.
+      const kept = { channel: 'email', senderOrgId: bravo } as const;
+      await addSuppression(tenantId, address, 'unsubscribed', 'contact-changed', undefined, kept);
+      expect(await check('email', bravo), 'its own kept no').toBe('suppressed');
+      await removeSuppression(tenantId, address, { ...kept, force: true, shown: 'unsubscribed' });
+      await addSuppression(tenantId, address, 'manual', 'test');
+      expect(await check('email', bravo), 'a hold').toBe('suppressed');
+      await removeSuppression(tenantId, address);
+      expect(await check('email', bravo), 'the hold lifted').toBe('clear');
+
+      // A later no to Bravo ends the yes: on its page, or by an unsubscribe even once that is released.
+      await page(bravo, bravoContact, 'push=on');
+      expect(await check('email', bravo), 'turned off on the page').toBe('suppressed');
+      await page(bravo, bravoContact, 'email=on');
+      expect(await check('email', bravo)).toBe('clear');
+      await addSuppression(tenantId, address, 'unsubscribed', 'contact:self', 'campaign:1', kept);
+      await removeSuppression(tenantId, address, { ...kept, force: true, shown: 'unsubscribed' });
+      expect(await check('email', bravo), 'unsubscribed since').toBe('suppressed');
+    });
+
+    it('the yes stays with the address and the client it was said to: not after an email edit, a move or a merge', async () => {
+      const { owner, tenantId, alpha, bravo } = await twoClientsOneAddress();
+      const mail = (who: string): string => `${who}-${n++}@p5.test`;
+      const check = (address: string, senderOrgId: string) => suppressionCheck(tenantId, { channel: 'email', address, senderOrgId });
+      /** A Bravo contact that said yes at `said`; that address and `other` both carry a workspace-wide kept no. */
+      const yesAt = async () => {
+        const [said, other] = [mail('said'), mail('other')];
+        const contactId = (await createContact({ tenantId, orgId: bravo, name: 'Sam', email: said, stage: 'lead' })).contactId;
+        for (const a of [said, other]) await addSuppression(tenantId, a, 'unsubscribed', 'contact-deleted');
+        const token = await mintToken({ tenantId, orgId: bravo, campaignId: 'cmp-yes', contactId, email: said, kind: 'preferences' });
+        await fetch(`${BASE}/host/openwop-app/public-email/p/${encodeURIComponent(token)}`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'email=on' });
+        expect([await check(said, bravo), await check(other, bravo)]).toEqual(['clear', 'suppressed']);
+        return { said, other, contactId };
+      };
+
+      const edited = await yesAt();
+      expect((await owner.patch(`/host/openwop-app/crm/contacts/${encodeURIComponent(edited.contactId)}`, { email: edited.other })).status).toBe(200);
+      expect([await check(edited.said, bravo), await check(edited.other, bravo)], 'an email edit').toEqual(['clear', 'suppressed']);
+
+      const moved = await yesAt();
+      expect((await owner.post('/host/openwop-app/crm/contacts/assign', { contactIds: [moved.contactId], orgId: alpha })).status).toBe(200);
+      expect([await check(moved.said, bravo), await check(moved.said, alpha)], 'a move').toEqual(['clear', 'suppressed']);
+
+      const merged = await yesAt();
+      const survivor = (await createContact({ tenantId, orgId: bravo, name: 'Sam', email: merged.other, stage: 'lead' })).contactId;
+      await mergeContacts(tenantId, survivor, merged.contactId);
+      expect([await check(merged.said, bravo), await check(merged.other, bravo)], 'a merge').toEqual(['clear', 'suppressed']);
+    });
+
+    it('a sender that is no client needs a yes said after the no was kept', async () => {
+      const { tenantId, plain, address, bravo, check } = await goneLoose();
+      const yes = (at: string) => recordOwnYes({ tenantId, orgId: plain, channel: 'email', address, source: 'form-optin:f1:s1', at });
+      await yes('2020-01-01T00:00:00.000Z');
+      expect(await check('email', plain)).toBe('suppressed');
+      await yes(new Date(Date.now() + 1000).toISOString());
+      expect([await check('email', plain), await check('email'), await check('email', bravo)]).toEqual(['clear', 'clear', 'suppressed']);
+
+      // The no kept again, from another contact, is the newer word.
+      vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 60_000 });
+      try { await addSuppression(tenantId, address, 'unsubscribed', 'contact-deleted', undefined, {}, { keepOptOut: true }); }
+      finally { vi.useRealTimers(); }
+      expect(await check('email', plain)).toBe('suppressed');
+    });
+
+    it('a yes on the page of a sender that is no client ends it; on a client\'s page it ends for that client only', async () => {
+      const { tenantId, alpha, bravo, plain, alphaContact, check, page } = await goneLoose();
+      expect(await page(alpha, alphaContact, 'email=on')).toContain('Your preferences have been saved.');
+      expect([await check('email', alpha), await check('email', bravo), await check('email')]).toEqual(['clear', 'suppressed', 'suppressed']);
+
+      const again = (await createContact({ tenantId, orgId: plain, name: 'Pat', email: `x-${n++}@p5.test`, stage: 'lead' })).contactId;
+      expect(await page(plain, again, 'email=on')).toContain('Your preferences have been saved.');
+      expect([await check('email'), await check('email', bravo)]).toEqual(['clear', 'clear']);
+    });
+  });
+
+  it('an old link of a client the contact has left changes that client only, and only what was changed', async () => {
+    const { owner, tenantId, alpha, bravo, address } = await twoClientsOneAddress();
+    const [mail, phone] = [`left-${address}`, `+1555010${String(6000 + n++)}`];
+    const contactId = (await createContact({ tenantId, orgId: alpha, name: 'Lee', email: mail, phone, stage: 'lead' })).contactId;
+    await recordConsent({ tenantId, subjectKey: contactId, categories: { 'marketing.email': false }, source: 'preference-center:c1' });
+    expect((await owner.post('/host/openwop-app/crm/contacts/assign', { contactIds: [contactId], orgId: bravo })).status).toBe(200);
+    const yes = { marketing: true, 'marketing.email': true, 'marketing.sms': false, 'marketing.push': true };
+    await mergeConsentCategories({ tenantId, subjectKey: contactId, categories: yes, source: 'preference-center:c2' });
+    const token = await mintToken({ tenantId, orgId: alpha, campaignId: 'cmp-left', contactId, email: mail, kind: 'preferences' });
+    const page = async (form?: string): Promise<string> => (await fetch(`${BASE}/host/openwop-app/public-email/p/${encodeURIComponent(token)}`, form === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form })).text();
+    const rows = async () => (await listSuppressions(tenantId)).map((s) => [s.channel, s.senderOrgId, s.actor]).sort();
+    const bravoKeepsItsYes = async (): Promise<void> => {
+      expect((await getConsent(tenantId, contactId))?.categories).toMatchObject(yes);
+      expect(await guard(tenantId, mail, bravo)).toEqual({ ok: true });
+    };
+    expect(await page()).not.toMatch(/name="\w+" checked/);
+
+    // Email on for Alpha, SMS left off as it was: Alpha's kept no goes, no other row appears,
+    // and what they once texted to Alpha ends. What they texted to Bravo does not.
+    for (const orgId of [alpha, bravo]) await recordOwnYes({ tenantId, orgId, channel: 'sms', address: phone, source: 'sms:keyword:opt-in' });
+    expect(await page('email=on')).toContain('Your preferences have been saved.');
+    expect(await rows()).toEqual([]);
+    expect([await ownYesTo(tenantId, alpha, 'sms', phone), !!(await ownYesTo(tenantId, bravo, 'sms', phone))], 'left off is a no to Alpha').toEqual([null, true]);
+    expect(await page()).toContain('name="email" checked');
+    await bravoKeepsItsYes();
+
+    // Everything off: Alpha keeps both, Bravo keeps its yes, and nothing is workspace-wide.
+    expect(await page('')).toContain('Your preferences have been saved.');
+    expect(await rows()).toEqual([['email', alpha, 'contact-changed'], ['sms', alpha, 'contact-changed']]);
+    await bravoKeepsItsYes();
+
+    // Push cannot be turned on for a client that does not hold the contact.
+    expect(await page('push=on')).toContain('some of the messages you have on are still stopped');
+    await bravoKeepsItsYes();
+  });
+
+  it('unsubscribing from all, or turning all off on the workspace\'s own link, ends every yes by text too', async () => {
+    const { tenantId, alpha, bravo, plain, address } = await twoClientsOneAddress();
+    const phone = `+1555010${String(6000 + n++)}`;
+    const left = async () => Promise.all([alpha, bravo].map(async (orgId) => !!(await ownYesTo(tenantId, orgId, 'sms', phone))));
+    const texted = async (): Promise<void> => {
+      for (const orgId of [alpha, bravo]) await recordOwnYes({ tenantId, orgId, channel: 'sms', address: phone, source: 'sms:keyword:opt-in' });
+      expect(await left()).toEqual([true, true]);
+    };
+    const link = async (orgId: string, kind: 'unsubscribe' | 'preferences'): Promise<string> => {
+      const email = `all-${n++}-${address}`;
+      const contactId = (await createContact({ tenantId, orgId, name: 'Al', email, phone, stage: 'lead' })).contactId;
+      return mintToken({ tenantId, orgId, campaignId: 'cmp-all', contactId, email, kind });
+    };
+    const token = await link(alpha, 'unsubscribe');
+    await texted();
+    expect((await unsubscribePage(token, 'List-Unsubscribe=One-Click')).status).toBe(200);
+    expect(await left(), 'from Alpha').toEqual([false, true]);
+    await texted();
+    expect((await unsubscribePage(token, 'scope=all')).status).toBe(200);
+    expect(await left(), 'from all').toEqual([false, false]);
+
+    const own = await link(plain, 'preferences');
+    await texted();
+    const saved = await fetch(`${BASE}/host/openwop-app/public-email/p/${encodeURIComponent(own)}`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: '' });
+    expect(saved.status).toBe(200);
+    expect(await left(), 'all off').toEqual([false, false]);
+  });
+
+  it.each(['a client since deleted', 'an org that never was a client'])('an old link of %s leaves the contact\'s client its consent, and keeps the no', async (which) => {
+    const { owner, tenantId, alpha, bravo, plain, address } = await twoClientsOneAddress();
+    const from = which.startsWith('a client') ? alpha : plain;
+    const mail = `gone-${address}`;
+    const contactId = (await createContact({ tenantId, orgId: from, name: 'Lee', email: mail, stage: 'lead' })).contactId;
+    expect((await owner.post('/host/openwop-app/crm/contacts/assign', { contactIds: [contactId], orgId: bravo })).status).toBe(200);
+    if (from === alpha) expect(await deleteClient(tenantId, alpha)).toBe(true);
+    const page = async (orgId: string, form: string): Promise<string> => {
+      const token = await mintToken({ tenantId, orgId, campaignId: 'cmp-old', contactId, email: mail, kind: 'preferences' });
+      return (await fetch(`${BASE}/host/openwop-app/public-email/p/${encodeURIComponent(token)}`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form })).text();
+    };
+    const check = (senderOrgId: string) => suppressionCheck(tenantId, { channel: 'email', address: mail, senderOrgId });
+    expect(await page(bravo, 'email=on')).toContain('Your preferences have been saved.');
+
+    expect(await page(from, '')).toContain('Your preferences have been saved.');
+    expect((await getConsent(tenantId, contactId))?.categories['marketing.email'], 'Bravo\'s to change, not this link\'s').toBe(true);
+    expect([await check(from), await check(bravo)]).toEqual(['suppressed', 'clear']);
+
+    // A yes there is to that sender. The kept no still stops everyone else.
+    expect(await page(from, 'email=on')).toContain('Your preferences have been saved.');
+    const charlie = (await createClient({ tenantId, name: 'Charlie', createdBy: 'test' })).orgId;
+    expect([await check(from), await check(bravo), await check(charlie)]).toEqual(['clear', 'clear', 'suppressed']);
+  });
+
+  it('a release over HTTP lifts the row it names: channel and client, never the workspace-wide one', async () => {
+    const { owner, tenantId, alpha, address } = await twoClientsOneAddress();
+    const at = '/host/openwop-app/crm/suppressions';
+    const phone = `+1555010${String(6000 + n++)}`;
+    await addSuppression(tenantId, address, 'manual', 'test');
+    await addSuppression(tenantId, address, 'manual', 'test', undefined, { channel: 'email', senderOrgId: alpha });
+    await addSuppression(tenantId, phone, 'manual', 'test', undefined, { channel: 'sms', senderOrgId: alpha });
+    const left = async (): Promise<string[]> => (await listSuppressions(tenantId)).map((s) => `${s.channel} ${s.address} ${s.senderOrgId ?? '*'}`).sort();
+    const client = `senderOrgId=${encodeURIComponent(alpha)}`;
+
+    expect((await owner.del(`${at}/${encodeURIComponent(address)}?channel=email&${client}`)).body).toEqual({ removed: true });
+    expect(await left()).toEqual([`email ${address} *`, `sms ${phone} ${alpha}`]);
+    expect((await owner.del(`${at}/${encodeURIComponent(address)}?channel=email&${client}`)).body, 'nothing left there to remove').toEqual({ removed: false });
+    expect((await owner.del(`${at}/${encodeURIComponent(phone)}?channel=sms`)).body, 'no workspace-wide SMS row').toEqual({ removed: false });
+    expect((await owner.del(`${at}/${encodeURIComponent(phone)}?channel=sms&${client}`)).body).toEqual({ removed: true });
+    expect(await left()).toEqual([`email ${address} *`]);
+    expect((await owner.del(`${at}/${encodeURIComponent(address)}?channel=fax`)).status).toBe(400);
+  });
+
+  it('lifting a hold over HTTP says the unsubscribe still stands; a forced release records who attested it', async () => {
+    const { owner, tenantId, userId, address } = await twoClientsOneAddress();
+    const at = '/host/openwop-app/crm/suppressions';
+    await owner.post(at, { email: address, reason: 'unsubscribed' });
+    await owner.post(at, { email: address, reason: 'manual' });
+    expect((await owner.del(`${at}/${encodeURIComponent(address)}`)).body).toMatchObject({ removed: true, suppression: { reason: 'unsubscribed', email: address } });
+    expect((await owner.del(`${at}/${encodeURIComponent(address)}`)).status, 'and is not released without an attestation').toBe(400);
+    const attested = async () => (await __hostExtStorage()!.listAudit({ actionPrefix: 'governance.decision.consent', limit: 500 }))
+      .filter((d) => { const s = JSON.stringify(d.payload); return s.includes(tenantId) && s.includes('suppression_released_by_attestation'); });
+    expect(await attested()).toEqual([]);
+    const forced = (reason?: string) => owner.del(`${at}/${encodeURIComponent(address)}?force=true${reason ? `&reason=${reason}` : ''}`);
+    expect([(await forced()).status, (await forced('other')).status], 'the reason that was shown is part of the request').toEqual([400, 400]);
+    expect((await forced('manual')).status, 'a page that still shows the hold takes nothing').toBe(409);
+    expect(await attested()).toEqual([]);
+    expect((await forced('unsubscribed')).body).toEqual({ removed: true });
+    const [row, ...more] = await attested();
+    expect(more).toEqual([]);
+    expect(row!.principalId).toBe(userId);
+    expect(JSON.stringify(row), 'the address is hashed').not.toContain(address);
+  });
+
   // ADR 1106 D4 — crm and email ask the host which orgs are clients. A build without
   // campaign-ops has none, so the same link is the workspace-wide one it was before.
   it('in a build without campaign-ops the link stops every sender', async () => {
@@ -1582,5 +1934,120 @@ describe('crm contacts per client — the surface, import and lead paths (#7117 
     const bound = await owner.post(leads, { contactId: none });
     expect(bound.status, JSON.stringify(bound.body)).toBe(201);
     expect(await orgOf(owner, none)).toBe(orgId);
+  });
+});
+
+// ADR-1346 P2 — the plan limit on contacts. A member, a workflow step and an import are
+// refused at it; a visitor's form answer or booking never is.
+describe('ADR-1346 P2 — the plan limit on contacts', () => {
+  const contacts = '/host/openwop-app/crm/contacts';
+  interface Limited { details?: Record<string, unknown>; message?: string; overPlan?: unknown; planLimit?: unknown }
+  const said = (r: Res): Limited => r.body as unknown as Limited;
+  const billing = (status: 'on' | 'off'): Promise<unknown> => saveConfig({ id: 'billing', status, bucketUnit: 'tenant', salt: 'billing' }, 'test');
+  const limit = (max: number): void => { process.env.OPENWOP_BILLING_PLAN_LIMITS = JSON.stringify({ free: { contacts: max } }); };
+  beforeAll(async () => {
+    await billing('on');
+    await enableCrm('on');
+    const forms = getToggleDefault('forms');
+    if (forms) await saveConfig({ ...forms, status: 'on' }, 'test');
+  });
+  afterEach(() => { delete process.env.OPENWOP_BILLING_PLAN_LIMITS; delete process.env.OPENWOP_BILLING_EXEMPT_TENANTS; });
+  afterAll(() => billing('off'));
+
+  /** A workspace that already has two contacts, one of them in a client. */
+  async function withTwo() {
+    const { owner, member, memberId, orgId } = await ownerWithMember('editor');
+    const first = await owner.post(contacts, { name: 'One', email: uniqEmail('one'), orgId });
+    const second = await owner.post(contacts, { name: 'Two', email: uniqEmail('two') });
+    expect([first.status, second.status], JSON.stringify(second.body)).toEqual([201, 201]);
+    const tenantId = (first.body as unknown as ContactRow).tenantId!;
+    return { owner, member, memberId, orgId, tenantId, first: first.body.contactId, count: async () => (await listContacts(tenantId)).length };
+  }
+  const row = (who: string): { name: string; email: string } => ({ name: who, email: uniqEmail(who) });
+
+  it('a member is refused at the limit, existing contacts still work, and a deleted one makes room', async () => {
+    const { owner, first, tenantId, count } = await withTwo();
+    limit(3);
+    expect((await owner.post(contacts, row('three'))).status).toBe(201);
+    const over = await owner.post(contacts, row('four'));
+    expect(over.status, JSON.stringify(over.body)).toBe(403);
+    expect(said(over).details).toMatchObject({ reason: 'plan_limit_reached', limitKey: 'contacts', limit: 3, count: 3, planPath: '/billing' });
+    expect(said(over).message).not.toMatch(/[$€£]/); // no price, ever
+    expect(await count()).toBe(3);
+    expect((await owner.patch(`${contacts}/${encodeURIComponent(first)}`, { stage: 'customer' })).status, 'an existing one is still edited').toBe(200);
+    process.env.OPENWOP_BILLING_EXEMPT_TENANTS = tenantId;
+    expect((await owner.post(contacts, row('exempt'))).status, 'an exempt workspace has no limit').toBe(201);
+    delete process.env.OPENWOP_BILLING_EXEMPT_TENANTS;
+    for (const c of (await listContacts(tenantId)).slice(0, 2)) await deleteContact(c.contactId);
+    expect((await owner.post(contacts, row('fits again'))).status).toBe(201);
+  });
+
+  it('no number for the plan is no limit; sample contacts and merged ones do not count', async () => {
+    const { owner, tenantId, first } = await withTwo();
+    process.env.OPENWOP_BILLING_PLAN_LIMITS = JSON.stringify({ free: { clients: 1 } });
+    const third = await owner.post(contacts, row('three'));
+    expect(third.status).toBe(201);
+    await createContact({ tenantId, contactId: `crm:demo-crm-limit-${n++}`, name: 'Sample' });
+    await mergeContacts(tenantId, first, third.body.contactId, 'test');
+    limit(3);
+    expect((await owner.post(contacts, row('last that fits'))).status, 'two real ones were in use').toBe(201);
+    expect((await owner.post(contacts, row('over'))).status).toBe(403);
+  });
+
+  it('a form answer and a booking over the limit still make a contact, and the page says it is over', async () => {
+    const { owner, member, tenantId, orgId, count } = await withTwo();
+    limit(2);
+    expect(said(await owner.get(`${contacts}/access`)).overPlan, 'at the limit is not over it').toBeUndefined();
+    const draft = await createForm({ tenantId, orgId, title: 'Contact', fields: [{ key: 'name', label: 'Name', type: 'text', required: true }, { key: 'email', label: 'Email', type: 'email', required: false }], createToContact: true, createdBy: 'own' });
+    const form = (await setFormStatus(tenantId, orgId, draft.formId, 'published'))!;
+    const visitor = row('visitor');
+    const { submissionId } = await recordSubmission(form, validateValues(form, visitor), {});
+    const landed = await findContactByEmail(tenantId, visitor.email, { orgId });
+    expect(landed, 'the lead is kept').not.toBeNull();
+    expect(await getSubmission(tenantId, orgId, form.formId, submissionId)).toMatchObject({ contactId: landed!.contactId, contactCreated: true });
+    expect(await ensureContact({ tenantId, orgId, ...row('booker'), actor: 'public:booking' }), 'the booking, chat and checkout lane').not.toBeNull();
+    expect(await count()).toBe(4);
+    expect(said(await owner.get(`${contacts}/access`)).overPlan).toEqual({ limitKey: 'contacts', limit: 2, count: 4 });
+    expect(said(await member.get(`${contacts}/access`)).overPlan, 'a client\'s member does not see every contact').toBeUndefined();
+    expect((await owner.post(contacts, row('by hand'))).status, 'by hand is still refused').toBe(403);
+  });
+
+  it('an import that does not fit is refused before its first row and says how many would; one that fits goes in whole', async () => {
+    const { owner, orgId, tenantId, count } = await withTwo();
+    const known = (await listContacts(tenantId)).find((c) => c.orgId === orgId)!.email!;
+    limit(4);
+    // Three new people, one already here, one with no name: three would be created and two fit.
+    const three = [row('a'), row('b'), row('c')];
+    const rows = [...three, { name: 'Known', email: known }, { email: uniqEmail('nameless') }];
+    const dry = await owner.post(c(orgId, '/import'), { entityType: 'contact', dedupeBy: 'email', dryRun: true, rows });
+    expect(dry.status, JSON.stringify(dry.body)).toBe(200);
+    expect(dry.body.created).toBe(3);
+    expect(said(dry).planLimit).toEqual({ limitKey: 'contacts', limit: 4, count: 2, batch: 3, fits: 2 });
+    const over = await owner.post(c(orgId, '/import'), { entityType: 'contact', dedupeBy: 'email', rows });
+    expect(over.status, JSON.stringify(over.body)).toBe(403);
+    expect(said(over).details).toMatchObject({ reason: 'plan_limit_reached', limitKey: 'contacts', limit: 4, count: 2, batch: 3, fits: 2 });
+    expect(await count(), 'nothing was written').toBe(2);
+
+    // Two new ones fit. Rows that create nothing do not use up room.
+    const fits = await owner.post(c(orgId, '/import'), { entityType: 'contact', dedupeBy: 'email', rows: rows.slice(1) });
+    expect(fits.status, JSON.stringify(fits.body)).toBe(200);
+    expect([fits.body.created, fits.body.skipped, fits.body.errors.length]).toEqual([2, 1, 1]);
+    expect(await count()).toBe(4);
+    // Full, and a file of people already here is still answered, not refused.
+    const again = await owner.post(c(orgId, '/import'), { entityType: 'contact', dedupeBy: 'email', rows: rows.slice(1) });
+    expect([again.status, again.body.created, again.body.skipped], JSON.stringify(again.body)).toEqual([200, 0, 3]);
+    expect((await owner.post(c(orgId, '/import'), { entityType: 'company', rows: [{ name: 'Not a contact' }] })).body.created, 'companies have no limit').toBe(1);
+  });
+
+  it('a workflow step is refused like a member, gets its own contact back on a retry, and cannot pass one off as a sample', async () => {
+    const { memberId, tenantId, count } = await withTwo();
+    limit(3);
+    const crm = buildHostSurfaceBundle({ tenantId, runId: `run-limit-${n++}`, actingUserId: memberId }).features.crm!;
+    await expect(crm.createContact!({ contactId: `crm:demo-crm-forged-${n++}`, name: 'Free ride' })).rejects.toMatchObject({ httpStatus: 400 });
+    const contactId = `crm:limit-${n++}`;
+    expect(await crm.createContact!({ contactId, name: 'Fits' })).toMatchObject({ contact: { contactId } });
+    expect(await crm.createContact!({ contactId, name: 'Again' }), 'a retry at the limit').toMatchObject({ contact: { contactId, name: 'Fits' } });
+    await expect(crm.createContact!({ contactId: `crm:limit-${n++}`, name: 'Over' })).rejects.toMatchObject({ httpStatus: 403, details: { reason: 'plan_limit_reached', limitKey: 'contacts' } });
+    expect(await count()).toBe(3);
   });
 });

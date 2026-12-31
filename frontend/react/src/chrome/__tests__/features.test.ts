@@ -10,6 +10,7 @@ import { WORKSPACE_SETTINGS } from '../../features/settings-shell/workspaceSetti
 import { WorkspacePanel } from '../../features/settings-shell/WorkspacePanel.js';
 import type { EffectiveAccess } from '../../client/accessClient.js';
 import { NavConfigProvider, useOpenableNav, useResolvedNav } from '../navConfig/NavConfigProvider.js';
+import { ADOPTER_MENU_LAYER } from '../navConfig/adopterMenu.js';
 import type { MenuConfigBundle } from '../navConfig/types.js';
 
 const caller = vi.hoisted(() => ({
@@ -79,6 +80,18 @@ describe('feature manifest routing', () => {
     expect(featureFor('/chat')?.path).toBe('/chat');
     expect(chromeFor('/chat')).toBe('chat');
     expect(isAdminPath('/chat')).toBe(false);
+  });
+
+  // ADR 1377 item 8. Sabotage: add a /cms screen, or take the declaration off one.
+  it('every admin screen of the website says which right opens it; nothing else opens without an admin role', () => {
+    const admin = FEATURES.filter((f) => f.tier === 'admin');
+    const website = admin.filter((f) => f.path === '/cms' || f.path.startsWith('/cms/'));
+    expect(website.length).toBeGreaterThanOrEqual(9);
+    expect(website.filter((f) => f.opensFor === undefined).map((f) => f.path), 'declare opensFor, or admin-only').toEqual([]);
+    // What the read route of each asks for. One that asks for more is named here, with its right.
+    expect(website.filter((f) => f.opensFor !== 'workspace:read').map((f) => f.path)).toEqual([]);
+    expect(website.map((f) => f.path)).toEqual(expect.arrayContaining(['/cms/redirects', '/cms/redirects/:routeOrgId', '/cms/visitors/:routeOrgId/:pageId']));
+    expect(admin.filter((f) => f.opensFor !== undefined && !website.includes(f)).map((f) => f.path)).toEqual([]);
   });
 
   it('classifies /runs as an admin-tier route', () => {
@@ -282,6 +295,9 @@ describe('feature nav groups (ADR 1031 P2)', () => {
  * links to itself; a failed access read shows a
  * short list with no notice.
  */
+// Its own object: the loader's empty layer IS the resolver's default, so editing that one would pass whatever the hook does.
+vi.mock('../navConfig/adopterMenu.js', () => ({ ADOPTER_MENU_LAYER: { items: {}, headers: [] } }));
+
 describe('workspace settings index (ADR 0396)', () => {
   const show = (over: Partial<typeof caller> = {}): string[] => {
     Object.assign(caller, { access: { roles: [], scopes: [], basis: 'member' }, resolved: true, failed: false, off: [], locked: [] }, over);
@@ -307,6 +323,16 @@ describe('workspace settings index (ADR 0396)', () => {
   it('a workspace admin is not offered the superadmin pages', () => {
     const hrefs = show({ access: { roles: ['admin'], scopes: [], basis: 'member' } });
     expect(hrefs).toEqual(listed.filter((to) => to !== '/feature-toggles' && to !== '/audit-log'));
+  });
+
+  // ADR 1236 O2. Red when `useNavGates` passes the declared FEATURES.
+  it('a page the adopter keeps for operators is not offered to a workspace admin', () => {
+    ADOPTER_MENU_LAYER.items['/consent'] = { superadminOnly: true };
+    try {
+      expect(show({ access: { roles: ['admin'], scopes: [], basis: 'member' } })).not.toContain('/consent');
+      cleanup();
+      expect(show({ access: superadmin })).toContain('/consent');
+    } finally { delete ADOPTER_MENU_LAYER.items['/consent']; }
   });
 
   it('a member sees only the pages they can open', () => {

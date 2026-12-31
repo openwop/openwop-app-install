@@ -56,6 +56,15 @@ describe('the funnel test run', () => {
     expect(walk(funnelTestRun(OFFER, { utm: { source: 'someone-else' } }))).toBe('land(start) > offer(order) > vip(order) > down(order) > thanks(order) => complete');
   });
 
+  it('says where a rule by answer or device, which this run cannot try, might have led elsewhere', () => {
+    const answer: StepRule = { when: { answers: [{ type: 'truthy', left: 'fields.vip' }] }, goto: 'c' };
+    const flagged = (rules: StepRule[], source?: string): boolean[] => funnelTestRun([step('a', rules), step('b'), step('c')], source ? { utm: { source } } : {}).path.map((p) => p.untestedRules === true);
+    expect(flagged([answer])).toEqual([true, false, false]);
+    expect(flagged([{ when: { device: ['mobile'] }, goto: 'c' }])).toEqual([true, false, false]);
+    // A tag rule BEFORE it matched, so no visitor with that tag ever meets it.
+    expect(flagged([{ when: { utm: { key: 'source', value: 'news' } }, goto: 'b' }, answer], 'news')).toEqual([false, false, false]);
+  });
+
   it('a visitor who would go round for ever is stopped where the loop closes', () => {
     const loop = [step('a'), step('b', [{ when: { outcome: 'declined' }, goto: 'a' }]), step('c')];
     expect(walk(funnelTestRun(loop, { outcomes: { b: 'declined' } }))).toBe('a(start) > b(order,declined) => loop@a');

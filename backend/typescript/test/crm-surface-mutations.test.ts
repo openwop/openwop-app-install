@@ -22,7 +22,7 @@ import { buildHostSurfaceBundle } from '../src/host/inMemorySurfaces.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createContact, tombstoneContact, __resetCrmStore } from '../src/features/crm/contactsService.js';
-import { getOrCreateDefaultPipeline, getTask, listCompanies, listActivities, __resetCrmEntities } from '../src/features/crm/crmEntitiesService.js';
+import { getDeal, getOrCreateDefaultPipeline, getTask, updateDeal, listCompanies, listActivities, __resetCrmEntities } from '../src/features/crm/crmEntitiesService.js';
 import { convertContact, __resetConvertClaims } from '../src/features/crm/convertService.js';
 
 let server: http.Server;
@@ -91,6 +91,25 @@ describe('ctx.features.crm mutation surface', () => {
     const wonStage = pipeline.stages.find((s) => s.name === 'Won')!;
     const moved = (await surface.moveDealStage!({ orgId, dealId: deal.deal.dealId, stageId: wonStage.stageId })) as { deal: { status?: string } };
     expect(moved.deal.status).toBe('won');
+  });
+
+  it('ADR 1296: a stage move out of lost clears the loss reason, a move onto lost invents none', async () => {
+    const tenantId = 'tenant-deal-loss';
+    const orgId = 'org-1';
+    const surface = crmSurface(tenantId);
+    const { deal } = (await surface.createDeal!({ orgId, title: 'Acme deal' })) as { deal: { dealId: string } };
+    const { stages } = await getOrCreateDefaultPipeline(tenantId, orgId);
+    const lost = stages.find((s) => s.name === 'Lost')!.stageId;
+    const stored = () => getDeal(tenantId, orgId, deal.dealId);
+    await surface.moveDealStage!({ orgId, dealId: deal.dealId, stageId: lost });
+    expect(await stored()).toMatchObject({ status: 'lost' });
+    expect(await stored()).not.toHaveProperty('lossReason');
+    const links = { validateCompany: async () => true, validateContact: async () => true };
+    await updateDeal(tenantId, orgId, deal.dealId, { lossReason: 'price' }, links, 'test');
+    expect(await stored()).toMatchObject({ status: 'lost', lossReason: 'price' });
+    await surface.moveDealStage!({ orgId, dealId: deal.dealId, stageId: stages[0]!.stageId });
+    expect(await stored()).toMatchObject({ status: 'open' });
+    expect(await stored()).not.toHaveProperty('lossReason');
   });
 
   it('createTask → completeTask; logActivity appends', async () => {

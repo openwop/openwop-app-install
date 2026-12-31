@@ -419,8 +419,8 @@ makes an immediate takeover safe for tabs still running the old build.
   Discard. Later writes to the same path wait behind it; other work goes on.
 - **Whose:** each write is stamped with a hash of the last known person and workspace, and the key
   carries it. Another person or workspace neither sees nor sends it, and the server refuses it too.
-- **Sign-out** deletes waiting writes, as the issue asks, so the account menu asks first when there
-  are any. An expired session keeps them (ADR 1171).
+- **Sign-out** deletes waiting writes, as the issue asks, so the account menu and "Sign out of all
+  devices" ask first when there are any. An expired session keeps them (ADR 1171).
 
 **`localStorage`, not the IndexedDB the issue names.** The storage registry already sweeps it on every
 sign-out path, tells other tabs, and is tested. Bodies are small JSON. The cost is a quota of a few
@@ -430,6 +430,14 @@ other offline request, visibly.
 **Limits.** Not encrypted on the device. No files: a photo needs an upload. If the server dies after
 the work and before the ledger is told, the key frees up after its lease and the work can run again,
 so a queued route's own write should tolerate a repeat. A write is sent only while the app is open.
+**The run-once promise lasts as long as the ledger row: 7 days by default**
+(`OPENWOP_IDEMPOTENCY_TTL_DAYS`). If an answer was lost and the device stays offline longer than that,
+the write can run a second time. Another device that is signed out remotely loses its own waiting
+writes, and nobody can be asked there.
+
+**Corrected 2026-12-28 (issue 7904, from the review of #7901).** A refusal that a route returns, not
+only one it throws, now frees its key, so Try again works. A write sent just after a workspace switch
+waits; it is no longer marked refused. A request on its way during a sign-out is not kept afterwards.
 
 No feature on main declares a queue, so nothing changes for one that does not.
 

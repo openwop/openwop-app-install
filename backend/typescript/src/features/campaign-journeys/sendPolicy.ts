@@ -173,3 +173,10 @@ registerClientDefaultZoneReader(async (tenantId, orgId) => {
   if (own.stored || !isWorkspaceRootPair(orgId, tenantId)) return own.defaultTimezone;
   return (await getSendPolicy(tenantId, '')).defaultTimezone;
 });
+
+/** ADR 1227 P5 (PRV-7) — the workspace's per-org send windows, through the tenant
+ *  index with the tenant re-checked on every row. Read only. */
+export async function exportSendPolicies(tenantId: string): Promise<ChannelSendPolicy[]> {
+  if (!tenantId) return [];
+  return (await policies.listForTenantIndexed(tenantId)).filter((p) => p.tenantId === tenantId);
+}

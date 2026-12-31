@@ -2036,9 +2036,10 @@ ue_reset; check "update-env: an evidence cut holds its lock → refuses BEFORE u
 grep -q 'services update ' "$UE/calls" && bad "  ...but it ran services update anyway" || ok "  ...and never ran services update"
 # Unattended (OPENWOP_DEPLOY_UNATTENDED=1) on a bus that cannot be read: stop before
 # reading or changing anything. By hand on the same bus: fail-open, as before.
-ue_reset; check "update-env: unattended, an unreadable release bus → refuses 75, nothing changed" 75 "$(OPENWOP_RELEASE_BUS=on OPENWOP_RELEASE_BUS_TIMEOUT_MS=1000 OPENWOP_DEPLOY_UNATTENDED=1 UEX OPENWOP_X=new)"
+# RETRY_S=0: a slow bus is otherwise retried for 180 s, longer than the harness may stay silent.
+ue_reset; check "update-env: unattended, an unreadable release bus → refuses 75, nothing changed" 75 "$(OPENWOP_RELEASE_BUS=on OPENWOP_RELEASE_BUS_TIMEOUT_MS=1000 OPENWOP_DEPLOY_QUEUE_RETRY_S=0 OPENWOP_DEPLOY_UNATTENDED=1 UEX OPENWOP_X=new)"
 grep -q 'services ' "$UE/calls" && bad "  ...but it read or changed the service anyway" || ok "  ...and never touched the service"
-ue_reset; check "update-env: by hand, the same unreadable bus → proceeds (user-run stays non-blocking)" 0 "$(OPENWOP_RELEASE_BUS=on OPENWOP_RELEASE_BUS_TIMEOUT_MS=1000 UEX OPENWOP_X=new)"
+ue_reset; check "update-env: by hand, the same unreadable bus → proceeds (user-run stays non-blocking)" 0 "$(OPENWOP_RELEASE_BUS=on OPENWOP_RELEASE_BUS_TIMEOUT_MS=1000 OPENWOP_DEPLOY_QUEUE_RETRY_S=0 UEX OPENWOP_X=new)"
 ue_reset; check "update-env: refuses to write the provenance stamp OPENWOP_BUILD_COMMIT" 2 "$(UEX OPENWOP_BUILD_COMMIT=deadbeef)"
 ue_reset; check "update-env: --dry-run changes nothing" 0 "$(UEX --dry-run OPENWOP_X=new)"
 grep -q 'services update' "$UE/calls" && bad "  ...but --dry-run ran an update" || ok "  ...no update was run"

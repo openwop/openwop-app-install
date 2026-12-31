@@ -137,6 +137,10 @@ describe('a columns flow', () => {
     const { container } = view({ sectionId: 's', type: 'columns', data: { layout: 'flow', columns: seven } });
     expect(container.querySelectorAll('.fp-flow--row ol > li')).toHaveLength(6);
     expect(container.querySelector('.fp-flow__text strong')?.textContent).toBe('bold');
+    cleanup();
+    // An empty row in a translation takes no place. Sabotage: count six before dropping it.
+    view({ sectionId: 's', type: 'columns', data: { layout: 'flow', columns: seven.map((c, i) => (i === 2 ? { title: '', text: '' } : c)) } });
+    expect(screen.getByText('s6')).toBeTruthy();
   });
 });
 

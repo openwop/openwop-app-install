@@ -3,6 +3,7 @@
  * Section assets are Media-Library tokens (the editor offers the org's media
  * assets via `listMediaAssets`).
  */
+import { localeLabel } from './contentLocale.js';
 import i18n from '../../i18n/index.js';
 import type { GateReport } from '../experiments/GateChecklist.js';
 import { authedHeaders, config, fetchOpts } from '../../client/config.js';
@@ -76,6 +77,8 @@ export interface LanguageSettings {
 }
 export interface Page {
   pageId: string;
+  /** The workspace the page is in; the workspace's own pages have it as their organisation too. */
+  tenantId?: string;
   title: string;
   slug: string;
   status: PageStatus;
@@ -93,10 +96,14 @@ export interface Page {
   scheduledPublishAt?: string;
   /** ADR 0836 D3 — the version the scheduled publish will ship. */
   scheduledPublishVersion?: number;
+  /** In the answer to setting that time: what would stop the page going live today. */
+  blockers?: unknown[];
   scheduledUnpublishAt?: string;
   /** Per-locale publish state (ADR 0205 D2) — absent key = published with the
    *  page; 'draft' = withheld from delivery (falls back per RFC 0103). */
   localePublishState?: Record<string, 'draft' | 'published'>;
+  /** List items a run's draft had no room for. */
+  leftOut?: Array<{ field: string; count: number; max: number; sectionId?: string }>;
   /** ADR 1356 — on a draft of changes to a live page: that page's id. */
   draftOf?: string;
   /** ADR 1049 — where the page sits in the site's menu. `null` clears it. */
@@ -206,6 +213,49 @@ function releaseErrorInfo(d: Record<string, unknown> | undefined): { key: string
 /** Bytes from an error's details, in whole kB as the server's own message rounds them. */
 const kB = (v: unknown): number | string => (typeof v === 'number' && Number.isFinite(v) ? Math.ceil(v / 1000) : '?');
 
+/** Where the notes a refusal found stand: the section, its language, or the shared section. */
+function notesLeftInfo(details: Record<string, unknown> | undefined): { key: string; options?: Record<string, unknown> } {
+  const all = (Array.isArray(details?.blockers) ? (details.blockers as Array<{ name?: unknown; locale?: unknown; sharedSectionId?: unknown; words?: unknown }>) : []).filter((b) => typeof b?.name === 'string');
+  // Notes first; a page with none left may still show a picture nobody has described.
+  const notes = all.filter((b) => b.words !== true);
+  const say = (list: typeof notes): string => list.map((b) => `“${String(b.name)}”${typeof b.locale === 'string' ? ` (${localeLabel(b.locale)})` : ''}`).join(', ');
+  if (notes.length === 0 && all.length > 0) return { key: 'errPictureWords', options: { places: say(all) } };
+  const [shared, own] = [notes.filter((b) => b.sharedSectionId !== undefined), notes.filter((b) => b.sharedSectionId === undefined)];
+  if (typeof details?.pageTitle === 'string' && shared.length > 0) return { key: 'errSharedHasNotes', options: { shared: say(shared), title: details.pageTitle } };
+  if (shared.length > 0) return own.length > 0 ? { key: 'errPublishBlockedBoth', options: { places: say(own), shared: say(shared) } } : { key: 'errPublishBlockedShared', options: { shared: say(shared) } };
+  return own.length > 0 ? { key: 'errPublishBlockedAt', options: { places: say(own) } } : { key: 'errPublishBlocked' };
+}
+
+/** The live pages a new language would show unfinished, and where each text is changed: a shared
+ *  section has its own editor, and the page's editor shows no languages for it. */
+function languageNotReadyInfo(d: Record<string, unknown>, pages: readonly unknown[]): { key: string; options: Record<string, unknown> } {
+  const quoted = (names: readonly unknown[]): string => [...new Set(names.map((n) => `“${String(n ?? '')}”`))].join(', ');
+  const found = (Array.isArray(d.blockers) ? d.blockers : []) as Array<{ locale?: unknown; name?: unknown; sharedSectionId?: unknown } | null>;
+  const live = pages as Array<{ title?: unknown; onlyShared?: unknown } | null>;
+  const shared = quoted(found.filter((b) => b?.sharedSectionId !== undefined).map((b) => b?.name));
+  const options = { pages: quoted(live.map((p) => p?.title)), languages: [...new Set(found.flatMap((b) => (typeof b?.locale === 'string' ? [localeLabel(b.locale)] : [])))].join(', ') };
+  if (!shared) return { key: 'errLanguageNotReady', options };
+  const own = live.filter((p) => p?.onlyShared !== true);
+  return own.length === 0 ? { key: 'errLanguageNotReadyShared', options: { ...options, shared } } : { key: 'errLanguageNotReadyBoth', options: { ...options, shared, own: quoted(own.map((p) => p?.title)) } };
+}
+
+/** A text or a list over its limit: which section, in which language, and which item of its list. */
+function overLimitInfo(d: Record<string, unknown>): { key: string; options?: Record<string, unknown> } | null {
+  const { max, count, length, path, field } = d;
+  const long = d.reason === 'too_long';
+  const size = long ? length : count;
+  if (typeof max !== 'number' || typeof size !== 'number') return null;
+  if (field === 'sections') return { key: 'errTooManySections', options: { count: size, max } };
+  if (long && field === 'title') return { key: 'saveTitleTooLong', options: { max } };
+  const options = long ? { length: size, max, over: size - max } : { count: size, max };
+  if (typeof d.section !== 'string') return { key: long ? 'errTextTooLong' : 'errTooManyItems', options };
+  const section = `${d.section}${typeof d.locale === 'string' ? ` (${localeLabel(d.locale)})` : ''}`;
+  const item = typeof path === 'string' ? /\/(\d+)/.exec(path)?.[1] : undefined;
+  return item === undefined
+    ? { key: long ? 'errTextTooLongIn' : 'errTooManyItemsIn', options: { ...options, section } }
+    : { key: long ? 'errTextTooLongItem' : 'errTooManyItemsItem', options: { ...options, section, item: Number(item) + 1 } };
+}
+
 /**
  * ADR 0592 §6 (CMSLU-7) — map a KNOWN backend error CODE to a cms-namespace
  * i18n key (+ interpolation options), so the primary error surface speaks the
@@ -249,7 +299,9 @@ export function cmsErrorInfo(e: unknown): { key: string; options?: Record<string
       switch (e.details?.reason) {
         case 'publish_blocked': {
           const big = Array.isArray(e.details?.blockers) ? (e.details.blockers as Array<{ rule?: unknown; bytes?: unknown; limit?: unknown }>).find((b) => b?.rule === 'too_large') : undefined;
-          if (!big) return { key: 'errPublishBlocked' };
+          // A language added to the organisation, refused for the live pages it would show unfinished.
+          if (Array.isArray(e.details?.pages)) return languageNotReadyInfo(e.details, e.details.pages);
+          if (!big) return notesLeftInfo(e.details);
           const options = { kb: kB(big.bytes), limit: kB(big.limit) };
           // ADR 1112 Phase E — a shared-section edit refused for a published page that uses it.
           return typeof e.details?.pageTitle === 'string'
@@ -257,6 +309,7 @@ export function cmsErrorInfo(e: unknown): { key: string; options?: Record<string
             : { key: 'errPublishTooLarge', options };
         }
         case 'component_not_found': return { key: 'errComponentNotFound' }; // ADR 1365
+        case 'too_long': case 'too_many': return overLimitInfo(e.details);
         case 'section_too_large': return { key: 'errSectionTooLarge', options: sizes };
         case 'page_too_large': return { key: 'errPageTooLarge', options: sizes };
         case 'too_large': return { key: 'errAiTooLarge' }; // the rewrite lane's refusal
@@ -309,10 +362,12 @@ export async function asJson<T>(res: Response, ctx: string): Promise<T> {
   return (await res.json()) as T;
 }
 
-export async function listOrgs(): Promise<Org[]> {
-  const res = await fetch(`${root}/orgs`, fetchOpts({ headers: authedHeaders() }));
-  return (await asJson<{ orgs: Org[] }>(res, 'listOrgs')).orgs;
-}
+const readOrgs = async (query: string): Promise<Org[]> =>
+  (await asJson<{ orgs: Org[] }>(await fetch(`${root}/orgs${query}`, fetchOpts({ headers: authedHeaders() })), 'listOrgs')).orgs;
+/** The sites this person may look at: a role in one organization shows only that one. */
+export async function listOrgs(): Promise<Org[]> { return readOrgs('?holding=workspace:read'); }
+/** Every one they can see, for a translator, whose right is per language. */
+export async function listTranslatorOrgs(): Promise<Org[]> { return readOrgs(''); }
 
 export const base = (orgId: string): string => `${root}/cms/orgs/${encodeURIComponent(orgId)}`;
 
@@ -394,8 +449,10 @@ export async function savePage(orgId: string, pageId: string, patch: { title?: s
   const res = await fetch(`${base(orgId)}/pages/${encodeURIComponent(pageId)}`, fetchOpts({ method: 'PATCH', headers: jsonHeaders(), body: JSON.stringify(patch) }));
   return asJson<Page>(res, 'savePage');
 }
-export async function deletePage(orgId: string, pageId: string): Promise<void> {
-  const res = await fetch(`${base(orgId)}/pages/${encodeURIComponent(pageId)}`, fetchOpts({ method: 'DELETE', headers: authedHeaders() }));
+/** `expectedStatus` is the status the person was told: a page that went live since is refused
+ *  (409 `status_changed`), not deleted as a draft. */
+export async function deletePage(orgId: string, pageId: string, expectedStatus?: PageStatus): Promise<void> {
+  const res = await fetch(`${base(orgId)}/pages/${encodeURIComponent(pageId)}${expectedStatus ? `?expectedStatus=${expectedStatus}` : ''}`, fetchOpts({ method: 'DELETE', headers: authedHeaders() }));
   if (!res.ok) await asJson<unknown>(res, 'deletePage');
 }
 /** ADR 0593 (CMSA-9) — `note` is the reviewer's reason on a `reject`. The CMS
@@ -568,10 +625,11 @@ export async function putLocaleGrant(orgId: string, subject: string, locales: st
 }
 
 // ── Per-locale publish state (ADR 0205 D2) ──────────────────────────────────
-export async function setLocalePublish(orgId: string, pageId: string, locale: string, state: 'published' | 'draft'): Promise<Page> {
+/** `alsoWithheld` — languages that went with a withheld one: its readers would have got a note in them (ADR 1377). */
+export async function setLocalePublish(orgId: string, pageId: string, locale: string, state: 'published' | 'draft'): Promise<Page & { alsoWithheld?: string[] }> {
   const verb = state === 'published' ? 'publish' : 'unpublish';
   const res = await fetch(`${base(orgId)}/pages/${encodeURIComponent(pageId)}/locales/${encodeURIComponent(locale)}/${verb}`, fetchOpts({ method: 'POST', headers: authedHeaders() }));
-  return asJson<Page>(res, 'setLocalePublish');
+  return asJson<Page & { alsoWithheld?: string[] }>(res, 'setLocalePublish');
 }
 
 // ── Translation status (ADR 0861 D6) ────────────────────────────────────────

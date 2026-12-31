@@ -85,7 +85,8 @@ describe('withMediaAssets', () => {
     mockGetRevision.mockImplementation(async (tenantId, subject, artifactId, revisionId) =>
       (tenantId === 't1' && subject === 'user:1' && artifactId === 'media:asset-1' && revisionId === 'asset-1:1' ? mediaRevision() : null));
     const out = await withMediaAssets(reviewWithAsset({ label: 'Cover', artifactId: 'media:asset-1', revisionId: 'asset-1:1' }), ctx);
-    expect(mockGetArtifact).toHaveBeenCalledWith('t1', 'user:1', 'media:asset-1');
+    expect(mockGetArtifact).toHaveBeenCalledWith('t1', 'user:1', 'media:asset-1', expect.any(Function));
+    expect(await mockGetArtifact.mock.calls[0]![3]!()).toBe(ctx); // read as this caller, nobody else
     expect(out.assets?.[0]).toMatchObject({
       artifactId: 'media:asset-1',
       mimeType: 'image/png',
@@ -99,7 +100,7 @@ describe('withMediaAssets', () => {
     const out = await withMediaAssets(reviewWithAsset({ label: 'Outline', artifactId: 'document:doc-1', revisionId: 'v1' }), ctx);
     expect(out.assets?.[0]?.mimeType).toBeUndefined();
     expect(out.assets?.[0]?.url).toBeUndefined();
-    expect(mockGetArtifact).toHaveBeenCalledWith('t1', 'user:1', 'document:doc-1'); // the doc WAS read…
+    expect(mockGetArtifact).toHaveBeenCalledWith('t1', 'user:1', 'document:doc-1', expect.any(Function)); // the doc WAS read…
     expect(mockGetRevision).not.toHaveBeenCalled(); // …and returned early, before any content fetch
   });
 

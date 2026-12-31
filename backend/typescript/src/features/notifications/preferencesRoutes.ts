@@ -49,6 +49,7 @@ const KNOWN_TYPES = [
   // control: one toggle silences all agent-post pushes, so the opt-out isn't only
   // per-channel. Mirrored in the FE KNOWN_TYPES.
   'chat.channel_post',
+  'chat.reply_waiting', // ADR 1390 — a person in a shared chat waits on an answer
   // ADR 0859 D3 — the CMS editorial review notices, mutable like any other type.
   'approval.content-review-requested',
   'approval.content-review-decided',

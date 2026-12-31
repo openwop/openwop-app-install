@@ -13,9 +13,9 @@ import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { authorizeOrgScope, requireOrgScope, callerHoldsTenantScope, optionalString } from '../featureRoute.js';
 import { resolveToggle } from '../../host/featureToggles/service.js';
 import { getOrg } from '../../host/accessControlService.js';
-import { getRetentionHold, RetentionHoldError } from '../../host/retentionHold.js';
+import { getRetentionHold, HELD_CHARGE_TEXT, RetentionHoldError } from '../../host/retentionHold.js';
 import {
-  mergeConsentCategories, getConsent, listConsent, getPolicy, setPolicy, deleteSubject, readmitSubject, getErasureStatus, visitorDefaultRegime,
+  mergeConsentCategories, getConsent, listConsent, getPolicy, setPolicy, deleteSubject, stopSubjectCharges, readmitSubject, getErasureStatus, visitorDefaultRegime,
   type DefaultMode,
   offeredVisitorChoices, hashSubjectKey,
 } from './consentService.js';
@@ -432,7 +432,7 @@ export function registerConsentRoutes(deps: RouteDeps): void {
       // with no consent record still purges downstream data.
       let result: Awaited<ReturnType<typeof deleteSubject>>;
       try {
-        result = await deleteSubject(tenantId, req.params.subjectKey);
+        result = await deleteSubject(tenantId, req.params.subjectKey, { actor: callerSubject(req) ?? 'unknown' });
       } catch (err) {
         // CONS-4 / WF-CONS-1 — a tenant under LEGAL HOLD refuses erasure with a
         // 409 the operator can act on, not a 200 that reads as "erased" and not
@@ -440,9 +440,9 @@ export function registerConsentRoutes(deps: RouteDeps): void {
         if (err instanceof RetentionHoldError) {
           throw new OpenwopError(
             'legal_hold',
-            `This workspace is under legal hold (${err.reason}), so data cannot be erased. Lift the hold, then retry.`,
+            `This workspace is under legal hold (${err.reason}), so data cannot be erased. Lift the hold, then retry.${err.charges ? ` ${HELD_CHARGE_TEXT[err.charges]}` : ''}`,
             409,
-            { held: true, reason: err.reason, since: err.createdAt },
+            { held: true, reason: err.reason, since: err.createdAt, ...(err.charges ? { charges: err.charges } : {}) },
           );
         }
         throw err;
@@ -456,6 +456,18 @@ export function registerConsentRoutes(deps: RouteDeps): void {
       // ADR 1178 — the erasure answers (or records) a data-subject request.
       await completeDsarRequest({ tenantId, kind: 'erasure', subjectKey: req.params.subjectKey, channel: 'admin', ok: result.erasure.failed === 0, rows: result.erasure.rowsTouched, failed: result.erasure.failed });
       res.status(200).json({ ok: result.erasure.failed === 0, ...result });
+    } catch (err) { next(err); }
+  });
+
+  // ADR 1328 D7 — "Stop their charges". A route of its own, not an option on the DELETE
+  // above: a request that promises to delete nothing must not turn into an erasure because
+  // the hold was lifted meanwhile or an option was lost. Same authority as the erasure.
+  app.post(`${ORG}/subjects/:subjectKey/stop-charges`, async (req, res, next) => {
+    try {
+      const { tenantId } = await dsarAuthz(req, 'workspace:write');
+      await requireRegimeAdmin(req, tenantId);
+      const charges = await stopSubjectCharges(tenantId, req.params.subjectKey, { actor: callerSubject(req) ?? 'unknown' });
+      res.status(200).json({ ok: charges === 'stopped' || charges === 'none', held: true, charges, message: `Nothing was deleted. ${HELD_CHARGE_TEXT[charges]}` });
     } catch (err) { next(err); }
   });
 

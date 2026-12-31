@@ -74,8 +74,20 @@ describe('seeded page content is versioned', () => {
     expect(perItem).toEqual(['features/tutorials/seedTutorials.ts']);
   });
 
+  // ADR 1377 item 27 — an installation ships its own words in these files. A limit that is newer
+  // than them must never stop a start. Sabotage: drop it from one call, or from `putSeedLive`.
+  it('every page a seed writes keeps a long text instead of refusing it', () => {
+    const seeds = [...readdirSync(join(SRC, 'host')).filter((f) => f.endsWith('.ts')).map((f) => join('host', f)), 'features/email/demoContentMarketingSeed.ts', 'features/campaign-ops/demoAgencyOpsSeed.ts'];
+    const calls = seeds.flatMap((f) => [...readFileSync(join(SRC, f), 'utf8').matchAll(/await (?:createPage|updatePage)\([\s\S]*?\);\n/g)].map((m) => ({ f, keeps: m[0].includes("longText: 'keep'") })));
+    // Four built-in pages were written by an `updatePage` of their own; `putSeedLive` writes them now, in one call.
+    expect(calls.length).toBe(11);
+    const body = /export async function putSeedLive\([\s\S]*?\n}\n/.exec(readFileSync(join(SRC, 'host/systemSite.ts'), 'utf8'))?.[0] ?? '';
+    expect(body.match(/\b(?:createPage|updatePage)\(.*/g), 'what putSeedLive writes with').toEqual([expect.stringContaining("longText: 'keep'")]);
+    expect(calls.filter((c) => !c.keeps)).toEqual([]);
+  });
+
   it('launch blog post: content and SEED_VERSION move together', () => {
-    expect({ version: BLOG_VERSION, content: digest(seededPostContent()) }).toEqual({ version: 2, content: '5372eec15cfd5b15' });
+    expect({ version: BLOG_VERSION, content: digest(seededPostContent()) }).toEqual({ version: 3, content: 'f00ce53f96caf510' });
   });
 
   it('tutorials: each tutorial and its seedVersion move together', () => {
@@ -90,12 +102,12 @@ describe('seeded page content is versioned', () => {
       'campaign-studio-brand': { seedVersion: '1.0.0', content: 'fbcc948581f3c152' },
       'campaign-studio-briefs': { seedVersion: '1.0.0', content: '57becd7c5ee33dd3' },
       'campaign-studio-personas-and-research': { seedVersion: '1.0.0', content: '971e5dcbb90f505a' },
-      'campaign-studio-campaign-plan': { seedVersion: '1.1.0', content: '53f1f32be4871cee' },
-      'campaign-studio-campaign-create': { seedVersion: '1.1.0', content: '92ebf356abf4b280' },
+      'campaign-studio-campaign-plan': { seedVersion: '1.2.0', content: '5d9438011422f6de' },
+      'campaign-studio-campaign-create': { seedVersion: '1.2.0', content: '4645c458c34f0c2e' },
       'campaign-studio-campaign-review': { seedVersion: '1.1.0', content: '5fcad64e8afacce9' },
       'campaign-studio-campaign-launch': { seedVersion: '1.1.0', content: 'f025d39911f7e61f' },
       'campaign-studio-campaign-measure': { seedVersion: '1.0.0', content: 'e600a8a59c2a8f0b' },
-      'campaign-studio-plan-editor': { seedVersion: '1.0.0', content: 'fa69c9a9351c3560' },
+      'campaign-studio-plan-editor': { seedVersion: '1.1.0', content: '7216bcc41df8c451' },
       'campaign-studio-operations': { seedVersion: '1.0.0', content: '2f25f97d99400d04' },
       'campaign-studio-client-approvals-and-reports': { seedVersion: '1.0.0', content: '5e6a31dac070e7eb' },
       'campaign-studio-performance': { seedVersion: '1.0.0', content: '8022ac1d8435725d' },

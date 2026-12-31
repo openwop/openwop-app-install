@@ -92,7 +92,7 @@ interface Body extends ExperimentBody {
   sections: Array<{ data: Record<string, unknown> }>;
   experiment?: { experimentId: string; variant?: string; status?: string };
   pendingApproval: boolean;
-  page: { status: string; title: string } | null;
+  page: { pageId: string; status: string; title: string } | null;
   baselineKey: string;
   unattributed: { legacy: number; dropped: number };
   /** ADR 0949 P0 */
@@ -357,6 +357,8 @@ describe('public page read — consent-gated assignment seam', () => {
     expect((await owner.post(`/host/openwop-app/test/orgs/${encodeURIComponent(orgId)}/members`, { displayName: 'Vee', subject: vLogin.body.user?.userId, roles: ['viewer'] })).status).toBe(201);
     expect((await viewer.get(sw)).body.serveDefaults?.on).toBe(true);
     expect((await viewer.put(sw, { on: false })).status).toBe(403);
+    // ADR 1377: nor may a Viewer take the note about a rollback off a test.
+    expect((await viewer.post(`/host/openwop-app/experiments/orgs/${encodeURIComponent(orgId)}/experiments/${e.experimentId}/dismiss-rollback-note`)).status).toBe(403);
     expect((await anon.get(variantUrl)).body.title).toBe('V2 Title'); // none of those switched it off
 
     const off = await owner.put(sw, { on: false });
@@ -556,9 +558,9 @@ describe('promote winner — existing CMS verbs', () => {
     expect((await client().get(pub(orgId, `/pages/${slug}`))).body.title).toBe('V2 Title'); // untouched
   });
 
-  it('approval gate ON: promote lands restore + submit and reports pendingApproval honestly', async () => {
+  it('approval gate ON: promote submits the winner as a draft and reports pendingApproval honestly; the live page stays', async () => {
     const { owner, orgId, tenantId } = await ownerOrg();
-    const { pageId, v1 } = await pageWithHistory(owner, orgId);
+    const { pageId, slug, v1 } = await pageWithHistory(owner, orgId);
     const e = (await owner.post(exps(orgId, pageId), fiftyFifty(v1))).body;
     await owner.post(exps(orgId, pageId, `/${e.experimentId}/start`));
 
@@ -569,7 +571,8 @@ describe('promote winner — existing CMS verbs', () => {
       expect(promoted.body.pendingApproval).toBe(true);
       expect(promoted.body.page?.status).toBe('in_review'); // NOT live — the inbox decides
       expect(promoted.body.experiment?.status).toBe('promoted');
-      expect(await hasPendingApprovalForPage(tenantId, pageId)).toBe(true);
+      expect(await hasPendingApprovalForPage(tenantId, promoted.body.page!.pageId)).toBe(true);
+      expect((await client().get(pub(orgId, `/pages/${slug}`))).body.title).toBe('V2 Title'); // readers keep it
     } finally {
       await setToggle('cms-approval-gate', 'off');
     }

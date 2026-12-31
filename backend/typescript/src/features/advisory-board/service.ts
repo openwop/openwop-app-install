@@ -259,7 +259,7 @@ interface BoardInput {
  * a board can't carry context its author can't see); deduped + capped. The
  * convene-time resolution RBAC-filters AGAIN for the convener (defense in depth).
  */
-async function resolveContextRefs(tenantId: string, actor: string | undefined, raw: unknown): Promise<AdvisoryContextRef[]> {
+async function resolveContextRefs(tenantId: string, actor: string | undefined, raw: unknown, opts: Pick<CreateBoardOptions, 'ownStrategies'> = {}): Promise<AdvisoryContextRef[]> {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) throw new OpenwopError('validation_error', '`contextRefs` MUST be an array.', 400, { field: 'contextRefs' });
   const out: AdvisoryContextRef[] = [];
@@ -271,7 +271,8 @@ async function resolveContextRefs(tenantId: string, actor: string | undefined, r
       if (seen.has(`strategy:${strategyId}`)) continue;
       seen.add(`strategy:${strategyId}`);
       const s = await getStrategy(tenantId, strategyId);
-      if (!s || !(await canSubjectReadStrategy(tenantId, actor, s))) {
+      const own = opts.ownStrategies === true && s !== null && s.createdBy === actor;
+      if (!s || !(own || await canSubjectReadStrategy(tenantId, actor, s))) {
         throw new OpenwopError('not_found', 'Strategy not found or not readable.', 404, { strategyId });
       }
       out.push({ kind: 'strategy', strategyId });
@@ -368,6 +369,11 @@ export interface CreateBoardOptions {
    *  honest state, and the only one that does not have to be un-fabricated
    *  later. NEVER pass this from a request path. */
   allowUnacknowledgedLiving?: boolean;
+  /** ADR 0508 correction — the SEED ONLY. An example-data seeder is not a member of the
+   *  workspace it fills, so it holds no role to read with; the strategies it just wrote
+   *  itself may still be the board's context. Any other strategy keeps the read check, and
+   *  each convener is still checked on their own. NEVER pass this from a request path. */
+  ownStrategies?: boolean;
 }
 
 export async function createBoard(tenantId: string, orgId: string, actor: string, input: BoardInput, opts: CreateBoardOptions = {}): Promise<AdvisoryBoard & { disclaimer: string | null }> {
@@ -385,7 +391,7 @@ export async function createBoard(tenantId: string, orgId: string, actor: string
   assertCohortSeats(advisors, moderatorRosterId);
   const desiredHandle = input.handle === undefined ? slugify(name) : slugify(str(input.handle, 'handle', LIMITS.handle));
   const handle = await uniqueHandle(tenantId, desiredHandle);
-  const contextRefs = await resolveContextRefs(tenantId, actor, input.contextRefs);
+  const contextRefs = await resolveContextRefs(tenantId, actor, input.contextRefs, opts);
 
   const ts = now();
   const board: AdvisoryBoard = {

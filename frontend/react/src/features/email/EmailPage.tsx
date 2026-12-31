@@ -903,7 +903,7 @@ export function EmailPage(): JSX.Element {
                 onClick={() => setSuppressionsOpen((o) => !o)}
               >{suppressionsOpen ? t('suppressionsHide') : t('suppressionsShow')}</Button>
             </div>
-            {suppressionsOpen ? <SuppressionsPanel id="email-suppressions" /> : null}
+            {suppressionsOpen ? <SuppressionsPanel id="email-suppressions" orgs={orgs ?? []} /> : null}
           </div>
         </>
       </OrgSelectionState>

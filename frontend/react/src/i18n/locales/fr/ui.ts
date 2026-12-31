@@ -19,6 +19,10 @@ export const messages = {
   orgStateInlineSentence: '{{title}}. {{body}}',
   orgStateRetry: 'Réessayer',
   orgPickerLabel: 'Organisation',
+  siteNoAccessTitle: "Vous n’avez pas accès à ce site web",
+  siteNoAccessBody: "Demandez à une personne qui le gère de vous y attribuer un rôle.",
+  siteNoAccessToSites: "Ouvrir vos sites web",
+  siteNoAccessHome: "Aller à la page d’accueil",
   orgPickerGroupLabel: 'Organisations',
   orgPickerLoading: 'Chargement des organisations…',
   // CommandPalette
@@ -124,6 +128,8 @@ export const messages = {
   // ADR-1346: a plan limit was reached (Refusal)
   planLimitClients: 'Limite de clients atteinte : cet espace de travail en utilise {{used}} sur les {{limit}} de votre forfait. Changez de forfait pour en ajouter un.',
   planLimitCampaigns: 'Limite de campagnes actives atteinte : cet espace de travail en utilise {{used}} sur les {{limit}} de votre forfait. Terminez ou archivez une campagne, ou changez de forfait.',
+  planLimitContacts: 'Limite de contacts atteinte : cet espace de travail en utilise {{used}} sur les {{limit}} de votre forfait. Supprimez ou fusionnez des contacts, ou changez de forfait.',
+  planOverContacts: 'Cet espace de travail a {{used}} contacts et votre forfait en comprend {{limit}}. Les contacts issus des formulaires, du chat et des réservations sont toujours enregistrés, mais ni les personnes ni les workflows ne peuvent en ajouter ou en importer.',
   planLimitOther: 'Limite du forfait atteinte : cet espace de travail utilise {{used}} sur {{limit}}. Changez de forfait pour en ajouter.',
   planLimitLink: 'Voir votre forfait',
 } as const;

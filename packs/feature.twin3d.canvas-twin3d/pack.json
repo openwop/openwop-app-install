@@ -1,0 +1,23 @@
+{
+  "name": "feature.twin3d.canvas-twin3d",
+  "version": "0.1.0",
+  "kind": "artifact-type",
+  "description": "ADR 1251: declares the `community.openflow3d.canvas.twin3d` artifact type, a 3D material-flow digital twin. The payload is openflow3d's own twin artifact (an openflow3d scenario plus optional view settings and embedded GLB models), validated against openflow3d's published schema/twin-artifact-v1.json, vendored by scripts/vendor-openflow3d-twin.mjs from the openflow3d commit pinned in vendor.openwop.openflow3d-twin3d-viewer/openflow3d.json. Pure data: no frontend code; the vendor.openwop.openflow3d-twin3d-viewer frontend-plugin pack renders it in a sandboxed frame.",
+  "author": "openflow3d",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/davidscotttufts/openflow3d",
+  "artifactTypes": [
+    {
+      "artifactTypeId": "community.openflow3d.canvas.twin3d",
+      "schemaRef": "schemas/openflow3d-twin-artifact-v1.json",
+      "schemaVersion": 1,
+      "displayName": "3D twin",
+      "exportFormats": [
+        "json"
+      ]
+    }
+  ],
+  "engines": {
+    "openwop": ">=1.1.0 <2.0.0"
+  }
+}

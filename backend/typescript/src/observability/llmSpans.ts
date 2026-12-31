@@ -14,8 +14,9 @@ import { trace, SpanStatusCode, type Span } from '@opentelemetry/api';
  *  dropped. Keep this list TIGHT — adding a content-bearing key is a leak. */
 const SAFE_KEYS: ReadonlySet<string> = new Set([
   'provider', 'model', 'inputTokens', 'outputTokens', 'totalTokens',
-  'cacheHit', 'latencyMs', 'toolName', 'turnIndex', 'finishReason', 'streamed',
+  'latencyMs', 'toolName', 'turnIndex', 'finishReason', 'streamed',
   // ADR 0148 A2 — Anthropic prompt-cache token split (integer counts, no content).
+  // No `cacheHit`: on the wire it means "no provider call was made", which a dispatch span never is.
   'cachedReadTokens', 'cacheWriteTokens',
 ]);
 

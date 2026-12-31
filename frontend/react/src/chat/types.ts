@@ -444,6 +444,9 @@ export interface ChatMessage {
      *  `openwop-app.conversation.context-budgeted` count). Stamped at merge time
      *  like `degradedBlocks`. */
     contextOmittedTurns?: number;
+    /** Issue 7729 — while the provider is limiting requests, when (epoch ms) the
+     *  server asks again. Set on the in-flight bubble and shown only while it streams. */
+    providerWaitUntil?: number;
     /** The model the PROVIDER said served this reply, beside the one asked for (the
      *  `openwop-app.conversation.model-served` event). Stamped at merge time. */
     servedModel?: { requested: string; reported: string };

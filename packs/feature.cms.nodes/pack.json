@@ -1,6 +1,6 @@
 {
   "name": "feature.cms.nodes",
-  "version": "1.11.0",
+  "version": "1.12.1",
   "description": "CMS feature node pack: workflow nodes over the `ctx.features.cms` surface. Reads (role:action, outputs recorded): `get-page` (published, resolved for a locale), `list-pages` (published), `get-draft-page` (raw sections) and `find-pages` (any status, by tag, age or translation state). Writers (role:side-effect, ADR 0668 D5 / ADR 0948 P1 / ADR 1369 D1): `create-draft-page`, `store-draft-pages`, `open-live-draft`, `add-section`, `update-section-draft`, `set-page-seo` and `submit-page` write drafts or queue the human review and are replay-SERVED. `translate-section` calls the model, so it is held back from the served set and re-executes on replay by design (RFC 0041 §B). A node can draft and submit but NEVER publish. A refusal is a node failure with the reason as its code. Full text: README.md.",
   "author": "OpenWOP App",
   "license": "Apache-2.0",
@@ -207,7 +207,23 @@
       "typeId": "feature.cms.nodes.store-draft-pages",
       "version": "1.0.0",
       "label": "CMS Store Draft Pages",
-      "description": "Stores the pages of write-pages as DRAFT pages. Nothing goes live. Page ids come from the run, so a second delivery makes no second page. Inputs: orgId, pages, leftOut. Output: { changes: [{ pageId, draftId, title, reason }], leftOut, pageIds }. Fails when no page could be stored.",
+      "description": "Stores the pages of write-pages as DRAFT pages. Nothing goes live. Page ids come from the run, so a second delivery makes no second page. Inputs: orgId, pages, leftOut. Output: { changes: [{ pageId, draftId, title, reason }], leftOut, toCheck: [{ pageId, title, longTexts: [{ field, length, max }], itemsLeftOut: [{ sectionId?, field, count, max }] }], pageIds }. `toCheck` names the texts that are longer than their field holds (kept whole) and the list items there was no room for. Fails when no page could be stored.",
+      "category": "integration",
+      "role": "side-effect"
+    },
+    {
+      "typeId": "feature.cms.nodes.simulate-visitors",
+      "version": "1.0.0",
+      "label": "CMS Simulate Visitors",
+      "description": "Lets AI play named kinds of visitor who each try one task on a page as it is now, a draft too, and say where they stop. A simulation, never a visit: it reads the page, opens at most three of the site's pages for each visitor, and sends no form. It stores nothing: wire `tries`, `version` and `task` into store-simulated-visits. Inputs: orgId, pageId, task, visitors (list, at most 5), language (optional code such as pt-BR: what the reasons are written in). Output: { tries: [{ played, outcome: done|stopped|left|limited|failed, pages, reason, section, quote?, wouldUse?, leavesTo?, cut?, pageLimit?, linkLimit? }], version, task }. Each visitor reads what their own screen shows. `left`: the visitor followed a link to another website. `limited`: a page was too long to read whole, or the visitor wanted a fourth page or a link that cannot be read here, so the try is neither a success nor a failure. Fails when no visitor gave a usable answer, and before any AI is used when the workspace reached its number of tries for the hour.",
+      "category": "integration",
+      "role": "side-effect"
+    },
+    {
+      "typeId": "feature.cms.nodes.store-simulated-visits",
+      "version": "1.0.0",
+      "label": "CMS Store Simulated Visits",
+      "description": "Keeps what simulate-visitors found beside its page, marked as simulated and apart from the visitor figures (ctx.features.cms.keepSimulatedVisit). Inputs: orgId, pageId, task, version, tries. Output: { stored, visitId }. The id comes from the run, so a second delivery stores nothing new.",
       "category": "integration",
       "role": "side-effect"
     }

@@ -7,9 +7,9 @@
 
 import type { Request } from 'express';
 import { OpenwopError } from '../types.js';
-import { tenantOf, callerSubject, personalTenantOf, isPersonalTenantId } from './requestSubject.js';
+import { tenantOf, callerSubject, personalTenantOf, isAnonTenantId, isPersonalTenantId } from './requestSubject.js';
 import { credentialAuthority, keyDeclarationPermits, tenantOwnerScopes } from './protocolAuthorization.js';
-import { assertTenantScope, runOrgScopeSubject } from './accessControlService.js';
+import { assertTenantScope, isPersonalWorkspaceOwner, runOrgScopeSubject } from './accessControlService.js';
 import { hostExtStorage } from './hostExtPersistence.js';
 import { isConfiguredOperatorIssuerFor } from './delegatedSubject.js';
 
@@ -145,10 +145,9 @@ async function requireWorkflowScope(req: Request, scope: 'workspace:read' | 'wor
   if (req.principal?.auth?.kind === 'api-key') {
     // An `owk_` key: its DECLARED scopes bound it, and its ISSUER is the subject.
     if (!keyDeclarationPermits(req.principal.auth.scopes, scope)) return refuse();
-    // The key is pinned at mint to its issuer's ACTIVE tenant, and a personal
-    // tenant is single-principal by construction (`isPersonalTenantId`), so a key
-    // living in one was minted by that workspace's implicit owner.
-    if (isPersonalTenantId(tenantId)) return;
+    // In a personal workspace the owner needs no member row; a key made by another
+    // member is answered by that member's role below (ADR 0508 correction).
+    if (isAnonTenantId(tenantId) || await isPersonalWorkspaceOwner(tenantId, authority.subject)) return;
   }
   await assertTenantScope(tenantId, authority.subject, scope, {
     ...(personalTenant !== undefined ? { personalTenant } : {}),

@@ -202,9 +202,9 @@
       "digest": "c7602d4a8b2c1506611cd0bbe5a8f7264f8e706f6fac652b441f887cc4fed846"
     },
     "core.openwop.hitl": {
-      "version": "1.0.1",
+      "version": "2.0.0",
       "files": 13,
-      "digest": "eca8d095e675b1b42bae9b81d4d146ac2350c43dcdd0e1ef585fb9d2c9135223"
+      "digest": "816ede2b7547991a1bf0a895d2f8fa0e24aa9fa70cfdb17228a373843eb736db"
     },
     "core.openwop.http": {
       "version": "2.1.3",
@@ -377,9 +377,9 @@
       "digest": "ab9c90185997b9c01f593800f365f95269a18cba5fc77c45efb16c2a2e9e8ac5"
     },
     "feature.cms.nodes": {
-      "version": "1.11.0",
+      "version": "1.12.1",
       "files": 3,
-      "digest": "0b681166bf7cb01e85936c72992ad9340c0087dd14a4b0b87809349697b57b9c"
+      "digest": "f1d50773c68705ff775f9113cf372e272de8155651b06386e4d90ba3cc52a6aa"
     },
     "feature.code-exec.nodes": {
       "version": "1.2.0",
@@ -387,9 +387,9 @@
       "digest": "4b8229872f6e9c2528a7dc60a038d9bb986efe02360ef1099174532ac6180653"
     },
     "feature.comments.nodes": {
-      "version": "1.2.1",
+      "version": "1.2.2",
       "files": 2,
-      "digest": "9f67bbd887f3845e0727df9d09d1b0a509d7f516b9a363a0b13d6b5b271f2641"
+      "digest": "b4e2ba455242858f52d9c5787adbbc3978ed253f5db35228ca198be1c6e46235"
     },
     "feature.commerce-connect.nodes": {
       "version": "1.0.2",
@@ -492,9 +492,9 @@
       "digest": "cf3378ee4e39bf9c2eb9d47088ec498fec1ffd2d52bd0d809acf346b4fbe075b"
     },
     "feature.funnels.nodes": {
-      "version": "1.6.2",
-      "files": 2,
-      "digest": "bb0a72dea0ef21ecae8b337c196336e8820ec95613ee3b5ec7a17cb68d0f3a3c"
+      "version": "1.7.0",
+      "files": 3,
+      "digest": "20fba021094d6a492d329f2f91749c64b4222a418ee1d824729cb5e9b7ab83fe"
     },
     "feature.insights-suite.nodes": {
       "version": "1.3.0",
@@ -610,6 +610,16 @@
       "version": "1.2.2",
       "files": 3,
       "digest": "152bfe215feaf17cb2295a1782377d8a67d54b3dbf30e4b5785f77252d4f7733"
+    },
+    "feature.twin3d.canvas-twin3d": {
+      "version": "0.1.0",
+      "files": 2,
+      "digest": "eb40ac2a8c25a820654e790a83757228ea76915fd72fe3a3876ed03c21d92f84"
+    },
+    "feature.twin3d.nodes": {
+      "version": "0.1.0",
+      "files": 3,
+      "digest": "772325c3ced675ec2b1aba3eb2841d3ccb3d8a23ef7da939489ed08aa1b9ff40"
     },
     "feature.users.nodes": {
       "version": "1.0.2",
@@ -732,9 +742,9 @@
       "digest": "6deffac3e07b02b0888c4bfaf6adc210ab1cf76718556a05c8bad2a1b3243ab8"
     },
     "vendor.myndhyve.entities": {
-      "version": "1.0.2",
+      "version": "1.0.3",
       "files": 19,
-      "digest": "9420daaf657bc142b5a065a44e2545f9caafd70280c6d702c9dc7214620e7258"
+      "digest": "47ee77cffb3463cc168d56e95441c7d1880ddf857bc2ff96096d3e865f04bb11"
     },
     "vendor.myndhyve.kanban": {
       "version": "2.0.0",
@@ -887,9 +897,9 @@
       "digest": "13d71f32cba9cb017dec19285945a536a6076eb20ecdf667382c812e9416e72d"
     },
     "vendor.openwop-app.cms.agents": {
-      "version": "1.4.0",
+      "version": "1.5.0",
       "files": 3,
-      "digest": "9f8d447928bf4e92e71f7dccb276d4b81c2f5f1e10d0c8de941ae7d509de0e71"
+      "digest": "8862a50b594a43b0c5f3656929e20cc7318ce08830861eeb2d7f67b7df3e0075"
     },
     "vendor.openwop-app.code-exec.agents": {
       "version": "1.0.1",
@@ -897,9 +907,9 @@
       "digest": "cb65eedf105001e258913db1fdfb32f5966fa0d92675e57bdc57bf0cbb02ca4c"
     },
     "vendor.openwop-app.comments.agents": {
-      "version": "1.0.5",
+      "version": "1.0.6",
       "files": 2,
-      "digest": "ae81e3a78a9e74209dbf77690c74ab5a0a814a4be5df2ce0372c085239a7d1ff"
+      "digest": "20f67906644dfbbba812e62af0695624cd4c68393a5467ba489cbb5079ecedba"
     },
     "vendor.openwop-app.commerce.agents": {
       "version": "1.2.2",
@@ -1075,6 +1085,11 @@
       "version": "1.1.0",
       "files": 1,
       "digest": "ed03cf7d677e45aa6ef66492cd4a7cfcadc23adc25d0312806b51ff90a5abae7"
+    },
+    "vendor.openwop.openflow3d-twin3d-viewer": {
+      "version": "0.1.0",
+      "files": 5,
+      "digest": "c44fd789cc459abb1cb2d23df6e07e7b0c7c1029fa9eade9399c916a65a1f106"
     },
     "vendor.openwop.trusted-demo": {
       "version": "1.0.0",

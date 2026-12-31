@@ -425,3 +425,17 @@ export async function problemSummary(tenantId: string, orgId: string, days = 30,
   }
   return [...by.values()].sort((a, b) => b.lastSeen.localeCompare(a.lastSeen));
 }
+
+/** ADR 1227 P5 (PRV-7) — one export page of the event definitions, through the tenant index with
+ *  the tenant re-checked on every row. Read only. */
+export async function exportEventDefinitionsPage(tenantId: string, after: string | undefined, limit: number): Promise<{ items: EventDefinition[]; lastId?: string }> {
+  const got = await defs.listForTenantIndexedPage(tenantId, { limit, ...(after !== undefined ? { afterId: after } : {}) });
+  return { items: got.items.filter((r) => r.tenantId === tenantId), ...(got.lastId ? { lastId: got.lastId } : {}) };
+}
+
+/** ADR 1227 P5 (PRV-7) — one export page of the per-org event-list settings, through the tenant index with
+ *  the tenant re-checked on every row. Read only. */
+export async function exportDefinitionSettingsPage(tenantId: string, after: string | undefined, limit: number): Promise<{ items: DefinitionSettings[]; lastId?: string }> {
+  const got = await settings.listForTenantIndexedPage(tenantId, { limit, ...(after !== undefined ? { afterId: after } : {}) });
+  return { items: got.items.filter((r) => r.tenantId === tenantId), ...(got.lastId ? { lastId: got.lastId } : {}) };
+}

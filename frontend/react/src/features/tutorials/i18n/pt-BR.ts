@@ -43,6 +43,7 @@ export const messages = {
   hintLede: 'Primeira vez? Existe um tutorial para isto: {{title}}.',
   hintCta: 'Me ensine isto',
   hintDismiss: 'Dispensar',
+  hintMore: 'Mais para esta página',
 
   // §4.5 collection kit — filtragem do catálogo de tutoriais
   filterGroup: 'Filtrar tutoriais',

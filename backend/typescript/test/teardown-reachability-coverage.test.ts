@@ -258,6 +258,7 @@ const HOST_RESIDUAL_CLASSIFICATION: Record<string, { bucket: Bucket; reason: str
   'cms:page': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type Page carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'cms:pageexperiment': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type PageExperiment carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'cms:releasetimer': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type ReleaseTimer carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
+  'cms:rollback-held': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type HeldRollback carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'cms:sharedsection': { bucket: 'REACHABLE_ROW_TENANTID', reason: 'row type SharedSection carries a top-level tenantId field → jsonTenantId reaches it on purgeTenantRows' },
   'commerce-connect:webhook-event': { bucket: 'EXEMPT', reason: 'Stripe Connect event dedup marker keyed by event id; global idempotency, no subject data' },
   'commerce:catalog-index-day': { bucket: 'EXEMPT', reason: 'ADR 1110: host-global UTC-day lease for the catalog-index drift repair ({k, day}); no tenant dimension, no subject data' },

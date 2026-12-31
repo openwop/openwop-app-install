@@ -61,7 +61,8 @@ export interface KernelAdapter<T> {
   create(v: T): Promise<void>;
   /** Byte-identical CAS over the stored `ext.<domain>` (merge / money-path safety). */
   cas(expected: T, next: T): Promise<boolean>;
-  delete(tenantId: string, id: string): Promise<void>;
+  /** With `matches`, deletes only the row it accepts, as read. False when nothing was deleted. */
+  delete(tenantId: string, id: string, matches?: (current: T) => boolean): Promise<boolean>;
   __clear(): Promise<void>;
   /** Idempotent legacy→kernel move, id-preserving. `overwriteIfNewer` turns it
    *  into the straggler re-sweep (updatedAt-newer-wins); default is
@@ -115,8 +116,8 @@ export function makeKernelAdapter<T>(cfg: KernelAdapterConfig<T>): KernelAdapter
       });
       return rec !== null;
     },
-    async delete(tenantId, id) {
-      await deleteSystemEntity({ tenantId, typeName, entityId: id });
+    delete(tenantId, id, matches) {
+      return deleteSystemEntity({ tenantId, typeName, entityId: id, ...(matches ? { matches: (rec) => matches(fromKernel(rec)) } : {}) });
     },
     async __clear() {
       await __clearSystemEntities(typeName);

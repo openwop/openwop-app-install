@@ -42,7 +42,7 @@ async function jf<T>(path: string, init: RequestInit = {}): Promise<{ status: nu
   return { status: res.status, body: (await res.json().catch(() => undefined)) as T };
 }
 const probe = (tenant: string, cachePrefixId: string) =>
-  jf<{ cacheReadTokens: number; cacheWriteTokens: number; inputTokens: number; outputTokens: number; cacheHit: boolean }>(
+  jf<{ cacheReadTokens: number; cacheWriteTokens: number; inputTokens: number; outputTokens: number }>(
     '/host/sample/aiProviders/prefix-cache-probe',
     { method: 'POST', body: JSON.stringify({ tenant, cachePrefixId }) },
   );
@@ -59,6 +59,7 @@ describe('RFC 0116 — prefix-cache-probe seam witness (two tenants over HTTP)',
 
     const a2 = await probe('tenant-A', 'shared');
     expect(a2.body.cacheReadTokens).toBeGreaterThan(0); // hit
+    expect(a2.body, 'prefix reuse is a billed call, not a response-cache hit').not.toHaveProperty('cacheHit');
 
     const b1 = await probe('tenant-B', 'shared'); // SAME cachePrefixId, different tenant
     expect(b1.body.cacheReadTokens).toBe(0); // cross-tenant structural MISS (the MUST)

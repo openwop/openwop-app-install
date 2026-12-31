@@ -124,6 +124,12 @@ export async function listPosts(tenantId: string, orgId: string, filter: { statu
     .sort((a, b) => (a.scheduledFor ?? a.createdAt).localeCompare(b.scheduledFor ?? b.createdAt));
 }
 
+/** ADR-1302 — every post of a tenant with a scheduled time (the campaign calendar). The
+ *  caller filters by client access. */
+export async function listScheduledPosts(tenantId: string): Promise<Array<{ post: SocialPost; at: string }>> {
+  return (await posts.listForTenantIndexed(tenantId)).flatMap((post) => (post.scheduledFor ? [{ post, at: post.scheduledFor }] : []));
+}
+
 // ── Writes ───────────────────────────────────────────────────────────────────
 
 export interface DraftInput {
@@ -167,7 +173,7 @@ export async function createDraft(tenantId: string, orgId: string, input: DraftI
 }
 
 /** States a person may still edit. Once publishing starts the post is the platform's. */
-const EDITABLE: readonly SocialPostStatus[] = ['draft', 'pending_approval', 'scheduled', 'failed'];
+export const EDITABLE: readonly SocialPostStatus[] = ['draft', 'pending_approval', 'scheduled', 'failed'];
 
 /**
  * Edit a post. A change to what would be posted voids the approval and returns
@@ -275,4 +281,13 @@ export async function eraseSocialPostSubjects(tenantId: string, forms: ReadonlyS
  *  over the same index and tenant check. Read only. */
 export async function listPostsForSubjectExport(tenantId: string): Promise<SocialPost[]> {
   return (await posts.listForTenantIndexed(tenantId)).filter((p) => p.tenantId === tenantId);
+}
+
+/** ADR 1227 P5 (PRV-7) — the social-publishing business export: every post of the
+ *  workspace, across its orgs. Keys begin with the tenant id and tenant ids can
+ *  contain colons, so each row's tenant is re-checked. A post holds a connection id,
+ *  never a credential. Read only. */
+export async function exportSocialPosts(tenantId: string): Promise<{ posts: SocialPost[] }> {
+  if (!tenantId) return { posts: [] };
+  return { posts: (await posts.listByPrefix(`${tenantId}::`)).filter((p) => p.tenantId === tenantId) };
 }

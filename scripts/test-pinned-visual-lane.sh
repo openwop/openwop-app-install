@@ -149,6 +149,17 @@ echo "B. lane finder"
 WANT="$(node -e "process.stdout.write(require('$ROOT/frontend/react/e2e/pinned-browser.json').browserVersion)")"
 REF="$(node -e "const j=require('$ROOT/frontend/react/e2e/pinned-browser.json');process.stdout.write(j.image.split(':')[0]+'@'+j.digest)")"
 BIN="$T/bin"; NODEONLY="$T/nodeonly"; mkdir -p "$BIN" "$NODEONLY"
+# The system dirs the sandboxes keep on PATH. Where they hold a real docker (a
+# Linux gate VM has /usr/bin/docker), "no Docker" would find it, so mirror the
+# dirs without it.
+SYSPATH=/usr/bin:/bin:/usr/sbin
+if [ -e /usr/bin/docker ] || [ -e /bin/docker ] || [ -e /usr/sbin/docker ]; then
+  SYS="$T/sys"; mkdir -p "$SYS"
+  for d in /usr/sbin /bin /usr/bin; do
+    for f in "$d"/*; do case "${f##*/}" in docker|docker-*) continue ;; esac; ln -sfn "$f" "$SYS/${f##*/}" 2>/dev/null || true; done
+  done
+  SYSPATH="$SYS"
+fi
 ln -s "$(command -v node)" "$NODEONLY/node"; ln -s "$(command -v node)" "$BIN/node"
 CALLS="$T/docker-calls"
 cat >"$BIN/docker" <<'EOF'
@@ -177,7 +188,7 @@ chmod +x "$BIN/docker" "$T/probe"
 ALLCALLS="$T/docker-calls-all"; : >"$ALLCALLS"
 export CALLS ALLCALLS STUB_WANT="$WANT"
 resolve() { # runs pinned_lane_resolve in a clean subshell; prints WS|HOW|BLOCKED
-  ( unset OPENWOP_E2E_PINNED_WS; PATH="$1:/usr/bin:/bin:/usr/sbin"; shift
+  ( unset OPENWOP_E2E_PINNED_WS; PATH="$1:$SYSPATH"; shift
     export OPENWOP_E2E_PINNED_START_TIMEOUT_S=2 "$@" OPENWOP_PINNED_PROBE="$T/probe" OPENWOP_GATE_PORT_DIR="$T/ports" OPENWOP_E2E_PINNED_POLL_S=1
     . "$ROOT/scripts/lib/pinned-lane.sh"
     rc=0; pinned_lane_resolve "$ROOT" 2>/dev/null || rc=$?
@@ -244,7 +255,7 @@ grep -q 'exit "\$e2e_rc"' <<<"$TAIL" || { echo "test-pinned-visual-lane: the e2e
 expect "both Playwright passes receive the lane's endpoint and hold-out list" \
   '[ "$(grep -c "OPENWOP_E2E_PINNED_WS=\"\$e2e_visual_ws\"" "$CI")" = 2 ] && [ "$(grep -c "OPENWOP_E2E_IGNORE=\"\$e2e_visual_ignore\"" "$CI")" = 2 ]'
 runblock() { # PATH-dir env… → prints ws|ignore|blocked|outcome ; stdout+stderr of the block in $T/blk
-  ( unset OPENWOP_E2E_PINNED_WS OPENWOP_CI_E2E_VISUAL; PATH="$1:/usr/bin:/bin:/usr/sbin"; shift
+  ( unset OPENWOP_E2E_PINNED_WS OPENWOP_CI_E2E_VISUAL; PATH="$1:$SYSPATH"; shift
     export OPENWOP_E2E_PINNED_START_TIMEOUT_S=2 "$@" OPENWOP_PINNED_PROBE="$T/probe" OPENWOP_GATE_PORT_DIR="$T/ports" OPENWOP_E2E_PINNED_POLL_S=1
     skip() { printf '↷ skipped %s\n' "$*"; }
     eval "$BLOCK" >"$T/blk" 2>&1

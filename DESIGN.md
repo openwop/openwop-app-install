@@ -87,7 +87,7 @@ the alias. A brand sets `--app-text-body` to restyle the app and leave the publi
 alone, or `--text-body` to move both. App rules keep naming the shared token; do not
 write `var(--app-*)` in a rule, and never in an `.fp-*` rule.
 
-Nine app values that had no token now have a brand-facing alias. Each is unset
+Eleven app values that had no token now have a brand-facing alias. Each is unset
 (`initial`) on `:root`. App rules read the base token (the same name without `app-`)
 with today's value as the fallback, and the base token is defined only in the
 shell-scope block above, from the alias. Unset, nothing changes; set, the app changes
@@ -100,6 +100,7 @@ and the public site, whose rules never see a base token, does not.
 | `--app-chip-radius` | `999px` | `.chip` |
 | `--app-focus-ring-color` · `--app-focus-ring-width` · `--app-focus-ring-offset` | `--clay-text` · `2px` · `2px` | the global ring and the 13 app rings that drew exactly `2px solid var(--clay-text)` at `2px`; the bold-focus pref (`data-focus-style="bold"`) draws it 1px thicker |
 | `--app-control-height` | `36px` | rail links, the chat header buttons, the chat input, the quick-ask input, the dashboard ask chips, the first-run skip |
+| `--app-footer-font` · `--app-footer-case` | the mono · `uppercase` | the signed-in app's footer line (`appFooterText`) |
 
 Rules for a brand:
 

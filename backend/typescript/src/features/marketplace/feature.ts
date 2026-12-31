@@ -19,6 +19,8 @@
  */
 
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportMarketplaceData } from './exportData.js';
 import { registerMarketplaceRoutes } from './routes.js';
 import { buildMarketplaceSurface } from './surface.js';
 import { registerMarketplaceAgentTools } from './agentTools.js';
@@ -27,6 +29,7 @@ import { registerMarketplaceErasure } from './erasure.js';
 export const marketplaceFeature: BackendFeature = {
   id: 'marketplace',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('marketplace', exportMarketplaceData); // ADR 1227 P5
     registerMarketplaceRoutes(deps);
     // CFP-1 — the Marketplace Recommender agent's real search tool. Process-wide
     // + inert until the pack allowlists the id; per-tenant toggle honesty lives

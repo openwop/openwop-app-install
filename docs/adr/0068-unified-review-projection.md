@@ -176,3 +176,31 @@ Deferred: wiring `<ReviewInboxPanel>` into the chat nav shell, notification deep
 
 Tests: `backend/test/reviews-route.test.ts` (list both sources, 404 no-existence-leak, unified interrupt resolve + stale 409, 422 action-not-offered) + 38 approval-regression; `frontend ReviewCard.test.tsx` (source-derived actions, dispatch+note, read-only-when-resolved, requiresValue empty-object).
 
+## Correction (2026-12-23) — who reads what an interrupt says (#4543)
+
+"Tenant isolation via `run.tenantId===ctx.tenantId`" let every member read the prompt,
+options and draft of every waiting step in the workspace. An interrupt's `data` now goes to
+the people who may act on it, the run's owner and the workspace's admins. Everyone else sees
+its kind, title and status, and which verbs it takes.
+
+- **One decision:** `mayReadInterruptData` (`host/interruptAuthority.ts`), for the inbox, one
+  card, `GET …/runs/{runId}/interrupts` and the run snapshot. It is the run-payload rule
+  (`host/runPayloadAccess.ts`), or `decideStanding` plus the `approvals:respond` scope the
+  resolve routes require.
+- **One "may decide":** `decideStanding` is what the resolve routes refuse by and what
+  `canDecide` shows. It counts an override-scope holder on a quorum gate (they may read it;
+  `canDecide` stays false, because no card offers an override), a run grant (ADR 0975 D1),
+  and an env key, which decides an open quorum gate by naming a voter.
+- **The saved preview follows the gate.** The executor saves every gate's input as an artifact
+  (`role: 'gate-preview'`, on every row since the store began). Opening, listing, its
+  revisions, a canvas seeded from it and an agent tool ask `mayReadGatePreview`. A preview
+  that is itself an image or file is in the media library and follows that library's rule.
+- **The token follows the data**, because `GET /interrupts/{token}` answers with it. On a gate
+  that names its approvers, an Editor it does not name is no longer handed one. They could not
+  decide with it (ADR 0899 D1).
+- **A question any member may answer** (a clarification that names nobody) is still shown to
+  every member who holds that scope.
+- **Notifications:** a request goes to the named approvers, or for an open gate to the
+  workspace's owner and admins, so it keeps its prompt. An autonomy gate's escalation goes to a
+  role its policy names; a contact there who may not read the gate gets its title.
+- **Not changed:** approval-source cards, which `approvalVisible` decides.

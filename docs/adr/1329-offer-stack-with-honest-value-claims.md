@@ -159,7 +159,25 @@ stricter than the common ones, and `showSavings` is off.
 - A price counts as on sale only if no variant has a different price of its own.
 - Hiding a product at any point in the 30 days before a reduction removes that "was" claim.
 - If an older build changes a price without recording it, the record starts again at the next save.
-- **A "was" price stops showing 30 days after the reduction** (P2). This is the default until the owner answers question 9.
+- **A "was" price stops showing 30 days after the reduction** (P2). Decided by the owner on 2026-12-28 (question 9): at most
+  30 days, and the shop is told the end date in advance.
+
+### "Was" prices and coupon codes (owner decisions, 2026-12-28)
+
+Not built. P2 must do both.
+
+- **End date (question 9).** A "was" price shows for at most 30 days after the reduction. The editor shows the shop the
+  date it will stop, from the day it starts.
+- **Coupon codes (question 12).** A code open to everyone counts as a lower price, like a sale. A private or personal code
+  does not. Shops mark each code public or private, and an unmarked code counts as public. So existing codes count until
+  someone marks them.
+- **What the record needs.** A coupon has only an `active` switch: no start or end, and no note of when it was switched.
+  P2 must record when a public code is switched on and off, and count creating, deleting and re-marking a code as such a
+  change. A period in which a public code was active is treated like a promotion period in the rules below, for every
+  product, because a coupon applies to the whole order.
+- **Defaults this ADR chooses.** Marking a code private works from that moment; earlier periods still count. For a code
+  that existed before recording began, the past is unknown, so there is no claim until the record covers the days needed.
+- **Outside step.** Shops that sell to consumers in the EU or the UK need a lawyer to check both rules.
 
 ### Promotions and stock (pre-review of PR #7319, 2026-12-22)
 
@@ -174,6 +192,9 @@ could apply.
 
 P2 must write this record as promotions are created, edited, paused and deleted, because the promotion rows are mutable
 and cannot prove the past. Until then no claim can show.
+
+**Replaced 2026-12-28:** the coupon sentence in the limits below no longer holds. A public code does count as a lower
+price; see "Was" prices and coupon codes above.
 
 Known limits: "on sale" means publicly listed at that price, not in stock, so days sold out count. A coupon code is not
 treated as a lower price (owner question 12).

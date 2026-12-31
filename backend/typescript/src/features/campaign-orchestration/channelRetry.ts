@@ -18,6 +18,10 @@
  * - The route has already checked the caller can edit the client's work and
  *   start runs there; this function checks the campaign and the channel.
  *
+ * An APPROVED channel can be run again too, but only when its draft is out of date
+ * (ADR 1274 D3 correction 2026-12-28; `channelRedraft` is the bar). What the first
+ * approval created (a page, a document, a paused ad campaign) stays as it is.
+ *
  * Refusals are typed and change nothing. A run that fails to start gives the
  * claim back, so the channel reads as ended again and can be retried.
  */
@@ -30,7 +34,7 @@ import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
 import { CAMPAIGN_RUN_TAG_KEY, stampCampaignRun } from './campaignRunTag.js';
 import { claimChannelRetry, claimChannelStart, releaseChannelRetry, releaseChannelStart } from './campaignService.js';
-import { channelOutcomesUnknown, channelRunEnd } from './progress.js';
+import { channelOutcomesUnknown, channelRedraft, channelRunEnd } from './progress.js';
 import type { CampaignChannel, MarketingCampaign } from './types.js';
 import { getBrief } from '../campaign-brief/briefService.js';
 import { channelLabelOptions, parseChannelLabels, type ChannelLabelOptions, type ChannelLabels } from '../campaign-brief/channelLabels.js';
@@ -93,7 +97,7 @@ export const channelWorkflowId = (channel: CampaignChannel): string => `campaign
 export const CHANNEL_REFINE_OPS = ['simplify', 'shorten', 'more-technical', 'add-urgency', 'add-proof', 'change-angle'] as const;
 export type ChannelRefineOp = (typeof CHANNEL_REFINE_OPS)[number];
 
-export interface ChannelRetryResult { runId: string; campaignId: string; channel: CampaignChannel; replaced: { runId: string; how: 'rejected' | 'stopped' } }
+export interface ChannelRetryResult { runId: string; campaignId: string; channel: CampaignChannel; replaced: { runId: string; how: 'rejected' | 'stopped' | 'out-of-date' } }
 
 /** ADR 1347 D10 — the item a "more like this" retry works from, by the path the review
  *  panel lists it under. The item itself is read here, from the ended run. */
@@ -116,9 +120,11 @@ export async function retryChannel(
   const labels = input.labels ? await parseCampaignLabels(tenantId, campaign, input.labels) : {};
   if (input.refineOp && input.moreLikeThis) throw refuse('Ask for one change at a time: more like an item, or a refine operation.', 422, 'one_change_at_a_time');
   const prior = campaign.channelState?.[channel];
-  const ended = await channelRunEnd(campaign, channel);
+  // "More like this" works from a draft that was not approved, so it never redrafts one that was.
+  const ended = await channelRunEnd(campaign, channel)
+    ?? (input.moreLikeThis ? null : await channelRedraft(campaign, channel, await getBrief(tenantId, campaign.briefId)));
   if (!ended || !prior) {
-    throw refuse('This channel has no ended run to retry. It is still running, was approved, or has not been run.', 409, 'not_retryable', { channel, ...(prior ? { state: prior.state } : {}) });
+    throw refuse('This channel has no ended run to retry. It is still running, was approved and is up to date, or has not been run.', 409, 'not_retryable', { channel, ...(prior ? { state: prior.state } : {}) });
   }
   // ADR 1347 D10 — "more like this" works from ONE item of the ENDED run's draft, read
   // here from what that run recorded, never from the request. An item a person

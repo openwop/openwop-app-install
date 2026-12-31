@@ -87,6 +87,7 @@
 .u-maxw-640 { max-width: 640px; }
 .u-maxw-720 { max-width: 720px; }
 .u-minw-220 { min-width: 220px; }
+.u-hit-target { min-block-size: var(--hit-target); min-inline-size: var(--hit-target); }
 .u-w-4r { width: 4rem; }
 .u-w-4-5r { width: 4.5rem; }
 .u-w-40p { width: 40%; }

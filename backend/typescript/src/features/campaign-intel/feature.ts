@@ -11,6 +11,8 @@
  */
 
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportCampaignIntelData } from './exportData.js';
 import { registerCampaignIntelRoutes } from './routes.js';
 import { buildCampaignIntelSurface, CAMPAIGN_INTEL_SURFACE_POLICY } from './surface.js';
 import { registerCampaignIntelAgentTools } from './agentTools.js';
@@ -26,6 +28,7 @@ import { MULTI_TOUCH_TOGGLE } from './attributionSettings.js';
 export const campaignIntelFeature: BackendFeature = {
   id: 'campaign-intel',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('campaign-intel', exportCampaignIntelData); // ADR 1227 P5
     registerCampaignIntelRoutes(deps);
     // CFP-1 (docs/chat-first-port/e4-campaign-connectors-intel.md, C14) — bridge
     // the intel surface into the ONE chat so the Campaign Intelligence Analyst has

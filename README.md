@@ -1,4 +1,4 @@
-> **Published white-label install bundle.** Auto-synced from `openwop/openwop-app` (source `b861ebb797`). Clone or download the release zip, then follow **[WHITE-LABEL.md](./frontend/react/WHITE-LABEL.md)** to deploy your own. Generated — PRs here are not merged; development happens upstream.
+> **Published white-label install bundle.** Auto-synced from `openwop/openwop-app` (source `06dca0abcf`). Clone or download the release zip, then follow **[WHITE-LABEL.md](./frontend/react/WHITE-LABEL.md)** to deploy your own. Generated — PRs here are not merged; development happens upstream.
 
 # openwop-app — OpenWOP Application
 
@@ -196,6 +196,11 @@ Two log-only switches count rows of another tenant reaching a tenant's request
   `OPENWOP_PG_RLS_TABLES=a,b` narrows the list; `OPENWOP_PG_RLS_TABLES=` (set
   and empty) or `OPENWOP_PG_RLS=off` removes everything again at the next boot,
   with no deploy.
+  `OPENWOP_PG_RLS_GROUPS=1,2` adds rollout group 2 (`events`, `interrupts`,
+  `invocation_log`, `invocation_claim`, `webhooks`, `webhook_deliveries`,
+  `audit_log`); unset means group 1 only, and setting it back to `1` removes
+  group 2's policies at the next boot. Group 2 is shadow and rehearsal only:
+  `enforce` refuses its tables (Data Health shows them as not eligible).
 - `OPENWOP_PG_RLS=rehearse`, then `enforce` (Postgres only, opt-in per install):
   rehearsal sends every statement on those tables with its tenant and counts
   each call enforcement would refuse; **Settings → Data health** → *Tenant

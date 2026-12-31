@@ -11,12 +11,14 @@ import { registerDiscoveryRoutes } from './routes.js';
 import { buildDiscoverySurface } from './surface.js';
 import { registerDiscoveryAgentTools } from './agentTools.js';
 import { onProductDeleted } from '../commerce/productLifecycleSeam.js';
-import { pruneProductRefs } from './discoveryService.js';
+import { pruneProductRefs, exportDiscoveryConfig } from './discoveryService.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { startEmbeddingRefreshSweep, registerProductEmbeddingCleanup } from './productEmbeddingIndex.js';
 
 export const discoveryFeature: BackendFeature = {
   id: 'discovery',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('discovery', exportDiscoveryConfig); // ADR 1227 P5
     registerDiscoveryRoutes(deps);
     // CFP-1 — the Discovery Curator's conversational tools (chat-first port).
     registerDiscoveryAgentTools();

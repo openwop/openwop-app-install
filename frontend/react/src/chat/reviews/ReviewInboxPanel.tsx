@@ -10,6 +10,7 @@
  * the broadcast signal; this panel just connects (ref-counted) while mounted.
  */
 
+import type { ReviewDecisionBody } from './reviewClient.js';
 import { Button } from '../../ui/Button.js';
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 const SlaPolicySection = lazy(() => import('./SlaPolicySection.js').then((m) => ({ default: m.SlaPolicySection })));
@@ -60,7 +61,7 @@ export function ReviewInboxPanel({ onOpenArtifact, onClose }: Props): JSX.Elemen
     prevCount.current = reviews.length;
   }, [reviews.length]);
 
-  const decide = async (reviewId: string, action: string, body: { value?: unknown; note?: string }): Promise<void> => {
+  const decide = async (reviewId: string, action: string, body: ReviewDecisionBody): Promise<void> => {
     setNotice(null);
     // ADR 0778 (`APUX-11`) — the card under the pressed button is dropped
     // optimistically, which sent focus to <body>. Remember the neighbour now.

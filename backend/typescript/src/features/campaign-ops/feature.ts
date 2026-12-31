@@ -12,6 +12,8 @@
  * @see docs/adr/0922-campaign-ops-asset-registry-and-destinations.md
  */
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportCampaignOpsData } from './exportData.js';
 import { registerCampaignOpsRoutes, CAMPAIGN_OPS_TOGGLE } from './routes.js';
 import { OpenwopError } from '../../types.js';
 import { registerInheritedRunMetadataKey } from '../../host/inheritedRunMetadata.js';
@@ -44,6 +46,7 @@ import { getClient, PLAN_LIMIT_CLIENTS } from './clientService.js';
 import { registerCampaignMcpReadTools } from './mcpTools.js';
 import { registerMcpChangeRequestStarter } from './externalRead.js';
 import { registerClientRequestAttention } from './campaignAttention.js';
+import { registerReviewDueCalendar } from './calendarSource.js';
 import { registerCollaborationRoutes, collabEnabledFor, EXTERNAL_COLLAB_TOGGLE } from './collaboration/routes.js';
 import { registerDefaultCollaborationSurface, registerGrantResourceKind } from '../../host/externalCollaborators.js';
 import { registerCampaignOpsShareResolvers } from './shareResolver.js';
@@ -54,6 +57,7 @@ export const campaignOpsFeature: BackendFeature = {
   demo: campaignOpsDemo, // ADR 1241 S4 — this feature's example-data seeders
   dependsOn: ['cms'],
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('campaign-ops', exportCampaignOpsData); // ADR 1227 P5
     registerCampaignOpsShareResolvers(); // core-shrink S2 — this feature owns its share-link resolver(s)
     registerCampaignOpsErasure();
     // ADR 1256 — crm and email ask the host which orgs are clients, never this feature.
@@ -94,6 +98,7 @@ export const campaignOpsFeature: BackendFeature = {
     // ADR 1154 P6 — client requests waiting on the agency, in the Campaign Studio
     // home's "Needs you" and a campaign's Review step (host attention seam).
     registerClientRequestAttention();
+    registerReviewDueCalendar(); // ADR-1302 P1 — review due times on the campaign calendar
     // ADR 0957 P0 — report definitions and draft client reports.
     registerClientReportRoutes(deps);
     if (getChain(CLIENT_REPORT_CHAIN_ID)) {

@@ -32,6 +32,8 @@ import { resolveSharedRefs } from '../resolveSharedRefs.js';
 
 const toastApi = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), info: vi.fn() }));
 vi.mock('../../../ui/toast.js', () => ({ toast: toastApi }));
+// The shared stand-in is a person with no rights (`test/shared-read-seams.ts`); these screens are a writer's.
+vi.mock('../../../client/accessClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), getEffectiveAccess: async () => ({ roles: [], basis: 'member', scopes: ['workspace:read', 'workspace:write'] }) }));
 
 const NAMES: Record<string, Record<string, string>> = { en, es, fr, 'pt-BR': ptBR };
 

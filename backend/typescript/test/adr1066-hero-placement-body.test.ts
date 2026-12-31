@@ -34,7 +34,7 @@ describe('hero body (ADR 1066 D2)', () => {
   it('is kept, cleaned and capped like the subheading', () => {
     expect(hero({ body: '  We are new: early prices.  ' }).data.body).toBe('We are new: early prices.');
     expect('body' in hero({ body: '   ' }).data).toBe(false);
-    expect(hero({ body: 'x'.repeat(6000) }).data.body, 'capped at the subheading\'s 5000').toHaveLength(5000);
+    expect(() => hero({ body: 'x'.repeat(5001) }), 'the subheading\'s limit').toThrow(/at most 5000/);
   });
 
   it('reaches the prerender, the markdown export and the reading time', () => {

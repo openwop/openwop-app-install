@@ -389,6 +389,8 @@ describe('ADR 0795 D6 — a key stops when its issuer does', () => {
 
   it('CONTROL — where membership is not how one is present, "no member row" is not "gone"', async () => {
     expect((await call('GET', '/runs', await key(['runs:read'], TENANT, 'user:not-a-member')))).toMatchObject({ status: 200 });
+    // A personal workspace always knows who is in it: its owner's key is live.
+    await createMember({ orgId: 'user:adr0795p', tenantId: 'user:adr0795p', displayName: 'Owner', subject: 'user:owner', roles: ['owner'] });
     expect((await call('GET', '/runs', await key(['runs:read'], 'user:adr0795p', 'user:owner')))).toMatchObject({ status: 200 });
   });
 

@@ -37,6 +37,7 @@ import { getMySecurity, reportFactorEvent, revokeMySessions, type MySecurity } f
 import { hardSignOut } from '../../auth/hardSignOut.js';
 import { ReauthCancelledError, withRecentLogin } from '../../auth/reauth.js';
 import { loadErrorMessage } from '../../client/loadErrorMessage.js';
+import { listPrefixed, STORAGE_PREFIXES } from '../../platform/storage.js';
 
 interface PendingEnroll { secretKey: string; otpauthUrl: string }
 
@@ -191,9 +192,11 @@ export function SecurityPanel(): JSX.Element {
   const mountedRef = useRef(true);
   useEffect(() => () => { mountedRef.current = false; }, []);
   const revokeAllSessions = async (): Promise<void> => {
+    // ADR 0873 D14 — this sign-out deletes writes still waiting to be sent, like the account menu's.
+    const unsent = listPrefixed(STORAGE_PREFIXES.queuedWrites).length;
     const ok = await confirm({
-      title: t('signOutEverywhereTitle'),
-      body: t('signOutEverywhereBody'),
+      title: unsent > 0 ? t('auth:signOutUnsentTitle', { count: unsent }) : t('signOutEverywhereTitle'),
+      body: unsent > 0 ? `${t('signOutEverywhereBody')} ${t('auth:signOutUnsentBody')}` : t('signOutEverywhereBody'),
       confirmLabel: t('signOutEverywhereConfirm'),
       danger: true,
     });

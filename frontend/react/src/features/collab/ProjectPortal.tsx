@@ -22,7 +22,9 @@ import { Button } from '../../ui/Button.js';
 import { InlineState } from '../../ui/InlineState.js';
 import { confirm } from '../../ui/confirm.js';
 import { featurePortalSections } from '../featureExtensions.js';
-import type { FeaturePortalSection, PortalSectionProps } from '../registry.js';
+import type { FeaturePortalSection, PortalAbout, PortalSectionProps } from '../registry.js';
+import { IconButton } from '../../ui/IconButton.js';
+import { XIcon } from '../../ui/icons/index.js';
 import {
   clearPortalTurns, CollabError, listPortalSections, listPortalTurns, portalSectionAssetUrl, readPortalSection, sendPortalAction, sendPortalTurn, type ListedPortalSection, type PortalTurn,
   PORTAL_ATTACH_ACCEPT, PORTAL_ATTACH_MAX_BYTES, PORTAL_ATTACH_MAX_PER_TURN, portalAttachType, uploadPortalAttachment,
@@ -60,7 +62,7 @@ function sectionError(e: unknown, t: TFn): string {
   return t('portalSectionFailed');
 }
 
-function PortalSection({ grantId, def, nonce, actions }: { grantId: string; def: FeaturePortalSection; nonce: number; actions: readonly string[] | undefined }): JSX.Element {
+function PortalSection({ grantId, def, nonce, actions, ask }: { grantId: string; def: FeaturePortalSection; nonce: number; actions: readonly string[] | undefined } & Pick<PortalSectionProps, 'ask'>): JSX.Element {
   const { t } = useTranslation('collab');
   const [s, setS] = useState<SectionState>({ state: 'loading' });
   const [own, setOwn] = useState(0);
@@ -78,7 +80,7 @@ function PortalSection({ grantId, def, nonce, actions }: { grantId: string; def:
     refresh();
     return sent;
   }, [grantId, def.id, refresh]);
-  return <PortalSectionFrame grantId={grantId} def={def} state={s} refresh={refresh} actions={actions ?? []} onAction={onAction} />;
+  return <PortalSectionFrame grantId={grantId} def={def} state={s} refresh={refresh} actions={actions ?? []} onAction={onAction} {...(ask ? { ask } : {})} />;
 }
 
 /**
@@ -87,9 +89,9 @@ function PortalSection({ grantId, def, nonce, actions }: { grantId: string; def:
  * with fixture data exactly as the portal page will:
  * `<PortalSectionFrame grantId="g" def={mySection} state={{ state: 'ok', data }} refresh={() => {}} />`.
  */
-export function PortalSectionFrame({ grantId, def, state: s, refresh, actions, onAction }: {
+export function PortalSectionFrame({ grantId, def, state: s, refresh, actions, onAction, ask }: {
   grantId: string; def: FeaturePortalSection; state: SectionState; refresh: () => void;
-} & Pick<PortalSectionProps, 'actions' | 'onAction'>): JSX.Element {
+} & Pick<PortalSectionProps, 'actions' | 'onAction' | 'ask'>): JSX.Element {
   const { t } = useTranslation('collab');
   const { t: tf } = useTranslation(def.i18nNamespace);
   const headingId = `portal-section-${def.id.replace(/[^a-z0-9-]/gi, '-')}`;
@@ -98,7 +100,7 @@ export function PortalSectionFrame({ grantId, def, state: s, refresh, actions, o
   if (s.state === 'loading') body = <InlineState kind="loading" message={t('loading')} />;
   else if (s.state === 'failed') body = <InlineState kind="failed" message={s.message} action={<Button variant="secondary" size="sm" onClick={refresh}>{t('retry')}</Button>} />;
   else if (s.data.available === false) body = <p className="u-text-muted u-m-0">{typeof s.data.message === 'string' && s.data.message ? s.data.message : t('portalSectionNothing')}</p>;
-  else body = <Component grantId={grantId} data={s.data} refresh={refresh} {...(actions ? { actions } : {})} {...(onAction ? { onAction } : {})} assetUrl={(id) => portalSectionAssetUrl(grantId, def.id, id)} />;
+  else body = <Component grantId={grantId} data={s.data} refresh={refresh} {...(actions ? { actions } : {})} {...(onAction ? { onAction } : {})} {...(ask ? { ask } : {})} assetUrl={(id) => portalSectionAssetUrl(grantId, def.id, id)} />;
   return (
     <section className="surface-card u-grid u-gap-3" aria-labelledby={headingId} data-portal-section={def.id}>
       <h2 id={headingId} className="u-m-0 u-fs-16">{tf(def.titleKey)}</h2>
@@ -111,9 +113,9 @@ export function PortalSectionFrame({ grantId, def, state: s, refresh, actions, o
  * The sections the server lists for this grant that a feature can render, in the
  * server's order. `registered` is a seam for tests; the page passes nothing.
  */
-export function PortalSections({ grantId, kind, nonce, registered }: {
+export function PortalSections({ grantId, kind, nonce, registered, ask }: {
   grantId: string; kind: string; nonce: number; registered?: readonly FeaturePortalSection[];
-}): JSX.Element | null {
+} & Pick<PortalSectionProps, 'ask'>): JSX.Element | null {
   const defs = useMemo(() => (registered ?? featurePortalSections()).filter((d) => d.kind === kind), [registered, kind]);
   const [listed, setListed] = useState<ListedPortalSection[] | null>(null);
   const [returnNonce, setReturnNonce] = useState(0);
@@ -130,7 +132,7 @@ export function PortalSections({ grantId, kind, nonce, registered }: {
   const byId = new Map(defs.map((d) => [d.id, d]));
   const shown = listed.flatMap((l) => { const def = byId.get(l.id); return def ? [{ def, actions: l.actions }] : []; });
   if (shown.length === 0) return null;
-  return <>{shown.map(({ def, actions }) => <PortalSection key={def.id} grantId={grantId} def={def} actions={actions} nonce={nonce + returnNonce} />)}</>;
+  return <>{shown.map(({ def, actions }) => <PortalSection key={def.id} grantId={grantId} def={def} actions={actions} nonce={nonce + returnNonce} {...(ask ? { ask } : {})} />)}</>;
 }
 
 // ── the chat ──
@@ -165,25 +167,43 @@ function turnError(e: unknown, t: TFn): string {
   return t('portalChatFailed');
 }
 
-/** The conversation with the project agent. `onAnswered` runs after each answered turn. */
 /** A file the server refused; its message is already the person's sentence. */
 class AttachRefused extends Error {}
 
+/** A section's question, and the item it is about (ADR 1099 D13). */
+export interface PortalQuestion { text: string; nonce: number; about?: PortalAbout }
+
 /** The conversation with the project agent. `onAnswered` runs after each answered turn.
- *  `chatFiles` (ADR 1197 P4) offers the attach control; absent on an older server. */
-export function PortalChat({ grantId, onAnswered, chatFiles = false }: { grantId: string; onAnswered: () => void; chatFiles?: boolean }): JSX.Element {
+ *  `chatFiles` (ADR 1197 P4) offers the attach control; absent on an older server.
+ *  `question` is a section's `ask`; `onReady` says the composer is there to take one. */
+export function PortalChat({ grantId, onAnswered, chatFiles = false, question, onReady }: {
+  grantId: string; onAnswered: () => void; chatFiles?: boolean; question?: PortalQuestion | undefined; onReady?: () => void;
+}): JSX.Element {
   const { t } = useTranslation('collab');
   const [messages, setMessages] = useState<ChatMessage[] | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const seq = useRef(0);
+  // D13 — the item the next message is about: the latest question's, or none when that
+  // question has none. It stays, in sight, until a message went with it.
+  const [about, setAbout] = useState<PortalAbout | undefined>(undefined);
+  const askedAt = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!question) return;
+    // A copy: an answer clears only the link it carried, also when a section reuses its object.
+    setAbout(question.about && { ...question.about });
+    // On a phone the chat is below the sections: show where the question went.
+    askedAt.current?.scrollIntoView?.({ block: 'center' });
+  }, [question]);
 
   const load = useCallback(() => {
     setLoadFailed(false);
     void listPortalTurns(grantId).then((m) => setMessages(m.map(toMessage))).catch(() => setLoadFailed(true));
   }, [grantId]);
   useEffect(load, [load]);
+  const ready = messages !== null;
+  useEffect(() => { if (ready) onReady?.(); }, [ready, onReady]);
 
   const send = useCallback((text: string, files: readonly File[] = []): void => {
     const message = text.trim();
@@ -204,8 +224,10 @@ export function PortalChat({ grantId, onAnswered, chatFiles = false }: { grantId
       return ids;
     };
     void upload()
-      .then((ids) => (ids.length > 0 ? sendPortalTurn(grantId, message, ids) : sendPortalTurn(grantId, message)))
-      .then((reply) => {
+      .then((attachmentIds) => sendPortalTurn(grantId, message, { ...(attachmentIds.length > 0 ? { attachmentIds } : {}), ...(about ? { about } : {}) }))
+      .then(({ reply, aboutSent }) => {
+        // Only the link that went: a newer question may have set another meanwhile.
+        if (aboutSent) setAbout((now) => (now === about ? undefined : now));
         setMessages((prev) => [...(prev ?? []), { id: `portal-in-${n}`, role: 'assistant', content: reply, createdAt: new Date().toISOString() }]);
         onAnswered();
       })
@@ -215,7 +237,7 @@ export function PortalChat({ grantId, onAnswered, chatFiles = false }: { grantId
         setError(e instanceof AttachRefused ? e.message : turnError(e, t));
       })
       .finally(() => setSending(false));
-  }, [grantId, onAnswered, sending, t]);
+  }, [about, grantId, onAnswered, sending, t]);
 
   const mb = PORTAL_ATTACH_MAX_BYTES / (1024 * 1024);
   const fileLane = useMemo<ComposerFileLane>(() => ({
@@ -234,7 +256,7 @@ export function PortalChat({ grantId, onAnswered, chatFiles = false }: { grantId
   const startOver = async (): Promise<void> => {
     const ok = await confirm({ title: t('portalChatClearTitle'), body: t('portalChatClearBody'), confirmLabel: t('portalChatClear'), danger: true });
     if (!ok) return;
-    try { await clearPortalTurns(grantId); setMessages([]); setError(null); }
+    try { await clearPortalTurns(grantId); setMessages([]); setAbout(undefined); setError(null); }
     catch { setError(t('portalChatClearFailed')); }
   };
 
@@ -270,6 +292,13 @@ export function PortalChat({ grantId, onAnswered, chatFiles = false }: { grantId
             isLoadingEarlier={false}
             onLoadEarlier={() => { /* the host keeps the last 40 lines, all loaded */ }}
             composerPlaceholder={t('portalChatPlaceholder')}
+            composerAppend={question}
+            footerSlot={<div role="status" ref={askedAt}>{about ? (
+              <span className="chip u-mb-2">
+                <span className="u-prewrap u-break-anywhere">{t('portalAbout', { label: about.label })}</span>
+                <IconButton className="chip-remove" icon={<XIcon size={14} />} label={t('portalAboutRemove', { label: about.label })} onClick={() => setAbout(undefined)} />
+              </span>
+            ) : null}</div>}
             {...(chatFiles ? { outsiderFiles: fileLane } : {})}
           />
         </div>

@@ -1,8 +1,8 @@
 {
   "version": 1,
   "summary": {
-    "namespaces": 646,
-    "declared": 646,
+    "namespaces": 649,
+    "declared": 649,
     "undeclared": 0,
     "withPii": 379
   },
@@ -4733,6 +4733,25 @@
               ]
             }
           }
+        ],
+        "indexes": [
+          {
+            "name": "by_tenant",
+            "fields": [
+              "tenantId"
+            ],
+            "projection": [
+              "canvasId",
+              "tenantId",
+              "canvasTypeId",
+              "name",
+              "projectId",
+              "ownerSubject",
+              "orgId",
+              "version",
+              "updatedAt"
+            ]
+          }
         ]
       }
     },
@@ -6246,6 +6265,30 @@
             "target": "entity:record",
             "onDelete": "cascade"
           }
+        ],
+        "indexes": [
+          {
+            "name": "by_page",
+            "fields": [
+              "orgId",
+              "pageId"
+            ],
+            "projection": [
+              "versionId",
+              "tenantId",
+              "orgId",
+              "pageId",
+              "version",
+              "origin",
+              "publishedAt",
+              "seq",
+              "promotionBaseline.experimentId",
+              "snapshot.title",
+              "snapshot.slug",
+              "publishedBy",
+              "variantOf"
+            ]
+          }
         ]
       }
     },
@@ -6712,6 +6755,67 @@
       }
     },
     {
+      "namespace": "cms:rollback-held",
+      "declared": true,
+      "owner": "cms",
+      "indexed": false,
+      "declaration": {
+        "owner": "cms",
+        "description": "A test's rollback that waits for a page's draft to be published or discarded: tenant, org, page, test and draft",
+        "tenantKey": "field",
+        "pii": [],
+        "erasure": "not-subject-keyed",
+        "retention": {
+          "kind": "permanent",
+          "reason": "removed by the sweep once the draft is gone, or its page is"
+        },
+        "schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "tenantId",
+            "orgId",
+            "pageId",
+            "experimentId",
+            "draftId",
+            "at"
+          ],
+          "properties": {
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "pageId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "experimentId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "draftId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "at": {
+              "type": "string",
+              "minLength": 1
+            },
+            "changed": {
+              "type": "boolean"
+            },
+            "told": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    {
       "namespace": "cms:scheduled",
       "declared": true,
       "owner": "cms",
@@ -6763,6 +6867,79 @@
         "retention": {
           "kind": "permanent",
           "reason": "kept until a user deletes the shared section"
+        }
+      }
+    },
+    {
+      "namespace": "cms:simulated-visit",
+      "declared": true,
+      "owner": "cms",
+      "indexed": true,
+      "declaration": {
+        "owner": "cms",
+        "description": "What simulated visitors did on one page when asked to try a task: made up by a model, about no real person, and never part of analytics",
+        "tenantKey": "indexed",
+        "pii": [],
+        "erasure": "not-subject-keyed",
+        "retention": {
+          "kind": "operational",
+          "days": 180
+        },
+        "references": [
+          {
+            "field": "orgId",
+            "target": "access-orgs",
+            "onDelete": "cascade"
+          }
+        ],
+        "schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "visitId",
+            "tenantId",
+            "orgId",
+            "pageId",
+            "version",
+            "task",
+            "tries",
+            "createdAt"
+          ],
+          "properties": {
+            "visitId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "pageId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "version": {
+              "type": "integer"
+            },
+            "task": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tries": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            },
+            "createdAt": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         }
       }
     },
@@ -7266,6 +7443,41 @@
               "field": "resourceType",
               "in": [
                 "media_asset"
+              ]
+            }
+          },
+          {
+            "field": "resourceId",
+            "target": "campaign-orchestration:campaign",
+            "onDelete": "cascade",
+            "when": {
+              "field": "resourceType",
+              "in": [
+                "campaign-orchestration.campaign",
+                "campaign-orchestration.channel"
+              ]
+            },
+            "idBefore": "#"
+          },
+          {
+            "field": "resourceId",
+            "target": "email:template",
+            "onDelete": "cascade",
+            "when": {
+              "field": "resourceType",
+              "in": [
+                "email.template"
+              ]
+            }
+          },
+          {
+            "field": "resourceId",
+            "target": "funnels:funnel",
+            "onDelete": "cascade",
+            "when": {
+              "field": "resourceType",
+              "in": [
+                "funnels.funnel"
               ]
             }
           },
@@ -8389,7 +8601,7 @@
       "indexed": true,
       "declaration": {
         "owner": "consent",
-        "description": "The SMS consent grant or withdrawal a client org recorded for one subject",
+        "description": "The SMS consent grant or withdrawal a client org recorded for one subject, and a person's own yes to one sender on one channel, kept by address",
         "tenantKey": "indexed",
         "pii": [
           "subjectKey"
@@ -8398,7 +8610,7 @@
         "eraser": "eraseClientChannelGrants",
         "retention": {
           "kind": "permanent",
-          "reason": "kept until changed or the subject is erased"
+          "reason": "kept until changed, ended by a later no, or the subject is erased"
         }
       }
     },
@@ -8463,7 +8675,7 @@
       "indexed": true,
       "declaration": {
         "owner": "consent",
-        "description": "The opt-out of one subject from one email topic in one client org",
+        "description": "The opt-out of one subject (a contact, or the address of a deleted contact) from one email topic in one client org",
         "tenantKey": "indexed",
         "pii": [
           "subjectKey"
@@ -8916,7 +9128,8 @@
           "email",
           "identifiers",
           "address",
-          "title"
+          "title",
+          "owner"
         ],
         "erasure": "eraser",
         "eraser": "eraseCrmSubject",
@@ -9512,19 +9725,21 @@
       "indexed": false,
       "declaration": {
         "owner": "crm",
-        "description": "A suppressed address (unsubscribe, bounce or complaint) for a channel and sender, with reason, note and actor",
+        "description": "A suppressed address (unsubscribe, bounce or complaint) for a channel and sender, with reason, note and actor, and the person's own opt-out when a hold sits on top of it",
         "tenantKey": "id-prefix",
         "pii": [
           "email",
           "address",
           "note",
-          "actor"
+          "actor",
+          "unsubscribedBy",
+          "unsubscribedNote"
         ],
         "erasure": "eraser",
         "eraser": "eraseCrmSubject",
         "retention": {
           "kind": "permanent",
-          "reason": "the record that honours a refusal; an erasure keeps the address and removes the note and actor"
+          "reason": "the record that honours a refusal; an erasure keeps the address and removes the notes and actors"
         }
       }
     },
@@ -12973,6 +13188,35 @@
             "target": "kanban:board",
             "onDelete": "cascade"
           }
+        ],
+        "indexes": [
+          {
+            "name": "by_board",
+            "fields": [
+              "boardId"
+            ],
+            "projection": [
+              "tenantId",
+              "workItemId",
+              "boardId",
+              "cardId",
+              "scope.kind",
+              "source.kind",
+              "dependencyIds",
+              "workflowId",
+              "state",
+              "order",
+              "execution.held",
+              "execution.mode",
+              "execution.maxAttempts",
+              "execution.attempts",
+              "execution.status",
+              "execution.runId",
+              "execution.lastError",
+              "createdAt",
+              "updatedAt"
+            ]
+          }
         ]
       }
     },
@@ -14790,7 +15034,7 @@
       "indexed": true,
       "declaration": {
         "owner": "projects",
-        "description": "One message in a project thread with an outside collaborator: the collaborator, the author (the collaborator with a label, or a member user id), the text and the approval it joined through",
+        "description": "One message in a project thread with an outside collaborator: the collaborator, the author (the collaborator with a label, or a member user id), the text, the approval it joined through and the kind and id of the item it is about",
         "tenantKey": "indexed",
         "pii": [
           "collaboratorId",
@@ -16518,6 +16762,95 @@
         "retention": {
           "kind": "operational",
           "days": 180
+        }
+      }
+    },
+    {
+      "namespace": "traffic:ai-crawler-daily",
+      "declared": true,
+      "owner": "analytics",
+      "indexed": true,
+      "declaration": {
+        "owner": "analytics",
+        "description": "How many times each named AI crawler fetched each public page of an org on one day: crawler, page path and counts, with no address or user agent",
+        "tenantKey": "indexed",
+        "pii": [],
+        "erasure": "not-subject-keyed",
+        "retention": {
+          "kind": "operational",
+          "days": 396
+        },
+        "references": [
+          {
+            "field": "orgId",
+            "target": "access-orgs",
+            "onDelete": "cascade"
+          }
+        ],
+        "schema": {
+          "type": "object",
+          "required": [
+            "id",
+            "tenantId",
+            "orgId",
+            "day",
+            "counts",
+            "updatedAt"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "tenantId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "orgId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "day": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+            },
+            "counts": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "crawler",
+                  "path",
+                  "hits",
+                  "confirmed"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "crawler": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "path": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "hits": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "confirmed": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              }
+            },
+            "updatedAt": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         }
       }
     },

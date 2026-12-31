@@ -202,6 +202,7 @@ export async function claimContactForClient(input: {
     if (result?.outcome === 'conflict') {
       throw new OpenwopError('conflict', 'This client already has a contact with this email.', 409, { reason: 'contact_email_in_client', contactId, ...(result.existingContactId ? { existingContactId: result.existingContactId } : {}) });
     }
+    // `refusal_not_kept` cannot happen here: a not-assigned contact leaves no client.
     if (result?.outcome !== 'assigned' && result?.outcome !== 'unchanged') {
       throw new OpenwopError('not_found', 'Contact not found.', 404, { contactId });
     }

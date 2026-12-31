@@ -160,7 +160,7 @@ const HOST_DISPATCHER_SITES: Record<string, string> = {
   // predicate; not defects, so not churned under this ADR.
   'host/sandboxAdapter.ts': 'own scheme + denied-host arms',
   'host/triggerIngestionService.ts': 'own scheme + denied-host arms',
-  'host/webResearchSurface.ts': 'own scheme + denied-host arms',
+  'host/webResearchSurface.ts': 'own scheme + denied-host arms on the search call; pages go through strictEgressFetch',
   'host/mcpClient.ts': 'own scheme + denied-host arms',
   'host/imageProviderAdapter.ts': 'own scheme + denied-host arms',
   'host/sandboxAdapters/e2bAdapter.ts': 'own scheme + denied-host arms',

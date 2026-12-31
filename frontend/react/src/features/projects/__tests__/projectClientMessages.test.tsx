@@ -13,6 +13,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, cleanup, screen, fireEvent, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { config } from '../../../client/config.js';
 import type { Project } from '../projectsClient.js';
 import type { ClientThread } from '../projectClientAccessClient.js';
@@ -50,6 +51,19 @@ describe('ProjectClientMessages', () => {
     expect(screen.getByRole('group', { name: 'Oak Builders' })).toBeTruthy();
     expect(screen.getByText(/Your team/)).toBeTruthy();
     expect(screen.getByText('Cabinets arrive Monday.')).toBeTruthy();
+  });
+
+  it('a message says which item it is about, linked only to a page in this app', async () => {
+    const [garcias, oak] = THREADS;
+    const about = (label: string, href?: string) => ({ kind: 'acme.invoice', id: label, label, ...(href ? { href } : {}) });
+    queue.push(json(200, { threads: [
+      { ...garcias!, entries: [{ ...garcias!.entries[0]!, about: about('Invoice 1', '/studio/inv-1') }, garcias!.entries[1]!] },
+      { ...oak!, entries: [{ ...oak!.entries[0]!, about: about('Invoice 2') }] },
+    ] }));
+    render(<MemoryRouter><ProjectClientMessages project={PROJECT} canWrite /></MemoryRouter>);
+    expect((await screen.findByRole('link', { name: 'Invoice 1' })).getAttribute('href')).toBe('/studio/inv-1');
+    expect(screen.getByText(/About:\s+Invoice 2/)).toBeTruthy();
+    expect(screen.getAllByText(/About:/)).toHaveLength(2);
   });
 
   it('a reply posts to that collaborator\'s thread and refreshes', async () => {

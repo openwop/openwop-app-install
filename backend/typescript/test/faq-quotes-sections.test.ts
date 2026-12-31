@@ -50,8 +50,8 @@ describe('faq section — validation', () => {
 
   it('caps the item count and coerces non-string fields to empty (then drops)', () => {
     const items = Array.from({ length: 30 }, (_, i) => ({ q: `Q${i}`, a: `A${i}` }));
-    const d = data({ type: 'faq', data: { items } });
-    expect((d.items as unknown[]).length).toBe(20);
+    expect((data({ type: 'faq', data: { items: items.slice(0, 20) } }).items as unknown[]).length).toBe(20);
+    expect(() => data({ type: 'faq', data: { items: items.slice(0, 21) } })).toThrow(/`items` has 21 items and holds at most 20/);
     const bad = data({ type: 'faq', data: { items: [{ q: { evil: true }, a: 'x' }, { q: 'ok', a: 'fine' }] } });
     expect(bad.items).toEqual([{ q: 'ok', a: 'fine' }]);
   });

@@ -59,19 +59,20 @@ describe('comparison section — required fields (full validation)', () => {
 describe('comparison section — bounds + scrubbing', () => {
   it('caps columns at MAX.compareCols (8)', () => {
     const cols = Array.from({ length: 20 }, (_, i) => `c${i}`);
-    const d = matrix({ columns: cols });
-    expect((d.columns as string[]).length).toBe(8);
+    expect(() => matrix({ columns: cols })).toThrow(/`columns` has 20 items and holds at most 8/);
+    expect(matrix({ columns: cols.slice(0, 8) }).columns).toEqual(cols.slice(0, 8));
   });
 
   it('caps rows at MAX.compareRows (24)', () => {
     const rows = Array.from({ length: 40 }, (_, i) => ({ label: `r${i}`, cells: ['✓'] }));
-    const d = matrix({ rows });
-    expect((d.rows as unknown[]).length).toBe(24);
+    expect(() => matrix({ rows })).toThrow(/`rows` has 40 items and holds at most 24/);
+    expect((matrix({ rows: rows.slice(0, 24) }).rows as unknown[]).length).toBe(24);
   });
 
   it('caps a row’s cells at MAX.compareCols (8)', () => {
     const cells = Array.from({ length: 20 }, () => '✓');
-    const d = matrix({ columns: ['A'], rows: [{ label: 'r', cells }] });
+    expect(() => matrix({ columns: ['A'], rows: [{ label: 'r', cells }] })).toThrow(/`rows\/0\/cells` has 20 items and holds at most 8/);
+    const d = matrix({ columns: ['A'], rows: [{ label: 'r', cells: cells.slice(0, 8) }] });
     expect(((d.rows as { cells: string[] }[])[0].cells).length).toBe(8);
   });
 
@@ -86,13 +87,11 @@ describe('comparison section — bounds + scrubbing', () => {
     expect(matrix({ highlightColumn: 1 }).highlightColumn).toBe(1);
   });
 
-  it('bounds an over-long cell to MAX.cell (80)', () => {
-    const long = 'ok '.repeat(60); // 180 chars of realistic spaced text (not a scrub-triggering blob)
-    const d = matrix({ columns: ['A'], rows: [{ label: 'r', cells: [long] }] });
-    const cell = (d.rows as { cells: string[] }[])[0].cells[0];
-    // The first 80 characters of the trimmed input, derived by hand.
-    expect(cell).toBe('ok '.repeat(26) + 'ok');
-    expect(cell).toHaveLength(80);
+  it('keeps a cell of 80 characters and refuses a longer one', () => {
+    const cellOf = (cell: string): string => (matrix({ columns: ['A'], rows: [{ label: 'r', cells: [cell] }] }).rows as { cells: string[] }[])[0]!.cells[0]!;
+    const full = 'ok '.repeat(26) + 'ok';
+    expect(cellOf(full)).toBe(full);
+    expect(() => cellOf(`${full}s`)).toThrow(/cell.*81 characters.*at most 80/);
   });
 
   it('coerces non-string cells to empty (no HTML/objects survive)', () => {

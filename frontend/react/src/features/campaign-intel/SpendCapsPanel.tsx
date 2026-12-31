@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '../../ui/Button.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
 import { Notice } from '../../ui/Notice.js';
 import { TextField, SelectField } from '../../ui/Field.js';
 import { confirm } from '../../ui/confirm.js';
@@ -34,6 +35,7 @@ export function SpendCapsPanel({ orgId, campaigns, focusCapId }: {
   const [message, setMessage] = useState<{ variant: 'success' | 'error'; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   // Create form.
+  const [addOpen, setAddOpen] = useState(false);
   const [scope, setScope] = useState('client');
   const [amount, setAmount] = useState('');
   const [currency, setCurrency] = useState('USD');
@@ -49,22 +51,31 @@ export function SpendCapsPanel({ orgId, campaigns, focusCapId }: {
   useEffect(() => { void load(); }, [load]);
   useEffect(() => { if (focusCapId && focusRef.current) focusRef.current.focus({ preventScroll: false }); }, [focusCapId, caps]);
 
+  const failure = (e: unknown): string =>
+    e instanceof Error && /scope|forbidden/i.test(e.message) ? t('capOwnerOnly') : (e instanceof Error && e.message ? e.message : t('capSaveFailed'));
   const run = async (fn: () => Promise<unknown>, success: string): Promise<void> => {
     setBusy(true);
     setMessage(null);
     try { await fn(); setMessage({ variant: 'success', text: success }); await load(); }
     catch (e) {
-      const text = e instanceof Error && /scope|forbidden/i.test(e.message) ? t('capOwnerOnly') : (e instanceof Error && e.message ? e.message : t('capSaveFailed'));
-      setMessage({ variant: 'error', text });
+      setMessage({ variant: 'error', text: failure(e) });
     } finally { setBusy(false); }
   };
 
   const currencyValid = isIsoCurrency(currency);
   const amountValid = Number(amount) > 0;
-  const create = (): Promise<void> => run(() => createSpendCap(orgId, {
-    scope: scope === 'client' ? { kind: 'client' } : { kind: 'campaign', campaignId: scope },
-    limitMinor: majorToMinor(amount, currency.toUpperCase()), currency: currency.toUpperCase(), period,
-  }).then(() => { setAmount(''); }), t('capCreated'));
+  const create = async (): Promise<void> => {
+    setMessage(null);
+    try {
+      await createSpendCap(orgId, {
+        scope: scope === 'client' ? { kind: 'client' } : { kind: 'campaign', campaignId: scope },
+        limitMinor: majorToMinor(amount, currency.toUpperCase()), currency: currency.toUpperCase(), period,
+      });
+    } catch (e) { throw new Error(failure(e)); }
+    setAmount('');
+    setMessage({ variant: 'success', text: t('capCreated') });
+    await load();
+  };
 
   const saveLimit = (cap: SpendCapDto): Promise<void> => run(
     () => setSpendCapLimit(orgId, cap.capId, majorToMinor(editAmount, cap.currency), cap.version).then(() => setEditing(null)),
@@ -126,7 +137,9 @@ export function SpendCapsPanel({ orgId, campaigns, focusCapId }: {
         </ul>
       ) : caps ? <p className="muted u-fs-13">{t('capsEmpty')}</p> : null}
 
-      <form className="u-flex u-gap-2 u-items-end u-flex-wrap u-mt-3" onSubmit={(e) => { e.preventDefault(); if (currencyValid && amountValid) void create(); }}>
+      <div className="u-mt-3"><Button size="sm" variant="primary" onClick={() => setAddOpen(true)}>{t('capAdd')}</Button></div>
+      {addOpen ? (
+        <CreateDialog title={t('capAdd')} submitLabel={t('capAdd')} canSubmit={currencyValid && amountValid} onSubmit={create} onClose={() => setAddOpen(false)} errorFallback={t('capSaveFailed')}>
         <SelectField label={t('capScope')} value={scope} onChange={(e) => setScope(e.target.value)}>
           <option value="client">{t('capScopeClient')}</option>
           {campaigns.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
@@ -137,8 +150,8 @@ export function SpendCapsPanel({ orgId, campaigns, focusCapId }: {
           <option value="calendar-month">{t('capPeriod_calendarMonth')}</option>
           <option value="lifetime">{t('capPeriod_lifetime')}</option>
         </SelectField>
-        <Button type="submit" size="sm" variant="primary" disabled={busy || !currencyValid || !amountValid}>{t('capAdd')}</Button>
-      </form>
+        </CreateDialog>
+      ) : null}
     </section>
   );
 }

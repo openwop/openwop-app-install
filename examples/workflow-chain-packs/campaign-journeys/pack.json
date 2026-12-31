@@ -1,6 +1,6 @@
 {
   "name": "core.openwop.workflows.campaign-journeys",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "kind": "workflow-chain",
   "description": "Contact-level lifecycle journeys as RFC 0013 chains on the ONE engine (ADR 0222 / campaign gap plan C6) — NOT a journey engine. Trigger with an ADR 0208 host-event binding (e.g. host.crm.contact.created → Welcome Series), guard with the enrollment + eligibility verbs (one run per contact per journey; every send behind consent + suppression), wait with core.flow.wait, send with the existing email node, log with the CRM activity verb. Enrollment state is the run itself — monitor in Runs, reset re-enrollment via the campaign-journeys API.",
   "author": "openwop",
@@ -381,7 +381,7 @@
     },
     {
       "chainId": "campaign-journeys.re-engage-contact",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "label": "Re-engage a Contact",
       "description": "One quiet contact → human sign-off → re-engagement email + a CRM follow-up task. The RECIPIENT ADDRESS never rides the gate: the approver sees `gate.email` as a read-only artifact, but the address bound to the send comes from `recheck`, a second eligibility evaluation downstream of the approval — so an approver cannot redirect the mail by editing the artifact, and consent + suppression are re-evaluated at the moment of approval. Rejecting skips `recheck`, which skips the send and the task in turn. Run it manually, from the Strategist in chat, or bind it to an event carrying a contactId. Segment-wide sweeps are the recorded follow-on (they need per-member fan-out).",
       "parameters": {
@@ -399,7 +399,7 @@
           },
           "orgId": {
             "type": "string",
-            "description": "The CRM org that owns the follow-up task."
+            "description": "The client this journey runs for: the contact is enrolled under this client, and the follow-up task is created there. Required when the workspace has clients. In a workspace with no clients, the organization that owns the follow-up task."
           },
           "subject": {
             "type": "string",
@@ -434,7 +434,8 @@
             "inputs": {
               "journeyId": "re-engage",
               "contactId": "{{params.contactId}}",
-              "stopOnIneligible": true
+              "stopOnIneligible": true,
+              "orgId": "{{params.orgId}}"
             }
           },
           {
@@ -649,7 +650,7 @@
     },
     {
       "chainId": "campaign-journeys.segment-winback",
-      "version": "1.1.1",
+      "version": "1.1.2",
       "label": "Segment Winback (per-member fan-out)",
       "description": "One quiet SEGMENT → resolve its members (capped) → a data-driven supervisor fans ONE re-engagement child workflow out over every member, each child receiving its OWN contactId (RFC 0126 per-item input on core.dispatch, ADR 0255). This is the segment-wide sweep the single-contact `re-engage-contact` chain deferred (its own description: 'Segment-wide sweeps are the recorded follow-on — they need per-member fan-out'). WIRING: install `campaign-journeys.re-engage-contact` FIRST in DEFERRED mode (`POST /workflows/from-chain {chainId, deferred:true}`) so each fanned child binds its own contactId + shared params per run rather than a frozen one, then pass that returned workflowId as `childWorkflowId`. Every per-member child still runs the full enroll-guard + consent/suppression + sign-off + send + follow-up-task path; idempotent by the child enroll-CAS, so a re-swept segment never double-sends. Bounded by the segment-members cap (5000) and the host fan-out cap. Run it with the `segmentId` parameter. Each child receives `senderEmail`, `subject`, `body` and `orgId` under the names re-engage-contact declares (ADR 1024 D6.4).",
       "parameters": {
@@ -668,7 +669,7 @@
           },
           "orgId": {
             "type": "string",
-            "description": "The CRM org that owns each member's follow-up task, forwarded to every child."
+            "description": "The client this sweep runs for: only this client's contacts in the segment are re-engaged, and it is forwarded to every child. Required when the workspace has clients. In a workspace with no clients, the organization that owns each follow-up task."
           },
           "subject": {
             "type": "string",
@@ -705,7 +706,8 @@
             },
             "config": {},
             "inputs": {
-              "segmentId": "{{params.segmentId}}"
+              "segmentId": "{{params.segmentId}}",
+              "orgId": "{{params.orgId}}"
             }
           },
           {

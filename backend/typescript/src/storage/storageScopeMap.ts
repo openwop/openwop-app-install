@@ -32,6 +32,7 @@
  * an unclassified method is never ready to enforce.
  */
 import type { Storage } from './storage.js';
+import { auditTenantOf } from './auditTenant.js';
 
 // NonNullable: an optional method (`mediaBytesPut?`) is `fn | undefined`, which would infer `never`.
 type MethodArgs<K extends keyof Storage> = NonNullable<Storage[K]> extends (...args: infer A) => unknown ? A : never;
@@ -39,7 +40,7 @@ type TenantPick = (args: readonly unknown[]) => string | undefined;
 
 export type StorageScopeDecl =
   | { readonly kind: 'ambient' }
-  | { readonly kind: 'tenant-arg'; readonly tenant: TenantPick }
+  | { readonly kind: 'tenant-arg'; readonly tenant: TenantPick; readonly hostWhenNone?: string }
   | { readonly kind: 'host'; readonly reason: string; readonly tenant?: TenantPick };
 
 export interface StorageMethodScopeEntry {
@@ -64,6 +65,15 @@ function tenantArg<K extends keyof Storage>(method: K, pick: (...args: MethodArg
   return { kind: 'tenant-arg', tenant: tenantOf(method, pick) };
 }
 
+/**
+ * A tenant argument that may be absent by design: a call whose argument names
+ * no tenant writes a NULL-tenant row, which ADR 1185 D3 says only host scope
+ * writes. It runs as the named host job instead of as the calling request.
+ */
+function tenantArgElseHost<K extends keyof Storage>(method: K, pick: (...args: MethodArgs<K>) => string | undefined, reason: string): StorageScopeDecl {
+  return { kind: 'tenant-arg', tenant: tenantOf(method, pick), hostWhenNone: reason };
+}
+
 function host(reason: string, tenant?: TenantPick): StorageScopeDecl {
   return tenant ? { kind: 'host', reason, tenant } : { kind: 'host', reason };
 }
@@ -74,6 +84,7 @@ export const STORAGE_METHOD_SCOPE: Readonly<Partial<Record<keyof Storage, Storag
   getRunsByIds: { scope: AMBIENT, tables: ['runs'], why: 'By run ids, as getRun.' },
   updateRun: { scope: AMBIENT, tables: ['runs'], why: 'By run id, as getRun.' },
   mergeRunMetadata: { scope: AMBIENT, tables: ['runs'], why: 'By run id, as getRun.' },
+  isRunMetadataFlagSet: { scope: AMBIENT, tables: ['runs'], why: 'By run id, as getRun; the executor asks it for the run it executes.' },
   listRuns: { scope: tenantArg('listRuns', (filter) => filter.tenantId), tables: ['runs'], why: 'With a tenantId it filters to that tenant. With none its SQL has no tenant filter and lists every tenant\'s runs: that is for host callers, and the run-list route refuses a tenant-less caller that is not one (#6611, hostRunListTenantFilter). Bound, a tenant-less call reads as its ambient scope.' },
   listRunsCompletedBetween: { scope: host('analytics-reconcile'), tables: ['runs'], why: 'ADR 1226 D6: the daily run-cost reconcile samples yesterday\'s terminal runs of every tenant, then checks each against its own events. It reads run rows only; the job writes no row but the idempotent run.cost re-offer.' },
   listRunSummaries: { scope: tenantArg('listRunSummaries', (filter) => filter.tenantId), tables: ['runs'], why: 'Filtered by tenant.' },
@@ -149,18 +160,61 @@ export const STORAGE_METHOD_SCOPE: Readonly<Partial<Record<keyof Storage, Storag
   listHostExtIndexes: { scope: host('hostext-index-reconciler'), tables: [], why: 'ADR 1220 D3: reads the catalog for the declared-index names on host_ext_kv. Index names and validity only, no rows.' },
   buildHostExtIndex: { scope: host('hostext-index-reconciler'), tables: [], why: 'ADR 1220 D3: DDL. Builds one declared partial index (CONCURRENTLY on Postgres) from a spec whose names and paths are pattern-checked. Reads and writes no row.' },
   dropHostExtIndex: { scope: host('hostext-index-reconciler'), tables: [], why: 'ADR 1220 D3: DDL. Drops one hek_i_ index (an invalid build, or one undeclared for a release); refuses any other name.' },
+  ensureHostExtNoCopyIndex: { scope: host('hostext-index-reconciler'), tables: [], why: 'ADR 1220 P8c: DDL and a catalog read. Builds (or rebuilds when invalid) the one shared partial index the indexed read\'s no-copy leg searches. Reads and writes no row.' },
   kvClearStaleJsonCopyBatch: { scope: host('kv-json-verify'), tables: ['host_ext_kv'], why: 'ADR 1180 D5 / ADR 1220 D3: the verification sweep pages every tenant\'s rows that hold a JSONB copy, keys only, and clears each copy that no longer matches its value. It never reads a value or a copy.' },
+  kvListByIndex: { scope: tenantArg('kvListByIndex', (_spec, q) => q.tenantId ?? undefined), tables: ['host_ext_kv'], why: 'ADR 1220 D3 / P8b: one namespace\'s rows through a declared index, filtered by the named tenant in the SQL of both legs. A host-global index passes no tenant.' },
   kvListExpiryUnstamped: { scope: host('kv-expiry-stamp'), tables: ['host_ext_kv'], why: 'ADR 1220 D4 / P4: the expiry-stamp conversion pages rows with no expires_at in the declared non-permanent namespaces, every tenant. Values only for namespaces that compute their own expiry.' },
   kvStampExpiryBatch: { scope: host('kv-expiry-stamp'), tables: ['host_ext_kv'], why: 'ADR 1220 D4 / P4: fills expires_at on rows the page returned, only while it is NULL and the row is unchanged. Never v, version or updated_at.' },
   kvTenantCounts: { scope: host('tenant-index-agreement'), tables: ['host_ext_kv'], why: 'ADR 1220 D5 / P10: the daily agreement gauge counts one collection\'s rows per tenant_id, every tenant, to compare with the index markers. Counts only, no keys or values.' },
   kvCountExpiryUnstamped: { scope: host('kv-expiry-stamp'), tables: ['host_ext_kv'], why: 'ADR 1220 D4 / P4: counts what is left for the conversion.' },
   kvClearExpiryBatch: { scope: host('kv-expiry-stamp'), tables: ['host_ext_kv'], why: 'ADR 1220 D4 / P4b: the restamp job clears expires_at in one namespace whose window changed, every tenant, so the stamp conversion stamps it again. Never v, version or updated_at.' },
+  // ADR 1185 group 2, step one: the methods on events, interrupts, invocation_log,
+  // invocation_claim, webhooks, webhook_deliveries and audit_log. None of these
+  // tables is bound yet, so the wrapper calls straight through; rehearsal is what
+  // will check these declarations. All are replay-uncovered until a live file runs them.
+  listEvents: { scope: AMBIENT, tables: ['events'], why: 'By run id; the event log of the caller\'s run.' },
+  findFirstEventByPayload: { scope: AMBIENT, tables: ['events'], why: 'By run id, as listEvents.' },
+  getMaxSequence: { scope: AMBIENT, tables: ['events'], why: 'By run id, as listEvents.' },
+  runLogClosedBy: { scope: AMBIENT, tables: ['events'], why: 'By run id, as listEvents.' },
+  getInterrupt: { scope: AMBIENT, tables: ['interrupts'], why: 'By interrupt id; the run\'s own tenant (request, executor) or a host job.' },
+  getInterruptByNode: { scope: AMBIENT, tables: ['interrupts'], why: 'By run id and node id.' },
+  getResolvedInterruptByKey: { scope: AMBIENT, tables: ['interrupts'], why: 'By run id, node id and resume key.' },
+  resolveInterrupt: { scope: AMBIENT, tables: ['interrupts'], why: 'By interrupt id, as getInterrupt. Safe only through its callers (ADR 1185, #6818 audit): routes go through loadOwnedRunForDecision or a verified resume token; the host callers (run cancel and its cascade, agent-deployment delete, fork replay, the approval-gate timeout) resolve interrupts they listed from a run they already hold.' },
+  listOpenInterrupts: { scope: AMBIENT, tables: ['interrupts'], why: 'By run id.' },
+  getInterruptByToken: { scope: host('interrupt-token-lookup'), tables: ['interrupts'], why: 'The token is the credential: a one-click approval link (email, chat) and the protocol resume route look the row up by token before any tenant is known, often with no session at all. The SQL matches one unguessable token.' },
+  listOpenInterruptsAll: { scope: host('open-interrupt-sweep'), tables: ['interrupts'], why: 'Every tenant\'s open interrupts: the timeout sweep (openInterruptSweep), the MCP seam\'s host-wide before/after count, and the review inbox\'s fallback for a store with no per-tenant read (Postgres has one).' },
+  insertWebhook: { scope: tenantArg('insertWebhook', (record) => record.tenantId), tables: ['webhooks'], why: 'The subscription record names its tenant (RFC 0093 §A.3).' },
+  getWebhook: { scope: AMBIENT, tables: ['webhooks'], why: 'By subscription id; the route checks the row\'s tenant, the delivery worker runs as a host job.' },
+  rotateWebhookSecret: { scope: AMBIENT, tables: ['webhooks'], why: 'By subscription id, as getWebhook. Safe only through its callers (ADR 1185, #6818 audit): routes/webhooks.ts and the test seam 404 unless the subscription\'s tenant is the caller\'s.' },
+  deleteWebhook: { scope: AMBIENT, tables: ['webhook_deliveries', 'webhooks'], why: 'By subscription id, as getWebhook; its deliveries go with it. Safe only through its callers (ADR 1185, #6818 audit): routes/webhooks.ts and the test seam 404 unless the subscription\'s tenant is the caller\'s.' },
+  listWebhooks: { scope: tenantArg('listWebhooks', (filter) => filter.tenantId), tables: ['webhooks'], why: 'Filtered by tenant. With none it lists every tenant\'s subscriptions: the operations route\'s superadmin view, as listRuns.' },
+  enqueueWebhookDelivery: { scope: tenantArg('enqueueWebhookDelivery', (record) => record.tenantId ?? undefined), tables: ['webhook_deliveries', 'webhooks'], why: 'The delivery record names its subscription\'s tenant (RFC 0215 §A.3); rows from before the column carry none and run as the caller.' },
+  retireExpiredWebhookSecrets: { scope: host('webhook-secret-retire'), tables: ['webhooks'], why: 'The retention daemon retires every tenant\'s rotated-out secrets past their overlap window.' },
+  blankTerminalDeliverySecrets: { scope: host('webhook-secret-retire'), tables: ['webhook_deliveries'], why: 'The retention daemon blanks the signing secret copied onto every tenant\'s finished deliveries.' },
+  claimDueWebhookDeliveries: { scope: host('webhook-delivery-drain'), tables: ['webhook_deliveries'], why: 'The delivery worker claims due deliveries of every tenant.' },
+  markWebhookDeliveryDelivered: { scope: AMBIENT, tables: ['webhook_deliveries'], why: 'By delivery id; only the delivery worker calls it, under its host job.' },
+  rescheduleWebhookDelivery: { scope: AMBIENT, tables: ['webhook_deliveries'], why: 'By delivery id, as markWebhookDeliveryDelivered.' },
+  listWebhookDeliveries: { scope: AMBIENT, tables: ['webhook_deliveries'], why: 'By subscription ids the caller already read for its own tenant (the operations route).' },
+  retryWebhookDelivery: { scope: AMBIENT, tables: ['webhook_deliveries'], why: 'By delivery id; the operations route checks the subscription\'s tenant first.' },
+  pruneWebhookDeliveries: { scope: host('retention-prune'), tables: ['webhook_deliveries'], why: 'Retention prune of every tenant\'s old deliveries.' },
+  countAuditRows: { scope: host('audit-gauge'), tables: ['audit_log'], why: 'The retention daemon\'s audit_log growth gauge (RUNDATA-3): one count over every tenant, no rows.' },
+  backfillAuditTenant: { scope: host('tenant-key-conversion'), tables: ['audit_log'], why: 'ADR 1165 conversion: fills audit_log.tenant_id from the payload, every tenant.' },
+  appendAudit: { scope: tenantArgElseHost('appendAudit', (input) => auditTenantOf(input) ?? undefined, 'audit-host-row'), tables: ['audit_log'], why: 'The row\'s tenant, by the adapter\'s own rule (auditTenantOf): the input\'s, else payload.tenantId. A row with neither is a host-level event (ADR 1185 D3: NULL tenant = host-level, written in host scope only), so it runs as the host job audit-host-row, never as the calling request: under enforcement a request\'s tenant would make the policy refuse the NULL row.' },
+  listAudit: { scope: tenantArg('listAudit', (filter) => filter?.tenantId), tables: ['audit_log'], why: 'Filtered by tenant in SQL when given. With none it reads by action and resource, which is how the feature-toggle history and the move log read host-level rows: the caller\'s scope, as listRuns.' },
+  getInvocation: { scope: AMBIENT, tables: ['invocation_log'], why: 'By run id, as putInvocation.' },
+  getInvocationLlmCacheKey: { scope: AMBIENT, tables: ['invocation_log'], why: 'By run id, as putInvocation.' },
+  getLatestInvocation: { scope: AMBIENT, tables: ['invocation_log'], why: 'By run id, as putInvocation.' },
+  listRunEffects: { scope: AMBIENT, tables: ['invocation_log'], why: 'By run id, as putInvocation.' },
+  releaseInvocationClaim: { scope: AMBIENT, tables: ['invocation_claim'], why: 'By run id, as claimInvocation.' },
 });
 
 /** The host reasons above, for the ratchet and Data Health. */
 export function storageHostReasons(): string[] {
   const out = new Set<string>();
-  for (const e of Object.values(STORAGE_METHOD_SCOPE)) if (e.scope.kind === 'host') out.add(e.scope.reason);
+  for (const e of Object.values(STORAGE_METHOD_SCOPE)) {
+    if (e.scope.kind === 'host') out.add(e.scope.reason);
+    else if (e.scope.kind === 'tenant-arg' && e.scope.hostWhenNone) out.add(e.scope.hostWhenNone);
+  }
   return [...out].sort();
 }
 
@@ -182,43 +236,9 @@ export const RLS_UNCLASSIFIED_METHODS: Readonly<Record<string, readonly string[]
   analyticsOutboxTenantsPresent: ['analytics_event_outbox'],
   analyticsOutboxHasTenant: ['analytics_event_outbox'],
   pruneExportedAnalyticsOutbox: ['analytics_event_outbox'],
-  listEvents: ['events'],
-  findFirstEventByPayload: ['events'],
-  getMaxSequence: ['events'],
-  getInterrupt: ['interrupts'],
-  getInterruptByToken: ['interrupts'],
-  getInterruptByNode: ['interrupts'],
-  getResolvedInterruptByKey: ['interrupts'],
-  resolveInterrupt: ['interrupts'],
-  listOpenInterrupts: ['interrupts'],
-  listOpenInterruptsAll: ['interrupts'],
-  insertWebhook: ['webhooks'],
-  rotateWebhookSecret: ['webhooks'],
-  retireExpiredWebhookSecrets: ['webhooks'],
-  blankTerminalDeliverySecrets: ['webhook_deliveries'],
-  getWebhook: ['webhooks'],
-  deleteWebhook: ['webhook_deliveries', 'webhooks'],
-  listWebhooks: ['webhooks'],
-  enqueueWebhookDelivery: ['webhook_deliveries', 'webhooks'],
-  claimDueWebhookDeliveries: ['webhook_deliveries'],
-  markWebhookDeliveryDelivered: ['webhook_deliveries'],
-  rescheduleWebhookDelivery: ['webhook_deliveries'],
-  listWebhookDeliveries: ['webhook_deliveries'],
-  retryWebhookDelivery: ['webhook_deliveries'],
-  countAuditRows: ['audit_log'],
-  backfillAuditTenant: ['audit_log'],
-  appendAudit: ['audit_log'],
-  listAudit: ['audit_log'],
-  getInvocation: ['invocation_log'],
-  getInvocationLlmCacheKey: ['invocation_log'],
-  getLatestInvocation: ['invocation_log'],
-  releaseInvocationClaim: ['invocation_claim'],
-  listRunEffects: ['invocation_log'],
   listEffectEscapes: ['effect_escape_ledger'],
-  runLogClosedBy: ['events'],
   insertAnnotation: ['annotations'],
   listAnnotations: ['annotations'],
-  pruneWebhookDeliveries: ['webhook_deliveries'],
   incrementManagedUsage: ['managed_provider_usage'],
   deleteManagedUsageForTenant: ['managed_provider_usage'],
   sumManagedUsageForTenant: ['managed_provider_usage'],
@@ -377,6 +397,10 @@ export const RLS_UNCLASSIFIED_METHODS: Readonly<Record<string, readonly string[]
 // (`analytics-reconcile`), on `runs`; its only caller is a daily job, which no
 // replayed route reaches, and neither live file runs it yet.
 //
+// kvListByIndex (ADR 1220 P8b) is new and tenant-scoped, on `host_ext_kv`. Its
+// one caller, `DurableCollection.listByIndex`, takes it only once the reconciler
+// has built the index, which no replayed route does, so the replay never reaches it.
+//
 // kvClearStaleJsonCopyBatch (ADR 1180 D5) is the same case: new, host-scoped
 // (`kv-json-verify`), on `host_ext_kv`; its one caller is the verification
 // conversion, which no replayed route reaches.
@@ -384,8 +408,17 @@ export const RLS_UNCLASSIFIED_METHODS: Readonly<Record<string, readonly string[]
 // buildHostExtIndex, dropHostExtIndex and listHostExtIndexes (ADR 1220 P7a) are
 // new, host-scoped (`hostext-index-reconciler`), DDL and catalog reads on
 // `host_ext_kv`; their one caller is the reconciler after listen, and neither
-// live file runs them yet.
-export const RLS_REPLAY_UNCOVERED_METHODS: readonly string[] = Object.freeze(['buildHostExtIndex', 'deleteNotificationsForRetention', 'dropHostExtIndex', 'kvClearExpiryBatch', 'kvClearStaleJsonCopyBatch', 'kvCountExpired', 'kvCountExpiryUnstamped', 'kvExpiredPage', 'kvListExpiryUnstamped', 'kvStampExpiryBatch', 'kvTenantCounts', 'listHostExtIndexes', 'listNotificationRetentionCandidates', 'listRunsCompletedBetween', 'listTenantsWithUnknownWebhookCreators', 'mediaBytesDelete', 'mediaBytesGet', 'mediaBytesGetRange', 'mediaBytesPut', 'setWebhookCreator']);
+// live file runs them yet. ensureHostExtNoCopyIndex (ADR 1220 P8c) is the same
+// case: host-scoped DDL with the reconciler as its one caller.
+//
+// The group-2 methods (ADR 1185 group 2, step one) were the same case. Step
+// three (2026-12-29) runs all 36 in case 19 of adr1185-enforce-postgres-live with
+// the seven group-2 tables enforced, which clears the 15 named-tenant and host
+// ones. The 21 ambient ones stay here until the route replay reaches them
+// (ADR 1235 B1: a direct call proves the SQL, not that every caller has a scope).
+export const RLS_REPLAY_UNCOVERED_METHODS: readonly string[] = Object.freeze([
+  'buildHostExtIndex', 'deleteNotificationsForRetention', 'deleteWebhook', 'dropHostExtIndex', 'ensureHostExtNoCopyIndex', 'findFirstEventByPayload', 'getInterrupt', 'getInterruptByNode', 'getInvocation', 'getInvocationLlmCacheKey', 'getLatestInvocation', 'getMaxSequence', 'getResolvedInterruptByKey', 'getWebhook', 'kvClearExpiryBatch', 'kvClearStaleJsonCopyBatch', 'kvCountExpired', 'kvCountExpiryUnstamped', 'kvExpiredPage', 'kvListByIndex', 'kvListExpiryUnstamped', 'kvStampExpiryBatch', 'kvTenantCounts', 'listEvents', 'listHostExtIndexes', 'listNotificationRetentionCandidates', 'listOpenInterrupts', 'listRunEffects', 'listRunsCompletedBetween', 'listWebhookDeliveries', 'markWebhookDeliveryDelivered', 'mediaBytesDelete', 'mediaBytesGet', 'mediaBytesGetRange', 'mediaBytesPut', 'releaseInvocationClaim', 'rescheduleWebhookDelivery', 'resolveInterrupt', 'retryWebhookDelivery', 'rotateWebhookSecret', 'runLogClosedBy',
+]);
 
 /**
  * ADR 1235 B1's overturn — ambient methods with NO caller in `src/` outside the

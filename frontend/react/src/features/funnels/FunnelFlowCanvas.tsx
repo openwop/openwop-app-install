@@ -20,6 +20,8 @@ import type { GraphEdgeView, GraphNodeView } from '../../canvas/types.js';
 import { eventMatches, inTextContext, parseCombo } from '../../canvas/shortcuts.js';
 import { announce } from '../../ui/announce.js';
 import { Button } from '../../ui/Button.js';
+import type { AnswerField } from '../forms/AnswerConditionFields.js';
+import { RuleConditionFields, ruleText } from './RuleConditionFields.js';
 import type { FunnelStepKind, StepRule } from './funnelsClient.js';
 
 /** A translate function with keys built at run time (the typed `t` widened). */
@@ -32,6 +34,7 @@ export interface FlowStep {
   name?: string;
   routing?: StepRule[];
   position?: { x: number; y: number } | null;
+  whenUnavailable?: string | null;
 }
 
 export const FLOW_NODE = { w: 200, h: 88 } as const;
@@ -43,7 +46,8 @@ export function flowPosition(step: FlowStep, ix: number): { x: number; y: number
   return step.position ?? { x: ORIGIN.x + ix * (FLOW_NODE.w + GAP_X), y: ORIGIN.y };
 }
 
-/** Edge ids: `next:<from>` for an order link, `rule:<from>:<ruleIndex>` for a rule. */
+/** Edge ids: `next:<from>` for an order link, `rule:<from>:<ruleIndex>` for a rule,
+ *  `else:<from>` for the step used while `from`'s page is not published. */
 const ruleEdgeId = (from: string, rIx: number): string => `rule:${from}:${rIx}`;
 export function parseRuleEdge(id: string): { from: string; rIx: number } | null {
   const m = /^rule:(.+):(\d+)$/.exec(id);
@@ -57,6 +61,8 @@ const REDO_ALT = parseCombo('mod+y');
 export interface FunnelFlowCanvasProps {
   steps: FlowStep[];
   pageTitle: (pageId: string) => string;
+  /** stepId → the questions its form asks (ADR-1326 D1). */
+  answerFields: Readonly<Record<string, AnswerField[]>>;
   readOnly: boolean;
   /** A structural change: one undo entry. */
   onChange: (next: FlowStep[]) => void;
@@ -73,13 +79,15 @@ export interface FunnelFlowCanvasProps {
 }
 
 export function FunnelFlowCanvas(props: FunnelFlowCanvasProps): JSX.Element {
-  const { steps, pageTitle, readOnly, onChange, onReplace, newStepId, onOpenStep } = props;
+  const { steps, pageTitle, answerFields, readOnly, onChange, onReplace, newStepId, onOpenStep } = props;
   const { t } = useTranslation('funnels');
   const { t: tc } = useTranslation('canvas');
   const [selNode, setSelNode] = useState<string | null>(null);
   const [selEdge, setSelEdge] = useState<string | null>(null);
 
   const stepLabel = useCallback((s: FlowStep): string => s.name ?? t(`kind_${s.kind}`), [t]);
+
+  const fieldsOf = useCallback((stepId: string): AnswerField[] => answerFields[stepId] ?? [], [answerFields]);
 
   // Steps without an id cannot be drawn as nodes (they could not be linked to);
   // every step the page creates now carries one, so this only skips legacy shapes.
@@ -96,11 +104,14 @@ export function FunnelFlowCanvas(props: FunnelFlowCanvasProps): JSX.Element {
       if (next) out.push({ id: `next:${s.stepId}`, from: s.stepId, to: next.s.stepId, label: t('flowNextLabel'), data: { kind: 'next' } });
       (s.routing ?? []).forEach((r, rIx) => {
         if (!r.goto || !drawable.some((d) => d.s.stepId === r.goto)) return;
-        out.push({ id: ruleEdgeId(s.stepId, rIx), from: s.stepId, to: r.goto, label: ruleLabel(r, t as LooseT), data: { kind: 'rule' } });
+        out.push({ id: ruleEdgeId(s.stepId, rIx), from: s.stepId, to: r.goto, label: ruleText(r, fieldsOf(s.stepId), t as LooseT), data: { kind: 'rule' } });
       });
+      if (s.whenUnavailable && drawable.some((d) => d.s.stepId === s.whenUnavailable)) {
+        out.push({ id: `else:${s.stepId}`, from: s.stepId, to: s.whenUnavailable, label: t('flowUnavailableLabel'), data: { kind: 'else' } });
+      }
     });
     return out;
-  }, [drawable, t]);
+  }, [drawable, fieldsOf, t]);
 
   const indexOf = useCallback((stepId: string): number => steps.findIndex((s) => s.stepId === stepId), [steps]);
 
@@ -145,10 +156,16 @@ export function FunnelFlowCanvas(props: FunnelFlowCanvasProps): JSX.Element {
 
   const onDeleteEdge = useCallback((id: string) => {
     if (readOnly) return;
+    if (id.startsWith('else:')) {
+      // `null`, not left out: the server keeps a fallback a writer does not mention.
+      onChange(steps.map((s) => (`else:${s.stepId}` === id ? { ...s, whenUnavailable: null } : s)));
+      setSelEdge(null);
+      return;
+    }
     const rule = parseRuleEdge(id);
     if (!rule) { announce(t('flowNextFixed'), { assertive: true }); return; }
     deleteRule(rule.from, rule.rIx);
-  }, [readOnly, deleteRule, t]);
+  }, [readOnly, deleteRule, steps, onChange, t]);
 
   const onAddConnected = useCallback((id: string, pos?: { x: number; y: number }) => {
     if (readOnly) return;
@@ -226,48 +243,14 @@ export function FunnelFlowCanvas(props: FunnelFlowCanvasProps): JSX.Element {
       </div>
       {selectedRule && rule ? (
         <div className="surface-form u-items-end" role="group" aria-label={t('flowRuleHeading', { from: stepLabel(steps[ruleStepIx]!), to: stepLabel(steps[indexOf(rule.goto)] ?? { kind: 'landing', pageId: '' }) })}>
-          <label className="u-grid u-gap-1 is-narrow">
-            <span className="u-label-sm">{t('flowRuleWhen')}</span>
-            <select
-              value={rule.when?.outcome ?? (rule.when?.utm ? 'utm' : 'always')}
-              disabled={readOnly}
-              onChange={(e) => {
-                const v = e.target.value;
-                if (v === 'always') setRule({ goto: rule.goto });
-                else if (v === 'utm') setRule({ goto: rule.goto, when: { utm: { key: 'source', value: '' } } });
-                else setRule({ goto: rule.goto, when: { outcome: v as 'accepted' | 'declined' } });
-              }}
-            >
-              <option value="always">{t('ruleAlways')}</option>
-              <option value="accepted">{t('ruleAccepted')}</option>
-              <option value="declined">{t('ruleDeclined')}</option>
-              <option value="utm">{t('ruleUtm')}</option>
-            </select>
-          </label>
-          {rule.when?.utm ? (
-            <>
-              <label className="u-grid u-gap-1 is-narrow">
-                <span className="u-label-sm">{t('flowUtmKey')}</span>
-                <input value={rule.when.utm.key} disabled={readOnly} onChange={(e) => setRule({ goto: rule.goto, when: { utm: { key: e.target.value, value: rule.when?.utm?.value ?? '' } } }, true)} />
-              </label>
-              <label className="u-grid u-gap-1 is-narrow">
-                <span className="u-label-sm">{t('flowUtmValue')}</span>
-                <input value={rule.when.utm.value} disabled={readOnly} onChange={(e) => setRule({ goto: rule.goto, when: { utm: { key: rule.when?.utm?.key ?? '', value: e.target.value } } }, true)} />
-              </label>
-            </>
-          ) : null}
+          <RuleConditionFields rule={rule} fields={fieldsOf(selectedRule.from)} disabled={readOnly} conditionLabel={t('flowRuleWhen')} showLabel onChange={setRule} />
           <Button variant="quiet" onClick={() => deleteRule(selectedRule.from, selectedRule.rIx)} disabled={readOnly}>{t('flowDeleteRule')}</Button>
         </div>
       ) : selEdge?.startsWith('next:') ? (
         <p className="u-m-0 u-label-sm muted">{t('flowNextFixed')}</p>
+      ) : selEdge?.startsWith('else:') ? (
+        <p className="u-m-0 u-label-sm muted">{t('flowUnavailableHint')}</p>
       ) : null}
     </div>
   );
-}
-
-function ruleLabel(r: StepRule, t: LooseT): string {
-  if (r.when?.outcome === 'accepted') return t('ruleAccepted');
-  if (r.when?.outcome === 'declined') return t('ruleDeclined');
-  if (r.when?.utm) return t('flowUtmLabel', { key: r.when.utm.key, value: r.when.utm.value });
-  return t('ruleAlways');
 }

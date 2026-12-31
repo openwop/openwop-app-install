@@ -25,17 +25,17 @@ import { DurableCollection } from '../../host/hostExtPersistence.js';
 import type { FeatureDataSections } from '../../host/featureDataExport.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { resolveToggle } from '../../host/featureToggles/service.js';
-import { currentErasureRequest, eraseSubject, registerSubjectEraser, type SubjectErasureResult, type SubjectEraseReport } from '../../host/subjectErasure.js';
+import { currentErasureRequest, eraseSubject, refuseErasureUnderHold, registerSubjectEraser, type SubjectErasureResult, type SubjectEraseReport } from '../../host/subjectErasure.js';
 import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { onCrmRecordMerged } from '../../host/crmRecordLifecycle.js';
 import { recordGovernanceDecision } from '../../host/governanceDecisionLog.js';
-import { getRetentionHold, RetentionHoldError } from '../../host/retentionHold.js';
+import { getRetentionHold, RetentionHoldError, type HeldChargeOutcome } from '../../host/retentionHold.js';
 import { appendAudit, AUDIT_KIND_CONSENT_CHANGE } from '../../host/auditChainService.js';
 import { createLogger } from '../../observability/logger.js';
 import { assertPurposesAtCapture } from '../cdp/purposeVocabService.js';
 import { regionIsRegulated, type VisitorRegion } from './visitorRegion.js';
 import { isTopicOptedOut } from './topicOptOuts.js';
-import { getClientChannelGrant, setClientChannelGrant, type ClientConsentChannel } from './clientChannelConsent.js';
+import { getClientChannelGrant, setClientChannelGrant, setOwnYes, type ClientConsentChannel, type OwnYes } from './clientChannelConsent.js';
 
 const log = createLogger('feature.consent');
 
@@ -208,6 +208,10 @@ export interface ConsentRecord {
    *  (additive; old records lack it). Stored verbatim — never re-validated on read,
    *  so a retro-stored label survives a later vocabulary/strict change unchanged. */
   purposes?: readonly string[];
+  /** Was `categories.marketing` sent, by this write or an earlier one? `false`: it is the
+   *  default `normCategories` fills in. Absent: a row written before this field, or one a
+   *  contact merge narrowed from such a row (read it through `marketingAnswered`). */
+  marketingAnswered?: boolean;
   /** ADR 0849 D3 — the record's own consent log (Art. 7(1) proof): each entry is a
    *  state WRITTEN, newest first, so `history[0]` mirrors the row. Absent on rows
    *  written before ADR 0849 (the UI says "current state only", never a fabricated
@@ -234,6 +238,8 @@ export interface ConsentChange {
   region?: string;
   legalBasis?: LegalBasis;
   purposes?: readonly string[];
+  /** As on the record: `false` when `categories.marketing` is only the default. */
+  marketingAnswered?: boolean;
   /** grade-code CN2CD-2 — the state a pre-ADR-0849 row carried when its history began:
    *  real evidence (its own `ts` + `source`), but NOT the first-ever consent. */
   legacy?: true;
@@ -248,6 +254,7 @@ export const HISTORY_MAX = 25;
 function changeOf(rec: ConsentRecord): ConsentChange {
   return {
     ts: rec.ts, source: rec.source, categories: rec.categories,
+    ...(typeof rec.marketingAnswered === 'boolean' ? { marketingAnswered: rec.marketingAnswered } : {}),
     ...(rec.region ? { region: rec.region } : {}),
     ...(rec.legalBasis ? { legalBasis: rec.legalBasis } : {}),
     ...(rec.purposes !== undefined ? { purposes: [...rec.purposes] } : {}),
@@ -260,6 +267,7 @@ function changeOf(rec: ConsentRecord): ConsentChange {
 function sameState(a: ConsentChange, b: ConsentChange): boolean {
   const cats = (c: ConsentCategories): string => JSON.stringify(Object.entries(c).sort(([x], [y]) => x.localeCompare(y)));
   return cats(a.categories) === cats(b.categories)
+    && a.marketingAnswered === b.marketingAnswered // a default that someone now sends is an answer
     && (a.region ?? '') === (b.region ?? '')
     && (a.legalBasis ?? '') === (b.legalBasis ?? '')
     && JSON.stringify(a.purposes ?? null) === JSON.stringify(b.purposes ?? null)
@@ -520,6 +528,7 @@ export async function recordConsent(input: { tenantId: string; subjectKey: strin
       tenantId: input.tenantId,
       subjectKey: input.subjectKey,
       categories: normCategories(input.categories),
+      marketingAnswered: typeof partialCategories(input.categories).marketing === 'boolean',
       source: input.source,
       ts: new Date().toISOString(),
       ...(input.region ? { region: input.region } : {}),
@@ -645,6 +654,50 @@ export function fullMarketingOptOut(): Partial<ConsentCategories> {
   return out;
 }
 
+/** Sources that only ever write a channel's own value, never `marketing`. */
+const CHANNEL_ONLY_SOURCE = /^(form-optin|sms:keyword|whatsapp:keyword):/;
+/** Sources whose `marketing: false` is a full opt-out the person submitted. */
+const FULL_OPT_OUT_SOURCE = /^(email-unsubscribe|preference-center):/;
+/** Sources that turn `marketing` off without anyone answering it: a contact merge. */
+const MERGE_SOURCE = /^crm-merge:/;
+
+/**
+ * Was the stored `marketing` value sent by someone? `normCategories` stores `false` when it
+ * was not, so the value alone cannot tell a refusal from a default. A row says so itself
+ * (`marketingAnswered`). For a row written before that field, its history decides where it can;
+ * `undefined` means it cannot, and the caller must take neither reading (ADR 0905).
+ *
+ * The history is evidence because every product write since it began is a merge (CONS-3), and a
+ * merge turns `marketing` off only when `false` was sent, except a contact merge.
+ */
+export function marketingAnswered(rec: ConsentRecord): boolean | undefined {
+  if (typeof rec.marketingAnswered === 'boolean') return rec.marketingAnswered;
+  if (rec.categories.marketing) return true; // the default is never `true`
+  const states: readonly ConsentChange[] = rec.history?.length ? rec.history : [{ ...changeOf(rec), legacy: true }];
+  const lastOn = states.findIndex((h) => h.categories.marketing);
+  const off = lastOn < 0 ? states : states.slice(0, lastOn); // newest first
+  if (off.some((h) => FULL_OPT_OUT_SOURCE.test(h.source))) return true;
+  // The bound drops entries just above the pinned origin, so nothing can be read across that gap.
+  const gapInside = (rec.historyDropped ?? 0) > 0 && (lastOn < 0 || lastOn === states.length - 1);
+  if (gapInside) return undefined;
+  const turnedOff = off[off.length - 1];
+  if (lastOn >= 0) return turnedOff && !MERGE_SOURCE.test(turnedOff.source) ? true : undefined;
+  return off.every((h) => !h.legacy && CHANNEL_ONLY_SOURCE.test(h.source)) ? false : undefined;
+}
+
+/**
+ * Did the person refuse this channel? Its own answer decides; without one, a `marketing: false`
+ * that was sent. `'unsettled'`: an old row whose `false` may be a default. It still denies the
+ * channel on its own record, but nothing new is written from it.
+ */
+export function marketingRefusal(rec: ConsentRecord, channel: MarketingChannel): 'refused' | 'not-refused' | 'unsettled' {
+  const own = rec.categories[`marketing.${channel}`];
+  if (typeof own === 'boolean') return own ? 'not-refused' : 'refused';
+  if (rec.categories.marketing) return 'not-refused';
+  const answered = marketingAnswered(rec);
+  return answered === undefined ? 'unsettled' : answered ? 'refused' : 'not-refused';
+}
+
 /**
  * GRADE-DATA 2026-07-17 (ADR 0394 keyword ladder) — CAS-merge a PARTIAL
  * category update into the subject's record so a STOP/START keyword can never
@@ -660,7 +713,7 @@ export function fullMarketingOptOut(): Partial<ConsentCategories> {
  */
 /** CAS attempts for a merge that revokes anything (backed off after the first five). */
 export const MERGE_REVOKE_ATTEMPTS = 25;
-export async function mergeConsentCategories(input: {
+interface ConsentMergeInput {
   tenantId: string;
   subjectKey: string;
   categories: Partial<ConsentCategories>;
@@ -668,7 +721,20 @@ export async function mergeConsentCategories(input: {
   region?: string;
   legalBasis?: LegalBasis;
   purposes?: readonly string[];
-}): Promise<ConsentRecord> {
+}
+export async function mergeConsentCategories(input: ConsentMergeInput): Promise<ConsentRecord> {
+  return mergeConsent(input, (cur) => ({
+    categories: input.categories,
+    marketingAnswered: typeof input.categories.marketing === 'boolean' ? true : cur ? marketingAnswered(cur) : false,
+  }));
+}
+
+/** The merge itself. `write` says what to store over the row as read, and runs again on every
+ *  lost swap, so what it takes from that row is never stale. */
+async function mergeConsent(
+  input: ConsentMergeInput,
+  write: (cur: ConsentRecord | null) => { categories: Partial<ConsentCategories>; marketingAnswered: boolean | undefined },
+): Promise<ConsentRecord> {
   assertSubjectKey(input.subjectKey); // CONS-18 — the merge lane is a write path too
   assertWriteBounds(input); // ADR 0849 B3
   if (input.purposes !== undefined) await assertPurposesAtCapture(input.tenantId, input.purposes); // fail-closed only in strict mode
@@ -696,11 +762,13 @@ export async function mergeConsentCategories(input: {
     const region = input.region ?? cur?.region;
     const legalBasis = input.legalBasis ?? cur?.legalBasis;
     const purposes = input.purposes ?? cur?.purposes;
+    const { categories: sent, marketingAnswered: answered } = write(cur ?? null);
     // ADR 0849 D3 — the history rides the same CAS: a change and its receipt land together.
     const rec = withHistory(cur ?? null, withGrantGenerations(cur, {
       tenantId: input.tenantId,
       subjectKey: input.subjectKey,
-      categories: normCategories({ ...(cur?.categories ?? {}), ...input.categories }),
+      categories: normCategories({ ...(cur?.categories ?? {}), ...sent }),
+      ...(answered === undefined ? {} : { marketingAnswered: answered }),
       source: input.source,
       ts: new Date().toISOString(),
       ...(region ? { region } : {}),
@@ -742,6 +810,10 @@ export async function mergeConsentCategories(input: {
  * changed their mind, so it must never UPGRADE a permission. Concretely: `false`
  * on either side ⇒ `false` on the survivor; a category only stays `true` when both
  * sides say `true` (or the survivor says `true` and the source never spoke to it).
+ * A `marketing: false` that was sent speaks to every channel the source has no value for. One
+ * that is only the stored default speaks to none and is not carried (`marketingAnswered`). On an
+ * old row that cannot say which, it is carried as the umbrella only: it keeps denying the
+ * channels the survivor never answered, and changes no channel the survivor did answer.
  *
  * `necessary` is exempt — it is `true` by definition (`isAllowed` short-circuits
  * on it), so folding it would be meaningless.
@@ -765,17 +837,20 @@ export async function foldConsentOnMerge(tenantId: string, sourceKey: string, su
   const source = await records.get(`${tenantId}:${sourceKey}`);
   if (!source) return false;
 
+  const answered = marketingAnswered(source);
   const restrictive: Partial<ConsentCategories> = {};
   for (const category of CONSENT_CATEGORIES) {
     if (category === 'necessary') continue;
+    if (category === 'marketing' && answered === false) continue;
     const sourceSays = source.categories[category];
-    // An ABSENT per-channel specific means "the umbrella governs" and that
-    // absence is meaningful (see `normCategories`) — never fold it in as `false`,
-    // which would silently narrow the survivor on a channel the source never
-    // spoke to.
-    if (typeof sourceSays !== 'boolean') continue;
     if (sourceSays === false) restrictive[category] = false;
   }
+  // CORRECTED: this used to say an absent per-channel specific is never folded in as
+  // `false`. An absent specific means "the umbrella governs", so when the source's umbrella
+  // is `false` the source DID refuse that channel, and the survivor's own
+  // `marketing.email: true` out-ranks a folded umbrella (`isAllowedBase` reads the specific
+  // first). So the refusal is written per channel, when it is one (`marketingRefusal`).
+  for (const ch of MARKETING_CHANNELS) if (marketingRefusal(source, ch) === 'refused') restrictive[`marketing.${ch}`] = false;
   if (Object.keys(restrictive).length === 0) return false;
   // Review F8 — a merge is an OPERATOR's bookkeeping act, not the subject
   // changing their mind, so it must not clear their erasure tombstone. It can
@@ -785,9 +860,25 @@ export async function foldConsentOnMerge(tenantId: string, sourceKey: string, su
   // as MOST-RESTRICTIVE-WINS above: a bookkeeping operation may narrow a
   // permission, never widen one.
   try {
-    await mergeConsentCategories({
+    await mergeConsent({
       tenantId, subjectKey: survivorKey, categories: restrictive,
       source: `crm-merge:${sourceKey}`,
+    }, (cur) => {
+      const categories = { ...restrictive };
+      // Taking the survivor's umbrella yes away must not take a channel both of them said yes
+      // to: that yes is written out. It grants nothing, the survivor's umbrella allowed it
+      // already (never a strict channel, which no umbrella allows).
+      if (restrictive.marketing === false && cur?.categories.marketing) {
+        for (const ch of MARKETING_CHANNELS) {
+          const key = `marketing.${ch}` as const;
+          if (!STRICT_EXPLICIT_OPT_IN.has(key) && cur.categories[key] === undefined && source.categories[key] === true) categories[key] = true;
+        }
+      }
+      const own = cur ? marketingAnswered(cur) : false;
+      if (restrictive.marketing !== false) return { categories, marketingAnswered: own };
+      // An unsettled `false` stays unsettled, unless the survivor said no itself.
+      const survivorNo = own === true && cur?.categories.marketing === false;
+      return { categories, marketingAnswered: answered === true || survivorNo ? true : undefined };
     });
   } catch (err) {
     // ADR 0657 D10 — the survivor is ERASED: the barrier refuses the write, the tombstone
@@ -1039,6 +1130,22 @@ export async function isErasureTombstoned(tenantId: string, subjectKey: string):
   return false;
 }
 
+/** ADR 1328 D7 — stop a person's charges under a legal hold, and nothing else. Whatever the
+ *  hold does meanwhile, this can never erase: it calls no eraser and writes no tombstone.
+ *  With no hold it refuses and changes nothing; the caller then asks for the erasure itself. */
+export async function stopSubjectCharges(tenantId: string, subjectKey: string, by: { actor: string }): Promise<HeldChargeOutcome> {
+  const hold = await getRetentionHold(tenantId);
+  if (!hold) {
+    throw new OpenwopError('conflict', 'This workspace is not under legal hold, so nothing was done: no subscription was cancelled and nothing was deleted. To delete this person\'s data, send the erasure request.', 409, { reason: 'no_legal_hold' });
+  }
+  const charges = (await refuseErasureUnderHold(tenantId, subjectKey, hold, by)).charges ?? 'none';
+  await recordGovernanceDecision({
+    tenantId, kind: 'retention', outcome: 'allow', subject: hashSubjectKey(tenantId, subjectKey), principalId: by.actor,
+    reason: 'charge_stop_under_legal_hold', detail: { holdReason: hold.reason, holdSince: hold.createdAt, charges },
+  });
+  return charges;
+}
+
 // HIGH-2 fold-in — the declared type used to NARROW `erasure` to five fields
 // while the runtime object (the full `eraseSubject` result) rode the wire whole,
 // so `foundNothing` reached the SPA untyped and unconsumed and the receipt
@@ -1046,6 +1153,7 @@ export async function isErasureTombstoned(tenantId: string, subjectKey: string):
 export async function deleteSubject(
   tenantId: string,
   subjectKey: string,
+  by: { actor: string } = { actor: 'unknown' },
 ): Promise<{ consentRecord: boolean; erasure: SubjectErasureResult }> {
   // CONS-4 / WF-CONS-1 — the LEGAL HOLD gate, asserted BEFORE anything mutates.
   // `eraseSubject` re-asserts it (the host seam defends itself for its other
@@ -1056,15 +1164,17 @@ export async function deleteSubject(
   // this path used to write `outcome:'allow'` for a held tenant.
   const hold = await getRetentionHold(tenantId);
   if (hold) {
+    // ADR 1328 D7 — nothing is erased, but the person stops being charged.
+    const refusal = await refuseErasureUnderHold(tenantId, subjectKey, hold, by);
     await recordGovernanceDecision({
       tenantId,
       kind: 'retention',
       outcome: 'deny',
       subject: hashSubjectKey(tenantId, subjectKey),
       reason: 'erasure_refused_legal_hold',
-      detail: { holdReason: hold.reason, holdSince: hold.createdAt },
+      detail: { holdReason: hold.reason, holdSince: hold.createdAt, charges: refusal.charges },
     });
-    throw new RetentionHoldError(hold);
+    throw refusal;
   }
   // CONS-1 — the tombstone is written BEFORE the record is destroyed, and its
   // failure ABORTS the erasure. Deliberately fail-closed in this direction: a
@@ -1079,7 +1189,7 @@ export async function deleteSubject(
   const consentRecord = await records.delete(`${tenantId}:${subjectKey}`);
   let erasure: SubjectErasureResult;
   try {
-    erasure = await eraseSubject(tenantId, subjectKey);
+    erasure = await eraseSubject(tenantId, subjectKey, by);
   } catch (err) {
     if (err instanceof RetentionHoldError) {
       // CONS-29 — a hold placed mid-request: the tombstone and the record delete have
@@ -1087,7 +1197,7 @@ export async function deleteSubject(
       await recordGovernanceDecision({
         tenantId, kind: 'retention', outcome: 'deny', subject: hashSubjectKey(tenantId, subjectKey),
         reason: 'erasure_refused_legal_hold_mid_request',
-        detail: { holdReason: err.reason, holdSince: err.createdAt, mutated: { tombstone: true, consentRecord } },
+        detail: { holdReason: err.reason, holdSince: err.createdAt, charges: err.charges, mutated: { tombstone: true, consentRecord } },
       });
     }
     throw err;
@@ -1192,6 +1302,12 @@ async function isAllowedForClient(tenantId: string, subjectKey: string, channel:
 export async function recordClientChannelConsent(input: { tenantId: string; orgId: string; subjectKey: string; channel: ClientConsentChannel; granted: boolean; source: string }): Promise<void> {
   assertSubjectKey(input.subjectKey);
   await setClientChannelGrant(input, assertNotErased);
+}
+
+/** ADR 0905 — record the person's own yes to one sender at one address, as they say it (a fresh
+ *  preference link, a form's opt-in box, a START). Refuses an erased address. */
+export async function recordOwnYes(input: OwnYes): Promise<void> {
+  await setOwnYes(input, assertNotErased);
 }
 
 /** `quietDenial` (ADR 1024, `CDP2WF-30`): the CALLER records denials itself, rolled up per

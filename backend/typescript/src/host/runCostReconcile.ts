@@ -37,6 +37,7 @@ import { runUnderWorkerContract } from '../storage/eventEraAdapter.js';
 import { COST_STAMP_VERSION, foldRunUsageEvents, isV1ForkStamp } from '../observability/costEmitter.js';
 import { analyticsOutboxEnabled, noteAnalyticsOutboxInsertFailed, runCostOutboxRows } from '../storage/analyticsOutbox.js';
 import { analyticsExportSettings } from './analytics/analyticsExporter.js';
+import { RUN_COST_PARITY_STREAK_KEY, nextParityStreak, readParityStreak } from './analytics/dashboardReads.js';
 
 export const RUN_COST_RECONCILE_KEY = 'analytics-reconcile:run-cost:v1';
 export const RUN_COST_RECONCILE_DEFAULT_MAX_RUNS = 200;
@@ -94,7 +95,7 @@ const round6 = (n: number): number => Number(n.toFixed(6));
 
 /** One pass over the UTC day before `now`. Stores and returns the summary. */
 export async function runRunCostReconcile(
-  storage: Pick<Storage, 'kvSet' | 'listEvents' | 'listRunsCompletedBetween' | 'appendAnalyticsOutbox'>,
+  storage: Pick<Storage, 'kvGet' | 'kvSet' | 'listEvents' | 'listRunsCompletedBetween' | 'appendAnalyticsOutbox'>,
   opts: { now?: () => Date; env?: NodeJS.ProcessEnv } = {},
 ): Promise<Record<string, number>> {
   const now = (opts.now ?? (() => new Date()))();
@@ -136,6 +137,10 @@ export async function runRunCostReconcile(
   }
   s.maxDiffUsd = round6(s.maxDiffUsd);
   await storage.kvSet(RUN_COST_RECONCILE_KEY, JSON.stringify(s));
+  // ADR 1226 D2 — the streak `auto` dashboard reads wait for: a day is clean when
+  // nothing it compared disagreed and no read failed.
+  const streak = nextParityStreak(await readParityStreak(storage), s.day, s.mismatches === 0 && s.failed === 0);
+  await storage.kvSet(RUN_COST_PARITY_STREAK_KEY, JSON.stringify(streak));
   return {
     read: s.read, compared: s.compared, mismatches: s.mismatches, maxDiffUsd: s.maxDiffUsd, legacyForks: s.legacyForks,
     cancelled: s.cancelled, noEvents: s.noEvents, unstamped: s.unstamped, reoffered: s.reoffered,

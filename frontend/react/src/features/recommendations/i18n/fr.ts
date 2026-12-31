@@ -16,7 +16,7 @@ export const messages = {
   notEnabledTitle: 'Les recommandations ne sont pas activées',
   notEnabledBody: 'Demandez à un administrateur d’activer la fonctionnalité Recommandations dans Admin → Interrupteurs de fonctionnalités.',
   noPlacementsTitle: 'Aucun emplacement pour l’instant',
-  noPlacementsBody: 'Ajoutez un emplacement ci-dessus pour lier un espace de la boutique (fiche produit, panier, après-achat…) à une source de recommandation.',
+  noPlacementsBody: 'Ajoutez un emplacement pour lier un espace de la boutique (fiche produit, panier, après-achat…) à une source de recommandation.',
 
   captionPlacements: 'Emplacements',
   colSlot: 'Espace',
@@ -82,7 +82,7 @@ export const messages = {
   deleteFailed: 'Échec de la suppression de l’emplacement.',
   rebuildFailed: 'Échec du recalcul de l’affinité.',
   previewFailed: 'Échec de l’aperçu des recommandations.',
-  previewNoPlacement: "Aucun emplacement actif ne correspond à l'emplacement {{slot}} : rien ne s'affiche à cet endroit sur la boutique. Ajoutez-en un ci-dessus.",
+  previewNoPlacement: "Aucun emplacement actif ne correspond à l'emplacement {{slot}} : rien ne s'affiche à cet endroit sur la boutique. Ajoutez-en un.",
   previewServedBy: "Fourni par {{source}}",
   previewVariant: "variante {{variant}}",
   fieldHoldoutHelp: "Part des acheteurs qui ne voient AUCUNE recommandation ici, afin de mesurer le gain par rapport à eux.",

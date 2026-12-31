@@ -51,7 +51,18 @@ export const briefPath = (briefId: string, section?: string): string =>
 
 export function BriefStepLinks({ briefId, step, next }: { briefId: string; step: StepProgress | undefined; next?: CampaignProgress['next'] }): JSX.Element {
   const { t } = useTranslation('campaign-orchestration');
-  const missing = step?.missing ?? [];
+  // The brief check (`personaIds`) and the setup check (`persona`) can both name
+  // the same thing: one line per thing, not per check.
+  const named = (codes: readonly string[]): Array<{ code: string; label: string }> => codes
+    .map((code) => ({ code, label: t(`missing_${keyOf(code)}`, { defaultValue: code }) }))
+    .filter((item, i, all) => all.findIndex((o) => o.label === item.label) === i);
+  const missing = named(step?.missing ?? []);
+  const recommended = named(step?.recommended ?? []).filter((r) => !missing.some((m) => m.label === r.label));
+  const list = (items: ReturnType<typeof named>): JSX.Element => (
+    <ul className="u-m-0">
+      {items.map(({ code, label }) => <li key={code}>{briefId ? <Link to={briefPath(briefId, BRIEF_SECTION[code])}>{label}</Link> : label}</li>)}
+    </ul>
+  );
   return (
     <section className="surface-card u-mb-4" aria-labelledby="campaign-brief-step-title">
       <div className="u-flex u-items-center u-gap-2 u-mb-2">
@@ -72,16 +83,15 @@ export function BriefStepLinks({ briefId, step, next }: { briefId: string; step:
       ) : (
         <>
           <p className="muted u-mt-0 u-mb-2">{t('briefStepMissing')}</p>
-          <ul className="u-m-0">
-            {missing
-              .map((code) => ({ code, label: t(`missing_${keyOf(code)}`, { defaultValue: code }) }))
-              // The brief check (`personaIds`) and the setup check (`persona`) can
-              // both name the same thing: one line per thing, not per check.
-              .filter((item, i, all) => all.findIndex((o) => o.label === item.label) === i)
-              .map(({ code, label }) => <li key={code}>{briefId ? <Link to={briefPath(briefId, BRIEF_SECTION[code])}>{label}</Link> : label}</li>)}
-          </ul>
+          {list(missing)}
         </>
       )}
+      {step && step.state !== 'unknown' && recommended.length > 0 ? (
+        <>
+          <p className="muted u-mt-2 u-mb-2">{t('briefStepRecommended')}</p>
+          {list(recommended)}
+        </>
+      ) : null}
     </section>
   );
 }
@@ -119,6 +129,7 @@ export function CreateBoard({ progress, reviewPath, campaignId, orgId, onRetried
   const channels = step?.channels ?? [];
   const runs = progress.detail.channelRuns;
   const ended = new Map((runs?.status === 'ok' ? runs.value.ended : []).map((e) => [e.channel, e.how] as const));
+  const redraftable = new Set(runs?.status === 'ok' ? runs.value.redraftable ?? [] : []);
   const waiting = progress.steps.find((s) => s.step === 'review')?.waiting ?? 0;
   const drafted = channels.filter((c) => DRAFTED.has(c.state) && !ended.has(c.channel)).length;
   const reread = onRetried ?? (() => undefined);
@@ -150,6 +161,7 @@ export function CreateBoard({ progress, reviewPath, campaignId, orgId, onRetried
           {channels.map((c) => {
             const how = ended.get(c.channel);
             const label = t(`channel_${c.channel}`, { defaultValue: c.channel });
+            const again = how ?? (redraftable.has(c.channel) ? 'out-of-date' as const : undefined);
             const notStarted = c.state === 'not-started' && !how && step?.state !== 'unknown';
             return (
               <li key={c.channel} className={`channel-card${notStarted ? ' channel-card--empty' : ''}`} data-testid="channel-card">
@@ -170,9 +182,10 @@ export function CreateBoard({ progress, reviewPath, campaignId, orgId, onRetried
                   {notStarted && campaignId ? <ChannelGenerate campaignId={campaignId} channel={c.channel} channelLabel={label} onStarted={reread} {...(labelOptions ? { options: labelOptions } : {})} /> : null}
                   {c.state === 'awaiting-review' && !how ? <Link className="u-fs-13" to={reviewPath}>{t('createBoardReview')}</Link> : null}
                   {c.runId ? <Link className="u-fs-13" to={`/runs/${encodeURIComponent(c.runId)}`}>{t(c.state === 'drafting' && !how ? 'createWatchRun' : 'createBoardRun')}</Link> : null}
-                  {/* AGT-03 — a retry is offered exactly where the server says the run ended. */}
-                  {how && campaignId ? (
-                    <ChannelRetry key={c.runId ?? c.channel} campaignId={campaignId} channel={c.channel} channelLabel={label} how={how} onRetried={reread} {...(labelOptions ? { options: labelOptions } : {})} />
+                  {/* AGT-03 — a retry is offered exactly where the server says the run ended,
+                      or that an approved draft is out of date and can be drafted again. */}
+                  {again && campaignId ? (
+                    <ChannelRetry key={c.runId ?? c.channel} campaignId={campaignId} channel={c.channel} channelLabel={label} how={again} onRetried={reread} {...(labelOptions ? { options: labelOptions } : {})} />
                   ) : null}
                   {/* ADS-14 — approved ad copy as a file to upload by hand. */}
                   {c.channel === 'ad_variants' && (c.state === 'approved' || c.state === 'published') && !how && campaignId ? (

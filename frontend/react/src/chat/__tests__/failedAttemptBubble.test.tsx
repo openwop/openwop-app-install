@@ -1,6 +1,6 @@
 /** Real Bubble + ErrorCard + localized copy: failure rows are presentation, not history authority. */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import i18n from '../../i18n/index.js';
 import { MessageBubble } from '../MessageBubble.js';
@@ -44,5 +44,19 @@ describe('failed attempt real Bubble recovery actions', () => {
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.queryByText(i18n.t('chat:failedAttemptCaptured'))).toBeNull();
     expect(screen.queryByRole('button')).toBeNull();
+  });
+});
+
+describe('the waiting bubble says why it waits (issue 7729)', () => {
+  it('names the wait until it is over, then goes back to Thinking', () => {
+    vi.useFakeTimers();
+    try {
+      const waiting: ChatMessage = { id: 'w', role: 'assistant', content: '', createdAt: AT, isStreaming: true, meta: { providerWaitUntil: Date.now() + 30_000 } };
+      render(<MemoryRouter><MessageBubble message={waiting} /></MemoryRouter>);
+      expect(screen.getByText('The AI provider is busy. Trying again in 30 seconds.')).toBeTruthy();
+      expect(screen.queryByText(i18n.t('chat:thinkingLabel'))).toBeNull();
+      act(() => { vi.advanceTimersByTime(30_000); });
+      expect(screen.getByText(i18n.t('chat:thinkingLabel'))).toBeTruthy();
+    } finally { vi.useRealTimers(); }
   });
 });

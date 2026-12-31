@@ -114,6 +114,12 @@ export interface ReviewRequest {
     resourceId: string;
     toolId: string;
     deciderLabel?: string;
+    /** ADR 1099 D13 — the item it is about, named by the server for this reader. */
+    about?: ReviewAbout & { href?: string };
+    /** This member may change it while approving. */
+    aboutChoosable?: true;
+    /** It has an item this member can't be shown. */
+    aboutHidden?: true;
   };
   composedWorkflow?: {
     definitionHash: string;
@@ -199,6 +205,21 @@ export async function getReview(reviewId: string): Promise<ReviewRequest> {
   return http<ReviewRequest>(`${BASE}/${encodeURIComponent(reviewId)}`);
 }
 
+/** ADR 1099 D13 — an item a client's message is about. */
+export interface ReviewAbout { kind: string; id: string; label: string }
+
+/** What a decision carries besides the verb. `about` is the item a member linked a
+ *  client's message to while approving; `null` removes the link; absent keeps it. */
+export interface ReviewDecisionBody {
+  value?: unknown; note?: string; expectedDefinitionHash?: string; expectedContentHash?: string;
+  about?: { kind: string; id: string } | null;
+}
+
+/** The items this member may link the message to; `query` searches their names. */
+export async function listAboutOptions(reviewId: string, query: string, signal?: AbortSignal): Promise<{ options: ReviewAbout[]; more: boolean }> {
+  return http(`${BASE}/${encodeURIComponent(reviewId)}/about-options${query ? `?q=${encodeURIComponent(query)}` : ''}`, signal ? { signal } : {});
+}
+
 /**
  * Decide a review. `value` carries the typed interrupt resume (for a
  * `requiresValue` action); `note` is the optional reviewer comment. The backend
@@ -207,7 +228,7 @@ export async function getReview(reviewId: string): Promise<ReviewRequest> {
 export async function decideReview(
   reviewId: string,
   action: string,
-  body: { value?: unknown; note?: string; expectedDefinitionHash?: string; expectedContentHash?: string } = {},
+  body: ReviewDecisionBody = {},
 ): Promise<{ reviewId: string; status: string; runId?: string }> {
   return http(`${BASE}/${encodeURIComponent(reviewId)}/actions/${encodeURIComponent(action)}`, {
     method: 'POST',

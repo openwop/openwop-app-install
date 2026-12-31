@@ -21,7 +21,7 @@ export const messages = {
   notEnabledTitle: 'CSM no está habilitado',
   notEnabledBody: 'Pida a un administrador que active la función CSM en Administración → Conmutadores de funciones.',
   noAccountsTitle: 'Aún no hay cuentas',
-  noAccountsBody: 'Añada su primera cuenta de cliente con el formulario de arriba; la de menor salud se ordena primero.',
+  noAccountsBody: 'Añada su primera cuenta de cliente; la de menor salud se ordena primero.',
 
   // Table
   captionAccounts: 'Cuentas',

@@ -44,11 +44,11 @@ import { join, resolve } from 'node:path';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Storage } from '../src/storage/storage.js';
-import { openPostgresStorage } from '../src/storage/postgres/index.js';
+import { buildListAuditQuery, openPostgresStorage } from '../src/storage/postgres/index.js';
 import { runUnderContract } from '../src/storage/eventEraAdapter.js';
 import {
   dbShadowSnapshot, lastRlsShadowReconcile, reconcileRlsShadow, resetRlsShadowStateForTests, rlsShadowGroup1,
-  rlsShadowReconcileSettled, SHADOW_POLICY,
+  rlsShadowManagedTables, rlsShadowReconcileSettled, SHADOW_POLICY,
 } from '../src/storage/postgres/rlsShadowPolicies.js';
 import { readPgIsolationPosture } from '../src/storage/isolationPosture.js';
 import { rlsShadowCheck } from '../src/features/data-health/service.js';
@@ -69,7 +69,7 @@ let ownerDsn = '';
 let admin: pg.Pool | null = null;
 let ownerPool: pg.Pool | null = null;
 let storage: Storage | null = null;
-const ENV_KEYS = ['OPENWOP_PG_RLS', 'OPENWOP_PG_RLS_TABLES', 'OPENWOP_TENANT_SHADOW'] as const;
+const ENV_KEYS = ['OPENWOP_PG_RLS', 'OPENWOP_PG_RLS_TABLES', 'OPENWOP_PG_RLS_GROUPS', 'OPENWOP_TENANT_SHADOW'] as const;
 const savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
 
 function live(): { admin: pg.Pool; owner: pg.Pool; storage: Storage } {
@@ -151,6 +151,38 @@ beforeAll(async () => {
     INSERT INTO chat_sessions (session_id, tenant_id, title, created_at, updated_at, message_count)
     SELECT 's-' || g, 'tenant-' || (g % 20), 't', now() - g * interval '1 minute', now() - g * interval '1 minute', 0 FROM generate_series(1, 3000) g;
     ANALYZE runs; ANALYZE dispatch_outbox; ANALYZE idempotent_response; ANALYZE workspace_files; ANALYZE chat_sessions;
+  `);
+  // ADR 1185 group 2, step two: the group-2 tables, each row's tenant the one its run (or subscription) has.
+  await admin.query(`
+    INSERT INTO events (event_id, run_id, sequence, type, node_id, payload, timestamp, tenant_id)
+    SELECT 'e-' || g, 'r-' || (1 + g % 6000), g, (ARRAY['node.started','node.completed','run.completed'])[1 + g % 3], 'n-' || (g % 10),
+           jsonb_build_object('k', 'v' || (g % 50)), now(), 'tenant-' || ((1 + g % 6000) % 20)
+      FROM generate_series(1, 20000) g;
+    INSERT INTO interrupts (interrupt_id, run_id, node_id, kind, token, data, created_at, resolved_at, tenant_id)
+    SELECT 'i-' || g, 'r-' || (1 + g % 6000), 'n-' || (g % 10), 'approval', 'tok-' || g, jsonb_build_object('__resumeKey', 'k' || g),
+           now() - g * interval '1 minute', CASE WHEN g % 3 = 0 THEN now() END, 'tenant-' || ((1 + g % 6000) % 20)
+      FROM generate_series(1, 6000) g;
+    INSERT INTO webhooks (subscription_id, tenant_id, url, events, secret, created_at, previous_secret, previous_secret_expires_at)
+    SELECT 'w-' || g, 'tenant-' || (g % 20), 'https://example.test/h', '[]'::jsonb, 's', now(),
+           CASE WHEN g % 5 = 0 THEN 'p' END, CASE WHEN g % 5 = 0 THEN g * 1000 END
+      FROM generate_series(1, 2000) g;
+    INSERT INTO webhook_deliveries (delivery_id, subscription_id, url, secret, event_type, payload, status, attempts, max_attempts,
+                                    next_attempt_at, created_at, updated_at, tenant_id)
+    SELECT 'd-' || g, 'w-' || (1 + g % 2000), 'https://example.test/h', 's', 'run.completed', '{}', (ARRAY['pending','delivered','dead'])[1 + g % 3],
+           0, 5, g * 1000, g, g * 1000, 'tenant-' || ((1 + g % 2000) % 20)
+      FROM generate_series(1, 20000) g;
+    INSERT INTO invocation_log (run_id, node_id, attempt, invocation_id, result, created_at, tenant_id)
+    SELECT 'r-' || (1 + g % 6000), 'n-' || (g % 10), 1, 'inv-' || g, '{}'::jsonb, now(), 'tenant-' || ((1 + g % 6000) % 20)
+      FROM generate_series(1, 20000) g;
+    INSERT INTO invocation_claim (run_id, node_id, invocation_id, claimed_at, tenant_id)
+    SELECT 'r-' || (1 + g % 6000), 'n-' || (g % 10), 'inv-' || g, g, 'tenant-' || ((1 + g % 6000) % 20)
+      FROM generate_series(1, 10000) g;
+    INSERT INTO audit_log (audit_id, timestamp, action, resource, payload, tenant_id)
+    SELECT 'a-' || g, now() - g * interval '1 minute', (ARRAY['run.create','feature-toggle.set','twin.recall'])[1 + g % 3],
+           CASE WHEN g % 2 = 0 THEN 'user:' || (g % 100) END, jsonb_build_object('tenantId', 'tenant-' || (g % 20)),
+           CASE WHEN g % 10 = 0 THEN NULL ELSE 'tenant-' || (g % 20) END
+      FROM generate_series(1, 20000) g;
+    ANALYZE events; ANALYZE interrupts; ANALYZE webhooks; ANALYZE webhook_deliveries; ANALYZE invocation_log; ANALYZE invocation_claim; ANALYZE audit_log;
   `);
 }, 120_000);
 
@@ -239,6 +271,33 @@ describe.skipIf(!dsn)('ADR 1185 ISO-6b — shadow policies on real Postgres (gro
       { proname: 'openwop_rls_shadow_report', proparallel: 'r', provolatile: 'v' },
     ]);
   });
+
+  it('OPENWOP_PG_RLS_GROUPS=1,2 adds exactly group 2, and unsetting it removes group 2 and leaves group 1 (ADR 1185 group 2, step two)', async () => {
+    const group1 = rlsShadowGroup1();
+    const all = rlsShadowManagedTables();
+    expect(all.length).toBe(group1.length + 7);
+    setEnv({ OPENWOP_PG_RLS: 'shadow', OPENWOP_PG_RLS_GROUPS: '1,2' });
+    const on = await reconcileRlsShadow(live().owner);
+    expect(on.tables.map((t) => [t.table, t.state])).toEqual(all.map((t) => [t, 'shadow']));
+    const f = await flags();
+    for (const t of all) expect(f.get(t), t).toEqual({ rls: true, force: true, policy: true });
+    expect(await shadowedTables()).toEqual(all);
+    // A group-2 row of another tenant: the read warns and still returns it, as on group 1.
+    const { out, notices } = await asOwner(async (c) => {
+      await scoped(c, 'tenant-1');
+      const r = await c.query<{ n: number }>(`SELECT count(*)::int AS n FROM events WHERE run_id = 'r-2'`);
+      await c.query('ROLLBACK');
+      return Number(r.rows[0]?.n ?? 0);
+    });
+    expect(out).toBeGreaterThan(0);
+    expect(shadowWarnings(notices).length).toBeGreaterThan(0);
+    // Back to the default: group 2's policies and flags come off, group 1 keeps its own.
+    setEnv({ OPENWOP_PG_RLS: 'shadow' });
+    const off = await reconcileRlsShadow(live().owner);
+    // The removed tables are reported `off`; group 1 keeps its policy.
+    expect(off.tables.map((t) => [t.table, t.state])).toEqual(all.map((t) => [t, group1.includes(t) ? 'shadow' : 'off']));
+    expect(await shadowedTables()).toEqual(group1);
+  }, 60_000);
 
   it('the reconciler is idempotent: a second run with the same env issues zero DDL', async () => {
     setEnv({ OPENWOP_PG_RLS: 'shadow' });
@@ -409,6 +468,60 @@ const SHAPES: Array<{ name: string; sql: string; params: unknown[] }> = [
   { name: 'chat messages join', sql: `SELECT m.message_id FROM chat_messages m JOIN chat_sessions s ON s.session_id = m.session_id WHERE s.tenant_id = $1 AND m.session_id = $2`, params: ['tenant-1', 's-1'] },
 ];
 
+const AUDIT_TENANT = buildListAuditQuery({ actionPrefix: 'run.', tenantId: 'tenant-1', limit: 100 });
+const AUDIT_RESOURCE = buildListAuditQuery({ actionPrefix: 'twin.recall', resource: 'user:4', limit: 200 });
+const AUDIT_ALL = buildListAuditQuery({ actionPrefix: 'feature-toggle.', limit: 100 });
+const DELIVERY_CLAIM = `UPDATE webhook_deliveries SET claimed_by = $1, claim_expires_at = $2, updated_at = $3
+  WHERE delivery_id IN (SELECT delivery_id FROM webhook_deliveries WHERE status = 'pending' AND next_attempt_at <= $4
+                         AND (claim_expires_at IS NULL OR claim_expires_at < $4) ORDER BY next_attempt_at ASC LIMIT $5 FOR UPDATE SKIP LOCKED)
+  RETURNING *`;
+const RUN_EFFECTS = `SELECT node_id AS "nodeId", attempt, invocation_id AS "invocationId", presented_key AS "presentedKey", llm_cache_key AS "llmCacheKey",
+       (result IS NOT NULL) AS completed, created_at AS at FROM invocation_log
+  WHERE run_id = $1 AND (result IS NULL OR result->>'kind' IS DISTINCT FROM 'openwop-app.google-native-locator') ORDER BY created_at, node_id, attempt`;
+
+/** Every statement shape the adapter issues on a group-2 table (copied from storage/postgres/index.ts). */
+/**
+ * `fullRead`: the statement reads every row of the table (no WHERE, no LIMIT).
+ * With seq scans disabled, the planner walks a whole index instead when the
+ * policy is off, and still visits every row. So these shapes are compared under
+ * the planner's normal settings, where both sides choose their own full read.
+ */
+const GROUP2_SHAPES: Array<{ name: string; sql: string; params: unknown[]; fullRead?: true }> = [
+  { name: 'listEvents', sql: `SELECT * FROM events WHERE run_id = $1 AND sequence > $2 ORDER BY sequence ASC LIMIT $3`, params: ['r-1', -1, 1000] },
+  { name: 'findFirstEventByPayload', sql: `SELECT * FROM events WHERE run_id = $1 AND type = $2 AND payload->>$3 = $4 AND ($5::text IS NULL OR node_id = $5) ORDER BY sequence ASC LIMIT 1`, params: ['r-1', 'node.started', 'k', 'v1', null] },
+  { name: 'getMaxSequence', sql: `SELECT COALESCE(MAX(sequence), -1) AS max FROM events WHERE run_id = $1`, params: ['r-1'] },
+  { name: 'runLogClosedBy', sql: `SELECT type FROM events WHERE run_id = $1 AND type = ANY($2) LIMIT 1`, params: ['r-1', ['run.completed']] },
+  { name: 'getInterrupt', sql: `SELECT * FROM interrupts WHERE interrupt_id = $1`, params: ['i-1'] },
+  { name: 'getInterruptByToken', sql: `SELECT * FROM interrupts WHERE token = $1`, params: ['tok-1'] },
+  { name: 'getInterruptByNode', sql: `SELECT * FROM interrupts WHERE run_id = $1 AND node_id = $2 AND resolved_at IS NULL ORDER BY created_at DESC, interrupt_id DESC LIMIT 1`, params: ['r-2', 'n-1'] },
+  { name: 'getResolvedInterruptByKey', sql: `SELECT * FROM interrupts WHERE run_id = $1 AND node_id = $2 AND resolved_at IS NOT NULL AND data->>'__resumeKey' = $3 ORDER BY resolved_at DESC LIMIT 1`, params: ['r-4', 'n-3', 'k3'] },
+  { name: 'resolveInterrupt', sql: `UPDATE interrupts SET resolved_at = $1, resolved_value = $2 WHERE interrupt_id = $3 AND resolved_at IS NULL`, params: [new Date().toISOString(), '{}', 'i-1'] },
+  { name: 'listOpenInterrupts', sql: `SELECT * FROM interrupts WHERE run_id = $1 AND resolved_at IS NULL`, params: ['r-2'] },
+  { name: 'listOpenInterruptsAll', sql: `SELECT * FROM interrupts WHERE resolved_at IS NULL ORDER BY created_at DESC, interrupt_id DESC LIMIT $1`, params: [500] },
+  { name: 'listOpenInterruptsForTenant', sql: `SELECT i.* FROM interrupts i JOIN runs r ON r.run_id = i.run_id WHERE r.tenant_id = $1 AND i.resolved_at IS NULL AND r.status NOT IN ('completed', 'failed', 'cancelled') ORDER BY i.created_at ASC, i.interrupt_id ASC LIMIT $2`, params: ['tenant-1', 500] },
+  { name: 'getWebhook', sql: `SELECT * FROM webhooks WHERE subscription_id = $1`, params: ['w-1'] },
+  { name: 'listWebhooks tenant', sql: `SELECT * FROM webhooks WHERE tenant_id = $1 OR (tenant_id IS NULL AND $1 = 'default')`, params: ['tenant-1'] },
+  { name: 'rotateWebhookSecret', sql: `UPDATE webhooks SET previous_secret = secret, secret = $2, previous_secret_expires_at = $3, rotated_at = $4 WHERE subscription_id = $1`, params: ['w-1', 's2', 1, 1] },
+  { name: 'retireExpiredWebhookSecrets', sql: `UPDATE webhooks SET previous_secret = NULL WHERE previous_secret IS NOT NULL AND previous_secret_expires_at <= $1`, params: [Date.now()] },
+  { name: 'deleteWebhook lock', sql: `SELECT 1 FROM webhooks WHERE subscription_id = $1 FOR UPDATE`, params: ['w-1'] },
+  { name: 'deleteWebhook deliveries', sql: `DELETE FROM webhook_deliveries WHERE subscription_id = $1 AND status = 'pending'`, params: ['w-1'] },
+  { name: 'enqueue subscription check', sql: `SELECT 1 FROM webhooks WHERE subscription_id = $1 FOR SHARE`, params: ['w-1'] },
+  { name: 'claimDueWebhookDeliveries', sql: DELIVERY_CLAIM, params: ['w', Date.now() + 60_000, Date.now(), 5_000_000, 10] },
+  { name: 'markWebhookDeliveryDelivered', sql: `UPDATE webhook_deliveries SET status = 'delivered', updated_at = $2, claimed_by = NULL, claim_expires_at = NULL, secret = '' WHERE delivery_id = $1`, params: ['d-1', 1] },
+  { name: 'retryWebhookDelivery', sql: `UPDATE webhook_deliveries SET status = 'pending', attempts = 0, next_attempt_at = $2, claimed_by = NULL, claim_expires_at = NULL, updated_at = $2 WHERE delivery_id = $1 AND status != 'delivered' AND (status = 'dead' OR claim_expires_at IS NULL OR claim_expires_at < $2)`, params: ['d-2', 1] },
+  { name: 'listWebhookDeliveries', sql: `SELECT * FROM webhook_deliveries WHERE subscription_id = ANY($1) ORDER BY next_attempt_at DESC LIMIT $2`, params: [['w-1', 'w-2'], 50] },
+  { name: 'blankTerminalDeliverySecrets', sql: `UPDATE webhook_deliveries SET secret = '' WHERE delivery_id IN (SELECT delivery_id FROM webhook_deliveries WHERE status IN ('delivered','dead') AND secret <> '' LIMIT $1)`, params: [500] },
+  { name: 'pruneWebhookDeliveries', sql: `DELETE FROM webhook_deliveries WHERE status IN ('delivered','dead') AND updated_at < $1`, params: [1000] },
+  { name: 'listAudit tenant', sql: AUDIT_TENANT.sql, params: AUDIT_TENANT.params },
+  { name: 'listAudit resource', sql: AUDIT_RESOURCE.sql, params: AUDIT_RESOURCE.params },
+  { name: 'listAudit no filter', sql: AUDIT_ALL.sql, params: AUDIT_ALL.params },
+  { name: 'countAuditRows', sql: `SELECT count(*) AS n FROM audit_log`, params: [], fullRead: true },
+  { name: 'getInvocation', sql: `SELECT result FROM invocation_log WHERE run_id = $1 AND node_id = $2 AND attempt = $3 AND invocation_id = $4`, params: ['r-2', 'n-1', 1, 'inv-1'] },
+  { name: 'getLatestInvocation', sql: `SELECT result FROM invocation_log WHERE run_id = $1 AND node_id = $2 AND invocation_id = $3 ORDER BY attempt DESC LIMIT 1`, params: ['r-2', 'n-1', 'inv-1'] },
+  { name: 'listRunEffects', sql: RUN_EFFECTS, params: ['r-2'] },
+  { name: 'releaseInvocationClaim', sql: `DELETE FROM invocation_claim WHERE run_id = $1 AND node_id = $2 AND invocation_id = $3`, params: ['r-2', 'n-1', 'inv-1'] },
+];
+
 interface PlanNode { 'Node Type'?: string; 'Index Name'?: string; 'Relation Name'?: string; Plans?: PlanNode[] }
 
 /** Node types and index names, depth first. An Index Only Scan counts as an Index Scan on the same index (see below). */
@@ -491,6 +604,36 @@ describe.skipIf(!dsn)('ADR 1185 ISO-6b — plan equality and backups', () => {
     // can swap an Index Scan and a Bitmap scan of the same index. No index lost.
     process.stderr.write(`[iso-6b] plan changes allowed (same indexes, no new seq scan or sort): ${ios.length ? ios.join(' | ') : 'none'}\n`);
     expect(diffs).toEqual([]);
+  }, 120_000);
+
+  it('every group-2 statement shape keeps its plan with the policy on (ADR 1185 group 2, step two)', async () => {
+    setEnv({ OPENWOP_PG_RLS: 'shadow', OPENWOP_PG_RLS_GROUPS: '1,2' });
+    await reconcileRlsShadow(live().owner);
+    const on = new Map<string, PlanNode>();
+    for (const s of GROUP2_SHAPES) on.set(s.name, await explain(s.sql, s.params, s.fullRead === true));
+    const diffs: string[] = [];
+    const ios: string[] = [];
+    try {
+      setEnv({});
+      await reconcileRlsShadow(live().owner);
+      expect(await shadowedTables()).toEqual([]);
+      for (const s of GROUP2_SHAPES) {
+        const off = await explain(s.sql, s.params, s.fullRead === true);
+        const onPlan = on.get(s.name);
+        if (!onPlan) throw new Error(`no plan for ${s.name}`);
+        // A full read must really be one: no index condition, no filter, no limit on the policy-off side.
+        if (s.fullRead && /Index Cond|"Filter"|Limit/.test(JSON.stringify(off))) diffs.push(`${s.name}: marked fullRead but the policy-off plan narrows the read`);
+        const why = planRegression(off, onPlan);
+        if (why) diffs.push(`${s.name}: ${why}; off [${planShape(off).join(' > ')}] vs on [${planShape(onPlan).join(' > ')}]`);
+        else if (rawTypes(off).join() !== rawTypes(onPlan).join()) ios.push(`${s.name}: ${rawTypes(off).join(' > ')} -> ${rawTypes(onPlan).join(' > ')}`);
+      }
+    } finally {
+      setEnv({ OPENWOP_PG_RLS: 'shadow' });
+      await reconcileRlsShadow(live().owner);
+    }
+    process.stderr.write(`[group-2] plan changes allowed (same indexes, no new seq scan or sort): ${ios.length ? ios.join(' | ') : 'none'}\n`);
+    expect(diffs).toEqual([]);
+    expect(await shadowedTables()).toEqual(rlsShadowGroup1());
   }, 120_000);
 
   it('the comparison catches a lost index: a LIKE prefix scan on a text_pattern_ops index goes to a seq scan under the policy (finding 2)', async () => {

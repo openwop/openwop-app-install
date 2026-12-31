@@ -40,6 +40,7 @@ vi.mock('../cmsClient.js', async (orig) => ({
   getDesignPolicy: async () => ({ designersOnly: false, lockStructure: false, mayDesign: true, mayManage: true }),
   getLanguageSettings: vi.fn(async () => ({ baseLocale: 'en', supportedLocales: [], autoTranslateOnPublish: false })),
   listSharedSections: vi.fn(async () => []),
+  getMyLocaleGrant: vi.fn(async () => null),
   listLocaleGrants: vi.fn(async () => []),
 }));
 vi.mock('../../../client/accessClient.js', async (orig) => ({

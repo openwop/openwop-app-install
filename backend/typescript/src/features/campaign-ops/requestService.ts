@@ -308,3 +308,12 @@ export async function eraseRequestActors(tenantId: string, forms: ReadonlySet<st
   }
   return n;
 }
+
+/** ADR 1227 P5 (PRV-7) — the client requests, through each store's tenant index with the tenant
+ *  re-checked on every row. Read only. */
+export async function exportRequestRows(tenantId: string): Promise<{ requests: StoredRequest[] }> {
+  if (!tenantId) return { requests: [] };
+  return {
+    requests: (await requests.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId),
+  };
+}

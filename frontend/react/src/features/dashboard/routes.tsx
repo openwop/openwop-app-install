@@ -19,12 +19,14 @@ import { Navigate, useLocation } from 'react-router-dom';
 import { LayoutGridIcon } from '../../ui/icons/index.js';
 import type { FeatureRoute } from '../../chrome/featureTypes.js';
 import type { FrontendFeature } from '../registry.js';
+import { loadHome } from './adopterHome.js';
 // ADR 0487 — the legacy chat deep-link param set is shared with App.tsx's root
 // gate (ONE definition, so the gate and this forwarder can never disagree).
 import { LEGACY_CHAT_PARAMS } from '../../chrome/rootRoute.js';
 import { CONFIGURED_APP_HOME, DEFAULT_APP_HOME_PATH } from '../../chrome/appHome.js';
 
-const DashboardPage = lazy(() => import('./DashboardPage.js').then((m) => ({ default: m.DashboardPage })));
+// ADR 1107 D2 — the adopter's home when it ships one, else the stock dashboard.
+const DashboardPage = lazy(() => loadHome(() => import('./DashboardPage.js')));
 // Lazy: it imports the route manifest, which imports these routes (a cycle), and
 // it is needed only when a brand sets VITE_BRAND_APP_HOME_PATH.
 const AppHomeRedirect = lazy(() => import('../../chrome/AppHomeRedirect.js'));

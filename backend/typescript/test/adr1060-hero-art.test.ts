@@ -89,11 +89,10 @@ describe('P1 receipt', () => {
     const r = hero('receipt', {
       ...receipt,
       colour: '#ff0000',
-      title: 'x'.repeat(41),
       lines: [{ label: 'a', amount: 'b', state: 'gold', href: 'https://evil.test' }],
     }).receipt as Record<string, unknown>;
     expect('colour' in r).toBe(false);
-    expect(r.title).toHaveLength(40);
+    expect(() => hero('receipt', { ...receipt, title: 'x'.repeat(41) })).toThrow(/receipt\.title.*at most 40/);
     expect(r.lines).toEqual([{ label: 'a', amount: 'b' }]);
   });
 
@@ -197,10 +196,10 @@ describe('P3 versus', () => {
     expect(v.before).toEqual({ label: 'Five bills, five logins', items: [{ label: 'x' }] });
   });
 
-  it('refuses a seventh item on a side, and caps the divider', () => {
+  it('refuses a seventh item on a side, and a longer divider', () => {
     const seven = Array.from({ length: 7 }, (_, i) => ({ label: `t${i}` }));
     refused(() => hero('versus', { ...versus, after: { items: seven } }), /versus\.after\.items: at most 6 items/, 6);
-    expect((hero('versus', { ...versus, divider: 'versus!!!' }).versus as { divider: string }).divider).toBe('versus!!');
+    expect(() => hero('versus', { ...versus, divider: 'versus!!!' })).toThrow(/versus\.divider.*at most 8/);
   });
 
   it('reaches crawlers side by side in order, only with an item on each side', () => {
@@ -264,9 +263,9 @@ describe('P5 phone', () => {
     expect(p.reply).toEqual(phone.reply);
   });
 
-  it('refuses a fifth notification and caps the clock', () => {
+  it('refuses a fifth notification and a longer clock', () => {
     refused(() => hero('phone', { notes: Array.from({ length: 5 }, () => ({ text: 't' })) }), /phone\.notes: at most 4 items/, 4);
-    expect((hero('phone', { ...phone, time: '12:34:56 pm UTC' }).phone as { time: string }).time).toHaveLength(12);
+    expect(() => hero('phone', { ...phone, time: '12:34:56 pm UTC' })).toThrow(/phone\.time.*at most 12/);
   });
 
   it('reaches crawlers in order: time, notifications, the reply and its choices', () => {
@@ -392,8 +391,10 @@ describe('ADR 1364 D2 — the field list is the validator', () => {
   };
   // At most one of `future` and `partial` is kept, and neither is what other fields need.
   const EITHER = ['future'];
+  // A picture is described, or said to be decoration; the sample describes it.
+  const PLAIN = 'decorative';
   const fill = (shape: SectionShape, i = 0, nested = false): Data => Object.fromEntries(Object.entries(shape as Record<string, SectionField>)
-    .filter(([k]) => !(nested && EITHER.includes(k))).map(([k, f]) => [k, sample(f, k, i)]));
+    .filter(([k]) => k !== PLAIN && !(nested && EITHER.includes(k))).map(([k, f]) => [k, sample(f, k, i)]));
   const types = Object.keys(CMS_SECTION_FIELDS) as (keyof typeof CMS_SECTION_FIELDS)[];
   const store = (type: string, data: unknown): Data => validateSection({ type, data }).data;
 
@@ -443,12 +444,22 @@ describe('ADR 1364 D2 — the field list is the validator', () => {
         if (!Array.isArray(at) || at.length !== f.cap) wrong.push(`${path}: ${f.cap} items became ${Array.isArray(at) ? at.length : String(at)}`);
         const cut = tryAt(path, over, when);
         short = false;
-        if (Array.isArray(cut) && cut.length > f.cap) wrong.push(`${path}: ${cut.length} items kept`);
+        // ADR 1377 item 27: refused with the limit, so no item is dropped. Sabotage: drop `listsFit` in cmsService.ts.
+        // The lists whose validator counted already name their own `cap`, or say it in words.
+        const why = cut instanceof OpenwopError ? cut.details : undefined;
+        // A choice from a set list counts once and an unknown one is dropped, so four plan levels cannot be five.
+        const cannotOverfill = f.kind === 'values' && f.of.kind === 'enum' && f.of.values.length <= f.cap;
+        if (cannotOverfill) { if (!Array.isArray(cut) || cut.length !== f.cap) wrong.push(`${path}: one unknown choice more and ${String(cut)}`); continue; }
+        if (!(cut instanceof OpenwopError) || (why?.reason === 'too_many' && (why.count !== f.cap + 1 || why.max !== f.cap))) wrong.push(`${path}: one too many and ${cut instanceof Error ? cut.message : 'cut'}`);
         continue;
       }
       if (f.kind === 'object') continue;
       kept(path, sample(f, key, 0), when);
-      if (f.kind === 'text' || f.kind === 'rich') past(path, words(f.max + 1), when);
+      if (f.kind === 'text' || f.kind === 'rich') {
+        // ADR 1377 item 27: refused with the limit, so no word is cut. Sabotage: cut in `cmsText.ts`.
+        const got = tryAt(path, words(f.max + 1), when);
+        if (!(got instanceof OpenwopError) || got.details?.reason !== 'too_long' || got.details.max !== f.max) wrong.push(`${path}: too long and ${got instanceof Error ? got.message : 'cut'}`);
+      }
       if (f.kind === 'number' || f.kind === 'count') past(path, f.max + 1, when);
       if (f.kind === 'number' && f.whole) past(path, f.min + 0.5, when);
       if (f.kind === 'link' || f.kind === 'media') past(path, 'javascript:alert(1)', when);

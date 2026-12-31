@@ -17,6 +17,7 @@ import {
   updateCanvasForTenant,
 } from './canvasSurface.js';
 import type { BundleScope } from './inMemorySurfaces.js';
+import { notFoundInRun } from './runOwnerActor.js';
 
 /** The one target type this host serves (B9). */
 export const BINDING_TARGET_TYPES = ['canvas.state'] as const;
@@ -144,7 +145,7 @@ async function resolveValue(args: ApplyBindingArgs, evaluate: BindingEvaluator):
 /** The binding's own refusal for "this target is not usable by this run": the
  *  spec's `binding_target_not_found`, for a missing canvas and a refused one alike. */
 function targetNotFound(): never {
-  throw bindingError('binding_target_not_found', 'The binding target was not found.');
+  throw bindingError('binding_target_not_found', notFoundInRun('The binding target was not found.'));
 }
 
 export async function applyBinding(scope: BundleScope | undefined, args: ApplyBindingArgs, evaluate: BindingEvaluator): Promise<ApplyBindingResult> {
@@ -174,7 +175,10 @@ export async function applyBinding(scope: BundleScope | undefined, args: ApplyBi
       await assertCanvasRunAccess(scope, canvas, 'write');
     } catch (err) {
       if ((err as { code?: string }).code === 'canvas_not_found') targetNotFound();
-      throw err; // the type gate and the role floor say nothing about existence
+      // The type gate and the role floor answer for every canvas of the type. The refusal
+      // that names a private canvas goes only to a run its owner caused and nobody else
+      // started; every other run gets the not-found above.
+      throw err;
     }
     const previousValue = readAt(canvas.state, tokens);
     if (previousValue !== undefined && sameJson(previousValue, resolvedValue)) {

@@ -76,11 +76,12 @@ async function publish(id: string, version: string, content: unknown[]): Promise
 async function countWrites<T>(fn: () => Promise<T>): Promise<{ out: T; writes: string[] }> {
   const writes: string[] = [];
   const seen = (m: string, key: string): void => { if (/campaign-playbooks|cms|email|brand|page|template/.test(key)) writes.push(`${m}:${key}`); };
-  const set = storage.kvSet.bind(storage); const del = storage.kvDelete.bind(storage); const swap = storage.kvCompareAndSwap.bind(storage);
+  const set = storage.kvSet.bind(storage); const del = storage.kvDelete.bind(storage); const swap = storage.kvCompareAndSwap.bind(storage); const cad = storage.kvCompareAndDelete.bind(storage);
   const wrapped = [
     vi.spyOn(storage, 'kvSet').mockImplementation((...a) => { seen('kvSet', a[0]); return set(...a); }),
     vi.spyOn(storage, 'kvDelete').mockImplementation((...a) => { seen('kvDelete', a[0]); return del(...a); }),
     vi.spyOn(storage, 'kvCompareAndSwap').mockImplementation((...a) => { seen('kvCompareAndSwap', a[0]); return swap(...a); }),
+    vi.spyOn(storage, 'kvCompareAndDelete').mockImplementation((...a) => { seen('kvCompareAndDelete', a[0]); return cad(...a); }),
   ];
   try { return { out: await fn(), writes }; } finally { for (const w of wrapped) w.mockRestore(); }
 }
@@ -140,6 +141,18 @@ describe('ADR 0959 D5 — content items', () => {
     expect(page).toMatchObject({ title: 'Spring offer', status: 'draft', orgId });
     expect(await getTemplate(TENANT, orgId, resourceOf(installed, 'welcome-email'))).toMatchObject({ name: 'Welcome', orgId });
     expect((await listBrands(TENANT, orgId)).map((b) => b.name)).toEqual(['Local service voice']);
+  });
+
+  // ADR 1377 item 27. Sabotage: drop `longText: 'keep'` or `keptIn` (cms/playbookContent.ts).
+  it('a page stored with a long text installs elsewhere with every word, and the result names it', async () => {
+    const id = `content-${seq++}`;
+    const heading = 'h'.repeat(230);
+    expect((await publish(id, '1.0.0', [{ slot: 'landing', kind: 'cms.page', payload: { title: 'Old page', sections: [{ type: 'richText', data: { heading, text: 'Body' } }] } }])).status).toBe(201);
+    const orgId = await newClient();
+    const installed = await call<Installed>('admin1', 'POST', `/campaign-playbooks/clients/${orgId}/installs`, { playbookId: id, version: '1.0.0' });
+    expect(installed.body.installation.content.failed).toEqual([]);
+    expect(installed.body.installation.content.applied).toEqual([expect.objectContaining({ slot: 'landing', action: 'created', kept: [{ reason: 'too_long', field: 'heading', size: 230, max: 200 }] })]);
+    expect((await getPage(TENANT, orgId, resourceOf(installed, 'landing')))?.sections[0]?.data.heading).toBe(heading);
   });
 
   it('a repeat apply is idempotent: nothing is written again, nothing is duplicated', async () => {

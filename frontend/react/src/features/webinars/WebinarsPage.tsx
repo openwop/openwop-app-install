@@ -7,6 +7,7 @@
  * design system.
  */
 import { Button } from '../../ui/Button.js';
+import { CreateDialog } from '../../ui/CreateDialog.js';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
@@ -60,7 +61,7 @@ export function WebinarsPage(): JSX.Element {
   // could not find out, and inviting a duplicate of a webinar that may already exist.
   const [eventsFailed, setEventsFailed] = useState(false);
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
   const [syncing, setSyncing] = useState('');
 
   const [providerEventId, setProviderEventId] = useState('');
@@ -104,9 +105,8 @@ export function WebinarsPage(): JSX.Element {
   }, [orgId, formsAttempt]);
   const formTitle = (formId: string): string | undefined => forms?.find((f) => f.formId === formId)?.title;
 
-  const create = async (): Promise<void> => {
-    if (!providerEventId.trim()) return;
-    setBusy(true);
+  const create = async (): Promise<void | false> => {
+    if (!providerEventId.trim()) return false;
     try {
       const ev = await createWebinarEvent(orgId, { providerEventId: providerEventId.trim(), ...(title.trim() ? { title: title.trim() } : {}) });
       toast.success(t('eventCreated'));
@@ -115,10 +115,9 @@ export function WebinarsPage(): JSX.Element {
     } catch (e) {
       // ADR 1054 D1 — another organization of this workspace tracks this Zoom webinar. The
       // field says so (it is the input to change), not only a toast that disappears.
-      if (e instanceof WebinarsApiError && e.reason === 'event_in_other_org') setIdError(t('reasonOtherClient'));
-      else toast.error(e instanceof Error ? e.message : t('actionFailed'));
+      if (e instanceof WebinarsApiError && e.reason === 'event_in_other_org') { setIdError(t('reasonOtherClient')); return false; }
+      throw e;
     }
-    finally { setBusy(false); }
   };
 
   const submitBind = async (event: MarketingEvent): Promise<void> => {
@@ -185,6 +184,8 @@ export function WebinarsPage(): JSX.Element {
     </select>
   ) : undefined;
 
+  const addButton = <Button variant="primary" disabled={!orgId} onClick={() => setAddOpen(true)}>{t('registerEvent')}</Button>;
+
   return (
     <section className="u-grid u-gap-4" data-walkthrough="webinars.page">
       <PageHeader
@@ -201,26 +202,25 @@ export function WebinarsPage(): JSX.Element {
           `orgId`), and the form's disabled button said nothing about why. */}
       <OrgSelectionState orgs={orgs} orgsFailed={orgsFailed} retry={retryOrgs}
         emptyBody={t('orgsEmptyClause')} failedBody={t('orgsFailedClause')} icon={<CalendarIcon />}>
-      <form className="surface-card u-p-4 surface-form u-grid u-gap-3" onSubmit={(e) => { e.preventDefault(); void create(); }}>
-        <div className="u-flex u-items-center u-gap-2"><CalendarIcon size={16} /><strong>{t('registerEventTitle')}</strong></div>
+      <div className="action-bar">{addButton}</div>
+      {addOpen ? (
+        <CreateDialog title={t('registerEventTitle')} submitLabel={t('registerEvent')} canSubmit={!!providerEventId.trim() && !!orgId} onSubmit={create} onClose={() => { setAddOpen(false); setIdError(''); }} errorFallback={t('actionFailed')}>
         <p className="u-m-0 u-fs-12 u-text-muted">{t('registerEventHint')}</p>
-        <div className="u-flex u-gap-3 u-flex-wrap">
-          {/* The webinar id is the provider's own — say where to find it now that
-              there is a help slot. */}
-          <TextField label={t('fieldWebinarId')} help={t('fieldWebinarIdHelp')} value={providerEventId} error={idError || undefined}
-            onChange={(e) => { setProviderEventId(e.target.value); setIdError(''); }} placeholder={t('webinarIdPlaceholder')} required />
-          <TextField className="u-flex-1" label={t('fieldTitle')} value={title}
-            onChange={(e) => setTitle(e.target.value)} placeholder={t('titlePlaceholder')} />
-        </div>
-        <div><Button variant="primary" type="submit" disabled={busy || !providerEventId.trim() || !orgId}>{t('registerEvent')}</Button></div>
-      </form>
+        {/* The webinar id is the provider's own — say where to find it now that
+            there is a help slot. */}
+        <TextField label={t('fieldWebinarId')} help={t('fieldWebinarIdHelp')} value={providerEventId} error={idError || undefined}
+          onChange={(e) => { setProviderEventId(e.target.value); setIdError(''); }} placeholder={t('webinarIdPlaceholder')} required />
+        <TextField label={t('fieldTitle')} value={title}
+          onChange={(e) => setTitle(e.target.value)} placeholder={t('titlePlaceholder')} />
+        </CreateDialog>
+      ) : null}
 
       {events === null ? <SkeletonRows rows={3} columns={[200, 90, 90, 90]} /> : eventsFailed ? (
         // Ordered ABOVE the empty branch: below it, `[]` selects the instruction first
         // and this is decorative.
         <StateCard announce icon={<CalendarIcon />} title={tc('loadFailedTitle')} body={tc('loadFailedBody')} />
       ) : events.length === 0 ? (
-        <StateCard icon={<CalendarIcon />} title={t('emptyTitle')} body={t('emptyBody')} />
+        <StateCard icon={<CalendarIcon />} title={t('emptyTitle')} body={t('emptyBody')} action={addButton} />
       ) : (
         <ul className="u-grid u-gap-2 u-list-none u-p-0 u-m-0">
           {events.map((ev) => (

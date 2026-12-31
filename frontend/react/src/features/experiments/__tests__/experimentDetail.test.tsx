@@ -116,6 +116,74 @@ describe('ADR 0949 P2b — experiment page', () => {
     }
   });
 
+  // ADR 0949 P7 — the screen has no guardrail editor and used to send `guardrails: []`,
+  // which erased limits set through the API. Sabotage: send [] on save, then on lock.
+  it('saving and locking a plan keep the guardrails it already has, and show them as text', async () => {
+    const guardrails = [
+      { metric: { kind: 'rate', name: 'refund' }, direction: 'up_is_bad' as const, niMargin: 0.02 },
+      { metric: { kind: 'rate', name: 'opportunity' }, direction: 'down_is_bad' as const, niMargin: 0.015 },
+    ];
+    api.getExperiment.mockResolvedValue(EXP({ rationale: { evidence: 'e', change: 'c', audience: 'a' }, planDraft: { ...PLAN, guardrails } }));
+    confirmMock.confirm.mockResolvedValue(true);
+    view();
+    const box = await screen.findByTestId('plan-guardrails');
+    expect(Array.from(box.querySelectorAll('li > span')).map((el) => el.textContent)).toEqual(['refund must not rise by 2 percentage points or more', 'opportunity must not fall by 1.5 percentage points or more']);
+    expect(box.querySelector('input')).toBeNull(); // no adding, no editing
+    fireEvent.change(screen.getByLabelText(/Minimum days/), { target: { value: '8' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: t('experiments:savePlan') })); });
+    expect(api.updateExperiment).toHaveBeenCalledWith('o1', 'exp:1', { plan: { ...PLAN, minDays: 8, guardrails } });
+    const lock = screen.getByRole('button', { name: t('experiments:lockPlan') });
+    await waitFor(() => expect(lock).toHaveProperty('disabled', false));
+    fireEvent.click(lock);
+    await waitFor(() => expect(api.lockPlan).toHaveBeenCalledWith('o1', 'exp:1', { ...PLAN, guardrails }));
+  });
+
+  // Sabotage: skip the confirm; drop the `unsupported_metric` branch (the refusal is a toast
+  // that names nothing on screen); send the stored guardrails instead of the kept ones.
+  it('a refused lock names the limit that blocks it; removing it, once confirmed, lets the plan lock', async () => {
+    const refund = { metric: { kind: 'rate', name: 'refund' }, direction: 'up_is_bad' as const, niMargin: 0.02 };
+    const slow = { metric: { kind: 'rate', name: 'slow_page' }, direction: 'up_is_bad' as const, niMargin: 0.05 };
+    api.getExperiment.mockResolvedValue(EXP({ rationale: { evidence: 'e', change: 'c', audience: 'a' }, planDraft: { ...PLAN, guardrails: [refund, slow] } }));
+    api.lockPlan.mockRejectedValueOnce(new ExperimentsRequestError('no', 400, 'unsupported_metric', ['refund']));
+    confirmMock.confirm.mockResolvedValue(true);
+    view();
+    const box = await screen.findByTestId('plan-guardrails');
+    const lock = screen.getByRole('button', { name: t('experiments:lockPlan') });
+    await waitFor(() => expect(lock).toHaveProperty('disabled', false));
+    fireEvent.click(lock);
+    await waitFor(() => expect(box.textContent).toContain('can’t count refund. Remove that limit'));
+    expect(box.textContent).not.toContain('count slow_page');
+
+    const remove = (): HTMLElement => screen.getByRole('button', { name: 'Remove this limit: refund' });
+    confirmMock.confirm.mockResolvedValueOnce(false);
+    await act(async () => { fireEvent.click(remove()); });
+    expect(remove(), 'a declined confirm removes nothing').toBeTruthy();
+    await act(async () => { fireEvent.click(remove()); });
+    expect(screen.queryByRole('button', { name: 'Remove this limit: refund' })).toBeNull();
+    expect(box.textContent).not.toContain('can’t count');
+    expect(box.textContent).toContain(t('experiments:guardrailsRemovedPending'));
+    expect(api.updateExperiment, 'nothing is stored until a save or a lock').not.toHaveBeenCalled();
+
+    fireEvent.click(lock);
+    await waitFor(() => expect(api.lockPlan).toHaveBeenLastCalledWith('o1', 'exp:1', { ...PLAN, guardrails: [slow] }));
+  });
+
+  it('a locked plan shows its limits with no way to remove them', async () => {
+    const guardrails = [{ metric: { kind: 'rate', name: 'refund' }, direction: 'up_is_bad' as const, niMargin: 0.02 }];
+    api.getExperiment.mockResolvedValue(EXP({ plan: { ...PLAN, guardrails, minSamplePerArm: 7438, lockedAt: '2026-10-02T00:00:00.000Z', planHash: 'h' } }));
+    view();
+    const box = await screen.findByTestId('plan-guardrails');
+    expect(box.textContent).toContain('refund must not rise');
+    expect(box.querySelector('button')).toBeNull();
+  });
+
+  it('a plan without guardrails shows no such list', async () => {
+    api.getExperiment.mockResolvedValue(EXP({ planDraft: PLAN }));
+    view();
+    await screen.findByLabelText(/Minimum days/);
+    expect(screen.queryByTestId('plan-guardrails')).toBeNull();
+  });
+
   it('a locked draft launches only after a confirm', async () => {
     api.getExperiment.mockResolvedValue(EXP({ plan: { ...PLAN, minSamplePerArm: 7438, lockedAt: '2026-10-02T00:00:00.000Z', planHash: 'h' } }));
     api.transition.mockResolvedValue(EXP({ status: 'running' }));
@@ -162,6 +230,32 @@ describe('ADR 0949 P2b — experiment page', () => {
     view();
     await screen.findByText(t('experiments:verdict_srm_halt'));
     expect(screen.queryByTestId('experiment-split-notice')).toBeNull();
+  });
+
+  // ADR 1377. Sabotage: leave the notice out; link to the live page.
+  it('a rollback that waits for a draft says that visitors still see the version that lost, and leads to the draft', async () => {
+    const plan = { ...PLAN, minSamplePerArm: 7438, lockedAt: '2026-10-02T00:00:00.000Z', planHash: 'h' };
+    api.getExperiment.mockResolvedValue(EXP({ status: 'rolled_back', startedAt: '2026-10-02T00:00:00.000Z', plan, promotion: { rollbackHeld: { at: '2026-10-05T09:00:00.000Z', pageId: 'draft:1' } } }));
+    api.getResults.mockResolvedValue(RESULTS());
+    view();
+    const note = await screen.findByTestId('experiment-rollback-held');
+    expect(note.textContent).toMatch(/visitors still see the version that lost/);
+    expect(within(note).getByRole('link', { name: 'Open the draft' }).getAttribute('href')).toMatch(/^\/cms\/p\/[^/]+\/draft%3A1$/);
+    expect(screen.queryByRole('button', { name: 'Dismiss this note' })).toBeNull(); // the losing version is still live
+    cleanup();
+    api.getExperiment.mockResolvedValue(EXP({ status: 'rolled_back', startedAt: '2026-10-02T00:00:00.000Z', plan, promotion: { rollbackHeld: { at: '2026-10-05T09:00:00.000Z', pageId: 'page:1', changed: true } } }));
+    view();
+    const changed = await screen.findByTestId('experiment-rollback-held');
+    expect(changed.textContent).toMatch(/content has been changed since/);
+    expect(within(changed).getByRole('link', { name: 'Open the page' }).getAttribute('href')).toMatch(/\/page%3A1$/);
+    api.transition.mockResolvedValue(EXP({ status: 'rolled_back' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss this note' }));
+    await waitFor(() => expect(api.transition).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'dismiss-rollback-note'));
+    cleanup();
+    api.getExperiment.mockResolvedValue(EXP({ status: 'rolled_back', startedAt: '2026-10-02T00:00:00.000Z', plan, promotion: {} }));
+    view();
+    await screen.findByText(t('experiments:status_rolled_back'));
+    expect(screen.queryByTestId('experiment-rollback-held')).toBeNull();
   });
 
   it('EXP-09: a test a person stopped shows no such notice', async () => {

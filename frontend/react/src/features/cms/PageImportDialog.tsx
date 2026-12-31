@@ -23,6 +23,7 @@ import {
   acceptPageImport, proposePageImport,
   type Page, type PageImportPictureResult, type PageImportProposal, type Section,
 } from './cmsClient.js';
+import { LimitNote, PAGE_TITLE_MAX, PICTURE_ALT_MAX } from './TextLimits.js';
 import './cmsEditor.css';
 
 /** A short line naming what a proposed section says, from the fields an import fills. */
@@ -56,6 +57,8 @@ export function PageImportDialog({ orgId, errorMessage, onCreated, onClose }: {
   const [proposal, setProposal] = useState<PageImportProposal | null>(null);
   const [title, setTitle] = useState('');
   const [keepSections, setKeepSections] = useState<ReadonlySet<string>>(new Set());
+  // A description on the page it came from may be longer than ours holds; the person shortens it.
+  const [alts, setAlts] = useState<Readonly<Record<string, string>>>({});
   const [keepPictures, setKeepPictures] = useState<ReadonlySet<string>>(new Set());
 
   const read = async (): Promise<void> => {
@@ -76,8 +79,8 @@ export function PageImportDialog({ orgId, errorMessage, onCreated, onClose }: {
   };
 
   const kept = proposal ? proposal.sections.filter((s) => keepSections.has(s.sectionId)) : [];
-  const chosen = proposal ? proposal.pictures.filter((p) => keepPictures.has(p.url)) : [];
-  const canCreate = !!proposal && kept.length > 0 && !!title.trim() && !creating;
+  const chosen = proposal ? proposal.pictures.filter((p) => keepPictures.has(p.url)).map((p) => ({ ...p, alt: alts[p.url] ?? p.alt })) : [];
+  const canCreate = !!proposal && kept.length > 0 && !!title.trim() && title.trim().length <= PAGE_TITLE_MAX && chosen.every((p) => p.alt.trim().length <= PICTURE_ALT_MAX) && !creating;
 
   const create = async (): Promise<void> => {
     if (!proposal || !canCreate) return;
@@ -137,6 +140,7 @@ export function PageImportDialog({ orgId, errorMessage, onCreated, onClose }: {
               <Notice variant="info">{t(proposal.arrangedReason === 'too_long' ? 'importInOrderTooLong' : 'importInOrderNoAi')}</Notice>
             ) : null}
             <TextField label={t('importPageTitle')} value={title} onChange={(e) => setTitle(e.target.value)} required />
+            <LimitNote value={title} max={PAGE_TITLE_MAX} />
 
             <fieldset className="u-grid u-gap-1 u-m-0 u-p-0 u-border-0">
               <legend className="u-label-sm">{t('importSections', { kept: kept.length, total: proposal.sections.length })}</legend>
@@ -170,6 +174,12 @@ export function PageImportDialog({ orgId, errorMessage, onCreated, onClose }: {
                         checked={keepPictures.has(p.url)}
                         onChange={(e) => setKeepPictures((cur) => toggle(cur, p.url, e.target.checked))}
                       />
+                      {keepPictures.has(p.url) && p.alt.trim().length > PICTURE_ALT_MAX ? (
+                        <div className="u-grid u-gap-1">
+                          <TextField label={t('altTextLabel')} value={alts[p.url] ?? p.alt} onChange={(e) => setAlts((cur) => ({ ...cur, [p.url]: e.target.value }))} />
+                          <LimitNote value={alts[p.url] ?? p.alt} max={PICTURE_ALT_MAX} />
+                        </div>
+                      ) : null}
                     </li>
                   ))}
                 </ul>

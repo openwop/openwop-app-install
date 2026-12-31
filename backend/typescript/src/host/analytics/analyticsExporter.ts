@@ -120,6 +120,29 @@ export function analyticsExportSettings(env: NodeJS.ProcessEnv = process.env): A
   };
 }
 
+/**
+ * PQ-4 — is the export behind? Lag is measured on the oldest NON-anon pending
+ * row against twice the export interval (those rows are never held). `anon:`
+ * rows wait out the fold hold on purpose, so for them "behind" means older than
+ * the hold plus two intervals. A backlog that does not report the non-anon age
+ * falls back to the old rule (oldest row vs the hold plus an hour). One rule for
+ * the Data Health check and the ADR 1226 D2 dashboard switch.
+ */
+export function analyticsExportLag(
+  backlog: { pending: number; oldestCreatedAt?: string | null; oldestNonAnonCreatedAt?: string | null },
+  settings: Pick<AnalyticsExportSettings, 'intervalMs' | 'anonHoldHours'>,
+  now: Date,
+): { behind: boolean; waitedMs: number } {
+  const ageMs = (iso: string | null | undefined): number => (iso ? now.getTime() - Date.parse(iso) : 0);
+  const nonAnonMs = ageMs(backlog.oldestNonAnonCreatedAt);
+  const oldestMs = ageMs(backlog.oldestCreatedAt);
+  const behind = backlog.oldestNonAnonCreatedAt !== undefined
+    ? nonAnonMs > 2 * settings.intervalMs || oldestMs > settings.anonHoldHours * 3_600_000 + 2 * settings.intervalMs
+    : oldestMs > (settings.anonHoldHours + 1) * 3_600_000;
+  const waitedMs = Math.max(nonAnonMs, backlog.oldestNonAnonCreatedAt !== undefined ? oldestMs - settings.anonHoldHours * 3_600_000 : oldestMs);
+  return { behind: backlog.pending > 0 && behind, waitedMs };
+}
+
 export interface AnalyticsExportState {
   lastExportAt: string | null;
   lastBatchId: string | null;

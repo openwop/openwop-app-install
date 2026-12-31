@@ -243,9 +243,9 @@ ${img}<figcaption>${str(c.eyebrow) ? `${escapeHtml(str(c.eyebrow))} ` : ''}<stro
  *  the validator's cap (an overlay replaces the list whole and is not checked).
  *  The `state` and the drawing are presentation and add nothing. '' when none. */
 function flowStepsHtml(nodes: unknown[], markdown = false): string {
-  const items = nodes.slice(0, 6)
+  const items = nodes
     .map((n) => (n && typeof n === 'object' ? (n as Record<string, unknown>) : {}))
-    .filter((n) => str(n.label))
+    .filter((n) => str(n.label)).slice(0, 6)
     .map((n) => `<li><strong>${escapeHtml(str(n.label))}</strong>${str(n.status) ? ` (${escapeHtml(str(n.status))})` : ''}${str(n.text) ? ` — ${markdown ? inlineMarkdownHtml(str(n.text)) : escapeHtml(str(n.text))}` : ''}</li>`);
   return items.length > 0 ? `<ol>${items.join('')}</ol>` : '';
 }

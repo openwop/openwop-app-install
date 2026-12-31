@@ -25,7 +25,7 @@ import { join } from 'node:path';
 import { openSqliteStorage } from '../src/storage/sqlite/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import { initHostExtPersistence, __resetHostExtPersistence } from '../src/host/hostExtPersistence.js';
-import { createPage, getPage, listVersions, offerSeedVersion, restoreVersion, transitionPage, updatePage, type Page } from '../src/features/cms/cmsService.js';
+import { createPage, getPage, listVersions, offerSeedVersion, openLiveDraft, restoreVersion, transitionPage, updatePage, type Page } from '../src/features/cms/cmsService.js';
 import { checkArmPromotable, finalizePagePromotion, restorePageBaseline, stopExperiment } from '../src/features/cms/pageExperimentsService.js';
 import { findPendingContentApprovalForPage } from '../src/host/approvalService.js';
 import { registerToggleDefault } from '../src/host/featureToggles/registry.js';
@@ -232,6 +232,33 @@ describe('CMS-owned promotion receipts', () => {
     expect(heading(await current())).toBe('Later human edit');
   });
 
+  // Sabotage: take the live page itself into the review (either way).
+  it.each(['promotion', 'rollback'] as const)('a %s behind the gate that stops half way leaves the live page alone, and goes on', async (which) => {
+    await restoreVersion(tenantId, orgId, pageId, winnerRef, 'editor');
+    await transitionPage(tenantId, orgId, pageId, 'publish', 'editor');
+    winnerRef = (await listVersions(tenantId, orgId, pageId)).find((v) => v.origin === 'publish')!.versionId;
+    await updatePage(tenantId, orgId, pageId, { sections: sections('Original published baseline') }, 'editor');
+    if (which === 'rollback') await publish();
+    const live = heading(await current());
+    await saveConfig({ ...gate, status: 'on' }, 'operator');
+    const cas = storage.kvCompareAndSwap.bind(storage); let stopped = false;
+    vi.spyOn(storage, 'kvCompareAndSwap').mockImplementation(async (key, expected, next) => {
+      const page = (JSON.parse(next) as { ext?: { page?: Page } }).ext?.page;
+      if (!stopped && page?.draftOf === pageId && page.status === 'in_review') { stopped = true; throw new Error('store unavailable'); }
+      return cas(key, expected, next);
+    });
+    const go = which === 'promotion' ? publish : restore;
+    await expect(go()).rejects.toThrow('store unavailable');
+    expect(stopped).toBe(true);
+    expect([(await current())?.status, heading(await current())]).toEqual(['published', live]);
+    expect((await current())?.promotionReceipts?.[experimentId]?.phase).toBe(which === 'promotion' ? 'prepared' : 'rolling_back');
+    vi.restoreAllMocks(); await reopen(); await go();
+    expect([(await current())?.status, heading(await current())]).toEqual(['published', live]);
+    const { draft } = await openLiveDraft(tenantId, orgId, pageId, 'editor');
+    expect([draft.status, heading(draft)]).toEqual(['in_review', which === 'promotion' ? 'Winning content' : 'Original published baseline']);
+    expect(await findPendingContentApprovalForPage(tenantId, draft.pageId)).toBeTruthy();
+  });
+
   it('a lost submit acknowledgement queues exactly one review and keeps pending-approval truth on retry', async () => {
     await restoreVersion(tenantId, orgId, pageId, winnerRef, 'editor');
     await transitionPage(tenantId, orgId, pageId, 'publish', 'editor');
@@ -241,16 +268,20 @@ describe('CMS-owned promotion receipts', () => {
     const cas = storage.kvCompareAndSwap.bind(storage); let failed = false;
     vi.spyOn(storage, 'kvCompareAndSwap').mockImplementation(async (key, expected, next) => {
       const result = await cas(key, expected, next);
-      if (!failed && result.swapped && writtenPage(next)?.promotionReceipts?.[experimentId]?.phase === 'submitted') { failed = true; throw new Error('submit ack lost'); }
+      const page = (JSON.parse(next) as { ext?: { page?: Page } }).ext?.page;
+      if (!failed && result.swapped && page?.draftOf === pageId && page.status === 'in_review') { failed = true; throw new Error('submit ack lost'); }
       return result;
     });
     await expect(publish()).rejects.toThrow('submit ack lost');
     expect(failed).toBe(true); vi.restoreAllMocks(); await reopen();
     expect(await publish()).toMatchObject({ pendingApproval: true });
-    const pending = await findPendingContentApprovalForPage(tenantId, pageId);
-    expect(pending?.pageVersion).toBe((await current())?.version);
-    expect((await current())?.status).toBe('in_review');
+    // The live page stays; the winner waits as its draft.
+    const { draft } = await openLiveDraft(tenantId, orgId, pageId, 'editor');
+    const pending = await findPendingContentApprovalForPage(tenantId, draft.pageId);
+    expect(pending?.pageVersion).toBe(draft.version);
+    expect([draft.status, (await current())?.status, heading(await current())]).toEqual(['in_review', 'published', 'Original published baseline']);
     expect(await publish()).toMatchObject({ pendingApproval: true });
-    expect((await findPendingContentApprovalForPage(tenantId, pageId))?.approvalId).toBe(pending?.approvalId);
+    expect(pending).toBeTruthy();
+    expect((await findPendingContentApprovalForPage(tenantId, draft.pageId))?.approvalId).toBe(pending?.approvalId);
   });
 });

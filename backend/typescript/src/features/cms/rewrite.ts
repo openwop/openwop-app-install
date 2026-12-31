@@ -15,6 +15,7 @@ import { resolveHeadlessAi } from '../../host/headlessAi.js';
 import { OpenwopError } from '../../types.js';
 import type { ChatMessage } from '../../providers/dispatch.js';
 import { restoreItemStates, sanitizeSectionOverlay, type SectionType } from './cmsService.js';
+import { tooLongIn } from './cmsText.js';
 import { AI_PARTS_DEADLINE_MS, AI_SECTION_MAX_BATCHES, AI_SECTION_MAX_CHARS, joinParts, partReplyMismatch, planParts, PartsStopped, runParts } from './aiParts.js';
 import { createLogger } from '../../observability/logger.js';
 
@@ -112,10 +113,19 @@ export async function rewriteSectionData(
 
   // A part's reply is usable when it parses, answers every decision it was sent with the same
   // ids (parts join by position), and keeps something after the clean-up.
+  let tooLong = '';
   const usable = (completion: string, part: Record<string, unknown>): Record<string, unknown> | null => {
+    tooLong = '';
     const extracted = extractObject(completion);
     if (!extracted || partReplyMismatch(part, extracted)) return null;
-    if (Object.keys(sanitizeSectionOverlay(sectionType, restoreItemStates(data, extracted, sectionType))).length === 0) return null;
+    try {
+      if (Object.keys(sanitizeSectionOverlay(sectionType, restoreItemStates(data, extracted, sectionType), { stored: data })).length === 0) return null;
+    } catch (err) {
+      const say = tooLongIn(err);
+      if (say === null) throw err;
+      tooLong = say;
+      return null;
+    }
     return extracted;
   };
   const rewritePart = async (part: Record<string, unknown>, signal: AbortSignal | undefined): Promise<Record<string, unknown>> => {
@@ -130,11 +140,11 @@ export async function rewriteSectionData(
       const second = await dispatch([
         ...messages,
         { role: 'assistant', content: first },
-        { role: 'user', content: 'Your previous reply was not a usable JSON object with the same keys (and every list item, in the same order, with the same ids). Return ONLY the edited JSON object, with exactly the keys of the source — no prose, no code fences.' },
+        { role: 'user', content: `${tooLong} Your previous reply was not a usable JSON object with the same keys (and every list item, in the same order, with the same ids). Return ONLY the edited JSON object, with exactly the keys of the source — no prose, no code fences.` },
       ], callOpts);
       reply = usable(second, part);
       if (!reply) {
-        throw new OpenwopError('rewrite_invalid', 'The rewrite came back unusable. Try again, or edit the text yourself.', 502, { sectionType, action, repairAttempted: true });
+        throw new OpenwopError('rewrite_invalid', tooLong ? `The rewrite does not fit. ${tooLong}` : 'The rewrite came back unusable. Try again, or edit the text yourself.', 502, { sectionType, action, repairAttempted: true });
       }
       log.info('rewrite_repaired', { sectionType, action });
     }
@@ -152,7 +162,7 @@ export async function rewriteSectionData(
   }
   // ADR 1038 D8 — a rewrite changes words, never a list item's state; restore and clean once,
   // on the joined reply, against the whole section.
-  const cleaned = sanitizeSectionOverlay(sectionType, restoreItemStates(data, joinParts(replies), sectionType));
+  const cleaned = sanitizeSectionOverlay(sectionType, restoreItemStates(data, joinParts(replies), sectionType), { stored: data });
   if (plan.parts.length > 1) log.info('rewrite_in_parts', { sectionType, action, batches: plan.parts.length });
   return keepNonText(data, { ...data, ...cleaned }) as Record<string, unknown>;
 }

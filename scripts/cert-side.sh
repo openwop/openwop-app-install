@@ -9,6 +9,8 @@
 #   scripts/cert-side.sh down     delete everything `up` made; disable the accounts
 #   scripts/cert-side.sh status   list what exists
 #   scripts/cert-side.sh preflight  read-only checks `up` and `cut` also run first
+#   scripts/cert-side.sh switch-db  step C alone: a NEW database, the DSN repointed and
+#                                 pinned on a fresh revision (no DROP, ever)
 #
 # Safety rails:
 #   - every resource name it creates or deletes begins with `openwop-cert-` or
@@ -140,10 +142,12 @@ cmd_up() {
   guard_name "$SA_NAME"
   gcloud iam service-accounts describe "$SA" "${GC[@]}" >/dev/null 2>&1 \
     || gcloud iam service-accounts create "$SA_NAME" --display-name 'ADR 1372 cert side service' "${GC[@]}" >/dev/null
+  wait_sa_visible
   # Conditioned to the cert instance only: the SA can never open a connector to prod's.
-  gcloud projects add-iam-policy-binding "$PROJECT" --member "serviceAccount:$SA" --role roles/cloudsql.client \
+  iam_retry "the cloudsql.client binding for $SA" -- \
+    gcloud projects add-iam-policy-binding "$PROJECT" --member "serviceAccount:$SA" --role roles/cloudsql.client \
     --condition="expression=resource.name == 'projects/$PROJECT/instances/$SQL',title=cert-side-only" \
-    --account "$OPENWOP_DEPLOY_ACCOUNT" >/dev/null
+    --account "$OPENWOP_DEPLOY_ACCOUNT"
 
   say "Cloud SQL $SQL (db-f1-micro, POSTGRES_15; this takes several minutes)"
   guard_name "$SQL"
@@ -160,7 +164,7 @@ cmd_up() {
     -H "@$(auth_header_file)" -H 'content-type: application/json' --data-binary "@$WORK/pg-user.json" >/dev/null \
     || die "could not set the cert database password"
   rm -f "$WORK/pg-user.json"
-  fresh_database
+  local dbname; dbname="$(new_database)"
   local conn; conn="$PROJECT:$REGION:$SQL"
 
   say "secrets (new, openwop-cert-*)"
@@ -168,7 +172,7 @@ cmd_up() {
   keyA="certop-$(rnd 24)"; keyB="certb-$(rnd 24)"
   put_secret openwop-cert-session-secret "$(rnd 32)"
   put_secret openwop-cert-byok-key "$(rnd 32)"
-  put_secret openwop-cert-storage-dsn "postgres://postgres:$dbpass@/openwop?host=/cloudsql/$conn"
+  put_secret openwop-cert-storage-dsn "postgres://postgres:$dbpass@/$dbname?host=/cloudsql/$conn"
   put_secret openwop-cert-api-keys "$keyA:$OPERATOR_TENANT,$keyB:$TENANT_B"
   put_secret openwop-cert-sql-role-key "$(rnd 32)"
 
@@ -193,18 +197,93 @@ cmd_up() {
   echo "up: done. Next: scripts/cert-side.sh cut; always finish with scripts/cert-side.sh down."
 }
 
+# Step C's database switch: a NEW database, the DSN secret repointed to a new version, a
+# fresh revision pinned to that version, and proof the serving revision carries it. Any
+# failure stops the run; nothing is dropped. `cut` calls it; `switch-db` runs it alone.
+switch_database() {
+  local db ver
+  db="$(new_database)"
+  ver="$(repoint_dsn "$db")"
+  echo "  database $db; DSN secret version $ver"
+  local pin="openwop-cert-storage-dsn:$ver"
+  gcloud run services update "$SERVICE" --region "$REGION" "${GC[@]}" --quiet \
+    --update-secrets "OPENWOP_STORAGE_DSN=$pin,OPENWOP_SQL_PG_DSN=$pin,OPENWOP_VECTOR_PG_DSN=$pin" \
+    --update-env-vars "OPENWOP_CERT_CUT_NONCE=$(date +%s)" >/dev/null \
+    || die "could not mint the fresh revision on DSN version $ver; stopping"
+  # The serving revision must carry the pinned version on every DSN binding.
+  local served; served="$(gcloud run services describe "$SERVICE" --region "$REGION" "${GC[@]}" --format=json \
+    | node "$ROOT/scripts/lib/cert-side-db.mjs" --serving-dsn-version)" \
+    || die "could not read which DSN version the serving revision uses"
+  [ "$served" = "$ver" ] || die "the serving revision uses DSN version '$served', not $ver; refusing to run the real cut on the old database"
+}
+
 put_secret() { # name value  (value never printed)
   guard_name "$1"
   if ! gcloud secrets describe "$1" "${GC[@]}" >/dev/null 2>&1; then
     gcloud secrets create "$1" --replication-policy automatic "${GC[@]}" >/dev/null
   fi
   printf '%s' "$2" | gcloud secrets versions add "$1" --data-file=- "${GC[@]}" >/dev/null
-  gcloud secrets add-iam-policy-binding "$1" --member "serviceAccount:$SA" --role roles/secretmanager.secretAccessor "${GC[@]}" >/dev/null
+  iam_retry "the secretAccessor binding on $1" -- \
+    gcloud secrets add-iam-policy-binding "$1" --member "serviceAccount:$SA" --role roles/secretmanager.secretAccessor "${GC[@]}"
 }
 
-fresh_database() {
-  gcloud sql databases delete openwop --instance "$SQL" "${GC[@]}" --quiet >/dev/null 2>&1 || true
-  gcloud sql databases create openwop --instance "$SQL" "${GC[@]}" >/dev/null
+# A service account is not visible to IAM's policy API for a few seconds after it is
+# created. Attempt 6 (2026-12-28) died on exactly that: the cloudsql.client binding
+# right after the create answered "Service account … does not exist". Both waits are
+# bounded (OPENWOP_CERT_IAM_RETRY_S, default 60 s) and fail loudly when the bound is spent.
+IAM_RETRY_S="${OPENWOP_CERT_IAM_RETRY_S:-60}"
+wait_sa_visible() {
+  local waited=0 delay=1
+  until gcloud iam service-accounts describe "$SA" "${GC[@]}" >/dev/null 2>&1; do
+    [ "$waited" -lt "$IAM_RETRY_S" ] || die "the service account $SA is still not visible after ${waited}s"
+    sleep "$delay"; waited=$((waited + delay)); delay=$(( delay * 2 > 8 ? 8 : delay * 2 ))
+  done
+}
+# iam_retry <what> -- <command…>: run it; retry ONLY on IAM's "does not exist" (the
+# propagation lag), with backoff, for at most IAM_RETRY_S; any other error stops at once.
+iam_retry() {
+  local what="$1"; shift; [ "${1:-}" = -- ] && shift
+  local waited=0 delay=1 err
+  while :; do
+    if err="$( { "$@" >/dev/null; } 2>&1 )"; then return 0; fi
+    if [[ "$err" != *'does not exist'* ]]; then
+      printf '%s\n' "$err" >&2; die "$what failed (not an IAM propagation lag; not retried)"
+    fi
+    if [ "$waited" -ge "$IAM_RETRY_S" ]; then
+      printf '%s\n' "$err" >&2; die "$what still failed after ${waited}s of IAM propagation retries"
+    fi
+    echo "  $what: IAM has not seen the service account yet; retrying in ${delay}s" >&2
+    sleep "$delay"; waited=$((waited + delay)); delay=$(( delay * 2 > 8 ? 8 : delay * 2 ))
+  done
+}
+
+# A NEW database per cut, never a DROP (user decision 2026-12-28, ADR 1372). Attempt 5's
+# real cut died here: the old code deleted `openwop` with its error swallowed while the
+# live side service still held connections ("being accessed by other users"), then the
+# create hit "already exists". Old databases go with the instance at `down`.
+new_database() { # → prints the new database's name
+  local name; name="openwop_$(date -u +%Y%m%d%H%M%S)_$(rnd 3)"
+  [[ "$name" =~ ^openwop_[0-9]{14}_[0-9a-f]{6}$ ]] || die "could not mint a database name"
+  gcloud sql databases create "$name" --instance "$SQL" "${GC[@]}" >/dev/null \
+    || die "could not create the database $name on $SQL; stopping before anything uses it"
+  printf '%s' "$name"
+}
+
+# Repoint the side DSN secret at database $1: the current DSN with ONLY the database
+# path swapped, written through a 0600 file (the password never reaches argv or a log).
+# Prints the new secret version number.
+repoint_dsn() { # dbname
+  ( umask 077; secret_value openwop-cert-storage-dsn > "$WORK/dsn.old" ) || die "could not read the side DSN secret"
+  # Inside its own umask 077 too, not only the script-wide one (line 29): the file gcloud
+  # reads holds the password, so it stays 0600 even if that line is ever moved.
+  ( umask 077; node "$ROOT/scripts/lib/cert-side-db.mjs" --swap-db "$1" < "$WORK/dsn.old" > "$WORK/dsn.new" ) \
+    || { rm -f "$WORK/dsn.old" "$WORK/dsn.new"; die "the side DSN secret is not a postgres URL with a database path; refusing to repoint it"; }
+  local ver; ver="$(gcloud secrets versions add openwop-cert-storage-dsn --data-file="$WORK/dsn.new" "${GC[@]}" --format='value(name)')" \
+    || { rm -f "$WORK/dsn.old" "$WORK/dsn.new"; die "could not add a DSN secret version for $1; stopping"; }
+  rm -f "$WORK/dsn.old" "$WORK/dsn.new"
+  ver="${ver##*/}"
+  [[ "$ver" =~ ^[0-9]+$ ]] || die "the DSN secret version came back as '$ver', not a number"
+  printf '%s' "$ver"
 }
 
 # Ready = a 200, or the ONE 503 the side copy produces by design: ADR 1372 drops
@@ -330,11 +409,12 @@ cmd_cut() {
   node "$ROOT/scripts/lib/publish-evidence-helpers.mjs" key-matches "$kid" "$WORK/signing.pem" < "$WORK/prod-discovery.json" || die "the key does not match prod's discovery"
   echo "  key matches kid $kid on both discoveries"
 
-  say "C. fresh database + fresh revision, then the real cut"
-  fresh_database
-  gcloud run services update "$SERVICE" --region "$REGION" "${GC[@]}" --quiet --update-env-vars "OPENWOP_CERT_CUT_NONCE=$(date +%s)" >/dev/null
+  say "C. a NEW database, the DSN pinned to it, a fresh revision, then the real cut"
+  switch_database
   wait_ready "$url"
-  run_one "$url" "$keyA" "$keyB" "$sha" "$real" real "$WORK/signing.pem" "$kid"
+  # …and the host itself must answer from an EMPTY database: the driver refuses unless
+  # it creates the operator tenant's workspace root (a reused database already has one).
+  CERT_EXPECT_FRESH_DB=1 run_one "$url" "$keyA" "$keyB" "$sha" "$real" real "$WORK/signing.pem" "$kid"
   rm -f "$WORK/signing.pem"
   if ! node "$ROOT/scripts/lib/cert-side-analyze.mjs" "$real" --expect-name "$SERVICE" --prod-name "$prod_name"; then
     rm -f "$real"; die "the real cut was NOT clean; its file was removed"
@@ -347,7 +427,8 @@ run_one() { # url keyA keyB sha out tag [signing.pem kid]
   local url="$1" keyA="$2" keyB="$3" sha="$4" out="$5" tag="$6" pem="${7:-}" kid="${8:-}"
   OPENWOP_CERT_OPERATOR_KEY="$keyA" node "$ROOT/scripts/cert-side-driver.mjs" --base "$url" --out "$WORK/bound-$tag.env" --operator-tenant "$OPERATOR_TENANT" \
     --firebase-api-key "$(firebase_web_key)" --emails "${ACCOUNT_EMAILS[0]},${ACCOUNT_EMAILS[1]}" \
-    --set-passwords "$PROJECT" --admin-token-cmd "gcloud auth print-access-token --account $OPENWOP_DEPLOY_ACCOUNT"
+    --set-passwords "$PROJECT" --admin-token-cmd "gcloud auth print-access-token --account $OPENWOP_DEPLOY_ACCOUNT" \
+    ${CERT_EXPECT_FRESH_DB:+--expect-fresh-db}
   if [ -z "$pem" ]; then pem="$WORK/throwaway.pem"; kid=dryrun-throwaway-not-a-host-key; ed25519_pem "$pem"; fi
   start_tunnel
   local optouts; optouts="$(node "$ROOT/scripts/lib/conformance-opt-outs.mjs" --major 2 --discovery-url "$url/.well-known/openwop")"
@@ -430,5 +511,6 @@ case "${1:-}" in
   down) cmd_down ;;
   status) cmd_status ;;
   preflight) cmd_preflight ;;
-  *) echo "usage: scripts/cert-side.sh up|cut|down|status|preflight (guard <name> | names: offline)" >&2; exit 2 ;;
+  switch-db) mkwork; switch_database ;;   # step C's database switch alone (cut runs it)
+  *) echo "usage: scripts/cert-side.sh up|cut|down|status|preflight|switch-db (guard <name> | names: offline)" >&2; exit 2 ;;
 esac

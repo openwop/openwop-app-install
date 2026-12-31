@@ -198,3 +198,11 @@ export async function assertPurposesAtCapture(
 export async function __resetPurposeVocabStore(): Promise<void> {
   await store.__clear();
 }
+
+/** ADR 1227 P5 (PRV-7) — the workspace's consent purpose vocabulary (one row, keyed
+ *  by the tenant). Read only. */
+export async function exportPurposeVocabPage(tenantId: string, after: string | undefined): Promise<{ items: TenantPurposeVocab[] }> {
+  if (after !== undefined) return { items: [] };
+  const row = await store.get(tenantId);
+  return { items: row && row.tenantId === tenantId ? [row] : [] };
+}

@@ -200,7 +200,14 @@ export function FunnelCheckoutPanel({ orgId, funnelId, stepId, offer, onDemoDone
   );
 }
 
-type OfferResult = 'accepted' | 'declinedByBank' | 'pending' | 'gone' | 'failed';
+type OfferResult = 'accepted' | 'declinedByBank' | 'pending' | 'gone' | 'closed' | 'failed' | 'unconfirmed';
+
+/** A refused offer: `closed` only when the server says that nothing was charged. An
+ *  offer already answered may have been charged (an accept whose answer was lost). */
+const refusedAs = (body: Record<string, unknown>): OfferResult => {
+  const code = ((body.details ?? {}) as { code?: unknown }).code;
+  return code === 'offer_closed' ? 'closed' : code === 'offer_decided' ? 'pending' : 'gone';
+};
 
 /** An upsell/downsell offer for THIS purchase: Accept or No thanks, then onDecided. */
 export function FunnelOneClickPanel({ orgId, funnelId, stepId, offer, purchase, onDecided }: {
@@ -232,21 +239,25 @@ export function FunnelOneClickPanel({ orgId, funnelId, stepId, offer, purchase, 
       if (r.status === 201 || r.status === 200) { onDecided(); return; }
       // 400 = this purchase cannot take the offer (no saved card, chain limit): like a
       // closed offer, say so and move on rather than offering an Accept that cannot work.
-      setResult(r.status === 402 ? 'declinedByBank' : r.status === 202 ? 'pending' : r.status === 404 || r.status === 400 ? 'gone' : 'failed');
+      setResult(r.status === 402 ? 'declinedByBank' : r.status === 202 ? 'pending' : r.status === 404 || r.status === 400 ? refusedAs(r.body) : 'unconfirmed');
     } catch {
-      setResult('failed');
+      // The answer was lost, not necessarily the charge. A retry is safe: the server
+      // claims the step's one decision before it charges, so it charges at most once.
+      setResult('unconfirmed');
     } finally {
       setBusy(null);
     }
   };
+  // Once an accept is unconfirmed, a failed "No thanks" keeps saying so.
+  const declineFailed = (): void => setResult((r) => (r === 'unconfirmed' ? r : 'failed'));
   const decline = async (): Promise<void> => {
     setBusy('decline');
     try {
       const r = await post(order('/funnel-decline'), { funnel: { funnelId, stepId }, ft: purchase.ft });
       if (r.status === 200) { onDecided(); return; }
-      setResult(r.status === 404 ? 'gone' : 'failed');
+      if (r.status === 404) setResult(refusedAs(r.body)); else declineFailed();
     } catch {
-      setResult('failed');
+      declineFailed();
     } finally {
       setBusy(null);
     }
@@ -268,8 +279,8 @@ export function FunnelOneClickPanel({ orgId, funnelId, stepId, offer, purchase, 
       </div>
     );
   }
-  if (result && result !== 'failed') {
-    const msg = { accepted: '', declinedByBank: t('offerCardDeclined'), pending: t('offerPending'), gone: t('offerGone') }[result];
+  if (result && result !== 'failed' && result !== 'unconfirmed') {
+    const msg = { accepted: '', declinedByBank: t('offerCardDeclined'), pending: t('offerPending'), gone: t('offerGone'), closed: t('offerClosed') }[result];
     return (
       <div className="fp-shell u-p-4 u-grid u-gap-2 u-justify-start">
         <Notice variant={result === 'declinedByBank' ? 'warning' : 'info'} announce={msg}>{msg}</Notice>
@@ -282,6 +293,7 @@ export function FunnelOneClickPanel({ orgId, funnelId, stepId, offer, purchase, 
       <p className="u-m-0"><span className="u-fw-600">{product.name}</span> <span className="muted">{fmt.currency(product.price, product.currency)}</span></p>
       <p className="u-m-0 u-text-sm muted">{t('offerOneClickNote')}</p>
       {result === 'failed' ? <Notice variant="error" announce={t('offerActionFailed')}>{t('offerActionFailed')}</Notice> : null}
+      {result === 'unconfirmed' ? <Notice variant="error" announce={t('offerAcceptUnconfirmed')}>{t('offerAcceptUnconfirmed')}</Notice> : null}
       <div className="action-bar u-gap-2">
         <Button variant="primary" disabled={busy !== null} aria-busy={busy === 'accept'} onClick={() => { void accept(); }}>
           {busy === 'accept' ? t('offerPaying') : t('offerAccept')}

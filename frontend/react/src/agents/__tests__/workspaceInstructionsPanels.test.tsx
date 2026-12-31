@@ -10,11 +10,12 @@
  * shown to that tenant would save a setting that does nothing.
  *
  * Sabotage-witnessed: render every slot panel without the visibility filter → case 2
- * red; drop the `!featureLocked(...)` half → case 3 red; drop the slot render → case 1 red.
+ * red; drop the `!featureLocked(...)` half → case 3 red; drop the slot render → case 1 red;
+ * drop the page's `key` → the agent-switch case red.
  */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
-import { render, screen, cleanup, act } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { render, screen, cleanup, act, fireEvent } from '@testing-library/react';
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { makeFeatureAccess } from '../../featureToggles/__testing__/makeFeatureAccess.js';
 import type { AgentView } from '../agentViewModel.js';
 import type { Profile } from '../../features/profiles/profilesClient.js';
@@ -22,10 +23,12 @@ import type { Profile } from '../../features/profiles/profilesClient.js';
 type ProfilesClient = typeof import('../../features/profiles/profilesClient.js');
 type ViewModel = typeof import('../agentViewModel.js');
 type DeploymentsClient = typeof import('../../client/agentDeploymentsClient.js');
-const { getMyProfile, loadAgentView, listDeployments, access, renderedWith } = vi.hoisted(() => ({
+type RosterClient = typeof import('../rosterClient.js');
+const { getMyProfile, loadAgentView, listDeployments, updateRosterEntry, access, renderedWith } = vi.hoisted(() => ({
   getMyProfile: vi.fn<ProfilesClient['getMyProfile']>(),
   listDeployments: vi.fn<DeploymentsClient['listDeployments']>(),
   loadAgentView: vi.fn<ViewModel['loadAgentView']>(),
+  updateRosterEntry: vi.fn<RosterClient['updateRosterEntry']>(),
   access: { visible: true, locked: false },
   renderedWith: [] as string[],
 }));
@@ -43,7 +46,12 @@ vi.mock('../../client/agentDeploymentsClient.js', async (orig) => ({
   ...(await orig<typeof import('../../client/agentDeploymentsClient.js')>()),
   listDeployments,
 }));
-vi.mock('../AgentInstructionsPanel.js', () => ({ AgentInstructionsPanel: () => null }));
+vi.mock('../rosterClient.js', async (orig) => ({
+  ...(await orig<typeof import('../rosterClient.js')>()),
+  updateRosterEntry,
+}));
+// The real Instructions panel, without the guardrails it embeds (they read a profile).
+vi.mock('../AgentGuardrailsPanel.js', () => ({ AgentGuardrailsPanel: () => null }));
 vi.mock('../AgentVoicePanel.js', () => ({ AgentVoicePanel: () => null }));
 vi.mock('../../featureToggles/FeatureAccessContext.js', async (orig) => ({
   ...(await orig<typeof import('../../featureToggles/FeatureAccessContext.js')>()),
@@ -85,6 +93,7 @@ const PROFILE: Profile = {
 const mount = async (): Promise<void> => {
   render(
     <MemoryRouter initialEntries={['/agents/r1?tab=instructions']}>
+      <Link to="/agents/r2?tab=instructions">next agent</Link>
       <Routes><Route path="/agents/:agentId" element={<AgentWorkspacePage />} /></Routes>
     </MemoryRouter>,
   );
@@ -123,5 +132,23 @@ describe('agent workspace — feature-contributed Instructions panels (core-shri
     await screen.findByRole('tabpanel');
     expect(screen.queryByText('stub instructions panel')).toBeNull();
     expect(renderedWith).toEqual([]);
+  });
+});
+
+describe('agent workspace — going straight to another agent', () => {
+  it('shows and saves the second agent\'s description, not the first one\'s', async () => {
+    const of = (rosterId: string, persona: string, description: string): AgentView =>
+      ({ ...VIEW, entry: { ...VIEW.entry, rosterId, persona, description } });
+    const views: Record<string, AgentView> = { r1: of('r1', 'Ada', 'Ada builds.'), r2: of('r2', 'Bo', 'Bo sells.') };
+    loadAgentView.mockImplementation(async (id) => views[id]!);
+    updateRosterEntry.mockResolvedValue(views.r2!.entry);
+    await mount();
+    fireEvent.change(await screen.findByLabelText("Ada's role description"), { target: { value: 'Typed for Ada' } });
+    await act(async () => { fireEvent.click(screen.getByRole('link', { name: 'next agent' })); });
+
+    const box = await screen.findByLabelText<HTMLTextAreaElement>("Bo's role description");
+    expect(box.value).toBe('Bo sells.');
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save' })); });
+    expect(updateRosterEntry).toHaveBeenCalledWith('r2', { description: 'Bo sells.' });
   });
 });

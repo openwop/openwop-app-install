@@ -390,3 +390,10 @@ export async function pushCatalog(deps: BrokeredEgressDeps, tenantId: string, or
     failed: failures.length, excluded, excludedTotal, failures, ...more,
   };
 }
+
+/** ADR 1227 P5 (PRV-7) — each org's catalog feed settings. Keys begin with
+ *  `${tenantId}::` and each row's tenant is re-checked. Read only. */
+export async function exportCatalogFeedSettings(tenantId: string): Promise<CatalogFeedSettings[]> {
+  if (!tenantId) return [];
+  return (await settingsStore.listByPrefix(`${tenantId}::`)).filter((r) => r.tenantId === tenantId);
+}

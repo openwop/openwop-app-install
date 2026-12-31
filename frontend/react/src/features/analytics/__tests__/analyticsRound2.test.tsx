@@ -24,6 +24,7 @@ vi.mock('../../../chat/ChatPocket.js', () => ({
 }));
 import { render, screen, fireEvent, cleanup, act } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
+import i18n from '../../../i18n/index.js';
 import type { AnalyticsSummary } from '../analyticsClient.js';
 import type * as Client from '../analyticsClient.js';
 
@@ -31,6 +32,8 @@ const getSummary = vi.fn<typeof Client.getSummary>();
 const getEvents = vi.fn<typeof Client.getEvents>();
 const getTrend = vi.fn<typeof Client.getTrend>();
 const getNavReport = vi.fn<typeof Client.getNavReport>();
+const getPageSpeed = vi.fn<typeof Client.getPageSpeed>();
+let orgList = [{ orgId: 'org:1', name: 'Acme' }];
 
 import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
 vi.mock('../analyticsClient.js', async (importOriginal) => ({
@@ -39,11 +42,12 @@ vi.mock('../analyticsClient.js', async (importOriginal) => ({
   getEvents: (...a: Parameters<typeof Client.getEvents>) => getEvents(...a),
   getTrend: (...a: Parameters<typeof Client.getTrend>) => getTrend(...a),
   getNavReport: () => getNavReport(),
+  getPageSpeed: (...a: Parameters<typeof Client.getPageSpeed>) => getPageSpeed(...a),
   // ADR 0951 — the behavior-capture section reads its own status; inert here.
   getHeatPages: async () => [],
   getHeatmap: async () => { throw new Error('not read in this suite'); },
   getBehaviorSettings: async () => ({ heatmaps: { enabled: false }, replay: { enabled: false, storageConfigured: false, consentEnabled: false, available: false, retentionDays: 30 } }),
-  listOrgs: async () => [{ orgId: 'org:1', name: 'Acme' }],
+  listOrgs: async () => orgList,
 }));
 vi.mock('../../../featureToggles/FeatureAccessContext.js', () => ({
   useFeatureAccess: () => makeFeatureAccess({ enabled: true, loading: false }),
@@ -56,7 +60,7 @@ const summary = (total: number): AnalyticsSummary => ({
   topPaths: [], utmSources: [], vitals: [],
 });
 
-const renderPage = () => render(<MemoryRouter><AnalyticsPage /></MemoryRouter>);
+const renderPage = (search = '') => render(<MemoryRouter initialEntries={[`/analytics${search}`]}><AnalyticsPage /></MemoryRouter>);
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -68,6 +72,29 @@ beforeEach(() => {
   getSummary.mockResolvedValue({ summary: summary(5) });
 });
 afterEach(cleanup);
+
+// ADR 0951 P5 — a shared heat map link names its client. Red when the link's client is not
+// opened, or one this person cannot open is replaced by another without a word.
+describe('a link that names a client', () => {
+  const clear = () => screen.queryByRole('button', { name: String(i18n.t('common:deepLinkMissingClear')) });
+  beforeEach(() => { orgList = [{ orgId: 'org:1', name: 'Acme' }, { orgId: 'org:2', name: 'Beta' }]; });
+  afterEach(() => { orgList = [{ orgId: 'org:1', name: 'Acme' }]; });
+
+  it('opens that client', async () => {
+    renderPage('?org=org:2');
+    const picker = await screen.findByRole('combobox', { name: String(i18n.t('analytics:orgPickerLabel')) });
+    expect((picker as HTMLSelectElement).value).toBe('org:2');
+    expect(clear()).toBeNull();
+  });
+
+  it('says so when that client is not one this person can open', async () => {
+    renderPage('?org=org:9');
+    const picker = await screen.findByRole('combobox', { name: String(i18n.t('analytics:orgPickerLabel')) });
+    expect((picker as HTMLSelectElement).value).toBe('org:1');
+    fireEvent.click(clear()!);
+    expect(clear()).toBeNull();
+  });
+});
 
 describe('AN-SP-1 — failed summary read', () => {
   it('shows the named failure with retry, not the skeleton or "no analytics yet"', async () => {
@@ -117,18 +144,73 @@ describe('AN-SP-2 / ANL-UX-2 — the empty state is decided from a WIRE SIGNAL',
   });
 });
 
+// Sabotage: show a failed read as no pages; rate a page with too few visits; keep the last device's rows.
 describe('ADR 1370 D4 — speed by page', () => {
-  it('shows a rated value per page, and says when there are too few visits', async () => {
-    getSummary.mockResolvedValue({ summary: { ...summary(5),
-      vitals: [{ metric: 'LCP', p75: 1200, rating: 'good', count: 60 }],
-      pageVitals: [{ path: '/p/about', device: 'mobile', visits: 60, metrics: { LCP: { p75: 1200, rating: 'good' }, INP: null, CLS: { p75: 0.3, rating: 'poor' } } }],
-    } });
+  const report = (path: string): Awaited<ReturnType<typeof Client.getPageSpeed>> => ({
+    device: 'mobile', minVisits: 50, limits: { LCP: 2500, INP: 200, CLS: 0.1 }, morePages: 3,
+    pages: [{ path, views: 60, measured: 60, verdict: 'poor', metrics: { LCP: { count: 60, p75: 1210, rating: 'good' }, INP: { count: 12 }, CLS: { count: 60, p75: 0.3, rating: 'poor' } } }],
+  });
+  it('shows a rated value per page against its limit, and how many visits are missing', async () => {
+    getPageSpeed.mockImplementation(async (_org, device) => report(device === 'mobile' ? '/p/about' : '/p/desk'));
     renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Show page speed' }));
     const table = await screen.findByRole('table', { name: /speed by page/i });
-    expect(table.textContent).toContain('/p/about');
-    expect(table.textContent).toContain('Phone');
-    expect(table.textContent).toContain('Not enough visits yet');
+    expect(getPageSpeed).toHaveBeenLastCalledWith('org:1', 'mobile', 30);
+    for (const words of ['/p/about', 'Slow', 'Main content shown', '1.2 s · ', 'Response to a tap or click', '12 of 50 visits needed']) expect(table.textContent).toContain(words);
+    expect(screen.getByText('Main content shown (limit 2.5 s) · Response to a tap or click (limit 200 ms) · Layout movement (limit 0.1)')).toBeTruthy();
     expect(table.textContent).toMatch(/0\.3 · /);
+    expect(screen.getByText(/Pages not shown: 3/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Device'), { target: { value: 'desktop' } });
+    expect(await screen.findByText('/p/desk')).toBeTruthy();
+    expect(screen.queryByText('/p/about')).toBeNull();
+  });
+  // Which address is which page is the server's answer (`analytics-route.test.ts`). Sabotage: say the cause of another measure → red.
+  it('a slow page can be opened in the editor, with what usually causes it, and stands without a link when the server names no page', async () => {
+    const r = report('/es/p/about');
+    r.pages.push({ ...report('/p/fine').pages[0]!, verdict: 'good', metrics: { LCP: { count: 60, p75: 1210, rating: 'good' }, INP: { count: 60, p75: 50, rating: 'good' }, CLS: { count: 60, p75: 0, rating: 'good' } } });
+    for (const linked of [true, false]) {
+      getPageSpeed.mockResolvedValue({ ...r, pages: r.pages.map((p) => (linked && p.verdict === 'poor' ? { ...p, pageId: 'pg:1' } : p)) });
+      renderPage();
+      fireEvent.click(await screen.findByRole('button', { name: 'Show page speed' }));
+      const table = await screen.findByRole('table', { name: /speed by page/i });
+      if (linked) expect((await screen.findAllByRole('link', { name: 'Open the page in the editor' })).map((a) => a.getAttribute('href'))).toEqual(['/cms/p/org%3A1/pg%3A1']);
+      else expect(screen.queryByRole('link', { name: 'Open the page in the editor' })).toBeNull();
+      expect(table.textContent).toMatch(/Moves while loading: usually pictures, banners or fonts/);
+      expect(table.textContent).not.toMatch(/Slow to show|Slow to answer/);
+      cleanup();
+    }
+  });
+  // ADR 1377 item 7. Sabotage: show "visits needed" for a part no browser there can measure → red.
+  it('gives a result from what was measured, names what could not be, and says whose visits these are', async () => {
+    const r = report('/p/iphones');
+    r.pages[0] = { path: '/p/iphones', views: 60, measured: 60, verdict: 'good', metrics: { LCP: { count: 60, p75: 1210, rating: 'good' }, INP: { count: 4, unmeasured: true }, CLS: { count: 9, unmeasured: true } } };
+    getPageSpeed.mockResolvedValue(r);
+    renderPage();
+    expect(screen.queryByText('Not counting: Layout movement')).toBeNull();
+    fireEvent.click(await screen.findByRole('button', { name: 'Show page speed' }));
+    const table = await screen.findByRole('table', { name: /speed by page/i });
+    for (const words of ['Good', 'Not counting: Layout movement', '9 of 60 could', '4 of 60 visits']) expect(table.textContent).toContain(words);
+    expect(table.textContent).not.toMatch(/visits needed|Not enough/);
+    expect(screen.getByText(/only visitors who allowed measurement, as their browsers reported/)).toBeTruthy();
+  });
+  // Sabotage: show a part that is surely poor without how few visits it took → red.
+  it('says when a part is surely poor before there are fifty visits', async () => {
+    const r = report('/p/jumps');
+    r.pages[0] = { path: '/p/jumps', views: 100, measured: 100, verdict: 'poor', metrics: { LCP: { count: 100, p75: 1210, rating: 'good' }, INP: { count: 49 }, CLS: { count: 49, p75: 0.6, rating: 'poor', early: true } } };
+    getPageSpeed.mockResolvedValue(r);
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Show page speed' }));
+    const table = await screen.findByRole('table', { name: /speed by page/i });
+    for (const words of ['Slow', '0.6 · ', 'Already sure after 49 visits', '49 of 50 visits needed']) expect(table.textContent).toContain(words);
+  });
+  it('a failed read is said, and can be tried again', async () => {
+    getPageSpeed.mockRejectedValueOnce(new Error('down')).mockResolvedValue(report('/p/back'));
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Show page speed' }));
+    expect((await screen.findAllByText(/Page speed did not load/)).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/No visits on this kind of device/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('/p/back')).toBeTruthy();
   });
 });
 

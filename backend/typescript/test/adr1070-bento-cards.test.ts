@@ -26,13 +26,12 @@ describe('bento and card options (ADR 1070)', () => {
       { title: 'A', tall: true, tone: 'mist', count: 130, countLabel: 'features, already built', imagePosition: 'top' },
       { title: 'B', tall: 'yes', tone: 'neon', imagePosition: 'left' },
       { title: 'C', tone: 'inverse' },
-      { title: 'D', count: 3, countLabel: 'tools your team already uses every single day' },
     ]).data.columns as Record<string, unknown>[];
     expect(cols[0]).toMatchObject({ tall: true, tone: 'mist', count: 130, countLabel: 'features, already built', imagePosition: 'top' });
     expect(cols[1]).toEqual({ title: 'B', text: '' });
     expect(cols[2]!.tone).toBe('inverse');
-    // 45 characters in, cut to the 40-character content cap.
-    expect(cols[3]!.countLabel).toBe('tools your team already uses every singl');
+    // 45 characters where 40 fit: refused, never cut (ADR 1377 item 27).
+    expect(() => bento([{ title: 'D', count: 3, countLabel: 'tools your team already uses every single day' }])).toThrow(expect.objectContaining({ details: { field: 'countLabel', reason: 'too_long', length: 45, max: 40 } }));
   });
 
   it('reads a labelled number as its words, and adds nothing for an unlabelled one', () => {

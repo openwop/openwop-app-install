@@ -1116,3 +1116,38 @@ contact is the survivor, another person. So the match is made in one function,
 
 Not covered: a phone number with no index entry is still not derived from the contact
 (`contactPhoneKeys` asks the index), so stores keyed by that number are not reached.
+
+## 11. Correction 2026-12-24: the owner of a contact, a deal and a merge record
+
+A CRM row that names a workspace member as its owner kept the id after that member was
+erased. Lead routing now fills a contact's owner by itself (ADR 0954 P6), so more rows hold
+one. `eraseCrmTaskAssignees` now covers three places:
+
+- `crm:contact.owner`, merged-away contacts included: removed, the contact is kept.
+- the `crm.deal` record's `owner`: removed, the deal is kept.
+- `crm:merge-event.filledFields.owner`, the owner a merge copied to the surviving contact:
+  replaced with the erased marker. The key stays, because an unmerge reads it.
+
+`updatedAt` does not change on the contact or the deal: nobody worked on them, and the
+propensity signal and retention read it. (The kernel record around a deal does get a new
+`updatedAt`, and its `updatedBy` is the deal's creator; no retention or propensity code reads
+them for deals.) A routing round or a contact merge that writes an owner while the erasure runs
+checks the erasure tombstone after its write and removes the id again. A row that cannot be
+written does not stop the others; the erasure reports a failure and a retry finishes. If a merge
+cannot remove the id again, it answers `500` with reason `merged_erased_owner_left` although the
+contacts are merged; an approved merge is then reopened, and approving it again answers `409`.
+Running the erasure again removes the id. A legal hold
+refuses the whole erasure before any of this runs, as before. The access export gains
+`crmContactsOwned`, `crmDealsOwned` and `madeYouOwner` on a contact merge.
+
+*Not covered, found on the same read:* the member who CREATED a deal, a company, a timeline
+activity or a signature request (`createdBy`), and a member named as the `actor` of a
+suppression row. The read-dark legacy `crm:deal` rows also keep their owner. None is an owner
+of a live row; they need their own change. An ordinary contact edit (`updateContact`) that read the
+row before the erasure and writes it after can also put the old owner back: it writes without
+compare-and-swap, for every field, and that is older than this change. An unmerge
+(`unmergeRestore`) does the same with both contacts, so one that runs during the erasure can
+put the owner back too.
+
+Tests: `census-wave-e.test.ts` (owner cases and the hold), `adr0954-p2-lead-routing.test.ts`
+(erased during a round).

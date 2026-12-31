@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.stubEnv('OPENWOP_PROVIDER_DISPATCH_TIMEOUT_MS', '120000');
 const { dispatchChat, dispatchEmbeddings } = await import('../src/providers/dispatch.js');
+const { withProviderWaits } = await import('../src/providers/providerWaits.js');
 const { declarePiiFields } = await import('../src/host/dataClassification.js');
 // Prod composes team-intent-ledger, which declares `reason` as personal data, so the
 // logger hashes any field of that name. Declare it here too: a give-up logged under
@@ -129,6 +130,18 @@ describe('ADR 1238 — a 429 wait is visible and bounded', () => {
     expect(out.ms).toBe(2_000);
     expect(waits()).toHaveLength(1);
     expect(waits()[0]).toMatchObject({ action: 'wait', waitMs: 2_000 });
+  });
+
+  it('a live turn is told of each wait it will sit through, not of a 1 s one or a wait that is refused (issue 7729)', async () => {
+    const told: number[] = [];
+    const turn = () => withProviderWaits((ms) => { told.push(ms); }, () => call());
+    vi.stubGlobal('fetch', vi.fn(async () => limited('60')));
+    await run(turn());
+    expect(told, 'the second 60 s is refused, so only the first is told').toEqual([60_000]);
+    told.length = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => limited()));
+    await run(turn());
+    expect(told, '1 s is over before it can be read').toEqual([2_000]);
   });
 
   it('control: no Retry-After backs off 1 s then 2 s, then gives up on the third 429', async () => {

@@ -43,6 +43,8 @@ import { CRM_TRIAGE_WORKFLOW_ID, triageVariantFor } from './triageDispatch.js';
 import { crmMutated } from './emit.js';
 import {
   contactVersion,
+  assertContactRoom,
+  contactPlanUse,
   createContact,
   deleteContact,
   getContact,
@@ -86,7 +88,9 @@ import {
   segmentInsights,
   segmentOverlap,
 } from './segmentsService.js';
-import { listSuppressions, addSuppression, removeSuppression, suppressionSummary, type SuppressionReason } from './suppressionService.js';
+import { recordGovernanceDecision } from '../../host/governanceDecisionLog.js';
+import { hashSubjectKey } from '../../host/subjectKeyHash.js';
+import { listSuppressions, addSuppression, normalizeChannelAddress, normalizeEmail, releaseSuppression, suppressionSummary, SUPPRESSION_REASONS, type SuppressionReason } from './suppressionService.js';
 
 const log = createLogger('features.crm');
 
@@ -268,9 +272,27 @@ export function registerCrmRoutes(deps: RouteDeps): void {
       // preference page now REFUSES a suppressed recipient's re-grant and tells them
       // to ask the sender, so the sender needs a door. Attested + logged.
       const force = req.query.force === 'true';
-      const removed = await removeSuppression(tenantOf(req), req.params.email, { force });
-      if (removed && force) log.info('suppression released by operator (forced)', { tenantId: tenantOf(req), actor: req.userId ?? req.principal?.principalId ?? 'unknown' });
-      res.json({ removed });
+      // ADR 0955 D2 — which row: `channel` (email when absent) and the client whose sender it
+      // stops (absent: the workspace-wide row). The row key carries the tenant, so an org of
+      // another workspace names no row.
+      const { channel = 'email', senderOrgId } = req.query;
+      if (channel !== 'email' && channel !== 'sms') throw new OpenwopError('validation_error', 'channel must be one of email | sms.', 400, { field: 'channel' });
+      if (senderOrgId !== undefined && (typeof senderOrgId !== 'string' || !senderOrgId)) throw new OpenwopError('validation_error', 'senderOrgId must be an organization id.', 400, { field: 'senderOrgId' });
+      // The reason the operator was shown: required with `force`, and a 409 when the row has changed.
+      const shown = req.query.reason === undefined ? undefined : SUPPRESSION_REASONS.find((r) => r === req.query.reason);
+      if (req.query.reason !== undefined && !shown) throw new OpenwopError('validation_error', `reason must be one of ${SUPPRESSION_REASONS.join(' | ')}.`, 400, { field: 'reason' });
+      const { removed, suppression } = await releaseSuppression(tenantOf(req), req.params.email, { force, channel, ...(shown ? { shown } : {}), ...(senderOrgId ? { senderOrgId } : {}) });
+      if (removed && force) {
+        const actor = req.userId ?? req.principal?.principalId ?? 'unknown';
+        log.info('suppression released by operator (forced)', { tenantId: tenantOf(req), actor });
+        // The attestation outlives the log: who released whose refusal (the address as a hash).
+        await recordGovernanceDecision({
+          tenantId: tenantOf(req), kind: 'consent', outcome: 'allow', reason: 'suppression_released_by_attestation',
+          subject: hashSubjectKey(tenantOf(req), channel === 'sms' ? normalizeChannelAddress('sms', req.params.email) : normalizeEmail(req.params.email)), principalId: actor,
+        });
+      }
+      // `suppression` — the person's own opt-out, still standing after the hold was lifted.
+      res.json({ removed, ...(suppression ? { suppression } : {}) });
     } catch (err) { next(err); }
   });
 
@@ -438,6 +460,7 @@ export function registerCrmRoutes(deps: RouteDeps): void {
       const orgId = await createOrgFor(req);
       const body = (req.body ?? {}) as { name?: unknown; email?: unknown; company?: unknown; stage?: unknown; owner?: unknown; customFields?: unknown; title?: unknown; address?: unknown; leadSource?: unknown; phone?: unknown };
       const customFields = await resolveContactCustomFields(tenantOf(req), body.customFields, true, contactRefCheck(() => contactViewerForRequest(req), tenantOf(req), orgId ?? tenantOf(req)));
+      await assertContactRoom(tenantOf(req)); // ADR-1346 D1
       const contact = await createContact({
         tenantId: tenantOf(req),
         ...(orgId ? { orgId } : {}),
@@ -473,7 +496,11 @@ export function registerCrmRoutes(deps: RouteDeps): void {
       const clients = (await listOrgs(tenantId))
         .filter((o) => o.orgId !== tenantId && (viewer.all || viewer.readable.has(o.orgId)))
         .map((o) => ({ orgId: o.orgId, name: o.name }));
-      res.json({ canAssign: viewer.admin, canAddUnassigned: viewer.rootWrite, clients, ...(viewer.all ? {} : { writableClients: [...viewer.writable] }) });
+      // ADR-1346 D1 — over the plan (visitors' answers are still kept). The count is of the
+      // whole workspace, so only someone who sees every contact is told.
+      const use = viewer.all ? await contactPlanUse(tenantId) : null;
+      const overPlan = use && use.count > use.limit ? { overPlan: use } : {};
+      res.json({ canAssign: viewer.admin, canAddUnassigned: viewer.rootWrite, clients, ...(viewer.all ? {} : { writableClients: [...viewer.writable] }), ...overPlan });
     } catch (err) {
       next(err);
     }

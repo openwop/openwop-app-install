@@ -10,10 +10,13 @@ import { registerCadArtifactType } from './artifactTypes.js';
 import { registerCadEditorRoutes } from './routes.js';
 import { registerCadAgentTools } from './agentTools.js';
 import { buildCadSurface } from './surface.js';
+import { exportCadMeshes } from './meshAssets.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 
 export const cadFeature: BackendFeature = {
   id: 'cad',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('cad', exportCadMeshes); // ADR 1227 P5
     registerCadArtifactType();
     registerCadEditorRoutes(deps);
     // CFP-1 repair — the CAD Modeler's real chat tools (get-design + render),

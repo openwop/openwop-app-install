@@ -21,7 +21,7 @@ export const messages = {
   notEnabledTitle: 'Le CSM n’est pas activé',
   notEnabledBody: 'Demandez à un administrateur d’activer la fonctionnalité CSM dans Admin → Bascules de fonctionnalités.',
   noAccountsTitle: 'Aucun compte pour l’instant',
-  noAccountsBody: 'Ajoutez votre premier compte client avec le formulaire ci-dessus — l’état de santé le plus faible est trié en haut.',
+  noAccountsBody: 'Ajoutez votre premier compte client : l’état de santé le plus faible est trié en haut.',
 
   // Table
   captionAccounts: 'Comptes',

@@ -17,6 +17,9 @@
  * experiments; `autoStop` rewritten on a second run; `autoStop` not recorded;
  * the surface using the read floor; the node missing from the pack; the chain
  * not binding `orgId`.
+ *
+ * The hourly pass also keeps each ended test's outcome (EXP-20, ADR 0949 D14): the
+ * last describe.
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -49,8 +52,12 @@ import { findRunningExperiment } from '../src/features/cms/pageExperimentsServic
 import { createPage } from '../src/features/cms/cmsService.js';
 import { createMember } from '../src/host/accessControlService.js';
 import { stopBrokenSplits, SPLIT_WATCH_NOTICE_TYPE } from '../src/features/experiments/experimentsService.js';
-import { isSplitWatchSweepRunning, startSplitWatchSweep, sweepSplitWatch } from '../src/features/experiments/splitWatchSweep.js';
+import { isSplitWatchSweepRunning, outcomeBatch, startSplitWatchSweep, sweepSplitWatch } from '../src/features/experiments/splitWatchSweep.js';
 import { listRunningDecideClients } from '../src/host/experiments/store.js';
+import { outcomeFromVerdict, OUTCOME_SETTLE_DAYS, recordOutcome, settleOutcome } from '../src/host/experiments/outcome.js';
+import { decideVerdict, lockPlan, parsePlanInput } from '../src/host/experiments/decide.js';
+import { CONVERSION_WINDOW_DAYS } from '../src/features/cms/experimentConversions.js';
+import type { ExperimentOutcome } from '../src/host/experiments/types.js';
 import { buildExperimentsSurface } from '../src/features/experiments/surface.js';
 import { defaultWorkflowChainPackRoots, expandChain, getChain, loadWorkflowChainPacks } from '../src/host/workflowChainPackLoader.js';
 
@@ -71,7 +78,8 @@ beforeAll(async () => {
 }, 120_000);
 afterAll(async () => { await new Promise<void>((res) => server.close(() => res())); });
 
-interface Body { orgId?: string; user?: { userId: string }; experiment?: { experimentId: string; status: string }; splitWatch?: { mode: string; changedAt?: string }; changed?: boolean; notifications?: Array<{ type: string; title: string; message: string; actionUrl?: string; metadata?: Record<string, unknown> }> }
+interface ExperimentBody { experimentId: string; status: string; outcome?: ExperimentOutcome; outcomeHidden?: boolean }
+interface Body { orgId?: string; user?: { userId: string }; experiment?: ExperimentBody; experiments?: ExperimentBody[]; splitWatch?: { mode: string; changedAt?: string }; changed?: boolean; notifications?: Array<{ type: string; title: string; message: string; actionUrl?: string; metadata?: Record<string, unknown> }> }
 function client() {
   let cookie = '';
   return async (method: string, path: string, body?: unknown): Promise<{ status: number; body: Body }> => {
@@ -94,19 +102,24 @@ async function setup() {
 }
 type S = Awaited<ReturnType<typeof setup>>;
 
+/** A conversion joined to its visitor by key, as the server records one. */
+const convert = (s: S, orgId: string, sessionKey: string, ts: string): Promise<void> =>
+  __putRawEventForTests({ eventId: `ev-${n++}`, tenantId: s.tenantId, orgId, type: 'conversion', name: 'signup', ts, sessionKey });
+
 /** A launched 50/50 Decide experiment on its own page, with this many units per arm. */
-async function running(s: S, orgId: string, control: number, b: number): Promise<{ id: string; pageId: string }> {
+async function running(s: S, orgId: string, control: number, b: number, opts: { plan?: typeof PLAN; converted?: { control: number; b: number } } = {}): Promise<{ id: string; pageId: string }> {
   const page = await createPage({ tenantId: s.tenantId, orgId, title: `LP ${n++}`, createdBy: 'u', sections: [{ type: 'hero', data: { heading: 'Hi' } }] });
   const made = await s.call('POST', X(orgId, '/experiments'), { name: `Hero ${n}`, ...WHY, surface: { kind: 'cms.page', ref: page.pageId }, arms: ARMS });
   expect(made.status).toBe(201);
   const id = made.body.experiment!.experimentId;
-  expect((await s.call('POST', X(orgId, `/experiments/${encodeURIComponent(id)}/lock`), { plan: PLAN })).status).toBe(200);
+  expect((await s.call('POST', X(orgId, `/experiments/${encodeURIComponent(id)}/lock`), { plan: opts.plan ?? PLAN })).status).toBe(200);
   expect((await s.call('POST', X(orgId, `/experiments/${encodeURIComponent(id)}/launch`))).body.experiment!.status).toBe('running');
   const ts = new Date().toISOString();
   const writes: Promise<void>[] = [];
   for (const [arm, units] of [['control', control], ['b', b]] as const) {
     for (let i = 0; i < units; i++) {
       writes.push(__putRawEventForTests({ eventId: `ev-${n++}`, tenantId: s.tenantId, orgId, type: 'pageview', ts, sessionKey: `${id}-${arm}-${i}`, experiment: { id, variant: arm, derived: true as const } }));
+      if (i < (opts.converted?.[arm] ?? 0)) writes.push(convert(s, orgId, `${id}-${arm}-${i}`, ts));
     }
   }
   await Promise.all(writes);
@@ -332,3 +345,146 @@ describe('EXP-09 — hourly for every client, the owner told, notice only by cho
   });
 });
 
+
+// Campaign Studio EXP-20 / ADR 0949 D14 — every ended test keeps its outcome. Red when:
+// a loss is stored as a win, or not stored; abandoning a lost test hides the loss; a
+// late conversion is ignored, or still counts after the outcome is final; a test
+// stopped outside the service never gets one; a promoted test is judged on its moved
+// traffic; the list shows a page test's outcome to someone without Analytics.
+describe('EXP-20 — an ended test keeps its outcome', () => {
+  const HOUR = 3_600_000;
+  const DAY = 24 * HOUR;
+  // A large effect, so a call needs few visitors.
+  const BIG = { ...PLAN, baselineRate: 0.5, mde: 0.3 };
+  /** 80% against 40%: the original wins clearly. Backdated past the plan's minimum days. */
+  const losing = async (s: S): Promise<{ id: string; pageId: string }> => {
+    const e = await running(s, s.orgId, 200, 200, { plan: BIG, converted: { control: 160, b: 80 } });
+    await mutateExperimentRow(s.tenantId, s.orgId, e.id, (row) => ({ ...row, startedAt: new Date(Date.now() - 8 * DAY).toISOString() }));
+    return e;
+  };
+  const outcomeOf = async (s: S, id: string): Promise<ExperimentOutcome | undefined> => (await getExperimentRow(s.tenantId, s.orgId, id))!.outcome;
+  const E = (s: S, id: string, leaf = ''): string => X(s.orgId, `/experiments/${encodeURIComponent(id)}${leaf}`);
+
+  it('a stop stores the loss, the list carries it, and abandoning the test afterwards does not hide it', async () => {
+    const s = await setup();
+    const e = await losing(s);
+    const stopped = await s.call('POST', E(s, e.id, '/stop'));
+    expect(stopped.body.experiment).toMatchObject({ status: 'stopped', outcome: { kind: 'lost', arm: 'b', planIntact: true, final: false, cellsHash: expect.stringMatching(/^[0-9a-f]{64}$/) } });
+    expect(stopped.body.experiment!.outcome!.delta).toBeCloseTo(-0.4, 6);
+    expect(stopped.body.experiment!.outcome!.range![1]).toBeLessThan(0);
+    const listed = (await s.call('GET', X(s.orgId, '/experiments'))).body.experiments!;
+    expect(listed.find((x) => x.experimentId === e.id)?.outcome?.kind).toBe('lost');
+
+    const gone = await s.call('POST', E(s, e.id, '/abandon'));
+    expect(gone.body.experiment).toMatchObject({ status: 'abandoned', outcome: { kind: 'lost', final: true } });
+  });
+
+  it('without Analytics a page test\'s outcome is left out, and the row says so', async () => {
+    const s = await setup();
+    const e = await losing(s);
+    await s.call('POST', E(s, e.id, '/stop'));
+    const d = getToggleDefault('analytics')!;
+    await saveConfig({ ...d, status: 'off' }, 'test');
+    try {
+      const listed = (await s.call('GET', X(s.orgId, '/experiments'))).body.experiments!.find((x) => x.experimentId === e.id)!;
+      expect([listed.outcome, listed.outcomeHidden]).toEqual([undefined, true]);
+      const one = (await s.call('GET', E(s, e.id))).body.experiment!;
+      expect([one.outcome, one.outcomeHidden]).toEqual([undefined, true]);
+      // A workflow run reads under the same rule, on every op that returns the row.
+      const run = buildExperimentsSurface({ tenantId: s.tenantId, actingUserId: s.userId });
+      const viaList = (await run.list!({ orgId: s.orgId }) as { experiments: ExperimentBody[] }).experiments.find((x) => x.experimentId === e.id)!;
+      const viaGet = (await run.get!({ orgId: s.orgId, experimentId: e.id }) as { experiment: ExperimentBody }).experiment;
+      const viaStop = (await run.stop!({ orgId: s.orgId, experimentId: e.id }) as { experiment: ExperimentBody }).experiment;
+      for (const x of [viaList, viaGet, viaStop]) expect([x.outcome, x.outcomeHidden]).toEqual([undefined, true]);
+    } finally { await saveConfig({ ...d, status: 'on' }, 'test'); }
+    expect((await s.call('GET', E(s, e.id))).body.experiment!.outcome?.kind).toBe('lost');
+    const allowed = buildExperimentsSurface({ tenantId: s.tenantId, actingUserId: s.userId });
+    expect((await allowed.get!({ orgId: s.orgId, experimentId: e.id }) as { experiment: ExperimentBody }).experiment.outcome?.kind).toBe('lost');
+  });
+
+  it('the hourly pass: finds a test stopped elsewhere, takes late conversions at most daily, and settles after the window', async () => {
+    const s = await setup();
+    const e = await losing(s);
+    const at = Date.now();
+    // Stopped by its surface, not through the service (a funnel step removed, a page route).
+    await mutateExperimentRow(s.tenantId, s.orgId, e.id, (row) => ({ ...row, status: 'stopped', stoppedAt: new Date(at).toISOString() }));
+    expect(await outcomeOf(s, e.id)).toBeUndefined();
+    expect((await sweepSplitWatch(at + 2 * HOUR)).outcomes).toBeGreaterThanOrEqual(1);
+    expect(await outcomeOf(s, e.id)).toMatchObject({ kind: 'lost', final: false });
+
+    // 80 of b's visitors convert late: both arms are now at 80%.
+    await Promise.all(Array.from({ length: 80 }, (_, i) => convert(s, s.orgId, `${e.id}-b-${80 + i}`, new Date(at + DAY).toISOString())));
+    await sweepSplitWatch(at + 4 * HOUR);
+    expect((await outcomeOf(s, e.id))!.kind, 'worked out less than a day ago').toBe('lost');
+    await sweepSplitWatch(at + 27 * HOUR);
+    const later = (await outcomeOf(s, e.id))!;
+    expect(later).toMatchObject({ kind: 'no_clear_difference', final: false });
+    expect(later.delta).toBeCloseTo(0, 6);
+
+    await sweepSplitWatch(at + (OUTCOME_SETTLE_DAYS + 1) * DAY);
+    const settled = (await outcomeOf(s, e.id))!;
+    expect(settled).toMatchObject({ kind: 'no_clear_difference', final: true });
+    await sweepSplitWatch(at + (OUTCOME_SETTLE_DAYS + 3) * DAY);
+    expect(await outcomeOf(s, e.id)).toEqual(settled);
+  });
+
+  it('a promoted test keeps the result it was promoted on; one still ramping has none yet', async () => {
+    const s = await setup();
+    // 300 / 100 on a 50/50 plan: judged on these counts it would read as a broken split.
+    const e = await running(s, s.orgId, 300, 100);
+    const now = new Date().toISOString();
+    await mutateExperimentRow(s.tenantId, s.orgId, e.id, (row) => ({ ...row, promotion: { winner: 'b', holdoutPct: 2 }, promotionGate: { winner: 'b', planHash: row.plan!.planHash, cellsHash: 'gate-hash', checkedAt: now } }));
+    expect(await recordOutcome(s.tenantId, s.orgId, e.id, now)).toBeNull();
+    await mutateExperimentRow(s.tenantId, s.orgId, e.id, (row) => ({ ...row, promotion: { ...row.promotion!, finalizedAt: now } }));
+    expect((await recordOutcome(s.tenantId, s.orgId, e.id, now))!.outcome).toEqual({ kind: 'won', arm: 'b', cellsHash: 'gate-hash', planIntact: true, at: now, final: true });
+    // Rolled back afterwards: it still won the test; the status says what the rollout did.
+    await mutateExperimentRow(s.tenantId, s.orgId, e.id, (row) => {
+      const { outcome: _o, ...rest } = row;
+      return { ...rest, status: 'rolled_back', stoppedAt: now, promotion: { winner: 'b', holdoutPct: 2, rolledBackAt: now } };
+    });
+    const back = (await recordOutcome(s.tenantId, s.orgId, e.id, now))!;
+    expect([back.status, back.outcome]).toMatchObject(['rolled_back', { kind: 'won', arm: 'b', final: true }]);
+    // Another client of the same workspace cannot reach it.
+    expect(await recordOutcome(s.tenantId, s.otherOrgId, e.id, now)).toBeNull();
+  });
+
+  it('the rules: each verdict has its word, and a look that cannot judge never replaces a call', () => {
+    const arms = [{ key: 'control', ref: null, weight: 50 }, { key: 'b', ref: null, weight: 50 }];
+    const judge = (c: [number, number], b: [number, number], over: { stoppedAt?: string; coverage?: 'complete' | 'partial'; refunds?: [number, number] } = {}) => {
+      const guardrails = over.refunds ? [{ metric: { kind: 'conversion', name: 'refunded' }, direction: 'up_is_bad', niMargin: 0.02 }] : [];
+      const plan = lockPlan(parsePlanInput({ ...BIG, guardrails }), arms, '2026-01-01T00:00:00.000Z');
+      const total = (key: string, [units, conversions]: [number, number], refunded: number) => ({ key, units, conversions, guardrails: { refunded } });
+      const stoppedAt = over.stoppedAt ?? '2026-01-15T00:00:00.000Z';
+      return outcomeFromVerdict('control', decideVerdict({ arms, plan, status: 'stopped', startedAt: '2026-01-01T00:00:00.000Z', stoppedAt },
+        [total('control', c, over.refunds?.[0] ?? 0), total('b', b, over.refunds?.[1] ?? 0)], over.coverage ?? 'complete', stoppedAt));
+    };
+    expect(judge([500, 200], [500, 400])).toMatchObject({ kind: 'won', arm: 'b', delta: 0.4 });
+    expect(judge([500, 400], [500, 200])).toMatchObject({ kind: 'lost', arm: 'b', delta: -0.4 });
+    expect(judge([500, 250], [500, 250])).toMatchObject({ kind: 'no_clear_difference', arm: 'b', delta: 0 });
+    expect(judge([500, 250], [200, 100])).toEqual({ kind: 'invalid' });
+    expect(judge([500, 250], [500, 250], { stoppedAt: '2026-01-03T00:00:00.000Z' })).toEqual({ kind: 'not_enough_data', reason: 'min_days' });
+    expect(judge([500, 250], [500, 250], { coverage: 'partial' })).toEqual({ kind: 'not_enough_data', reason: 'coverage' });
+    // More sales, and many more refunds: a loss, and it names the limit.
+    expect(judge([5000, 2500], [5000, 4000], { refunds: [50, 1000] })).toEqual({ kind: 'lost', arm: 'b', metric: 'refunded' });
+
+    const lost: ExperimentOutcome = { kind: 'lost', arm: 'b', cellsHash: 'h', planIntact: true, at: '2026-01-15T00:00:00.000Z', final: false };
+    const blind: ExperimentOutcome = { kind: 'not_enough_data', reason: 'coverage', cellsHash: 'h2', planIntact: true, at: '2026-01-20T00:00:00.000Z', final: false };
+    const won: ExperimentOutcome = { ...lost, kind: 'won', at: '2026-01-20T00:00:00.000Z' };
+    expect(settleOutcome(lost, blind)).toEqual({ ...lost, final: true });
+    expect(settleOutcome(undefined, blind)).toBe(blind);
+    // Nobody left to count, on complete coverage: the loss stays, open until the window ends.
+    const empty: ExperimentOutcome = { ...outcomeFromVerdict('control', { verdict: { kind: 'insufficient_data', reason: 'no_units' }, arms: [], gates: { minDays: 7, daysElapsed: 14, minSamplePerArm: 70, smallestArm: 0, met: false } }), cellsHash: 'h3', planIntact: true, at: '2026-01-21T00:00:00.000Z', final: false };
+    expect(settleOutcome(lost, empty)).toEqual({ ...lost, at: empty.at });
+    expect(settleOutcome(lost, { ...empty, final: true })).toEqual({ ...lost, at: empty.at, final: true });
+    expect(settleOutcome({ ...lost, at: empty.at }, won)).toBe(won);
+    expect(settleOutcome(undefined, empty)).toBe(empty);
+    expect(settleOutcome(lost, won)).toBe(won);
+    expect(settleOutcome({ ...lost, final: true }, won).kind).toBe('lost');
+    // The engine imports no feature, so its window is pinned to the surface's here.
+    expect(OUTCOME_SETTLE_DAYS).toBe(CONVERSION_WINDOW_DAYS);
+    // A long queue is worked through in turns.
+    const due = Array.from({ length: 7 }, (_, i) => i);
+    expect([0, 1, 2].map((slot) => outcomeBatch(due, slot, 3))).toEqual([[0, 1, 2], [3, 4, 5], [6, 0, 1]]);
+    expect(outcomeBatch(due, 5, 50)).toEqual(due);
+  });
+});

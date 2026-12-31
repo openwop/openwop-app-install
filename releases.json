@@ -1,6 +1,6 @@
 {
   "_comment": "ADR 0052 \u00a7D2/\u00a7D7 \u2014 machine-readable release manifest and the single source of truth for REQUIRED UPGRADE STOPS. /cut-app-release PREPENDS each immutable vX.Y.Z release into `releases` (newest first) and sets `latest`. An upgrade tool reads `releases` to compute which required stops sit between a customer's current version and the target. `latest` names the newest stable (the moving alias the /install/ download points at). `requiredStop` (land on this version before going past it) and `rollingSafe` (the previous binary may keep running against this version's schema; false \u21d2 stop every old instance first, even when skipping past it) are separate constraints (ADR 0052 \u00a7D2a); `node scripts/upgrade-plan.mjs <from> [<to>]` computes the plan. The per-entry field shape is documented in `_releaseShape` \u2014 that is a SCHEMA EXAMPLE, never a real release; do not parse it as one.",
-  "latest": "0.28.0",
+  "latest": "0.29.0",
   "_releaseShape": {
     "version": "X.Y.Z",
     "date": "YYYY-MM-DD",
@@ -18,6 +18,40 @@
     "notes": "CHANGELOG.md#xyz"
   },
   "releases": [
+    {
+      "version": "0.29.0",
+      "date": "2026-12-29",
+      "requiredStop": false,
+      "requiredStopReason": null,
+      "rollingSafe": true,
+      "rollingUnsafeReason": null,
+      "schemaVersion": {
+        "sqlite": 69,
+        "postgres": 67
+      },
+      "appMigrationVersion": 28,
+      "breakingConfig": [
+        "With OPENWOP_AUTHORIZATION_ENFORCEMENT on, an OPENWOP_API_KEYS key with no member row now has the owner's rights in the tenant it is bound to (a key written without a tenant is bound to default), and removing a key's member row gives it those rights; to stop a key take it out of OPENWOP_API_KEYS, and to restrict a caller issue an owk_ key with only the scopes it needs (ADR 0006)",
+        "Intranet pages: OPENWOP_WEBHOOK_ALLOW_PRIVATE and OPENWOP_WEBHOOK_ALLOW_ORIGINS no longer open private addresses for web research, core.web.fetch, an agent's page reading, knowledge links, brand rules from a website or a page brought in to the site; upload that content as a file (ADR 1320)",
+        "Website content that is too long or has too many items is refused with HTTP 400 validation_error, where it was cut before and answered 200; publishing can be refused with 422 publish_blocked for a note or an undescribed picture that is new to readers",
+        "A message that starts or answers a workflow no longer carries the provider's reply credential (any field whose name ends in token, and the fields secret, response_url, response_urls, trigger_id and interactivity_pointer); a workflow that replied with one must send through the connection (ADR 0175)",
+        "The public site's footer text (footerText, VITE_BRAND_FOOTER_TEXT) no longer shows inside the signed-in app; set App footer text in Appearance or VITE_BRAND_APP_FOOTER_TEXT (ADR 1107 D4)",
+        "Copies of Re-engage a Contact and Segment Winback made earlier are refused in a workspace with clients; make each again from its template (ADR 0955 D1)",
+        "A default menu saved before must be saved once more, in the workspace it is for, before colleagues get it",
+        "Comparing runs and diagnosing a failed one show what a run was given and produced only to the person who started it and to workspace admins, as the run page does; the response header X-Run-Results-Withheld says when results are left out (#4543)",
+        "The approval step core.hitl.approval-request (pack core.openwop.hitl 2.0.0), if your own workflows use it: its approvers, quorum and deadlineSeconds settings now take effect, so only the people whose ids are in approvers, or someone actively standing in for one of them, can decide; it fails with CONFIG_INVALID on an empty approvers list, an email, role or group in it, a quorum below 1 or above the number of approvers, a deadline of 0, or one of the three bound to a run input with no value; its decision output is always accept or reject, so an edge that compares it with approve must compare it with accept; and a request already waiting with any of these settings is asked once more (ADR 0899)"
+      ],
+      "operatorActions": [
+        "Media, action needed before upgrading if you want the old behaviour: OPENWOP_MEDIA_BYTES=auto now puts new media files in the database's media_bytes table when there is no object storage (object storage when there is), and the media-bytes-to-table conversion moves the older ones there; OPENWOP_MEDIA_BYTES=table selects the table outright (ADR 1219 P5). The default is now auto: an install that never set OPENWOP_MEDIA_BYTES starts moving its media on this upgrade, to object storage where it has one, else to the media_bytes table. After this upgrade, do not roll back past 0.28.0. To keep media bytes in their rows as before, set OPENWOP_MEDIA_BYTES=inline before you upgrade.",
+        "Media expiry now runs only in the hourly row-expiry sweep (ADR 1219 P6b): with OPENWOP_ROW_EXPIRY_SWEEP=off or report, or OPENWOP_RETENTION_SWEEP_DRY_RUN=true, expired media files are removed only when someone reads them.",
+        "Coming from 0.26.x or older, without object storage: that code cannot read a media file in the new media_bytes table, so its last instances show new media as missing until they stop; set OPENWOP_MEDIA_BYTES=inline for the first deploy if that matters, and remove it once 0.29.0 is settled"
+      ],
+      "backfills": [
+        "media-bytes-to-table"
+      ],
+      "migrationRunnerChange": null,
+      "notes": "CHANGELOG.md#0290--2026-12-29"
+    },
     {
       "version": "0.28.0",
       "date": "2026-12-27",

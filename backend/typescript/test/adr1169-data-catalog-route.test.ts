@@ -25,7 +25,9 @@ afterAll(async () => { await new Promise<void>((res) => server.close(() => res()
 describe('ADR 1169 P3 — GET /host/openwop-app/data-catalog', () => {
   it('1. refuses a caller who is not a superadmin', async () => {
     const r = await fetch(`${BASE}${PATH}`);
-    expect([401, 403, 404]).toContain(r.status);
+    // No bearer is an anonymous cookie session: a real caller without the right (ADR 1236 O3).
+    expect(r.status).toBe(403);
+    expect(((await r.json()) as { message?: string }).message).toContain('requires a superadmin principal');
   });
 
   it('2. a superadmin gets the live catalog, uncached', async () => {

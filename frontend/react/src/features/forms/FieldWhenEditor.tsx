@@ -12,6 +12,8 @@
  * - checkbox → `truthy` / `falsy` only (it submits a boolean, so `equals "yes"`
  *   could never match and the field would silently never show);
  * - select → `equals` / `notEquals` against one of its options;
+ * - multiselect → `contains` one of its options (it submits a list, which never equals
+ *   a text);
  * - every other type → `equals` / `notEquals` / `contains` with a STRING value
  *   (a number field's value is still a string when the condition is judged).
  * A condition the controller can no longer satisfy is a named save blocker in
@@ -19,7 +21,7 @@
  */
 import type { JSX } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { FormField } from './formsClient.js';
+import { hasOptions, type FormField } from './formsClient.js';
 import { effectiveKey } from './fieldKeys.js';
 
 export type FieldWhen = NonNullable<FormField['when']>;
@@ -27,10 +29,11 @@ type Op = FieldWhen['type'];
 
 const CHECKBOX_OPS: readonly Op[] = ['truthy', 'falsy'];
 const SELECT_OPS: readonly Op[] = ['equals', 'notEquals'];
+const MULTISELECT_OPS: readonly Op[] = ['contains'];
 const TEXT_OPS: readonly Op[] = ['equals', 'notEquals', 'contains'];
 
 export function opsFor(type: FormField['type']): readonly Op[] {
-  return type === 'checkbox' ? CHECKBOX_OPS : type === 'select' ? SELECT_OPS : TEXT_OPS;
+  return type === 'checkbox' ? CHECKBOX_OPS : type === 'select' ? SELECT_OPS : type === 'multiselect' ? MULTISELECT_OPS : TEXT_OPS;
 }
 export const takesValue = (op: Op): boolean => op !== 'truthy' && op !== 'falsy';
 export const controllerKeyOf = (when: FieldWhen): string => when.left.replace(/^fields\./, '');
@@ -62,8 +65,9 @@ export function whenProblem(fields: ReadonlyArray<Pick<FormField, 'key' | 'type'
     return (when.type === 'equals' || when.type === 'notEquals') && typeof when.right === 'boolean' ? null : 'operator';
   }
   if (typeof when.right !== 'string') return 'value'; // a non-string never equals the submitted string
+  if (c.type === 'multiselect' && when.type !== 'contains') return 'operator';
   if (!when.right.trim()) return 'value';
-  if (c.type === 'select' && when.type !== 'contains' && !optionsOf(c).includes(when.right)) return 'option';
+  if ((c.type === 'multiselect' || (c.type === 'select' && when.type !== 'contains')) && !optionsOf(c).includes(when.right)) return 'option';
   return null;
 }
 
@@ -97,7 +101,7 @@ export function FieldWhenEditor({ fields, index, onChange }: {
     const c = controllers.find((f) => effectiveKey(f) === key);
     if (!c) return;
     const op = opsFor(c.type)[0]!;
-    const first = c.type === 'select' ? optionsOf(c)[0] ?? '' : '';
+    const first = hasOptions(c.type) ? optionsOf(c)[0] ?? '' : '';
     onChange({ type: op, left: `fields.${key}`, ...(takesValue(op) ? { right: first } : {}) });
   };
   const pickOp = (op: Op): void => {
@@ -139,7 +143,7 @@ export function FieldWhenEditor({ fields, index, onChange }: {
             {[...ops, ...(ops.includes(when.type) ? [] : [when.type])].map((op) => <option key={op} value={op}>{ruleLabel(op)}</option>)}
           </select>
           {takesValue(when.type) && controller.type !== 'checkbox' ? (
-            controller.type === 'select' ? (
+            hasOptions(controller.type) ? (
               <select
                 value={typeof when.right === 'string' ? when.right : ''}
                 onChange={(e) => onChange({ ...when, right: e.target.value })}

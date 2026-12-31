@@ -428,6 +428,9 @@ export interface AttributionContext {
   settingsVersion: number;
   paths: TouchPath[];
   coverage: PathCoverage;
+  /** ADR 1296 — session → contact, the join the paths used, for a read that credits
+   *  something other than a conversion (a deal). */
+  contactBySession: ReadonlyMap<string, string>;
   /** utm_campaign → campaign id, aliases included (the one resolver the paths used). */
   resolve: (utmCampaign: string) => string | null;
 }
@@ -465,7 +468,7 @@ export async function loadAttributionContext(tenantId: string, orgId: string): P
   ]);
   const { resolve } = campaignResolver(campaigns, new Map(aliases.map((a) => [a.utmCampaign, a.campaignId] as const)));
   const { paths, coverage } = pathsFor(events, linked, resolve, settingsRow.settings);
-  return { campaigns, events, settings: settingsRow.settings, settingsVersion: settingsRow.version, paths, coverage, resolve };
+  return { campaigns, events, settings: settingsRow.settings, settingsVersion: settingsRow.version, paths, coverage, contactBySession: linked, resolve };
 }
 
 /** Per-touch credits of one path under `model` (units and, when the

@@ -109,6 +109,18 @@ const base = (orgId: string): string => `${root}/consent/orgs/${encodeURICompone
  *  BEFORE the operator commits to an irreversible action. */
 export interface LegalHold { reason: string; since: string }
 
+/** ADR 1328 D7 — what the server says became of the person's subscription charges when a
+ *  hold refused their erasure, as the message key that says it. */
+const HELD_CHARGE_KEYS = {
+  unclear: 'heldChargesUnclear', failed: 'heldChargesFailed', 'ask-operator': 'heldChargesAskOperator',
+  retrying: 'heldChargesRetrying', stopped: 'heldChargesStopped', none: 'heldChargesNone',
+} as const;
+/** `null` when the server did not say: nothing is then claimed about a charge. */
+export function heldChargeKey(details: Record<string, unknown>): (typeof HELD_CHARGE_KEYS)[keyof typeof HELD_CHARGE_KEYS] | null {
+  const v = details.charges;
+  return typeof v === 'string' && Object.hasOwn(HELD_CHARGE_KEYS, v) ? HELD_CHARGE_KEYS[v as keyof typeof HELD_CHARGE_KEYS] : null;
+}
+
 /** PLT-10 — whether the server is told a visitor's country. `null`: an older
  *  server that does not say. */
 export type RegionLookup = 'on' | 'off' | null;
@@ -182,6 +194,14 @@ export async function deleteSubject(orgId: string, subjectKey: string): Promise<
   // never reached the caller and the page's hold branch was dead code.
   if (!res.ok) throw await asError(res, 'deleteSubject');
   return (await res.json()) as SubjectErasureResult;
+}
+
+/** ADR 1328 D7 — stop a person's charges while a legal hold blocks their erasure. This can
+ *  never erase: with no hold the server refuses it (`no_legal_hold`). Returns the answer's
+ *  fields for `heldChargeKey`. */
+export async function stopSubjectCharges(orgId: string, subjectKey: string): Promise<Record<string, unknown>> {
+  const res = await fetch(`${base(orgId)}/subjects/${encodeURIComponent(subjectKey)}/stop-charges`, fetchOpts({ method: 'POST', headers: authedHeaders() }));
+  return asJson<Record<string, unknown>>(res, 'stopSubjectCharges');
 }
 
 /**

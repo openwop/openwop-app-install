@@ -10,6 +10,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { canonicalize } from '../../host/canonicalJson.js';
 import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { cleanString } from '../../host/boundedStrings.js';
+import { assertPlanRoom, readPlanUse, type PlanUse } from '../../host/planLimitsSeam.js';
 import { declarePiiFields } from '../../host/dataClassification.js';
 import { registerRetentionPurger, purgeRowsByAge } from '../../host/retentionPurger.js';
 import { fireCrmRecordDeleted } from '../../host/crmRecordLifecycle.js';
@@ -17,7 +18,9 @@ import { changedFields, crmMutated, emitOptsOf, type CrmEmitOptions } from './em
 import { OpenwopError } from '../../types.js';
 import { createLogger } from '../../observability/logger.js';
 import { isErasureTombstoned } from '../consent/consentService.js';
-import { normalizeEmail } from './suppressionService.js';
+import { applyAddressTopicOptOuts } from '../consent/topicOptOuts.js';
+import { normalizeEmail, SUPPRESSION_LIST_FULL } from './suppressionService.js';
+import { contactAddresses, keepRefusalsOfDeleted, keepRefusalsOfDropped, keepRefusalsOfMoved } from './refusalsOnDelete.js';
 import {
   reindexContact,
   unindexContact,
@@ -169,7 +172,7 @@ function optContactStr(v: unknown, field: string, max: number): string | undefin
 // this tenant's slice (`listForTenantIndexed`) instead of the whole collection.
 const store = new DurableCollection<Contact>('crm:contact', (c) => c.contactId, undefined, (c) => c.tenantId);
 declareCollection('crm:contact', { // ADR 1169 P2
-  owner: 'crm', description: 'A CRM contact: name, email, identifiers, address, title, stage, owner and custom fields', tenantKey: 'indexed', pii: ['name', 'email', 'identifiers', 'address', 'title'], erasure: 'eraser', eraser: 'eraseCrmSubject', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant retention policy, when set, purges contacts untouched past it, and an erasure anonymizes the row' },
+  owner: 'crm', description: 'A CRM contact: name, email, identifiers, address, title, stage, owner and custom fields', tenantKey: 'indexed', pii: ['name', 'email', 'identifiers', 'address', 'title', 'owner'], erasure: 'eraser', eraser: 'eraseCrmSubject', retention: { kind: 'permanent', reason: 'no fixed window in code; a tenant retention policy, when set, purges contacts untouched past it, and an erasure anonymizes the row' },
 });
 
 /**
@@ -201,7 +204,8 @@ declareCollection('crm:contact', { // ADR 1169 P2
  *    still not CREATABLE over, because the index says who they belong to.
  *
  * CLAIM LIFECYCLE — the decision the ADR asked for. The claim follows the
- * contact that holds the address as PRIMARY:
+ * contact that holds the address as PRIMARY, and is never released while that
+ * contact's row still does (`releaseContactKey`):
  *  - `deleteContact` releases it (the retention purger routes through
  *    `deleteContact`, so a purge releases too);
  *  - a MERGE re-points the source's claim to the survivor when the survivor
@@ -319,11 +323,16 @@ async function claimContactKey(tenantId: string, email: string, contactId: strin
   return again && again.contactId !== contactId ? again.contactId : null;
 }
 
-/** Release `email`'s claim iff `contactId` holds it (never another contact's). */
+/** Release `email`'s claim iff `contactId` holds it (never another contact's) and its row no
+ *  longer has that address as its primary in that client. Two writes of ONE contact share one
+ *  claim, so a write that was refused must leave it to the one that landed. */
 async function releaseContactKey(tenantId: string, email: string, contactId: string, orgId: string | undefined): Promise<void> {
   const claimId = contactKeyClaimId(tenantId, email, orgId);
   const holder = await contactKeyClaims.get(claimId);
-  if (holder && holder.contactId === contactId) await contactKeyClaims.delete(claimId);
+  if (!holder || holder.contactId !== contactId) return;
+  const row = await store.get(contactId);
+  if (row?.email?.trim() && !row.mergedInto && contactKeyClaimId(row.tenantId, row.email, row.orgId) === claimId) return;
+  await contactKeyClaims.delete(claimId);
 }
 
 /** Keep ONE contact's claim in step with an email change (`prev` → `next` row of
@@ -374,6 +383,31 @@ export async function listContacts(tenantId: string): Promise<Contact[]> {
   const all = await store.listForTenantIndexed(tenantId);
   return all.filter((c) => !c.mergedInto).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map(deriveContactRead);
 }
+
+/** ADR-1346 D1 — the plan limit this feature enforces. */
+export const PLAN_LIMIT_CONTACTS = 'contacts';
+
+/** The CRM seeder's contacts (`demoCrmContactId`). The workflow surface refuses to make a
+ *  contact at such an id, and no other caller chooses one, so it cannot dodge the limit. */
+export const isSampleContactId = (contactId: string): boolean => contactId.startsWith('crm:demo-crm-');
+
+/** What counts: every contact of the workspace, in all its clients. Not sample contacts,
+ *  and not one merged into another. */
+const contactsInUse = async (tenantId: string): Promise<number> => (await listContacts(tenantId)).filter((c) => !isSampleContactId(c.contactId)).length;
+
+/**
+ * Refuses when the plan has no room for one more contact, or for a whole import (`batch`).
+ *
+ * Ask this at a door a MEMBER or a workflow uses, never inside `createContact`: a visitor's
+ * form answer, chat or booking goes through that function too, and is always kept
+ * (ADR-1346 D1: a lead is never lost over a bill). Merging and un-merging never ask.
+ */
+export async function assertContactRoom(tenantId: string, batch?: number): Promise<void> {
+  await assertPlanRoom(tenantId, PLAN_LIMIT_CONTACTS, 'contacts', () => contactsInUse(tenantId), { ...(batch === undefined ? {} : { batch }), freeUp: 'Delete or merge contacts' });
+}
+
+/** The limit and the count, or `null` when no contact limit applies to this workspace. */
+export const contactPlanUse = (tenantId: string): Promise<PlanUse | null> => readPlanUse(tenantId, PLAN_LIMIT_CONTACTS, () => contactsInUse(tenantId));
 
 export async function getContact(contactId: string): Promise<Contact | null> {
   const c = await store.get(contactId);
@@ -586,8 +620,10 @@ async function requireClientOf(tenantId: string, orgId: string): Promise<void> {
 export interface AssignResult {
   contactId: string;
   /** `conflict` (P3): the target client already has a contact at this address, named in
-   *  `existingContactId`; nothing changed, and the admin merges instead (D5). */
-  outcome: 'assigned' | 'moved' | 'unchanged' | 'not_found' | 'conflict';
+   *  `existingContactId`; nothing changed, and the admin merges instead (D5).
+   *  `refusal_not_kept`: the contact asked its client not to be contacted and the suppression
+   *  list that would keep that is full; it was not moved, and the others go on. */
+  outcome: 'assigned' | 'moved' | 'unchanged' | 'not_found' | 'conflict' | 'refusal_not_kept';
   from?: string;
   existingContactId?: string;
 }
@@ -601,7 +637,8 @@ export interface AssignResult {
  *
  * P3 — the email claim and the identifier index are per client, so a move takes them
  * along: the address is claimed in the target client FIRST (a contact already there is
- * `conflict`, naming it, and nothing changes), then the row is written by CAS, then the
+ * `conflict`, naming it, and nothing changes), then the old client keeps the person's no
+ * (`refusalsOnDelete`), then the row is written by CAS, then the
  * index moves, and only then is the old claim released.
  */
 export async function assignContacts(tenantId: string, contactIds: readonly string[], orgId: string, actor: string): Promise<AssignResult[]> {
@@ -627,10 +664,17 @@ export async function assignContacts(tenantId: string, contactIds: readonly stri
           break;
         }
       }
-      if (!(await store.compareAndSwap(cur, next))) {
-        if (cur.email?.trim()) await releaseContactKey(tenantId, cur.email, contactId, orgId);
-        continue;
+      const unclaim = async (): Promise<void> => { if (cur.email?.trim()) await releaseContactKey(tenantId, cur.email, contactId, orgId); };
+      // The client it leaves keeps the person's no. After the claim, so a refused move (`conflict`)
+      // leaves no row; before the write, so a no that cannot be kept keeps the contact where it is.
+      try { await keepRefusalsOfMoved(cur); }
+      catch (e) {
+        await unclaim();
+        if (!(e instanceof OpenwopError) || e.details?.reason !== SUPPRESSION_LIST_FULL) throw e;
+        result = { contactId, outcome: 'refusal_not_kept' };
+        break;
       }
+      if (!(await store.compareAndSwap(cur, next))) { await unclaim(); continue; }
       await reindexContact(cur, next);
       if (cur.email?.trim()) await releaseContactKey(tenantId, cur.email, contactId, cur.orgId);
       result = { contactId, outcome: cur.orgId ? 'moved' : 'assigned', ...(cur.orgId ? { from: cur.orgId } : {}) };
@@ -724,6 +768,9 @@ export async function createContact(input: {
   if (contact.email) await claimPrimaryEmailOrThrow(contact.tenantId, contact.email, contact.contactId, contact.orgId);
   let landed: Contact | null = null; // another attempt's row at this id
   try {
+    // Before the row exists: a contact is never sendable without the topic opt-outs an
+    // earlier contact at this address left (`refusalsOnDelete`).
+    await applyAddressTopicOptOuts(contact.tenantId, contact.contactId, contactAddresses(contact, 'email'));
     if (input.contactId === undefined) await store.put(contact);
     else if (!(await store.compareAndSwap(null, contact))) {
       // Another attempt at this deterministic id landed after the read above. Its row
@@ -816,6 +863,8 @@ export async function updateContact(
   const emailChanged = prevNorm !== nextNorm;
   if (emailChanged && nextNorm) await claimPrimaryEmailOrThrow(next.tenantId, next.email!, contactId, next.orgId);
   try {
+    await keepRefusalsOfDropped(prev, next); // a no recorded here stays with the address that goes
+    if (emailChanged && nextNorm) await applyAddressTopicOptOuts(next.tenantId, contactId, [next.email!]);
     if (guard.ifVersion === undefined) await store.put(next);
     else if (!(await store.compareAndSwap(existing, next))) throw changedSince();
     await reindexContact(prev, next); // ADR 0263 — an email/phone change re-points the index
@@ -850,6 +899,7 @@ export async function addContactIdentifier(
   const norm = normalizeIdentifierValue(ident.type, ident.value);
   const kept = (prev.identifiers ?? []).filter((i) => !(i.type === ident.type && normalizeIdentifierValue(i.type, i.value) === norm));
   const next: Contact = { ...prev, identifiers: [...kept, ident], updatedAt: new Date().toISOString() };
+  if (ident.type === 'email') await applyAddressTopicOptOuts(tenantId, contactId, [ident.value]);
   await store.put(next);
   await reindexContact(prev, next);
   crmMutated({ entity: 'contact', verb: 'updated', tenantId, entityId: contactId, changed: ['identifiers'], ...opts });
@@ -870,6 +920,7 @@ export async function removeContactIdentifier(
   const norm = normalizeIdentifierValue(type, value);
   const identifiers = (prev.identifiers ?? []).filter((i) => !(i.type === type && normalizeIdentifierValue(i.type, i.value) === norm));
   const next: Contact = { ...prev, identifiers, updatedAt: new Date().toISOString() };
+  await keepRefusalsOfDropped(prev, next);
   await store.put(next);
   await reindexContact(prev, next);
   crmMutated({ entity: 'contact', verb: 'updated', tenantId, entityId: contactId, changed: ['identifiers'], ...opts });
@@ -931,6 +982,43 @@ export async function setContactOwnerIfNone(input: { tenantId: string; orgId: st
   }
   log.warn('crm_contact_owner_lost_race', { contactId });
   return false;
+}
+
+/** ADR 1170 P2 — the read half of `clearContactOwner`, for the access export: the
+ *  contacts this member owns, merged-away ones included. The contact is another
+ *  person, so only the client and the date are given. Read only. */
+export async function contactsOwnedBy(tenantId: string, matches: (id: string) => boolean): Promise<Array<{ contactId: 'other-participant'; orgId?: string; createdAt: string }>> {
+  return (await store.listForTenantIndexed(tenantId))
+    .filter((c) => c.tenantId === tenantId && typeof c.owner === 'string' && matches(c.owner))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.contactId.localeCompare(b.contactId))
+    .map((c) => ({ contactId: 'other-participant', ...(c.orgId ? { orgId: c.orgId } : {}), createdAt: c.createdAt }));
+}
+
+/** ADR 0464 §11 — an erased member stops being the owner of a contact; the contact is
+ *  kept, with no owner. Merged-away contacts too: an unmerge would bring the id back.
+ *  `updatedAt` stays, because the propensity signal and retention read it as activity,
+ *  and so does `ownerRoutingRound`, a hash that stops the same round setting an owner
+ *  again. One row that fails does not stop the others; the call then throws, so the
+ *  erasure is never reported as done over it. */
+export async function clearContactOwner(tenantId: string, matches: (id: string) => boolean, onlyContactId?: string): Promise<number> {
+  const one = onlyContactId ? await store.get(onlyContactId) : null;
+  const rows = onlyContactId ? (one ? [one] : []) : await store.listForTenantIndexed(tenantId);
+  let n = 0;
+  const errors: Error[] = [];
+  for (const first of rows) {
+    try {
+      let c: Contact | null = first;
+      for (let attempt = 0; ; attempt += 1) {
+        if (!c || c.tenantId !== tenantId || typeof c.owner !== 'string' || !matches(c.owner)) break;
+        if (attempt === 8) throw new Error('the contact kept changing');
+        const { owner: _owner, ...rest }: Contact = c;
+        if (await store.compareAndSwap(c, rest)) { n += 1; break; }
+        c = await store.get(first.contactId);
+      }
+    } catch (err) { errors.push(new Error(`${first.contactId}: ${err instanceof Error ? err.message : String(err)}`, { cause: err })); }
+  }
+  if (errors.length > 0) throw new AggregateError(errors, `the owner of ${errors.length} contact(s) could not be erased; first: ${errors[0]!.message}`);
+  return n;
 }
 
 /** Stamp the last-triage projection onto a contact (tenant-guarded — the
@@ -1056,6 +1144,9 @@ export async function deleteContact(contactId: string, opts: CrmEmitOptions = {}
   // ADR 0263 — drop the contact's index entries first so a hard delete can't
   // leave a stale identifier key pointing at a gone contact (fail-closed order).
   const existing = await store.get(contactId);
+  // First of all, while the row still says who it was: a "no" recorded on this contact is
+  // kept under its address. A failure here stops the delete.
+  if (existing) await keepRefusalsOfDeleted(existing);
   if (existing) await unindexContact(existing);
   const deleted = await store.delete(contactId);
   // ADR 0627 D6 — release the primary-email claim (iff this contact holds it) so

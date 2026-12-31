@@ -169,6 +169,8 @@ export const messages = {
   reason_newer_human_edit: 'Alguém editou isto depois que foi preparado',
   reason_readback_mismatch: 'A página não mostrou a alteração depois de gravada',
   reason_publish_blocked: 'A página recusou a alteração',
+  reason_too_long: 'O texto novo é maior do que o campo aceita',
+  reason_too_many: 'A lista teria itens demais',
   reason_creative_blocked: 'Uma imagem gerada por IA nesta alteração não está liberada para publicação',
   reason_not_authorized: 'A pessoa da agência por trás desta aprovação não pode editar esta página',
   reason_preview_only: 'Prévia: não gravado',

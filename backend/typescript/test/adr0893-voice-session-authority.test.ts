@@ -452,6 +452,14 @@ describe('grade-code VOX2CD-1 — each lane keeps its own presence rule (snapsho
     const snap = snapshotVoiceAuthority(req({ principal: { token: '', principalId: 'bearer:abcd1234', tenants: [TENANT], auth: { kind: 'env-key' } } }));
     expect(snap.lane).toBe('env-key');
     expect(await voiceAuthorityHolds(snap)).toEqual({ ok: true });
+    // The re-check gives the connect gate's answer with enforcement on, and only in the key's own tenant.
+    process.env.OPENWOP_AUTHORIZATION_ENFORCEMENT = 'true';
+    try {
+      expect(await voiceAuthorityHolds(snap)).toEqual({ ok: true });
+      expect(await voiceAuthorityHolds({ ...snap, credential: { ...snap.credential!, tenants: ['adr0893-elsewhere'] } })).toEqual({ ok: false, reason: 'missing_scope' });
+    } finally {
+      delete process.env.OPENWOP_AUTHORIZATION_ENFORCEMENT;
+    }
   });
   it('a revoked / unknown key does not hold', async () => {
     const snap = snapshotVoiceAuthority(req({ principal: { token: '', principalId: 'apikey:no-such-key', tenants: [TENANT], auth: { kind: 'api-key', issuer: 'user:adr0893', scopes: [] } } }));

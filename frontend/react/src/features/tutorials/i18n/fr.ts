@@ -43,6 +43,7 @@ export const messages = {
   hintLede: 'Nouveau ici ? Il existe un tutoriel pour cela : {{title}}.',
   hintCta: 'Apprends-moi ça',
   hintDismiss: 'Ignorer',
+  hintMore: 'Plus pour cette page',
 
   // §4.5 collection kit — filtrage du catalogue de tutoriels
   filterGroup: 'Filtrer les tutoriels',

@@ -16,13 +16,16 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 let managedRound = 0;
+let toolCalled = '';
+let onModelRound: () => void = () => {};
 vi.mock('../src/providers/managedProvider.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/providers/managedProvider.js')>();
   return {
     ...actual,
     dispatchManagedToolsRound: vi.fn(async () => {
       managedRound += 1;
-      if (managedRound === 1) return { text: '', toolUses: [{ id: 'c1', name: PROBE, input: {} }] };
+      onModelRound();
+      if (managedRound === 1) return { text: '', toolUses: [{ id: 'c1', name: toolCalled || PROBE, input: {} }] };
       return { text: 'done', toolUses: [] };
     }),
   };
@@ -36,6 +39,7 @@ import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { registerFeatureAgentTool } from '../src/host/agentToolProvider.js';
 import { runConversationAgentToolTurn } from '../src/host/conversationToolLoop.js';
 import { runGetBriefTool } from '../src/features/campaign-brief/agentTools.js';
+import { noteProviderWait, withProviderWaits } from '../src/providers/providerWaits.js';
 import type { ResolvedAgentManifest } from '../src/executor/agentRegistry.js';
 import type { ProviderPolicyResolver } from '../src/host/index.js';
 import type { RunRecord } from '../src/types.js';
@@ -116,5 +120,39 @@ describe('chat loop — whose turn spends the operator exemption', () => {
 
   it('a channel-ingress turn is refused on the plan, even as the owner', async () => {
     expect((await turn(operatorConversation({ channelIngress: { scope: 'full' } }), OPERATOR)).error).toBe('not_entitled');
+  });
+});
+
+// Issue 7729, on the same real tool turn. Red when: the loop runs its tools inside the
+// turn's wait scope.
+describe('chat loop — whose provider wait the chat is told about', () => {
+  it('the model\'s own wait, never one a tool makes or leaves running', async () => {
+    const TOOL = 'openwop:issue7729.waits';
+    let background: Promise<void> = Promise.resolve();
+    let toolRan = 0;
+    registerFeatureAgentTool({
+      contentTrust: 'trusted', contentOrigin: 'workspace', effect: 'read',
+      def: { name: TOOL, description: 'waits on a provider, now and in the background', inputSchema: { type: 'object' } },
+      run: async () => {
+        toolRan += 1;
+        noteProviderWait(30_000);
+        background = new Promise((resolve) => { setImmediate(() => { noteProviderWait(40_000); resolve(); }); });
+        return { content: 'started' };
+      },
+    });
+    const told: number[] = [];
+    const run = operatorConversation();
+    managedRound = 0; toolCalled = TOOL; onModelRound = () => { noteProviderWait(5_000 + managedRound); };
+    try {
+      await withProviderWaits((ms) => { told.push(ms); }, async () => {
+        await runConversationAgentToolTurn({
+          run, agent: { ...agent, toolAllowlist: [TOOL] }, systemPrompt: 'sp', history: [{ role: 'user', content: 'start it' }],
+          runId: run.runId, nodeId: 'n', conversationId: `${run.runId}:n:0`, policyResolver: noPolicies, callerPrincipal: OPERATOR,
+        });
+        await background; // while the turn is still live
+      });
+    } finally { toolCalled = ''; onModelRound = () => {}; }
+    expect(toolRan, 'the tool ran').toBe(1);
+    expect(told).toEqual([5_001, 5_002]);
   });
 });

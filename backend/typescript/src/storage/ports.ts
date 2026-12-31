@@ -29,6 +29,7 @@ export const STORAGE_PORT_METHODS = {
   /** `runs` rows: lifecycle, listing, removal stamps. */
   runs: [
     'insertRun', 'getRun', 'getRunsByIds', 'updateRun', 'mergeRunMetadata',
+    'isRunMetadataFlagSet',
     'listRuns', 'listRunsCompletedBetween', 'listRunSummaries', 'listRunsByParent', 'listTenantActivity',
     'hasRunForWorkflow', 'countActiveRunsByNode', 'listRunsPastRemoval', 'listRunIdsWithLiveDependents',
     'clearRunRemoval', 'deleteRun', 'countAdmissionHolding',
@@ -161,7 +162,7 @@ export const STORAGE_PORT_METHODS = {
     'kvListWithoutJsonCopy', 'kvCountJsonCopyTooLarge', 'kvFillJsonCopyBatch', 'kvClearStaleJsonCopyBatch',
     'kvCountWithoutJsonCopy', 'kvDelete', 'kvCompareAndDelete',
     'kvExpiredPage', 'kvCountExpired',
-    'listHostExtIndexes', 'buildHostExtIndex', 'dropHostExtIndex', 'kvListByIndex',
+    'listHostExtIndexes', 'buildHostExtIndex', 'dropHostExtIndex', 'ensureHostExtNoCopyIndex', 'kvListByIndex',
     'kvListExpiryUnstamped', 'kvStampExpiryBatch', 'kvCountExpiryUnstamped', 'kvClearExpiryBatch',
     'kvCompareAndSwap', 'kvFenced', 'listHostExtTenantActivity',
   ],

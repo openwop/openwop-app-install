@@ -134,3 +134,10 @@ export async function resolveReadModel(tenantId: string, userId: string | undefi
   }
   return isAttributionModel(raw) ? raw : undefined;
 }
+
+/** ADR 1227 P5 (PRV-7) — each org's attribution settings. Keys begin with `${tenantId}::` and each row's
+ *  tenant is re-checked. Read only. */
+export async function exportAttributionSettings(tenantId: string): Promise<SettingsRow[]> {
+  if (!tenantId) return [];
+  return (await rows.listByPrefix(`${tenantId}::`)).filter((r) => r.tenantId === tenantId);
+}

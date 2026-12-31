@@ -9,6 +9,11 @@
  * feature with a `tutorials` toggle, default ON (it was always-on, the
  * access-hub precedent). The nav entry carries `featureId`, the page renders a
  * "turned off" state, and the hint hides, when the toggle resolves OFF.
+ *
+ * ADR 1378 D4: these two routes stay admin tier. An adopter distribution that
+ * wants every member to read mounts `<TutorialsPage />` on its own route and
+ * names it in its tutorials config (`adopterTutorials.ts`); the page's links
+ * follow that config instead of assuming `/tutorials`.
  */
 import { lazy } from 'react';
 import { BookOpenIcon } from '../../ui/icons/index.js';

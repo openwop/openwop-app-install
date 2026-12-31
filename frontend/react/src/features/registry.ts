@@ -12,6 +12,7 @@ import type { ReactNode } from 'react';
  * (Phase 4). Empty until the first product feature (CRM) ships.
  */
 import type { FeatureRoute } from '../chrome/featureTypes.js';
+import type { WorkflowRunState } from '../chat/types.js';
 import type { FeatureOffline } from '../sw/offlineTypes.js';
 import type { PublicChrome } from '../chrome/publicChrome.js';
 import { crmFeature } from './crm/routes.js';
@@ -405,6 +406,11 @@ export interface FeatureLazyExtensions {
    *  stops being true, so a mount cleans up in its effect's return. The chat never
    *  imports a mount, so a distribution that excludes the feature ships none of it. */
   chatMounts?: readonly FeatureChatMount[];
+  /** Issue 5793 — next steps this feature offers on a completed run's card in the chat
+   *  (`chat/RunResultActions`), after the host's own links, while the feature is visible
+   *  and not plan-locked. Presentation only: what the button calls keeps its own access
+   *  check and approval. Keep the component `lazy(...)`. */
+  runResultActions?: readonly FeatureRunResultAction[];
 }
 
 /** Core-shrink W2c — the conversation a "Record as decision" action is offered in. */
@@ -446,6 +452,17 @@ export interface FeatureChatMount {
   /** Stable React key, unique within the feature. */
   id: string;
   render: () => ReactNode;
+}
+
+/** Issue 5793 — one next step a feature offers on a finished run's card. */
+export interface FeatureRunResultAction {
+  /** Stable React key, unique within the feature. */
+  id: string;
+  /** Which completed runs offer it, by what the viewer's own run state holds (the
+   *  workflow id, a node's output). A workflow made from a chain has its own id. */
+  match: (run: WorkflowRunState) => boolean;
+  /** Renders the button (and any dialog it opens). */
+  component: ComponentType<{ run: WorkflowRunState }>;
 }
 
 /** Core-shrink Wave 2 — one feature-contributed My Profile tab. */
@@ -543,7 +560,17 @@ export interface PortalSectionProps {
   onAction?: (actionId: string, input: Record<string, unknown>) => Promise<PortalActionResult>;
   /** ADR 1099 D11 — the address of a file this section names, by library id. */
   assetUrl?: (assetId: string) => string;
+  /** Put a question in the page's chat composer, below anything already typed, and
+   *  move focus there. It never sends: the person reads it and presses send. Absent
+   *  when this page has no chat to ask in, so show the button only when it is set.
+   *  `about` links the message to an item; the person sees the link and can remove it. */
+  ask?: (text: string, opts?: { about?: PortalAbout }) => void;
 }
+
+/** ADR 1099 D13 — the item a question is about. `kind` is one the feature registered on
+ *  the server (`registerMessageAboutKind`), which checks the id and names the item for the
+ *  firm. `label` is only what this page shows; it is never sent. */
+export interface PortalAbout { kind: string; id: string; label: string }
 
 /** What a button sent: items held for review, and items the firm already has. */
 export interface PortalActionResult { held: number; alreadySent: number }
@@ -614,6 +641,9 @@ export interface ProjectTab {
    *  write access always sees it). PRESENTATION ONLY: a role is a label, never a
    *  scope (ADR 0054 D2); the tab's own reads keep their backend checks. */
   forRoles?: readonly ('lead' | 'contributor' | 'observer')[];
+  /** ADR 1090 P2 — open a project it recognises on this tab when the address names no
+   *  tab. The first visible tab that says yes wins; else Overview. */
+  isHome?: (project: Project) => boolean;
   render: (p: { project: Project; canWrite: boolean }) => ReactNode;
 }
 

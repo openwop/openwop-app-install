@@ -4,7 +4,7 @@
  * THIS (ADR 0001 boundary: features may use core; core must not use features).
  */
 
-export { resolveSection, resolveLocalizedValues, type LocalizableSection } from './resolveSection.js';
+export { resolveSection, resolveLocalizedValues, servedLocalizationTags, type LocalizableSection } from './resolveSection.js';
 export {
   negotiateLocale,
   preferredLocale,

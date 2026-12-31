@@ -52,6 +52,13 @@ const userLabel = (u: User): string => u.displayName ?? u.principalId;
  *  the server's `self_lockout` (ADR 0621 D7) and `legal_hold` (CONS-4) 409s. */
 interface PageRefusal { variant: 'warning' | 'error'; text: string }
 
+/** ADR 1328 D7 — what became of the person's subscription charges when a hold refused
+ *  their deletion. Nothing is said when the server did not say. */
+const HELD_CHARGE_KEYS: Record<string, string> = {
+  unclear: 'heldChargesUnclear', failed: 'heldChargesFailed', 'ask-operator': 'heldChargesAskOperator',
+  retrying: 'heldChargesRetrying', stopped: 'heldChargesStopped', none: 'heldChargesNone',
+};
+
 const codeOf = (err: unknown): string | undefined => (err instanceof UsersApiError ? err.code : undefined);
 
 export function UsersPage(): JSX.Element {
@@ -101,7 +108,9 @@ export function UsersPage(): JSX.Element {
       return;
     }
     if (code === 'legal_hold') {
-      setRefusal({ variant: 'warning', text: t('legalHoldRefused') });
+      const charges = err instanceof UsersApiError ? readErrorDetail(err.body, 'charges') : undefined;
+      const chargeKey = typeof charges === 'string' && Object.hasOwn(HELD_CHARGE_KEYS, charges) ? HELD_CHARGE_KEYS[charges] : undefined;
+      setRefusal({ variant: 'warning', text: [t('legalHoldRefused'), chargeKey ? t(chargeKey) : ''].join(' ').trim() });
       return;
     }
     // ADR 0833 D6 — only an owner may lock out an owner. The envelope's code is

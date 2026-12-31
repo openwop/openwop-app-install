@@ -266,10 +266,15 @@ export async function seedWorkforceHistory(
       runCount,
       weeks: WEEKS,
     });
+    // The showcase spans WEEKS (42 days). A host that prunes finished runs sooner
+    // (`OPENWOP_RUN_RETENTION_DAYS`, 30 on the demo) deleted its oldest runs within
+    // the hour, and the next boot rebuilt all of them while requests waited. Pinned
+    // runs are never pruned. A caller's own demo history still ages out.
+    const pin = tenantId === SHOWCASE_TENANT;
     let annotationStoreUnavailable = false;
     for (const gr of history.runs) {
       // ADR 0987 D3 — a seeded historical record; it executes nothing (ADR 0823).
-      await insertRunWithStartContext(storage, gr.record, { admission: { plan: 'exempt:historical-record' } });
+      await insertRunWithStartContext(storage, pin ? { ...gr.record, metadata: { ...gr.record.metadata, pinned: true } } : gr.record, { admission: { plan: 'exempt:historical-record' } });
       // Annotations (RFC 0056 flavor) are BEST-EFFORT: the workforce surface
       // reads `metadata.outcome`, never annotation records, so a backend without
       // an annotations store (e.g. a Postgres deploy whose schema omits the

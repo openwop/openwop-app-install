@@ -77,6 +77,8 @@ export const messages = {
   target_rolled_back: "Revenu en arrière",
   apply: "Mettre à jour",
   applied: "Client mis à jour.",
+  keptLongText: "Dans « {{slot}} », un texte de {{size}} caractères a été gardé en entier ; son champ en accepte {{max}}.",
+  keptPartOfList: "Dans « {{slot}} », une liste de {{size}} éléments en accepte {{max}} ; {{left}} ont été laissés de côté.",
   rollback: "Revenir en arrière",
   rolledBack: "Client revenu en arrière.",
   overwriteTitle: "Remplacer les modifications faites pour {{client}} ?",

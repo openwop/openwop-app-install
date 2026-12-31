@@ -15,7 +15,7 @@
  * been written AND read back identical.
  */
 import { registerBackfill, type BackfillJob } from './backfillRunner.js';
-import { countInlineMediaBytes, countLegacyMediaAssetRows, mediaBytesTarget, moveInlineMediaBytesPage, moveLegacyMediaAssetRowsPage } from '../inMemorySurfaces.js';
+import { countInlineMediaBytes, countLegacyMediaAssetRows, mediaBytesTarget, moveInlineMediaBytesPage, moveInlineMediaBytesToTablePage, moveLegacyMediaAssetRowsPage } from '../inMemorySurfaces.js';
 
 export const MEDIA_BYTES_BACKFILL_ID = 'media-bytes-to-object-storage';
 
@@ -28,16 +28,42 @@ export const mediaBytesBackfill: BackfillJob = {
     return { cursor: out.cursor, processed: out.moved };
   },
   async remaining() {
-    return (await countInlineMediaBytes()).rows;
+    // ADR 1219 P5 — rows in the media table move too, once object storage is added.
+    const c = await countInlineMediaBytes();
+    return c.rows + c.inTable;
   },
   applies: () => mediaBytesTarget() === 'blob',
   notApplicableReason: 'New media bytes are stored in the database here (no object storage selected), so there is nowhere to move them.',
 };
 
-/** Register the conversion on every host (ADR 1235 E1). Returns whether it
- *  applies to this host now. */
+/**
+ * ADR 1219 P5 — on a host with no object storage, move the bytes written inline
+ * before this release into the database's `media_bytes` table, out of the
+ * feature store. Applies only while that table is the target; when an operator
+ * later adds object storage, `media-bytes-to-object-storage` moves inline and
+ * table rows alike.
+ */
+export const MEDIA_BYTES_TO_TABLE_BACKFILL_ID = 'media-bytes-to-table';
+
+export const mediaBytesToTableBackfill: BackfillJob = {
+  id: MEDIA_BYTES_TO_TABLE_BACKFILL_ID,
+  description: 'Move media file bytes out of the feature store into the media table',
+  async runBatch(_storage, cursor, { batchSize }) {
+    const out = await moveInlineMediaBytesToTablePage(cursor, Math.max(1, Math.floor(batchSize / 10)));
+    return { cursor: out.cursor, processed: out.moved };
+  },
+  async remaining() {
+    return (await countInlineMediaBytes()).rows;
+  },
+  applies: () => mediaBytesTarget() === 'table',
+  notApplicableReason: 'New media bytes do not go to the media table here (object storage is selected, or OPENWOP_MEDIA_BYTES=inline), so nothing moves there.',
+};
+
+/** Register the conversions on every host (ADR 1235 E1). Returns whether the
+ *  object-storage one applies to this host now. */
 export function registerMediaBytesBackfill(): boolean {
   registerBackfill(mediaBytesBackfill);
+  registerBackfill(mediaBytesToTableBackfill);
   return mediaBytesTarget() === 'blob';
 }
 

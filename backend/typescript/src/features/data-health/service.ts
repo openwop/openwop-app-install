@@ -46,7 +46,7 @@ import {
 } from '../../host/deleteEngine.js';
 import { measureStoreShape, type StoreShapeSection } from '../../host/storeShape.js';
 import { loadAnalyticsEngine } from '../../host/analytics/analyticsEngine.js';
-import { analyticsExportSettings, analyticsExportSwitch, readAnalyticsExportState } from '../../host/analytics/analyticsExporter.js';
+import { analyticsExportLag, analyticsExportSettings, analyticsExportSwitch, readAnalyticsExportState } from '../../host/analytics/analyticsExporter.js';
 import { resolveAnalyticsStorePlan } from '../../host/analytics/analyticsFileStore.js';
 import { analyticsOutboxEnabled } from '../../storage/analyticsOutbox.js';
 import {
@@ -59,7 +59,7 @@ import { listOrgDeletedHooks, ORG_DELETE_OWN_CASCADE } from '../../host/accessCo
 import { createLogger } from '../../observability/logger.js';
 import { dbTenantContextSwitchOn, tenantContextLatch, tenantTxCounts } from '../../storage/tenantTxContext.js';
 import { tenantRowShadowSnapshot, type TenantRowShadowSnapshot } from '../../storage/tenantRowShadow.js';
-import { dbShadowSnapshot, effectivePgRlsMode, lastRlsShadowReconcile, readPgRlsMode, rlsShadowGroup1, targetEnforceTables, targetShadowTables, type DbShadowSnapshot, type PgRlsMode, type RlsShadowReconcileResult } from '../../storage/postgres/rlsShadowPolicies.js';
+import { dbShadowSnapshot, effectivePgRlsMode, lastRlsShadowReconcile, readPgRlsMode, rlsShadowGroup1, rlsShadowSelectedTables, targetEnforceTables, targetShadowTables, type DbShadowSnapshot, type PgRlsMode, type RlsShadowReconcileResult } from '../../storage/postgres/rlsShadowPolicies.js';
 import { parsePersistedCensus, parseRlsEnforceState, readinessKnobs, RLS_CENSUS_META_KEY, RLS_STATE_META_KEY, rlsEnforceReadiness, type PersistedCensus, type RlsEnforceState, type TableReadiness } from '../../storage/rlsEnforce.js';
 import type { DbIsolationPosture } from '../../storage/isolationPosture.js';
 import { resolveRecoveryTier, type RecoveryTargets, type RecoveryTier, type ResolvedRecoveryTier } from '../../host/recoveryTier.js';
@@ -101,7 +101,7 @@ export const CHECK_CODES = {
   'secret-wrapping': { kms: ['ok'], local: ['attention'] },
   'run-retention': { 'bounded-default': ['ok'], bounded: ['ok'], forever: ['info'] },
   conversions: { paused: ['attention'], failing: ['attention'], stalled: ['attention'], running: ['info'], none: ['ok'], done: ['ok'] },
-  'media-bytes': { 'all-external': ['ok'], 'none-stored': ['info'], moving: ['info'], 'in-database': ['attention'], 'target-blob': ['info'], 'target-inline': ['info'], 'in-table': ['info'] },
+  'media-bytes': { 'all-external': ['ok'], 'none-stored': ['info'], moving: ['info'], 'in-database': ['attention'], 'target-blob': ['info'], 'target-inline': ['info'], 'in-table': ['info'], 'moving-to-table': ['info'], 'target-table': ['info'] },
   'tenant-keys': { complete: ['ok'], filling: ['info'], unfillable: ['info'] },
   'secret-keys': { failed: ['unknown'], 'missing-key': ['attention'], unreadable: ['attention'], none: ['info'], complete: ['ok'] },
   'asset-owner-scope': { unreadable: ['unknown'], off: ['info'], running: ['info'], residue: ['info'], complete: ['ok'] },
@@ -418,6 +418,9 @@ export async function buildDataHealthReport(deps: DataHealthDeps, opts: { deep?:
       checks.push({ id: 'media-bytes', label: 'Media files', status: 'info', code: 'in-table', params: { rows: media.inTable, kb: Math.round(media.inTableBytes / 1024), external: media.external }, detail: `${media.inTable} media file(s) (${Math.round(media.inTableBytes / 1024)} KB) are in the database's media table.`, action: 'Configure object storage to move them out of the database.' });
     } else if (media.rows === 0) {
       checks.push({ id: 'media-bytes', label: 'Media files', status: target === 'blob' ? 'ok' : 'info', code: target === 'blob' ? 'all-external' : 'none-stored', params: { external: media.external }, detail: target === 'blob' ? `All ${media.external} media file(s) are in object storage.` : 'No media files are stored.' });
+    } else if (target === 'table') {
+      // ADR 1219 P5 — `media-bytes-to-table` is moving the older inline rows.
+      checks.push({ id: 'media-bytes', label: 'Media files', status: 'info', code: 'moving-to-table', params: { rows: media.rows, kb: Math.round(media.bytes / 1024) }, detail: `${media.rows} media file(s) (${Math.round(media.bytes / 1024)} KB) are still in the feature store and are being moved to the database's media table.`, action: 'Configure object storage to move them out of the database.' });
     } else if (target === 'blob') {
       checks.push({ id: 'media-bytes', label: 'Media files', status: 'info', code: 'moving', params: { rows: media.rows, kb: Math.round(media.bytes / 1024) }, detail: `${media.rows} media file(s) (${Math.round(media.bytes / 1024)} KB) are still in the database and are being moved to object storage.` });
     } else {
@@ -444,7 +447,9 @@ export async function buildDataHealthReport(deps: DataHealthDeps, opts: { deep?:
     const secretKeys = await secretKeysCensusCheck(deps.storage);
     if (secretKeys !== null) checks.push(secretKeys);
   } else {
-    checks.push({ id: 'media-bytes', label: 'Media files', status: 'info', code: target === 'blob' ? 'target-blob' : 'target-inline', detail: target === 'blob' ? 'New media files go to object storage.' : 'New media files are stored in the database.', ...(target === 'blob' ? {} : { action: 'Configure object storage to move them out.' }) });
+    checks.push(target === 'table'
+      ? { id: 'media-bytes', label: 'Media files', status: 'info', code: 'target-table', detail: "New media files go to the database's media table.", action: 'Configure object storage to move them out of the database.' }
+      : { id: 'media-bytes', label: 'Media files', status: 'info', code: target === 'blob' ? 'target-blob' : 'target-inline', detail: target === 'blob' ? 'New media files go to object storage.' : 'New media files are stored in the database.', ...(target === 'blob' ? {} : { action: 'Configure object storage to move them out.' }) });
   }
 
   // ── asset owner scope (ADR 1211 D6): the backfill's progress, one host row ──
@@ -895,11 +900,12 @@ const AGREEMENT_GATE_DAYS = 30;
 
 /**
  * ADR 1220 D5 / P10 — the `tenant-index-agreement` check: the daily gauge's
- * stored counts. Info, not attention: the counts name no entry to act on. Until
- * D3's projection read replaces `listForTenantProjected`, a projected list can
- * show a stale or misfiled entry, and the hourly reconcile (which only adds
- * missing markers) does not remove it; thirty clean days is the evidence the
- * Wave 4 marker removal waits for. Counts only, never a tenant id.
+ * stored counts. Info, not attention: the counts name no entry to act on. Since
+ * ADR 1220 P9 no list reads a marker's projection (D3's projected read replaced
+ * `listForTenantProjected`), so a stale or misfiled marker no longer shows in a
+ * list; the hourly reconcile (which only adds missing markers) still does not
+ * remove it, and thirty clean days is the evidence the Wave 4 marker removal
+ * waits for. Counts only, never a tenant id.
  */
 export async function tenantIndexAgreementCheck(storage: Pick<Storage, 'kvGet'>): Promise<DataHealthCheck> {
   const label = 'Tenant index agreement';
@@ -1040,14 +1046,8 @@ export async function analyticsExportCheck(storage: Storage, env: NodeJS.Process
     // fold hold on purpose, so for them "behind" means older than the hold plus
     // two intervals. An adapter that does not report the non-anon age falls back
     // to the old rule (oldest row vs the hold plus an hour).
-    const ageMs = (iso: string | null | undefined): number => (iso ? now.getTime() - Date.parse(iso) : 0);
-    const nonAnonMs = ageMs(backlog.oldestNonAnonCreatedAt);
-    const oldestMs = ageMs(backlog.oldestCreatedAt);
-    const behind = backlog.oldestNonAnonCreatedAt !== undefined
-      ? nonAnonMs > 2 * settings.intervalMs || oldestMs > settings.anonHoldHours * 3_600_000 + 2 * settings.intervalMs
-      : oldestMs > (settings.anonHoldHours + 1) * 3_600_000;
-    const waitedMs = Math.max(nonAnonMs, backlog.oldestNonAnonCreatedAt !== undefined ? oldestMs - settings.anonHoldHours * 3_600_000 : oldestMs);
-    if (backlog.pending > 0 && behind) {
+    const { behind, waitedMs } = analyticsExportLag(backlog, settings, now);
+    if (behind) {
       const hours = Math.floor(Math.max(0, waitedMs) / 3_600_000);
       return { id: 'analytics-export', label, status: 'attention', code: 'behind', params: { ...params, hours }, detail: `${backlog.pending} analytics event(s) are waiting; the oldest has waited ${hours} hour(s) past its export time.${errTail}`, action: 'Check the server log for analytics_export_batch_failed and analytics_export_partition_failed, and that the object store accepts writes.' };
     }
@@ -1312,7 +1312,11 @@ export function rlsEnforceCheck(kind: 'postgres' | 'sqlite', inputs: RlsEnforceI
   let targeted: string[] = [];
   let enforceAsked: string[] = [];
   try { targeted = targetShadowTables(env).tables; enforceAsked = targetEnforceTables(env); } catch { targeted = []; enforceAsked = []; }
-  const consider = [...new Set([...(mode === 'off' || mode === 'shadow' ? rlsShadowGroup1() : targeted), ...enforcedNow])].sort();
+  // ADR 1185 group 2, step two: the selected groups (group 1 when unset). A
+  // refused group list is reported by the boot; here it falls back to group 1.
+  let selected: string[];
+  try { selected = rlsShadowSelectedTables(env); } catch { selected = rlsShadowGroup1(); }
+  const consider = [...new Set([...(mode === 'off' || mode === 'shadow' ? selected : targeted), ...enforcedNow])].sort();
   const rows: TableReadiness[] = consider.map((t) => rlsEnforceReadiness(t, inputs.census ?? { v: 1, tables: {} }, inputs.now, {
     tenantContextOn: tenantContextLatch() === null && dbTenantContextSwitchOn(env), loginBypassesRls,
     ambientMarker: ambient !== '', otherLogins: othersOf(t), otherPolicies: otherPoliciesOf(t),

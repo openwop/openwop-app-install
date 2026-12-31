@@ -152,6 +152,11 @@
 # trusting `gh pr merge`'s exit code, which is non-zero from a worktree even when
 # the merge landed.
 set -euo pipefail
+# Every heavy step this train takes (its installs, `npm run ci`'s own re-exec) queues
+# as a TRAIN, whether or not the train was launched inside the slot: the drain
+# launches a remote-first train unslotted (ADR 0863 D9 P6), and ci.sh's owner
+# `<repo>-train:ci` would otherwise rank as pre-pr, with a 3 h max hold.
+export OPENWOP_HEAVY_CLASS="${OPENWOP_HEAVY_CLASS:-train}"
 # A signal can enter Bash's EXIT trap with $? == 0 even though the process
 # terminates with that signal. Make interrupted trains explicit nonzero exits
 # before the bus/claim/lock cleanup hooks publish their result (ADR 0991).
@@ -568,17 +573,42 @@ needs_install() {
   [ "$d/package-lock.json" -nt "$d/node_modules/.package-lock.json" ] || return 1
   [ "$(cat "$d/node_modules/.openwop-ci-lock-sha" 2>/dev/null)" != "$(shasum -a 256 "$d/package-lock.json" | cut -d' ' -f1)" ]
 }
+# deps_slot <cmd…> — run an install in the machine's heavy slot. Under a holder (the
+# whole train launched through heavy.sh) heavy.sh runs it at once, so this changes
+# nothing there. A train launched WITHOUT the slot, as the drain does for a train
+# that gates on the remote VM first (ADR 0863 D9 P6), takes the slot only here and
+# in the local gate (`npm run ci` re-execs under heavy.sh itself), so the Mac's slot
+# is free while the VM gates. No heavy.sh in the repo, or OPENWOP_HEAVY_SLOT=off
+# (heavy.sh's own switch): run it directly.
+# train_slot <step> <cmd…> is the general form: the solo re-runs of failing files
+# (isolate) go through it too, so no vitest of an unslotted train runs outside it.
+train_slot() {
+  local step="$1"; shift
+  if [ -f "$ROOT/scripts/heavy.sh" ]; then
+    bash "$ROOT/scripts/heavy.sh" --class train "${DRAIN_REPO_NAME:-train}-train:$step" -- "$@"
+  else "$@"; fi
+}
+deps_slot() { train_slot deps "$@"; }
+# deps_failed <rc> — heavy.sh exits 75 when it gave up waiting for the slot. That is
+# the machine, not the PRs: stop the train and say so, rather than gate on a stale
+# install and read ci.sh's stale-node_modules refusal as a red train. Any other
+# failure returns its code unchanged, so the train behaves exactly as before.
+deps_failed() {
+  [ "$1" = 75 ] || return "$1"
+  echo "merge-train: the heavy slot gave up waiting for an install (exit 75): the machine, not a PR. The train stops here; nothing more is gated or merged." >&2
+  exit 75
+}
 ensure_deps() {
   ( cd "$TRAIN" 2>/dev/null || cd "$ROOT"; ci_claim_publish installing "#${PRS[*]}" )
   if needs_install backend/typescript; then
     say "installing backend dependencies in the train"
     # npm 10.9.8, never the local npm: npm >= 11.5 drops @azure/core-rest-pipeline
     # at install time (CLAUDE.md, ADR 0739).
-    ( cd "$TRAIN/backend/typescript" && npx -y npm@10.9.8 ci )
+    ( cd "$TRAIN/backend/typescript" && deps_slot npx -y npm@10.9.8 ci ) || deps_failed $?
   fi
   if needs_install frontend/react; then
     say "installing frontend dependencies in the train"
-    ( cd "$TRAIN/frontend/react" && npm ci )
+    ( cd "$TRAIN/frontend/react" && deps_slot npm ci ) || deps_failed $?
   fi
   # The root too, by the same rule. It used to install only when node_modules was
   # MISSING, so #5586's root devDependency (tracegate-ci) never reached a train
@@ -587,7 +617,9 @@ ensure_deps() {
   # byte-identical lockfile rewrite (every rebuild) must not reinstall.
   if [ -f "$TRAIN/package-lock.json" ] && needs_install .; then
     say "installing root dependencies in the train"
-    ( cd "$TRAIN" && npm ci ) && shasum -a 256 "$TRAIN/package-lock.json" | cut -d' ' -f1 > "$TRAIN/node_modules/.openwop-ci-lock-sha"
+    if ( cd "$TRAIN" && deps_slot npm ci ); then
+      shasum -a 256 "$TRAIN/package-lock.json" | cut -d' ' -f1 > "$TRAIN/node_modules/.openwop-ci-lock-sha"
+    else deps_failed $?; fi
   fi
 }
 
@@ -964,14 +996,14 @@ red_files() {
 # isolate <file> — run one test file alone on the train tree; 0 = it passed.
 isolate() {
   local f="$1"
-  if [ -n "${OPENWOP_TRAIN_ISOLATE_CMD:-}" ]; then ( cd "$TRAIN" && bash -c "$OPENWOP_TRAIN_ISOLATE_CMD" _ "$f" ); return; fi
+  if [ -n "${OPENWOP_TRAIN_ISOLATE_CMD:-}" ]; then ( cd "$TRAIN" && train_slot isolate bash -c "$OPENWOP_TRAIN_ISOLATE_CMD" _ "$f" ); return; fi
   local d
   case "$f" in
     backend/typescript/*) d=backend/typescript ;;
     frontend/react/*) d=frontend/react ;;
     *) return 2 ;;   # not a vitest file this can run alone: cannot classify
   esac
-  ( cd "$TRAIN/$d" && node node_modules/vitest/vitest.mjs run "${f#"$d"/}" >/dev/null 2>&1 )
+  ( cd "$TRAIN/$d" && train_slot isolate node node_modules/vitest/vitest.mjs run "${f#"$d"/}" >/dev/null 2>&1 )
 }
 # classify_red — what kind of red this gate was (ADR 1229 D1), from its red
 # packets (scripts/lib/train-flaky.mjs) and the train's own solo re-run of each

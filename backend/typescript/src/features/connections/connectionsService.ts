@@ -58,6 +58,10 @@ export interface Connection {
   /** which Google/Slack identity (oauth2); absent for api_key/bearer. */
   externalSubject?: string;
   expiresAt?: string;
+  /** PLT-14 — `false` when this sign-in ends at `expiresAt` for good: the provider gave
+   *  an expiry and no refresh token (`endsForGood`). Absent means it renews, never
+   *  ends, is too short to warn about, or was saved before the field existed. */
+  renews?: false;
   connectedAt: string;
   updatedAt: string;
   /** ADR 0780 D3 — minted on every credential write and stored inside the oauth2
@@ -414,6 +418,20 @@ async function retireDeadTwins(landed: Connection): Promise<void> {
   }
 }
 
+/** PLT-14 — the shortest sign-in worth an advance warning. A one-hour token with no
+ *  refresh token would otherwise warn again after every reconnect. The slack covers the
+ *  time between the token exchange, which computes `expiresAt`, and the row write, so a
+ *  provider's exact 24-hour token counts. */
+const MIN_WARNABLE_SIGN_IN_MS = 24 * 60 * 60 * 1000;
+const EXCHANGE_SLACK_MS = 5 * 60 * 1000;
+
+/** PLT-14 — the grant cannot renew itself, and lasts long enough to warn about.
+ *  `grantedAt` is when it was saved, not when this is asked. */
+function endsForGood(tokens: Pick<OAuthTokenMaterial, 'refreshToken' | 'expiresAt'>, grantedAt: number = Date.now()): boolean {
+  if (tokens.refreshToken || !tokens.expiresAt) return false;
+  return Date.parse(tokens.expiresAt) - grantedAt >= MIN_WARNABLE_SIGN_IN_MS - EXCHANGE_SLACK_MS;
+}
+
 /** The row a completed consent lands (ADR 0780 D3.1: a fresh `generation` every time). */
 function oauthRow(
   input: { tenantId: string; provider: string; userId?: string; orgId?: string; displayName?: string; tokens: OAuthTokenMaterial },
@@ -441,6 +459,7 @@ function oauthRow(
     ...(input.orgId ? { orgId: input.orgId } : {}),
     ...(input.tokens.externalSubject ? { externalSubject: input.tokens.externalSubject } : {}),
     ...(input.tokens.expiresAt ? { expiresAt: input.tokens.expiresAt } : {}),
+    ...(endsForGood(input.tokens) ? { renews: false as const } : {}),
     // ADR 0783 D1 — a re-consent rebuilds the row; the data-source config is the
     // operator's, not the grant's, so it survives.
     ...(existing?.dataSource ? { dataSource: existing.dataSource } : {}),
@@ -1106,19 +1125,9 @@ async function liveSecretFor(input: Connection, tenantId: string, opts: { manual
   // failing — after the refresh token had already been spent. The row adopts the
   // secret's generation first (a CAS; a concurrent re-consent's own swap then
   // retries onto a fresh generation), so the write-back lands.
-  if (material.generation !== undefined && (connection.generation === undefined || material.generation > connection.generation)) {
-    // The row describes the grant it now points at (grade-code `CONNCD-17`): the
-    // crashed consent's scopes and account, not the superseded one's.
-    const adopted: Connection = {
-      ...connection,
-      generation: material.generation,
-      scopes: material.scopes,
-      ...(material.externalSubject ? { externalSubject: material.externalSubject } : {}),
-      updatedAt: now(),
-    };
-    if (!(await store.compareAndSwap(connection, adopted))) return null; // the row moved: the next resolve re-reads it
-    connection = adopted;
-  }
+  const settled = await adoptNewerGrant(connection, material);
+  if (settled === null) return null; // the row moved: the next resolve re-reads it
+  connection = settled;
 
   // Past (or nearing) expiry — mint a fresh access token from the refresh token.
   if (!material.refreshToken) {
@@ -1149,6 +1158,45 @@ async function liveSecretFor(input: Connection, tenantId: string, opts: { manual
   })();
   inFlightRefresh.set(connection.connectionId, promise);
   return promise;
+}
+
+/**
+ * The row describes the grant it now points at (grade-code `CONNCD-17`): a crashed
+ * consent's scopes, account and (PLT-14) expiry and `renews`, not the superseded
+ * grant's. Returns the row unchanged when the secret is not newer, and null when the
+ * row moved under the swap.
+ */
+async function adoptNewerGrant(connection: Connection, material: OAuthTokenMaterial): Promise<Connection | null> {
+  const { generation } = material;
+  if (generation === undefined || (connection.generation !== undefined && generation <= connection.generation)) return connection;
+  const { expiresAt: _oldExpiry, renews: _oldRenews, ...rest } = connection;
+  const adopted: Connection = {
+    ...rest,
+    generation,
+    scopes: material.scopes,
+    ...(material.externalSubject ? { externalSubject: material.externalSubject } : {}),
+    ...(material.expiresAt ? { expiresAt: material.expiresAt } : {}),
+    // A generation starts with its write time (`newGeneration`).
+    ...(endsForGood(material, parseInt(generation, 36)) ? { renews: false as const } : {}),
+    updatedAt: now(),
+  };
+  return (await store.compareAndSwap(connection, adopted)) ? adopted : null;
+}
+
+/**
+ * PLT-14 — correct a row whose re-consent crashed after its secret write, BEFORE the
+ * daemon acts on the row's expiry. `liveSecretFor` returns a still-valid newer token
+ * without touching the row, so until that token expired the row kept the old grant's
+ * end date. Daemon lanes only: adopting on every resolve would race a healthy
+ * re-consent between its two writes. Throws when the storage
+ * read fails. A secret that is missing or cannot be decrypted resolves to null and
+ * leaves the row as it is, so its notice still goes out.
+ */
+export async function settleCrashedConsent(connection: Connection): Promise<Connection | null> {
+  if (connection.kind !== 'oauth2') return connection;
+  const stored = await resolveSecret(secretRef(connection.connectionId), { tenantId: connection.tenantId });
+  const material = stored === null ? null : (safeJson(stored) as OAuthTokenMaterial | null);
+  return material ? adoptNewerGrant(connection, material) : connection;
 }
 
 /** ADR 1214 D2 — the stored access token if it has not actually expired yet (the
@@ -1242,7 +1290,7 @@ async function refreshAndWriteBack(
 export async function warmRefreshConnection(connection: Connection): Promise<ConnectionStatus> {
   if (connection.kind !== 'oauth2' || connection.status === 'revoked') return connection.status;
   // liveSecretFor performs the refresh + status patch as a side effect.
-  const live = await liveSecretFor(connection, connection.tenantId);
+  const live = await liveSecretFor((await settleCrashedConsent(connection)) ?? connection, connection.tenantId);
   // ADR 1214 D2 — a transient failure leaves the row `active` with a null token,
   // so the row, not the token, says what happened.
   const after = await store.get(connection.connectionId);

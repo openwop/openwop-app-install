@@ -82,6 +82,31 @@ export function zonedWallTimeToInstant(localDate: string, localTime: string, tim
   return wall - before; // the gap: read with the offset in force before it, i.e. moved forward
 }
 
+/**
+ * The rule of `zonedWallTimeToInstant` for MANY times of one local day: the zone is read a
+ * bounded number of times for the day, and each time of it is then arithmetic (a cron may
+ * list 1,440). `dayUtcMs` is the local date's midnight written as UTC; null on a bad zone.
+ */
+export function zonedDayToInstants(dayUtcMs: number, timeZone: string): ((minuteOfDay: number) => number) | null {
+  // Every instant of a local day lies between these two (no zone changes twice in 72 h).
+  let lo = dayUtcMs - 86_400_000;
+  let hi = dayUtcMs + 2 * 86_400_000;
+  const before = offsetAt(lo, timeZone);
+  const after = offsetAt(hi, timeZone);
+  if (before === null || after === null) return null;
+  if (before === after) return (minuteOfDay) => dayUtcMs + minuteOfDay * 60_000 - before;
+  while (hi - lo > 60_000) { // the first minute on the new offset
+    const mid = lo + Math.floor((hi - lo) / 120_000) * 60_000;
+    if (offsetAt(mid, timeZone) === before) lo = mid; else hi = mid;
+  }
+  return (minuteOfDay) => {
+    const wall = dayUtcMs + minuteOfDay * 60_000;
+    // Before the change: the only reading, or the first of two. After it: the new offset,
+    // unless that reads before the change, which is the gap (moved forward).
+    return wall - before < hi || wall - after < hi ? wall - before : wall - after;
+  };
+}
+
 // ADR 1257 P2 — moved here from `features/campaign-journeys/sendPolicy.ts` (which re-exports
 // it), so every feature reads a recipient's zones in the ADR 0955 D4 order from one place.
 /** Countries whose numbers map to a known set of zones. Several zones ⇒ intersect. */

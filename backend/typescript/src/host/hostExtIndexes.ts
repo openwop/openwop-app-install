@@ -58,6 +58,10 @@ export interface HostExtIndexState {
   indexes: Record<string, HostExtIndexStateEntry>;
   /** Indexes on the table that no declaration names, keyed by name. */
   undeclared: Record<string, { firstSeenVersion: string; firstSeenAt: string }>;
+  /** ADR 1220 P8c — the shared no-copy index (Postgres), once any declared index is
+   *  ready. Absent where the backend has none to build. Speed only: the indexed read
+   *  is correct without it. */
+  noCopyIndex?: { status: 'ready' | 'failed'; reason?: string; at: string };
 }
 
 export interface DeclaredHostExtIndex extends HostExtIndexSpec { indexName: string }
@@ -156,6 +160,16 @@ export async function reconcileHostExtIndexes(storage: Storage, opts: ReconcileO
     } catch (err) {
       record(d, 'failed', errText(err));
       log.warn('hostext_index_build_failed', { ns: d.ns, name: d.name, index: d.indexName, error: errText(err) });
+    }
+  }
+
+  if (storage.ensureHostExtNoCopyIndex && Object.values(state.indexes).some((e) => e.status === 'ready')) {
+    try {
+      const r = await storage.ensureHostExtNoCopyIndex();
+      state.noCopyIndex = r === 'failed' ? { status: 'failed', reason: 'the index was built but is not valid', at } : { status: 'ready', at };
+    } catch (err) {
+      state.noCopyIndex = { status: 'failed', reason: errText(err), at };
+      log.warn('hostext_nocopy_index_build_failed', { error: errText(err) });
     }
   }
 

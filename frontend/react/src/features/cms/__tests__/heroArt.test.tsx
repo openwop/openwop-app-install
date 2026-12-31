@@ -91,7 +91,8 @@ describe('P1 receipt', () => {
 
   it('edits from the spec: capped inputs, Add stops at eight, the style is base-only', () => {
     const onChange = edit({ visual: 'receipt', receipt: { lines: [{ label: 'a', amount: '1' }] } });
-    expect(screen.getByRole('textbox', { name: 'Title' }).getAttribute('maxlength')).toBe('40');
+    // ADR 1377 item 27: the browser would cut a paste at `maxLength`; `TextLimits` tells instead.
+    expect(screen.getByRole('textbox', { name: 'Title' }).getAttribute('maxlength')).toBeNull();
     fireEvent.change(screen.getByRole('textbox', { name: 'Line 1: Amount' }), { target: { value: '$2' } });
     expect(lastData(onChange).receipt).toEqual({ lines: [{ label: 'a', amount: '$2' }] });
     fireEvent.click(screen.getByRole('button', { name: 'Add a line' }));

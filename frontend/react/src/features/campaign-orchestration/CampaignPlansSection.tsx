@@ -82,6 +82,7 @@ export function CampaignPlansSection({ campaign, links, linksFailed, onChanged, 
           </Button>
         ) : null}
       </div>
+      {section?.status === 'ok' ? <p className="muted u-fs-13 u-mt-0">{t('plansNote')}</p> : null}
       {error ? <Notice variant="error" announce={error}>{error}</Notice> : null}
       <p role="status" className="muted u-fs-13 u-m-0">{done ?? ''}</p>
       {linksFailed || section?.status === 'failed' ? (

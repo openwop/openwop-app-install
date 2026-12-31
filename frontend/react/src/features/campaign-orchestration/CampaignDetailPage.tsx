@@ -313,7 +313,8 @@ function CampaignDetail({ campaignId, step }: { campaignId: string; step?: Campa
 
       {on('review') ? (
       <Suspense fallback={<InlineState kind="loading" message={tc('loading')} />}>
-        {step === 'review' ? <CampaignReviewsSection campaignId={campaign.id} onDecided={() => void loadProgress()} /> : null}
+        {step === 'review' ? <CampaignReviewsSection campaignId={campaign.id} onDecided={() => void loadProgress()}
+          threads={featureVisible('comments') ? { orgId: campaign.orgId, channels: campaign.channels } : undefined} /> : null}
         {/* ADR 1154 P6 — client requests of this campaign that wait on the agency. */}
         {step === 'review' ? <ClientRequestsSection attention={progress?.attention} /> : null}
         <VetoWindowsSection campaignId={campaign.id} />

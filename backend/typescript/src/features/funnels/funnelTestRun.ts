@@ -36,6 +36,9 @@ export interface TestRunStop {
   rule?: number;
   /** The outcome the tester gave this step, when they gave one. */
   outcome?: StepOutcome;
+  /** ADR-1326 P1 — the step has a rule by answer or device that a real visitor might
+   *  match first. This run describes neither, so the path from here is one of several. */
+  untestedRules?: true;
 }
 
 export interface TestRunResult {
@@ -64,6 +67,8 @@ export function funnelTestRun(steps: readonly RunStep[], visitor: TestRunVisitor
       ...arrived, ...(outcome ? { outcome } : {}),
     });
     const next = resolveNextStepVia(steps, step.stepId, { ...(outcome ? { outcome } : {}), ...(visitor.utm ? { utm: visitor.utm } : {}) });
+    const tried = (step.routing ?? []).slice(0, 'ix' in next && next.rule !== undefined ? next.rule : undefined);
+    if (tried.some((r) => r.when?.answers || r.when?.device)) path[path.length - 1]!.untestedRules = true;
     if (!('ix' in next)) return { path, end: 'complete' }; // the step is one of `steps`, so never `unknown_step`
     arrived = next.rule === undefined ? { arrivedBy: 'order' } : { arrivedBy: 'rule', rule: next.rule + 1 };
     ix = next.ix;

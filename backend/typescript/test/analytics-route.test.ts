@@ -8,7 +8,7 @@
 
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi, onTestFinished } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
@@ -41,6 +41,10 @@ interface SummaryBody {
   firstEventAt?: string;
   lifetime?: { firstEventAt?: string; uniqueVisitorsSince?: string };
 }
+import { pageSpeedOf, type PageSpeedReport } from '../src/features/analytics/pageSpeed.js';
+import * as cmsService from '../src/features/cms/cmsService.js';
+import { pagesAtAddressesOf } from '../src/features/cms/pageAddresses.js';
+import { registerPageAddressResolver } from '../src/host/pageAddressPort.js';
 interface EventsBody { events: AnalyticsEventView[] }
 interface BeaconBody { recorded?: boolean; reason?: string; eventId?: string; error?: string }
 function client(initialCookie = '') {
@@ -193,7 +197,7 @@ describe('Analytics: beacon + reporting', () => {
       expect((await pub.post(`/host/openwop-app/public-analytics/${orgId}/collect`, { type: 'event', name: 'web-vital', sessionKey: 'v1', props: { metric: 'LCP', value } })).status).toBe(201);
     }
     // One CLS sample well over the 0.25 poor threshold.
-    expect((await pub.post(`/host/openwop-app/public-analytics/${orgId}/collect`, { type: 'event', name: 'web-vital', sessionKey: 'v1', props: { metric: 'CLS', value: 0.4 } })).status).toBe(201);
+    expect((await pub.post(`/host/openwop-app/public-analytics/${orgId}/collect`, { type: 'event', name: 'web-vital', sessionKey: 'v1', props: { CLS: 0.4 } })).status).toBe(201);
     // CWV-1: an UNKNOWN metric name (open beacon → untrusted) must be IGNORED, not
     // aggregated into a junk vitals row; and a spoofed enormous value is CLAMPED.
     expect((await pub.post(`/host/openwop-app/public-analytics/${orgId}/collect`, { type: 'event', name: 'web-vital', sessionKey: 'v1', props: { metric: 'JUNK', value: 5 } })).status).toBe(201);
@@ -209,17 +213,110 @@ describe('Analytics: beacon + reporting', () => {
     expect(sum.body.summary.total).toBe(0);
   });
 
-  it('ADR 1370 D4: vitals are shown by page and device, and withheld under fifty visits', async () => {
+  // ADR 1370 D4, ADR 1377 item 7. Sabotage: rate a metric under fifty visits; mix devices;
+  // drop the pages nobody measured; read a visit's readings as one metric.
+  it('ADR 1370 D4: speed by page, one device at a time, and withheld under fifty visits', async () => {
     const { owner, orgId, tenantId } = await ownerWithOrg();
-    const vital = (path: string, metric: string, value: number, device: 'mobile' | 'desktop') =>
-      recordEvent({ tenantId, orgId, device, raw: { type: 'event', name: 'web-vital', path, sessionKey: 'v', props: { metric, value } } });
-    for (let i = 0; i < 50; i += 1) await vital('/p/busy', 'INP', i < 30 ? 100 : 400, 'mobile');
-    for (let i = 0; i < 49; i += 1) await vital('/p/busy', 'INP', 100, 'desktop');
+    let visit = 0;
+    const send = (path: string, props: Record<string, unknown>, device: 'mobile' | 'desktop') =>
+      recordEvent({ tenantId, orgId, device, raw: { type: 'event', name: 'web-vital', path, sessionKey: `v${visit++}`, props } });
+    for (let i = 0; i < 50; i += 1) await send('/p/busy', { INP: i < 30 ? 100 : 400 }, 'mobile');
+    for (let i = 0; i < 49; i += 1) await send('/p/busy', { INP: 100 }, 'desktop');
+    // One request a visit carries every reading.
+    for (let i = 0; i < 50; i += 1) await send('/p/fast', { LCP: 1800, CLS: 0.02, TTFB: 200, JUNK: 1 }, 'mobile');
+    await recordEvent({ tenantId, orgId, device: 'mobile', raw: { type: 'pageview', path: '/p/quiet', sessionKey: 'q' } });
+    const at = `/host/openwop-app/analytics/orgs/${orgId}/page-speed`;
+    const phones = (await owner.get<PageSpeedReport>(`${at}?days=7`)).body;
+    expect(phones).toEqual({
+      device: 'mobile', minVisits: 50, limits: { LCP: 2500, INP: 200, CLS: 0.1 }, morePages: 0,
+      pages: [
+        { path: '/p/busy', views: 0, measured: 50, verdict: 'needs-improvement', metrics: { LCP: { count: 0, unmeasured: true }, INP: { count: 50, p75: 400, rating: 'needs-improvement' }, CLS: { count: 0, unmeasured: true } } },
+        { path: '/p/fast', views: 0, measured: 50, verdict: 'good', metrics: { LCP: { count: 50, p75: 1800, rating: 'good' }, INP: { count: 0, unmeasured: true }, CLS: { count: 50, p75: 0.02, rating: 'good' } } },
+        { path: '/p/quiet', views: 1, measured: 0, verdict: 'too_few', metrics: { LCP: { count: 0 }, INP: { count: 0 }, CLS: { count: 0 } } },
+      ],
+    });
+    const computers = (await owner.get<PageSpeedReport>(`${at}?device=desktop`)).body;
+    expect(computers.pages).toEqual([{ path: '/p/busy', views: 0, measured: 49, verdict: 'too_few', metrics: { LCP: { count: 0 }, INP: { count: 49 }, CLS: { count: 0 } } }]);
+    // The site-wide figures read both shapes too.
     const { summary } = (await owner.get<SummaryBody>(`/host/openwop-app/analytics/orgs/${orgId}/summary`)).body;
-    expect(summary.pageVitals).toEqual([
-      { path: '/p/busy', device: 'mobile', visits: 50, metrics: { LCP: null, INP: { p75: 400, rating: 'needs-improvement' }, CLS: null } },
-      { path: '/p/busy', device: 'desktop', visits: 49, metrics: { LCP: null, INP: null, CLS: null } },
-    ]);
+    expect(summary.vitals).toContainEqual({ metric: 'LCP', p75: 1800, rating: 'good', count: 50 });
+    expect(summary.vitals).toContainEqual({ metric: 'INP', p75: 100, rating: 'good', count: 99 });
+    expect((await owner.get(`${at}?device=watch`)).status).toBe(400);
+    expect((await (await ownerWithOrg()).owner.get(at)).status).toBe(404);
+  });
+
+  // ADR 1377 item 7. Sabotage: name the page of every row; take the draft beside a live page; let a failed look-up out.
+  it('a slow address names its page, in any language, and the report stands when the pages cannot be read', async () => {
+    const { owner, orgId, tenantId } = await ownerWithOrg();
+    const other = await ownerWithOrg();
+    const make = async (who: typeof owner, org: string, slug: string): Promise<string> => {
+      const r = await who.post<{ pageId: string }>(`/host/openwop-app/cms/orgs/${org}/pages`, { title: slug, slug });
+      expect(r.status).toBe(201);
+      return r.body.pageId;
+    };
+    const slow = await make(owner, orgId, 'slow');
+    await make(owner, orgId, 'fine');
+    await make(other.owner, other.orgId, 'not-mine');
+    for (const [path, LCP] of [['/p/slow', 9000], ['/es/p/slow', 9000], ['/p/fine', 100], ['/p/not-mine', 9000], ['/shop/tea', 9000]] as const) {
+      for (let i = 0; i < 50; i += 1) await recordEvent({ tenantId, orgId, device: 'mobile', raw: { type: 'event', name: 'web-vital', path, sessionKey: `s${i}`, props: { LCP, CLS: 0 } } });
+    }
+    const named = async () => {
+      const r = await owner.get<PageSpeedReport>(`/host/openwop-app/analytics/orgs/${orgId}/page-speed?days=7`);
+      expect(r.status).toBe(200);
+      return Object.fromEntries(r.body.pages.map((p) => [p.path, p.pageId]));
+    };
+    const all = { '/p/slow': slow, '/es/p/slow': slow, '/p/fine': undefined, '/p/not-mine': undefined, '/shop/tea': undefined };
+    expect(await named()).toEqual(all);
+    const draftBeside = { pageId: 'pg-draft', slug: 'slow', draftOf: slow };
+    const list = vi.spyOn(cmsService, 'listPages');
+    onTestFinished(() => list.mockRestore());
+    list.mockResolvedValueOnce([{ pageId: slow, slug: 'slow' }, draftBeside] as unknown as cmsService.Page[]);
+    expect((await pagesAtAddressesOf(tenantId, orgId, ['/p/slow/'])).get('/p/slow/')).toBe(slow);
+    list.mockRestore();
+    registerPageAddressResolver(async () => { throw new Error('down'); });
+    onTestFinished(() => registerPageAddressResolver(pagesAtAddressesOf));
+    expect(await named()).toEqual({ ...all, '/p/slow': undefined, '/es/p/slow': undefined });
+  });
+
+  // ADR 1377 item 7. Sabotage: count an old CLS; count every visit of one session; keep an LCP of 0;
+  // hold back a page whose visitors could not measure movement.
+  it('speed counts only what a browser measured, a few times a session, and says what it could not', async () => {
+    const { owner, orgId, tenantId } = await ownerWithOrg();
+    const send = (path: string, sessionKey: string, props: Record<string, unknown>) =>
+      recordEvent({ tenantId, orgId, device: 'mobile', raw: { type: 'event', name: 'web-vital', path, sessionKey, props } });
+    for (let i = 0; i < 60; i += 1) {
+      await send('/p/iphones', `s${i}`, { LCP: 2000, FCP: 900 });          // Safari: no movement to report
+      await send('/p/iphones', `old${i}`, { metric: 'CLS', value: 0 });    // the script before this change
+      await send('/p/older-phones', `s${i}`, { FCP: 900 });                // neither loading nor movement
+      await send('/p/one-fan', 'fan', { LCP: 100, CLS: 0 });
+      await send('/p/nothing', `s${i}`, { LCP: 0, CLS: -1, INP: 0 });
+      await send('/p/slow', `s${i}`, i < 20 ? { LCP: 9000, CLS: 0 } : { LCP: 0, CLS: 0 });
+    }
+    const { pages } = (await owner.get<PageSpeedReport>(`/host/openwop-app/analytics/orgs/${orgId}/page-speed?days=7`)).body;
+    const of = (path: string): PageSpeedReport['pages'][number] | undefined => pages.find((p) => p.path === path);
+    expect(of('/p/iphones')).toMatchObject({ measured: 60, verdict: 'good', metrics: { LCP: { count: 60, rating: 'good' }, CLS: { count: 0, unmeasured: true } } });
+    expect(of('/p/older-phones')).toMatchObject({ measured: 60, verdict: 'unmeasured' });
+    expect(of('/p/one-fan')).toMatchObject({ measured: 3, verdict: 'too_few' });
+    expect(of('/p/nothing'), 'no reading, so no visit measured').toMatchObject({ measured: 0, verdict: 'too_few' });
+    expect(of('/p/slow')?.metrics.LCP, 'a time of 0 is not a fast one').toEqual({ count: 20, p75: 9000, rating: 'poor', early: true });
+    const { summary } = (await owner.get<SummaryBody>(`/host/openwop-app/analytics/orgs/${orgId}/summary`)).body;
+    expect((summary.vitals ?? []).find((v) => v.metric === 'CLS')?.count, 'the site-wide figure leaves the old zeros out too').toBe(120);
+  });
+
+  // ADR 1377 item 7. Sabotage: call a part with 49 readings "could not be measured" → red (the page is "good").
+  it('speed is never "good" while a part has readings but not enough, and says at once what is surely poor', () => {
+    const page = (n: number, props: (i: number) => Record<string, number>): PageSpeedReport['pages'][number] =>
+      pageSpeedOf(Array.from({ length: n }, (_, i) => ({ type: 'event' as const, name: 'web-vital', path: '/p/x', device: 'mobile' as const, sessionKey: `s${i}`, ts: '2026-12-26T00:00:00.000Z', props: props(i) })), 'mobile').pages[0]!;
+    const near = page(100, (i) => ({ LCP: 1000, ...(i < 49 ? { CLS: 0.05, INP: 100 } : {}) }));
+    expect([near.verdict, near.metrics.CLS, near.metrics.INP]).toEqual(['too_few', { count: 49 }, { count: 49 }]);
+    expect(page(100, (i) => ({ LCP: 1000, CLS: 0, ...(i < 49 ? { INP: 100 } : {}) })).verdict, 'taps too').toBe('too_few');
+    const bad = page(100, (i) => ({ LCP: 1000, ...(i < 49 ? { CLS: 0.6, INP: 900 } : {}) }));
+    expect([bad.verdict, bad.metrics.CLS]).toEqual(['poor', { count: 49, p75: 0.6, rating: 'poor', early: true }]);
+    // Twelve bad visits of fifty could still end as good ones; thirteen cannot.
+    expect([12, 13].map((n) => page(n, () => ({ LCP: 9000 })).verdict)).toEqual(['too_few', 'poor']);
+    // Hardly any visit can tell: that part does not hold the page back.
+    const safari = page(100, (i) => ({ LCP: 1000, ...(i < 9 ? { CLS: 0.05 } : {}) }));
+    expect([safari.verdict, safari.metrics.CLS]).toEqual(['good', { count: 9, unmeasured: true }]);
   });
 
   // ANLWF-9 / ADR 0651 — the public-beacon refusals that had ZERO backend witness.

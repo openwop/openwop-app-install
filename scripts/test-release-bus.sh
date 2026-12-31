@@ -75,6 +75,11 @@ if (mode === 'orphan') {
   c.unref();
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000); process.exit(0);
 }
+// FAKE_GCLOUD_HANG_N=N: the first N calls hang (a slow bus), then it answers.
+if (process.env.FAKE_GCLOUD_HANG_N) {
+  const cf = path.join(dir, '.hangcount'); const used = fs.existsSync(cf) ? Number(fs.readFileSync(cf, 'utf8')) : 0;
+  if (used < Number(process.env.FAKE_GCLOUD_HANG_N)) { fs.writeFileSync(cf, String(used + 1)); mode = 'hang'; }
+}
 if (mode === 'hang') { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000); process.exit(0); }
 if (mode === 'unauth') { process.stderr.write('ERROR: (gcloud.storage) You do not currently have an active account selected.\n'); process.exit(1); }
 const args = argv.filter((a) => a !== '--quiet');
@@ -146,7 +151,7 @@ out="$(BUS release --id g1)"; check "$(Q 'q.active.length')" "0" "release remove
 BUS set-production --commit 0123456789abcdef --revision rev-9 >/dev/null
 check "$(Q 'q.production.commit+" "+q.production.revision')" "0123456789abcdef rev-9" "set-production records commit and revision"
 fresh
-out="$(FAKE_GCLOUD_412=999 OPENWOP_RELEASE_BUS_TIMEOUT_MS=1500 BUS claim --id g2 --kind gate; echo "rc=$?")"
+out="$(FAKE_GCLOUD_412=999 OPENWOP_RELEASE_BUS_TIMEOUT_MS=4000 BUS claim --id g2 --kind gate; echo "rc=$?")"
 has "$out" "release-bus: unavailable (" "a 412 that never ends gives up at the deadline"
 has "$out" "rc=0" "  ...and still exits 0"
 check "$([ "$(grep -c 'queue.json --if-generation-match' "$TMP/calls")" -gt 1 ] && echo retried || echo once)" "retried" "  ...after re-reading and retrying"
@@ -563,6 +568,17 @@ has "$out" "rc=0" "  ...exit 0"
 fresh
 out="$(FAKE_GCLOUD_MODE=unauth ACQ --id h1 --kind deploy --targets "$T1"; echo "rc=$?")"
 has "$out" "this deploy holds no lease" "attended, a still-unavailable bus says the deploy holds no lease"
+# A SLOW bus is retried, so a hand deploy still queues behind a live lease (12-26..28:
+# five same-target overlaps, each ending in "verify failed").
+fresh "$HOG"; rm -f "$TMP/gcs/.hangcount"
+out="$(FAKE_GCLOUD_HANG_N=2 OPENWOP_RELEASE_BUS_TIMEOUT_MS=4000 ACQ --id sl1 --kind deploy --targets "$T1" --max-wait-min 0.5; echo "rc=$?")"
+has "$out" "no answer (timed out); retrying" "attended, a bus that times out is retried"
+has "$out" "queued behind LIVE  deploy hostb" "  ...and the deploy then queues behind the live lease"
+hasnt "$out" "proceeding without the queue" "  ...it never skips the queue"
+fresh "$HOG"
+out="$(FAKE_GCLOUD_MODE=hang OPENWOP_RELEASE_BUS_TIMEOUT_MS=500 OPENWOP_DEPLOY_QUEUE_RETRY_S=2 ACQ --id sl2 --kind deploy --targets "$T1"; echo "rc=$?")"
+has "$out" "unavailable (timed out); proceeding without the queue" "  ...but the retry is bounded: a bus that never answers still lets a hand deploy go (user rule)"
+has "$out" "rc=0" "  ...exit 0"
 # a hand deploy whose acquire fails but whose second claim lands is recorded as running
 fresh
 out="$(FAKE_GCLOUD_FAIL_N=1 ACQ --id h2 --kind deploy --targets "$T1"; echo "rc=$?")"
@@ -571,7 +587,7 @@ has "$out" "claimed deploy h2 on $T1" "  ...and its second claim, on a fresh dea
 check "$(Q 'q.active.filter(e=>e.id==="h2").map(e=>e.state).join()')" "running" "  ...so the other machine sees it running"
 # unattended, a bus that drops MID-WAIT refuses (12-21 22:55Z: a poll timed out and the deploy went)
 fresh "$HOG"; rm -f "$TMP/down"
-( FAKE_GCLOUD_DOWN="$TMP/down" OPENWOP_DEPLOY_UNATTENDED=1 ACQ --id un4 --kind deploy --targets "$T1" --max-wait-min 1 > "$TMP/un4.out" 2>&1; echo "rc=$?" >> "$TMP/un4.out" ) & UN4=$!
+( FAKE_GCLOUD_DOWN="$TMP/down" OPENWOP_DEPLOY_QUEUE_RETRY_S=2 OPENWOP_DEPLOY_UNATTENDED=1 ACQ --id un4 --kind deploy --targets "$T1" --max-wait-min 1 > "$TMP/un4.out" 2>&1; echo "rc=$?" >> "$TMP/un4.out" ) & UN4=$!
 sleep 3
 has "$(cat "$TMP/un4.out")" "queued behind LIVE  deploy hostb" "unattended, it first queues behind the live lease"
 touch "$TMP/down"; wait "$UN4"; rm -f "$TMP/down"
@@ -671,7 +687,7 @@ has "$out" "rc=0" "  ...exit 0"
 DR="$TMP/droot"; rm -rf "$DR"; mkdir -p "$DR/scripts/lib"
 cp "$ROOT/scripts/deploy.sh" "$DR/scripts/"
 cp "$ROOT/scripts/lib/release-bus.sh" "$ROOT/scripts/lib/release-bus.mjs" "$ROOT/scripts/lib/gcloud-storage.mjs" "$ROOT/scripts/lib/entry-module.mjs" "$ROOT/scripts/lib/firebase-identity.sh" "$DR/scripts/lib/"
-printf '#!/usr/bin/env bash\necho PREFLIGHT-RAN; exit 1\n' > "$DR/scripts/preflight-deploy.sh"
+printf '#!/usr/bin/env bash\necho PREFLIGHT-RAN; echo "window-age=$(( $(date -u +%%s) - DEPLOY_START_EPOCH ))"; exit 1\n' > "$DR/scripts/preflight-deploy.sh"
 cat > "$DR/scripts/deploy.env" <<DENV
 OPENWOP_DEPLOY_SERVICE=svc-a
 OPENWOP_DEPLOY_PROJECT=p
@@ -699,6 +715,27 @@ fresh "$FHOG"
 out="$(DEP env -u OPENWOP_DEPLOY_UNATTENDED)"
 has "$out" "PREFLIGHT-RAN" "deploy.sh by hand on the same queue still goes ahead after the bound (user rule)"
 hasnt "$out" "deploy: refused" "  ...with no refusal"
+# The peer-build window starts at a CLEAN turn: queue time counted in made verify see
+# the build it had waited behind, and roll back (12-26 06:44Z's shape). A deploy that
+# goes ahead beside a live lease keeps the whole window, so verify sees the overlap.
+age_of() { sed -n 's/^window-age=//p' <<< "$1"; }
+fresh "$FHOG"
+( sleep 9; BUS release --id hog >/dev/null ) & HOGREL=$!
+out="$(DEP env -u OPENWOP_DEPLOY_UNATTENDED OPENWOP_DEPLOY_QUEUE_MAX_MIN=2)"; wait "$HOGREL"
+age="$(age_of "$out")"
+hasnt "$out" "PROCEEDING anyway" "deploy.sh waits for the holder and gets a clean turn"
+check "$([ -n "$age" ] && [ "$age" -lt 8 ] && echo after-the-wait || echo "age ${age:-none}")" "after-the-wait" "  ...and its peer-build window leaves out the time it queued"
+fresh "$FHOG"
+out="$(DEP env -u OPENWOP_DEPLOY_UNATTENDED OPENWOP_DEPLOY_QUEUE_MAX_MIN=0.1)"
+age="$(age_of "$out")"
+has "$out" "PROCEEDING anyway" "deploy.sh past its bound goes ahead beside the live lease"
+check "$([ -n "$age" ] && [ "$age" -ge 6 ] && echo whole-wait || echo "age ${age:-none}")" "whole-wait" "  ...and its peer-build window still covers the wait"
+fresh "$FHOG"; rm -f "$TMP/down"
+( sleep 4; touch "$TMP/down" ) & DOWNER=$!
+out="$(DEP env -u OPENWOP_DEPLOY_UNATTENDED OPENWOP_DEPLOY_QUEUE_MAX_MIN=2 OPENWOP_DEPLOY_QUEUE_RETRY_S=3 FAKE_GCLOUD_DOWN="$TMP/down")"; wait "$DOWNER"; rm -f "$TMP/down"
+age="$(age_of "$out")"
+has "$out" "proceeding without the queue" "deploy.sh that loses the bus mid-wait goes ahead"
+check "$([ -n "$age" ] && [ "$age" -ge 6 ] && echo whole-wait || echo "age ${age:-none}")" "whole-wait" "  ...and its peer-build window still covers the wait"
 
 # release retries once: a timed-out release left a LIVE phantom lease (12-21 13:07Z, 22:20Z)
 fresh

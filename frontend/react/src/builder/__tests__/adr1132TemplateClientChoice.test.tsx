@@ -53,6 +53,22 @@ it('asks for an organisation by name, starting with the one the person came from
   fireEvent.change(select, { target: { value: 'ws-1' } });
   fireEvent.click(screen.getByRole('button', { name: 'Add to my workflows' }));
   expect(onConfirm.mock.calls[0]![0]).toMatchObject({ orgId: 'ws-1' });
+  expect(onConfirm.mock.calls[0]![1], 'the workspace is no client').toBeUndefined();
+});
+// ADR 1377 item 20. Sabotage: do not choose the client with the organisation → red: the copy is readable by every client.
+it('a copy made from one client\'s site is for that client, unless the person says otherwise', async () => {
+  listOrgs.mockResolvedValue([org('ws-1', 'Agency'), org('org-a', 'Client A'), org('org-b', 'Client B')]);
+  const onConfirm = open(vi.fn(), asksOrg, 'org-b');
+  await screen.findByLabelText('Organization');
+  expect((screen.getByLabelText<HTMLSelectElement>('For a client')).value).toBe('org-b');
+  fireEvent.change(screen.getByLabelText('Organization'), { target: { value: 'org-a' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Add to my workflows' }));
+  expect(onConfirm.mock.calls[0]).toEqual([expect.objectContaining({ orgId: 'org-a' }), 'org-a']);
+  // From the gallery no organisation is known at first: choosing one names the client too.
+  cleanup();
+  open(vi.fn(), asksOrg);
+  fireEvent.change(await screen.findByLabelText('Organization'), { target: { value: 'org-b' } });
+  expect((screen.getByLabelText<HTMLSelectElement>('For a client')).value).toBe('org-b');
 });
 it('chooses nothing for an unknown organisation, and keeps the text field when the list fails', async () => {
   listOrgs.mockResolvedValue([org('ws-1', 'Agency'), org('org-b', 'Client B')]);

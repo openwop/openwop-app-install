@@ -93,9 +93,12 @@ kill -TERM "$hp" 2>/dev/null; wait "$hp"; rc=$?
 no_survivors "helper stopped by SIGTERM"
 : > "$ENVLOG"
 
-out="$(PATH="/usr/bin:/bin" node "$ROOT/scripts/lib/gcloud-storage.mjs" 1000 ls gs://b/ 2>&1)"; rc=$?
+# The system tools without gcloud: a machine may have its own in /usr/bin (the remote gate VM does).
+mkdir "$TMP/sys"; for f in /bin/* /usr/bin/*; do [ "${f##*/}" = gcloud ] || ln -sf "$f" "$TMP/sys/${f##*/}"; done
+NODE="$(command -v node)"
+out="$(PATH="$TMP/sys" "$NODE" "$ROOT/scripts/lib/gcloud-storage.mjs" 1000 ls gs://b/ 2>&1)"; rc=$?
 [ "$rc" = 127 ] && ok "no gcloud on PATH exits 127" || bad "no gcloud rc $rc"
-out="$(PATH="/usr/bin:/bin" OPENWOP_RELEASE_BUS=on "$(command -v node)" "$ROOT/scripts/lib/release-bus.mjs" status 2>&1)"
+out="$(PATH="$TMP/sys" OPENWOP_RELEASE_BUS=on "$NODE" "$ROOT/scripts/lib/release-bus.mjs" status 2>&1)"
 has "$out" "release-bus: unavailable (no gcloud)" "release-bus: no gcloud still reads as unavailable (no gcloud)"
 
 echo "▶ shell callers"

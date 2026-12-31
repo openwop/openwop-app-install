@@ -30,6 +30,7 @@ import { snapshotRunVariables } from './variablesRuntime.js';
 import type { BundleScope } from './inMemorySurfaces.js';
 import type { Storage } from '../storage/storage.js';
 import { inheritedRunMetadata } from './inheritedRunMetadata.js';
+import { inRunStartedByOther, notFoundInRun, runActorOwns } from './runOwnerActor.js';
 import type { WorkflowDefinition } from '../executor/types.js';
 import type { RunRecord } from '../types.js';
 import { OpenwopError } from '../types.js';
@@ -92,6 +93,8 @@ interface Canvas {
 
 // Grade pass 2026-07-07 (DATA finding 9): a runtime validate guard — canvas state
 // feeds the PUBLIC share viewer, so a corrupt/drifted row must not blind-cast.
+/** ADR 1220 P9c — what the `by_tenant` projection reads off a canvas row. */
+const CANVAS_LIST_PATHS = ['canvasId', 'tenantId', 'canvasTypeId', 'name', 'projectId', 'ownerSubject', 'orgId', 'version', 'updatedAt'] as const;
 const canvases = new DurableCollection<Canvas>(
   'canvas',
   (c) => c.canvasId,
@@ -117,6 +120,10 @@ const canvases = new DurableCollection<Canvas>(
 );
 declareCollection('canvas', { // ADR 1169 P2
   owner: 'host', description: 'A canvas of any canvas type: type, name, project, owning subject, org, the full canvas state, version and metadata (including the producing user)', tenantKey: 'indexed', pii: ['ownerSubject', 'metadata'], erasure: 'eraser', eraser: 'eraseSubjectCanvas', retention: { kind: 'permanent', reason: 'kept until deleted; app-builder canvases have their own retention purger' }, references: [{ field: 'ownerSubject.id', target: 'projects:project', onDelete: 'cascade', when: { field: 'ownerSubject.kind', in: ['project'] } }, { field: 'ownerSubject.id', target: 'roster', onDelete: 'keep', when: { field: 'ownerSubject.kind', in: ['agent'] } }],
+  // ADR 1220 P9c — a tenant's canvases as list rows, read off the rows (never
+  // `state`, never a tenant-index marker). The equality field is the row's own
+  // tenant: these lists read the whole tenant, and D3 takes 1 to 3 fields.
+  indexes: [{ name: 'by_tenant', fields: ['tenantId'], projection: [...CANVAS_LIST_PATHS] }],
 });
 
 // ── version history (ADR 0305 Phase E — the CMS ADR 0206 PageVersion pattern) ──
@@ -340,7 +347,7 @@ export async function canvasReadAllowed(
   // User-kind has no membership resolver: its legacy null fall-through means
   // tenant-wide, which is not private ownership. Enforce the canonical actor
   // here so HTTP, listing, tools and sharing all use the same privacy rule.
-  if (canvas.ownerSubject.kind === 'user' && !caller.preAuthorized) return caller.subject === canvas.ownerSubject.id;
+  if (canvas.ownerSubject.kind === 'user' && !caller.preAuthorized) return runActorOwns(caller.subject, canvas.ownerSubject.id);
   return subjectReadAllowed(tenantId, canvas.ownerSubject, caller);
 }
 
@@ -359,7 +366,7 @@ export async function canvasWriteAllowed(
 ): Promise<boolean> {
   if (!(await canvasOrgAllowed(tenantId, canvas, caller, 'write'))) return false;
   if (!canvas.ownerSubject) return true;
-  if (canvas.ownerSubject.kind === 'user' && !caller.preAuthorized) return caller.subject === canvas.ownerSubject.id;
+  if (canvas.ownerSubject.kind === 'user' && !caller.preAuthorized) return runActorOwns(caller.subject, canvas.ownerSubject.id);
   return subjectWriteAllowed(tenantId, canvas.ownerSubject, caller);
 }
 
@@ -383,17 +390,32 @@ export async function getCanvasForCaller(tenantId: string, canvasId: string, cal
 
 /** Light tenant listing for pickers (ADR 0314 — the documents "From a canvas"
  *  picker; ADR 0316 — the canvases browser). Projects each canvas to identity
- *  rows (never `state`), newest first. Callers gate access; the result is
- *  read from the tenant-index MARKER PROJECTION (GC-CV-11) — the full row (incl.
- *  the large `state` blob) is never decoded, so the scan is O(tenant canvas
- *  count) in small identity rows, not O(count × row size). A canvas written
- *  before the projection existed self-heals its marker on first read. */
+ *  rows (never `state`), newest first. Callers gate access. Since ADR 1220 P9c the
+ *  rows come from the declared `by_tenant` index, whose projection is built from
+ *  each canvas row in the statement (on Postgres from the JSONB copy, or from
+ *  `v::jsonb` for a row over the copy cap): the large `state` blob is not returned,
+ *  and no tenant-index marker is read. Two cases read a row whole and project it in
+ *  Node: a value Postgres refuses to cast (a `\u0000` or surrogate escape), and every
+ *  row until the index is ready (the tenant-slice fallback). */
 export interface CanvasListRow { canvasId: string; canvasTypeId: string; name?: string; projectId?: string; orgId?: string; version: number; updatedAt: string }
 function isCanvasListRow(p: Record<string, unknown>): p is CanvasListRow & Record<string, unknown> {
   return typeof p.canvasId === 'string' && typeof p.canvasTypeId === 'string' && typeof p.version === 'number' && typeof p.updatedAt === 'string';
 }
+/** ADR 1220 P9c — every canvas of the tenant as its `by_tenant` projection, read
+ *  off the rows. An absent `ownerSubject` or `orgId` is the row's own: it has none. */
+async function tenantCanvasProjections(tenantId: string): Promise<Array<Record<string, unknown>>> {
+  const out: Array<Record<string, unknown>> = [];
+  let after: string | undefined;
+  do {
+    const page = await canvases.listByIndexProjected('by_tenant', { tenantId, equals: [tenantId], limit: 500, ...(after ? { after } : {}) });
+    out.push(...page.items);
+    after = page.next;
+  } while (after);
+  return out;
+}
+
 export async function listCanvasesForTenant(tenantId: string): Promise<CanvasListRow[]> {
-  const projections = await canvases.listForTenantProjected(tenantId);
+  const projections = await tenantCanvasProjections(tenantId);
   return projections
     .filter(isCanvasListRow)
     .map((p): CanvasListRow => ({ canvasId: p.canvasId, canvasTypeId: p.canvasTypeId, ...(typeof p.name === 'string' ? { name: p.name } : {}), ...(typeof p.projectId === 'string' ? { projectId: p.projectId } : {}), ...(typeof p.orgId === 'string' ? { orgId: p.orgId } : {}), version: p.version, updatedAt: p.updatedAt }))
@@ -401,27 +423,22 @@ export async function listCanvasesForTenant(tenantId: string): Promise<CanvasLis
 }
 
 /** ADR 0839 D2 — the canvases `owner` OWNS in this tenant (its `ownerSubject`, not a
- *  mere `projectId` tag). Tenant-scoped through the index; a marker that predates the
- *  `ownerSubject` key is UNKNOWN, so the full row decides (same rule as the caller list). */
+ *  mere `projectId` tag). Read off the rows through the `by_tenant` index (ADR 1220
+ *  P9c), so the owner is the row's own, never a marker's. */
 export async function listCanvasIdsOwnedBy(tenantId: string, owner: Subject): Promise<string[]> {
   const same = (s: unknown): boolean => {
     const o = s as Subject | null | undefined;
     return !!o && o.kind === owner.kind && o.id === owner.id;
   };
-  const out: string[] = [];
-  for (const p of (await canvases.listForTenantProjected(tenantId)).filter(isCanvasListRow)) {
-    if ('ownerSubject' in p) { if (same(p.ownerSubject)) out.push(p.canvasId); continue; }
-    const row = await canvases.get(p.canvasId);
-    if (row && row.tenantId === tenantId && same(row.ownerSubject)) out.push(p.canvasId);
-  }
-  return out;
+  return (await tenantCanvasProjections(tenantId)).filter(isCanvasListRow)
+    .filter((p) => same(p.ownerSubject)).map((p) => p.canvasId);
 }
 
 /** {@link listCanvasesForTenant} filtered through THE canvas predicate for a
  *  caller — the list a human (or an MCP principal) is shown. Membership is
  *  resolved once per distinct owner. */
 export async function listCanvasesForCaller(tenantId: string, caller: CanvasCaller, opts?: { orgId?: string }): Promise<CanvasListRow[]> {
-  const projections = (await canvases.listForTenantProjected(tenantId)).filter(isCanvasListRow);
+  const projections = (await tenantCanvasProjections(tenantId)).filter(isCanvasListRow);
   const memo = new Map<string, Promise<boolean>>();
   // Memoized per distinct (owner, org), but ALWAYS through canvasReadAllowed —
   // one predicate; a second copy here is exactly how lanes drift apart.
@@ -432,11 +449,9 @@ export async function listCanvasesForCaller(tenantId: string, caller: CanvasCall
     return v;
   };
   const kept = await Promise.all(projections.map(async (p) => {
-    let owner: Subject | null;
-    if ('ownerSubject' in p) owner = (p.ownerSubject as Subject | null) ?? null;
-    else owner = (await canvases.get(p.canvasId))?.ownerSubject ?? null; // stale marker: never assume org-owned
-    // ADR 1160 D2 — every write rewrites the marker, so a marker without the
-    // `orgId` key predates ADR 1160 and its row has no org.
+    // ADR 1220 P9c — read off the row, so an absent owner or org is the row's own:
+    // it has none. (A marker could predate the key; a row cannot.)
+    const owner: Subject | null = (p.ownerSubject as Subject | undefined) ?? null;
     const orgId = typeof p.orgId === 'string' ? p.orgId : undefined;
     // A list in one org (the path org) shows that org's canvases and the
     // tenant-shared ones, never another org's.
@@ -983,6 +998,9 @@ export function assertCanvasStateValid(canvasTypeId: string, state: Json): void 
 const runCanvasRefusal = (code: string, message: string, extra: Record<string, unknown> = {}): Error =>
   Object.assign(new Error(message), { code, ...extra });
 
+/** ONE not-found for the run lane: a missing canvas and a refused one read the same. */
+const canvasNotFound = (canvasId: string): Error => runCanvasRefusal('canvas_not_found', notFoundInRun(`canvas ${canvasId} not found`));
+
 /**
  * ADR 0865 B17 — THE run-lane canvas gate. `ctx.canvas` read/write/create and
  * `ctx.dataIntegration.applyBinding` call it, and nothing in the run lane reaches
@@ -1002,7 +1020,12 @@ const runCanvasRefusal = (code: string, message: string, extra: Record<string, u
  *      configured operator key's run is the tenant's own principal here too;
  *   5. a subject-owned canvas needs a person who may read it
  *      (`canvasReadAllowed`, shared with the editor + chat tools) — refused as
- *      the SAME `canvas_not_found` a missing id answers;
+ *      the SAME `canvas_not_found` a missing id answers. A PERSON's own canvas
+ *      needs that person as the run's ACTOR: the causing member only narrows
+ *      (ADR 0832 D3), so an owner who merely caused the run is refused too, and
+ *      told why (`forbidden`: they know the canvas exists). A run somebody else
+ *      started (`runOwnerActor.ts`) is read by that person, so it gets the
+ *      not-found of a missing canvas, which says why it may be one;
  *   6. ADR 0886 D1 — a WRITE additionally needs `canvasWriteAllowed` (write on
  *      the owner subject, in its own org), `forbidden_scope`.
  */
@@ -1027,11 +1050,19 @@ export async function assertCanvasRunAccess(
       throw new OpenwopError('forbidden_scope', `Missing required scope: ${needed}`, 403, { requiredScope: needed });
     }
   }
+  if (canvas.ownerSubject?.kind === 'user' && canvas.ownerSubject.id === person && !scope.actingUserId && !inRunStartedByOther()) {
+    throw new OpenwopError(
+      'forbidden',
+      'This canvas is private to one person. This run was started on their behalf, for example by another workflow, so it cannot use the canvas. Use it in the workflow that person starts, or share it with a project first.',
+      403,
+      { canvasId: canvas.canvasId, reason: 'private_canvas_needs_its_owner' },
+    );
+  }
   // ADR 1160 D2/D6 — a run with no person (a schedule, a webhook) has no org
   // to be checked in; it keeps the tenant-wide reach it had, said explicitly.
   const runCaller: CanvasCaller = person ? { subject: person } : { orgSystemLane: 'system:run-without-person' };
   if (!(await canvasReadAllowed(scope.tenantId, canvas, runCaller))) {
-    throw runCanvasRefusal('canvas_not_found', `canvas ${canvas.canvasId} not found`);
+    throw canvasNotFound(canvas.canvasId);
   }
   // ADR 0886 D1 — a write needs WRITE on the owner subject (its own org), not
   // the run person's tenant-wide write plus read.
@@ -1053,9 +1084,7 @@ export function createCanvasSurface(scope: BundleScope): CanvasSurface {
 
   async function load(canvasId: string): Promise<Canvas> {
     const c = await canvases.get(canvasId);
-    if (!c || c.tenantId !== tenantId) {
-      throw Object.assign(new Error(`canvas ${canvasId} not found`), { code: 'canvas_not_found' });
-    }
+    if (!c || c.tenantId !== tenantId) throw canvasNotFound(canvasId);
     return c;
   }
 
@@ -1084,7 +1113,7 @@ export function createCanvasSurface(scope: BundleScope): CanvasSurface {
         ...(opts?.expectedVersion !== undefined ? { expectedVersion: opts.expectedVersion } : {}),
         validate: true,
       });
-      if (!out) throw Object.assign(new Error(`canvas ${canvasId} not found`), { code: 'canvas_not_found' });
+      if (!out) throw canvasNotFound(canvasId);
       if (opts?.idempotencyKey) return idemPut(idem(`w:${opts.idempotencyKey}`), out);
       return out;
     },

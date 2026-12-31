@@ -8,7 +8,7 @@
  * clears the list when the workspace changes, so that comparison is a second guard.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { renderHook, cleanup, waitFor } from '@testing-library/react';
+import { act, renderHook, cleanup, waitFor } from '@testing-library/react';
 import type * as CC from '../cmsClient.js';
 import type { Page } from '../cmsClient.js';
 
@@ -17,7 +17,9 @@ vi.mock('../cmsClient.js', async (importOriginal) => {
   const orig = await importOriginal<Record<string, unknown>>();
   return { ...orig, ...api };
 });
-const { useSitePagesForChecks } = await import('../useSitePagesForChecks.js');
+const red = vi.hoisted(() => ({ listRedirects: vi.fn() }));
+vi.mock('../redirectClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), ...red }));
+const { useRedirectsForChecks, useSitePagesForChecks } = await import('../useSitePagesForChecks.js');
 
 const pg = (slug: string): Page => ({ pageId: slug, title: slug, slug, status: 'draft', version: 1, updatedAt: '2026-10-05T00:00:00Z', sections: [] });
 
@@ -34,6 +36,20 @@ describe('PAG-12 — the checklist\'s page list', () => {
     expect(result.current, 'no claim while loading').toBeUndefined();
     await waitFor(() => expect(result.current?.map((p) => p.slug)).toEqual(['a', 'b']));
     expect(api.listPages.mock.calls).toEqual([['o1']]);
+  });
+
+  // Sabotage: answer [] after a failed read → red: `/contact` would be called empty although it is redirected.
+  it('the redirected addresses: only those that work, no answer where the app answers or after a failed read', async () => {
+    const redirects = [{ kind: 'path', fromPath: '/contact' }, { kind: 'path', fromPath: '/soon', problem: 'target_not_live' }, { kind: 'path', fromPath: '/now', problem: 'page_here' }, { kind: 'slug', fromSlug: 'x' }];
+    red.listRedirects.mockResolvedValueOnce({ redirects, site: { hosts: [], own: [] } }).mockResolvedValueOnce({ redirects, site: { hosts: [], own: [], withApp: true } }).mockRejectedValue(new Error('503'));
+    const { result, rerender } = renderHook(({ orgId }) => useRedirectsForChecks(orgId, true), { initialProps: { orgId: 'o1' } });
+    await waitFor(() => expect(result.current).toEqual(['/contact', '/now']));
+    for (const [n, orgId] of [[2, 'the-app'], [3, 'o3']] as const) {
+      rerender({ orgId });
+      await waitFor(() => expect(red.listRedirects).toHaveBeenCalledTimes(n));
+      await act(async () => { await Promise.resolve(); });
+      expect(result.current, orgId).toBeUndefined();
+    }
   });
 
   it('a failed read is no answer, not an empty workspace', async () => {

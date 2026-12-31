@@ -18,13 +18,13 @@ import { safeSpanAttributes, withLlmSpan, PROVIDER_DISPATCH_SPAN } from '../src/
 
 describe('safeSpanAttributes — no-prompt-bytes / no-credential invariant', () => {
   it('keeps allowlisted metadata (prefixed openwop.ai.)', () => {
-    const out = safeSpanAttributes({ provider: 'openai', model: 'gpt-x', inputTokens: 10, outputTokens: 5, cacheHit: true, latencyMs: 120 });
+    const out = safeSpanAttributes({ provider: 'openai', model: 'gpt-x', inputTokens: 10, outputTokens: 5, cachedReadTokens: 4, latencyMs: 120 });
     expect(out).toStrictEqual({
       'openwop.ai.provider': 'openai',
       'openwop.ai.model': 'gpt-x',
       'openwop.ai.inputTokens': 10,
       'openwop.ai.outputTokens': 5,
-      'openwop.ai.cacheHit': true,
+      'openwop.ai.cachedReadTokens': 4,
       'openwop.ai.latencyMs': 120,
     });
   });
@@ -45,6 +45,12 @@ describe('safeSpanAttributes — no-prompt-bytes / no-credential invariant', () 
     expect(serialized).not.toContain('secret');
     expect(serialized).not.toContain('sk-leak');
     expect(serialized).not.toContain('Bearer');
+  });
+
+  // On the wire `cacheHit` means no provider call was made; a dispatch span always made one (ADR 0148 A2).
+  it('drops cacheHit: prefix reuse is reported as cachedReadTokens only', () => {
+    expect(safeSpanAttributes({ provider: 'openai', cachedReadTokens: 900, cacheHit: true }))
+      .toStrictEqual({ 'openwop.ai.provider': 'openai', 'openwop.ai.cachedReadTokens': 900 });
   });
 
   it('drops undefined values', () => {

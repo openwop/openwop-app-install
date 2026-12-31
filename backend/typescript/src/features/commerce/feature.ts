@@ -26,9 +26,9 @@ import { registerCommerceTransactionalTemplates } from './transactionalTemplates
 import { startCommerceReservationSweep } from './reservationSweep.js';
 import { startCatalogIndexSweep } from './catalogIndexSweep.js';
 import { backfillAffiliateLedger } from './affiliate.js';
-import { eraseSubscriptionsForContact, exportCommerceSubscriptions, registerSubscriptionRecurrence, registerProductDeletionCleanup, scrubProductSubCreator } from './subscriptions.js';
+import { stopChargesUnderHold, eraseSubscriptionsForContact, exportCommerceSubscriptions, registerSubscriptionRecurrence, registerProductDeletionCleanup, scrubProductSubCreator } from './subscriptions.js';
 import { onCrmRecordDeleted } from '../../host/crmRecordLifecycle.js';
-import { registerSubjectEraser, subjectEraserRowGuard, SubjectEraserNeedsOperatorError } from '../../host/subjectErasure.js';
+import { registerHeldErasureChargeStop, registerSubjectEraser, subjectEraserRowGuard, SubjectEraserNeedsOperatorError } from '../../host/subjectErasure.js';
 import { registerSubjectExporter } from '../../host/subjectExport.js';
 import { exportCommerceSubject } from './commerceService.js';
 import { deleteSavedPaymentMethodsForContact, anonymizeOrderShippingForContacts, clearOrderSourceForSubject, deleteCartsForUser, catalogIndexGauge } from './commerceService.js';
@@ -124,6 +124,8 @@ export const commerceFeature: BackendFeature = {
       }
       return subscriptions?.atStripe ? { keptOutside: 'stripe' } : undefined;
     });
+    // ADR 1328 D7 — when a legal hold refuses that erasure, the charges stop all the same.
+    registerHeldErasureChargeStop('commerce', stopChargesUnderHold);
     // ADR 0905 D6 — the transactional transport (the brokered spine) is registered by
     // the `email` feature now, which owns it; commerce only sends through the host seam,
     // and registers its own kinds on the host registry.

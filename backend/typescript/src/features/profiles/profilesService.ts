@@ -984,3 +984,10 @@ onWorkflowForked('profiles:profile', async (tenantId, from, to) => {
   }
   return n;
 });
+
+/** ADR 1227 P5 (PRV-7) — the descriptive profiles of this workspace's users,
+ *  through the tenant index with the tenant re-checked on every row. Read only. */
+export async function exportProfiles(tenantId: string): Promise<Profile[]> {
+  if (!tenantId) return [];
+  return (await store.listForTenantIndexed(tenantId)).filter((p) => p.tenantId === tenantId);
+}

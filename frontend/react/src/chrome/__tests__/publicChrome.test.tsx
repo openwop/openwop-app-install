@@ -17,6 +17,9 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { lazy } from 'react';
 import { act, render, screen, cleanup, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
+import { AppFooter } from '../AppFooter.js';
+import { brand } from '../../brand/brand.js';
+import { hydrateBrandSingleton } from '../../brand/applyBrand.js';
 import { publicChromeOverlaps, resolvePublicChrome, type PublicChrome } from '../publicChrome.js';
 
 /** The host's capability-token pages plus adopter-style paths, as probe inputs. */
@@ -137,5 +140,22 @@ describe('PublicLegalRow', () => {
 
   it('never links "Privacy choices" to a policy page that cannot change the choice', async () => {
     expect(await legalHrefs({ privacyHref: '/p/privacy-policy', consentFooter: 'link' })).toEqual(['/p/privacy-policy']);
+  });
+});
+
+// ADR 1107 D4 — red when the app's footer reads the public site's line again, or shows a
+// separator with nothing before it.
+describe('the signed-in app footer', () => {
+  it('shows the app line and never the public site line; a stored empty line clears it', () => {
+    const before = { footerText: brand.footerText, appFooterText: brand.appFooterText };
+    const text = () => { cleanup(); render(<MemoryRouter><AppFooter /></MemoryRouter>); return screen.getByRole('contentinfo').textContent; };
+    try {
+      hydrateBrandSingleton({ footerText: 'Design studio in Portland', appFooterText: '' });
+      expect(text()).toBe('Privacy');
+      hydrateBrandSingleton({ appFooterText: 'Harbor Lane Studio' });
+      expect(text()).toBe('Harbor Lane Studio · Privacy');
+      hydrateBrandSingleton({ appFooterText: '' });
+      expect(text()).toBe('Privacy');
+    } finally { Object.assign(brand, before); }
   });
 });

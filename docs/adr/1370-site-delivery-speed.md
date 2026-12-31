@@ -148,6 +148,24 @@ P1 comes first: ADR 1366 depends on it. Before P3, measure how much of page weig
 | P4 | `assetCacheControl` in `host/assetAccess.ts` | `adr1122-asset-serve-access.test.ts` "ADR 1370 D3" |
 | P5 | `publishing/siteLanguage.ts`, `languageRewrite` in `middleware/customDomain.ts`, canonical, `hreflang` and sitemap per language | `custom-domain-canonical.test.ts` "ADR 1370 D5" |
 
+*Correction (2026-12-25, ADR 1377 item 7):* the by-page table left the analytics summary. Speed by page is its own
+report, `GET /host/openwop-app/analytics/orgs/:orgId/page-speed` (`analytics/pageSpeed.ts`), read when a person asks for
+it, for phones by default. The site sends one message a visit with all its readings instead of one for each. Layout
+movement is the largest burst, as the limits define it, not the total. A page with under 50 readings says so.
+`adr1030-designed-pages.test.ts` holds the weight of rendered customer pages to a budget.
+
+*Correction (2026-12-26, ADR 1377 item 7):* layout movement was sent as 0 by browsers that cannot measure it, so every
+iPhone reported a perfectly still page. It is now sent only where the browser can tell, and nothing is sent from a tab
+that opened in the background. Messages from before this change (one metric each) are left out of the by-page report
+whole, and their layout movement out of the site-wide figure, so nobody waits for old zeros to age out. A page whose visitors could not
+measure one part gets a result from the rest, and the screen names the missing part. Three visits a browser session count
+on a page. The weight budget counts the pictures and fonts a page loads from its own site.
+
+*Correction (2026-12-26, third review):* "could not be measured" is said only when under a tenth of the measured visits
+have a part. With more than that and under 50 readings the result is withheld ("49 of 50 visits needed"), taps included,
+so a page is never "good" beside a part that is still being counted. A part that stays poor even if every missing visit
+were perfect is called poor at once. The stylesheet budget can hold each page design to a limit of its own.
+
 Also: `siteLlmsTxt` serves `/llms.txt` on a customer address (`custom-domain-sitemap-robots.test.ts` case 6). Off a customer address the path stays the docs feature's (`docs-mcp-tools.test.ts`).
 
 *Correction from the review of #7746 (2026-12-25):* `/faq`, `/old` and `/our-team` have the

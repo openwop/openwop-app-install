@@ -1,6 +1,6 @@
 {
   "name": "core.openwop.workflows.funnels",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "kind": "workflow-chain",
   "description": "Funnel chains. Blueprints (ADR 0948 P2): `funnels.blueprint.lead-magnet` drafts a two-step funnel from a confirmed brief through the `funnels.step.optin` and `funnels.step.thankyou` sub-chains (pages drafted and submitted for review; the funnel created as a draft; nothing published); `funnels.blueprint.tripwire` drafts sales → checkout (+bump) → upsell → downsell → thank you through the `funnels.step.{sales,checkout,upsell,downsell,thankyou}` sub-chains, its money steps carrying offers the public viewer sells (ADR 0948 P2c). Optimization (ADR 0294 / Funnel A, Phase 6): read-only analysis over the funnels feature nodes: per-step stats in, a grounded optimization proposal out. Proposals only: publishing, step edits, and experiment starts remain human actions in the Funnels page.",
   "author": "OpenWOP App",
@@ -224,7 +224,7 @@
     },
     {
       "chainId": "funnels.step.optin",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "label": "Funnel step: Opt-in",
       "description": "ADR 0948 P2. One opt-in step of a funnel blueprint: reads the confirmed brief, writes the page copy as schema-checked JSON (one repair on invalid output), composes a DRAFT CMS page whose form section is the caller's chosen form (checked to be one of the org's forms), and submits it for review. Never publishes. Returns the step through the variable bag (`step`).",
       "parameters": {
@@ -290,7 +290,7 @@
           },
           {
             "id": "context",
-            "typeId": "feature.funnels.nodes.offer-context@1.0.0",
+            "typeId": "feature.funnels.nodes.offer-context@1.1.0",
             "name": "Gather what the copy is written from",
             "position": {
               "x": 120,
@@ -406,8 +406,8 @@
             "to": "context.brief"
           },
           {
-            "from": "context.context",
-            "to": "copy.context"
+            "from": "context.prompt",
+            "to": "copy.prompt"
           },
           {
             "from": "copy.data",
@@ -438,7 +438,7 @@
     },
     {
       "chainId": "funnels.step.thankyou",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "label": "Funnel step: Thank you",
       "description": "ADR 0948 P2. The thank-you step of a funnel blueprint: reads the confirmed brief, writes the page copy as schema-checked JSON (one repair on invalid output), drafts the CMS page and submits it for review. Never publishes. Returns the step through the variable bag (`step`).",
       "parameters": {
@@ -486,7 +486,7 @@
           },
           {
             "id": "context",
-            "typeId": "feature.funnels.nodes.offer-context@1.0.0",
+            "typeId": "feature.funnels.nodes.offer-context@1.1.0",
             "name": "Gather what the copy is written from",
             "position": {
               "x": 120,
@@ -598,8 +598,8 @@
             "to": "context.brief"
           },
           {
-            "from": "context.context",
-            "to": "copy.context"
+            "from": "context.prompt",
+            "to": "copy.prompt"
           },
           {
             "from": "copy.data",
@@ -939,7 +939,7 @@
     },
     {
       "chainId": "funnels.step.sales",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "label": "Funnel step: Sales page",
       "description": "ADR 0948 tripwire. The sales step: reads the brief and the product, writes schema-checked copy (one repair on invalid output), drafts the page and submits it for review. Never publishes. Returns the step through the variable bag (`step`).",
       "parameters": {
@@ -1005,7 +1005,7 @@
           },
           {
             "id": "context",
-            "typeId": "feature.funnels.nodes.offer-context@1.0.0",
+            "typeId": "feature.funnels.nodes.offer-context@1.1.0",
             "name": "Gather what the copy is written from",
             "position": {
               "x": 120,
@@ -1123,8 +1123,8 @@
             "to": "context.products"
           },
           {
-            "from": "context.context",
-            "to": "copy.context"
+            "from": "context.prompt",
+            "to": "copy.prompt"
           },
           {
             "from": "copy.data",
@@ -1151,7 +1151,7 @@
     },
     {
       "chainId": "funnels.step.checkout",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "label": "Funnel step: Checkout",
       "description": "ADR 0948 tripwire. The checkout step: copy that reassures at the moment of purchase; the viewer shows the product, the optional order bump and payment from the step's offer (P2c). Drafts and submits the page; never publishes; returns the step with its offer.",
       "parameters": {
@@ -1221,7 +1221,7 @@
           },
           {
             "id": "context",
-            "typeId": "feature.funnels.nodes.offer-context@1.0.0",
+            "typeId": "feature.funnels.nodes.offer-context@1.1.0",
             "name": "Gather what the copy is written from",
             "position": {
               "x": 120,
@@ -1342,8 +1342,8 @@
             "to": "context.products"
           },
           {
-            "from": "context.context",
-            "to": "copy.context"
+            "from": "context.prompt",
+            "to": "copy.prompt"
           },
           {
             "from": "copy.data",
@@ -1370,7 +1370,7 @@
     },
     {
       "chainId": "funnels.step.upsell",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "label": "Funnel step: Upsell",
       "description": "ADR 0948 tripwire. The one-click upsell shown right after purchase: copy for a complementary offer; the viewer adds Yes / No thanks from the step's offer (P2c). Drafts and submits the page; never publishes; returns the step with its offer.",
       "parameters": {
@@ -1436,7 +1436,7 @@
           },
           {
             "id": "context",
-            "typeId": "feature.funnels.nodes.offer-context@1.0.0",
+            "typeId": "feature.funnels.nodes.offer-context@1.1.0",
             "name": "Gather what the copy is written from",
             "position": {
               "x": 120,
@@ -1555,8 +1555,8 @@
             "to": "context.products"
           },
           {
-            "from": "context.context",
-            "to": "copy.context"
+            "from": "context.prompt",
+            "to": "copy.prompt"
           },
           {
             "from": "copy.data",
@@ -1583,7 +1583,7 @@
     },
     {
       "chainId": "funnels.step.downsell",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "label": "Funnel step: Downsell",
       "description": "ADR 0948 tripwire. The downsell shown when the upsell is declined: a lighter alternative; the viewer adds Yes / No thanks from the step's offer (P2c). Drafts and submits the page; never publishes; returns the step with its offer.",
       "parameters": {
@@ -1649,7 +1649,7 @@
           },
           {
             "id": "context",
-            "typeId": "feature.funnels.nodes.offer-context@1.0.0",
+            "typeId": "feature.funnels.nodes.offer-context@1.1.0",
             "name": "Gather what the copy is written from",
             "position": {
               "x": 120,
@@ -1768,8 +1768,8 @@
             "to": "context.products"
           },
           {
-            "from": "context.context",
-            "to": "copy.context"
+            "from": "context.prompt",
+            "to": "copy.prompt"
           },
           {
             "from": "copy.data",

@@ -7,6 +7,8 @@
  * @see docs/adr/0959-agency-playbooks-and-governed-rollout.md
  */
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportCampaignPlaybooksData } from './exportData.js';
 import { registerRunStartContributor } from '../../host/runStartContext.js';
 import { registerCampaignPlaybooksRoutes, CAMPAIGN_PLAYBOOKS_TOGGLE } from './routes.js';
 import { registerCampaignPlaybooksErasure } from './erasure.js';
@@ -20,6 +22,7 @@ export const campaignPlaybooksFeature: BackendFeature = {
   // campaign-orchestration is not (nothing in P0 calls it), so it is a recommendation.
   dependsOn: ['campaign-ops'],
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('campaign-playbooks', exportCampaignPlaybooksData); // ADR 1227 P5
     registerCampaignPlaybooksErasure();
     registerRunStartContributor(playbookRunStampContributor);
     registerPlaybookRolloutApproval(); // ADR 0959 D7 — the `playbook-rollout` decide handler

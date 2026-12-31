@@ -660,3 +660,10 @@ export async function connectorSettingsEditedBy(tenantId: string, forms: Readonl
     .filter((r) => r.tenantId === tenantId && r.updatedBy !== undefined && forms.has(r.updatedBy))
     .map((r) => ({ orgId: r.orgId, platform: r.platform, syncScope: r.syncScope, adAccountIds: [...r.adAccountIds], updatedAt: r.updatedAt }));
 }
+
+/** ADR 1227 P5 (PRV-7) — each org's ad platform sync settings, through the tenant
+ *  index with the tenant re-checked on every row. Read only. */
+export async function exportConnectorSettings(tenantId: string): Promise<ConnectorSettings[]> {
+  if (!tenantId) return [];
+  return (await connectorSettings.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId);
+}

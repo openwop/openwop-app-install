@@ -3,7 +3,7 @@
  *
  * Covers the four UI cadence presets (parsed field sets AND next fire), the union
  * day rule, step/range/list tokens, timezone-aware evaluation, and
- * malformed-expression rejection.
+ * malformed-expression rejection, and the two daylight-saving days.
  *
  * Tracker TST-CQF-3 (w68). Sabotage-witnessed: red when the union rule becomes
  * AND, when dow 7 is not folded to 0, when the first candidate is not strictly
@@ -15,7 +15,7 @@
  * late) reddened both, and 'hourly fires at the top of the next hour' remains.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { parseCron, computeNextFire } from '../src/host/cronSchedule.js';
 
 /** Render an epoch-ms instant to a UTC ISO minute string for stable asserts. */
@@ -119,5 +119,52 @@ describe('computeNextFire — timezone', () => {
   it('the same expression in UTC fires at 09:00Z', () => {
     const after = Date.parse('2026-06-02T05:00:00Z');
     expect(iso(computeNextFire('0 9 * * *', after, 'UTC'))).toBe('2026-06-02T09:00:00.000Z');
+  });
+
+  /** The next `count` fires after `from`, each searched from the one before. */
+  const fires = (cron: string, from: string, zone: string, count: number): Array<string | null> => {
+    const out: Array<string | null> = [];
+    let at: number | null = Date.parse(from);
+    for (let i = 0; i < count && at !== null; i++) { at = computeNextFire(cron, at, zone); out.push(iso(at)?.slice(0, 16) ?? null); }
+    return out;
+  };
+
+  it.each([
+    ['New York', '0 2 * * 0', '2027-03-13T12:00:00Z', 'America/New_York', ['2027-03-14T07:00', '2027-03-21T06:00']], // 03:00, then 02:00
+    ['London', '30 1 * * *', '2027-03-27T12:00:00Z', 'Europe/London', ['2027-03-28T01:30', '2027-03-29T00:30']], // 02:30, then 01:30
+    ['Lord Howe', '15 2 * * *', '2026-10-03T00:00:00Z', 'Australia/Lord_Howe', ['2026-10-03T15:45', '2026-10-04T15:15']], // 02:45, then 02:15
+    ['two times that land together fire once', '0 2,3 * * *', '2027-03-13T12:00:00Z', 'America/New_York', ['2027-03-14T07:00', '2027-03-15T06:00', '2027-03-15T07:00']],
+  ])('a fixed time the clocks skip moves forward, that day: %s', (_where, cron, from, zone, want) => {
+    expect(fires(cron, from, zone, want.length)).toEqual(want);
+  });
+
+  it.each([
+    ['New York', '0 1 1 * *', '2026-10-31T12:00:00Z', 'America/New_York', ['2026-11-01T05:00', '2026-12-01T06:00']],
+    ['London', '30 1 * * *', '2026-10-24T12:00:00Z', 'Europe/London', ['2026-10-25T00:30', '2026-10-26T01:30']],
+    ['Lord Howe', '45 1 * * *', '2026-04-04T00:00:00Z', 'Australia/Lord_Howe', ['2026-04-04T14:45', '2026-04-05T15:15']],
+  ])('a fixed time the clocks repeat fires the first time only: %s', (_where, cron, from, zone, want) => {
+    expect(fires(cron, from, zone, want.length)).toEqual(want);
+  });
+
+  it('a list of every minute and hour reads the zone per day, not per time (one job must not hold up the host)', () => {
+    const list = (n: number): string => Array.from({ length: n }, (_, i) => i).join(',');
+    const every = `${list(60)} ${list(24)} * * *`;
+    const read = vi.spyOn(Intl.DateTimeFormat.prototype, 'formatToParts');
+    try {
+      // An ordinary day, then the spring and the autumn change.
+      for (const [from, want] of [['2026-06-02T05:00:00Z', '2026-06-02T05:01'], ['2027-03-14T06:59:00Z', '2027-03-14T07:00'], ['2026-11-01T05:59:00Z', '2026-11-01T07:00']] as const) {
+        read.mockClear();
+        expect(fires(every, from, 'America/New_York', 1)).toEqual([want]);
+        expect(read.mock.calls.length, from).toBeGreaterThan(0);
+        expect(read.mock.calls.length, from).toBeLessThan(100);
+      }
+    } finally { read.mockRestore(); }
+  });
+
+  it('a wildcard, step or range in the hour keeps running every real hour', () => {
+    for (const cron of ['0 * * * *', '0 */1 * * *', '0 0-23 * * *']) {
+      expect(fires(cron, '2026-11-01T04:30:00Z', 'America/New_York', 3), cron).toEqual(['2026-11-01T05:00', '2026-11-01T06:00', '2026-11-01T07:00']);
+      expect(fires(cron, '2027-03-14T05:30:00Z', 'America/New_York', 3), cron).toEqual(['2027-03-14T06:00', '2027-03-14T07:00', '2027-03-14T08:00']);
+    }
   });
 });

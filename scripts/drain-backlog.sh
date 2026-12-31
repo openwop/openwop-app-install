@@ -202,7 +202,12 @@ main_health() {
   hl="$HEALTH_DIR/$name-${MAIN_SHA:0:12}-$STAMP.log"
   say "$name: checking bare main ${MAIN_SHA:0:9} on the quick checks before any train"
   # Same env hygiene as a train: the check must not inherit the drain's own settings.
-  env -u OPENWOP_RELEASE_SCHEDULE -u GOOGLE_API_KEY bash "$HEAVY" "drain:$name:main-health" -- \
+  # It queues as a TRAIN, not as `health` (the last class): it is the first step of
+  # this repo's next train and runs in about 2 minutes. MEASURED 2026-12-28: as
+  # `health` it waited 42 min to 1 h 36 m behind agent and pre-pr jobs before four
+  # passes, and once gave up after 4 h, so that pass trained nothing.
+  env -u OPENWOP_RELEASE_SCHEDULE -u GOOGLE_API_KEY OPENWOP_HEAVY_CLASS=train \
+    bash "$HEAVY" "drain:$name:main-health" -- \
     bash "$ROOT/scripts/drain-main-health.sh" "$dir" "$MAIN_SHA" "$hl" >>"$LOG" 2>&1
   hrc=$?
   MAIN_LOG="$hl"
@@ -587,7 +592,11 @@ while IFS='=' read -r name dir; do
     bash "$ROOT/scripts/bus-queue.sh" --reason "gating $name: $prs" >/dev/null 2>&1 || true
     if [ "$DRY" -eq 1 ]; then say "$name: dry-run, stopping"; break; fi
     trains=$((trains+1)); repo_trains=$((repo_trains+1))
-    tl="$LOG_DIR/drain-$STAMP-$name-$trains.log"
+    # Numbered across the whole loop, not per pass: $STAMP is the loop's start and
+    # $trains restarts at 0 every pass, so a per-pass number made each pass overwrite
+    # the last pass's train log (2026-12-28: the 16:09Z train's red log was gone by 17:07Z).
+    LOOP_TRAINS=$(( ${LOOP_TRAINS:-0} + 1 ))
+    tl="$LOG_DIR/drain-$STAMP-$name-$LOOP_TRAINS.log"
     # shellcheck disable=SC2086
     # decktalk's e2e pixel snapshots cannot render stably on this Mac (never-merge
     # note, 2026-11-29): its gates run without the e2e lane, DISCLOSED in the log
@@ -602,10 +611,39 @@ while IFS='=' read -r name dir; do
     # it, but other drained repos may still carry that test, so it stays unset.
     # GOOGLE_API_KEY: the ai-replay-safety tests refuse it.
     # The PIN_CHECK wrapper re-reads each risky PR's head inside the slot (see above).
-    env -u OPENWOP_RELEASE_SCHEDULE -u GOOGLE_API_KEY $e2e_env DRAIN_PINS="$PINS" OPENWOP_TRAIN_EXPECT_HEADS="$HEADS" \
-      DRAIN_PAUSE_DIR="$PAUSE_DIR" DRAIN_REPO_NAME="$name" bash "$HEAVY" "drain:$name" -- \
-      bash -c "$PIN_CHECK" drain-pin-check bash scripts/merge-train.sh $prs > "$tl" 2>&1
+    # The remote gate VM (ADR 0863 D9 P6) is turned on per drained repo, by name, in
+    # OPENWOP_DRAIN_REMOTE_GATE (space or comma list, e.g. in release.env), never by a
+    # machine-wide OPENWOP_REMOTE_GATE=1: the VM is provisioned for one repo's gate.
+    remote=0
+    case " ${OPENWOP_DRAIN_REMOTE_GATE:+${OPENWOP_DRAIN_REMOTE_GATE//,/ }} " in *" $name "*) remote=1 ;; esac
+    # launch_train <remote 0|1> [VAR=value...]: extra env for this one run.
+    # A train that gates on the remote VM first does NOT hold the Mac's heavy slot:
+    # merge-train.sh takes it only for its installs and a local gate (deps_slot,
+    # and `npm run ci` re-execs under heavy.sh), so another repo's gate runs here
+    # while the VM gates this one. A local train holds the slot throughout, as before.
+    launch_train() {
+      local r="$1"; shift
+      local slot=(bash "$HEAVY" "drain:$name" --)
+      [ "$r" = 1 ] && slot=()
+      env -u OPENWOP_RELEASE_SCHEDULE -u GOOGLE_API_KEY $e2e_env DRAIN_PINS="$PINS" OPENWOP_TRAIN_EXPECT_HEADS="$HEADS" \
+        DRAIN_PAUSE_DIR="$PAUSE_DIR" DRAIN_REPO_NAME="$name" OPENWOP_REMOTE_GATE="$r" "$@" ${slot[@]+"${slot[@]}"} \
+        bash -c "$PIN_CHECK" drain-pin-check bash scripts/merge-train.sh $prs
+    }
+    launch_train "$remote" > "$tl" 2>&1
     rc=$?
+    # ADR 0863 D9 P6: a red on the remote gate VM is final and never bisects, so a
+    # red batch of several PRs names every PR and the check below would read it as
+    # "the machine or main" and re-select the same batch next pass, for ever.
+    # merge-train.sh's own advice is to re-run it locally, where it bisects: do that
+    # once, now, and judge the train by the local run. A one-PR batch needs no
+    # bisect: its remote red names its culprit and is parked as usual.
+    if [ "$rc" -ne 0 ] && [ "$remote" = 1 ] && grep -q 'RED on the remote gate' "$tl" 2>/dev/null \
+       && [ "$(printf '%s\n' $prs | grep -c .)" -gt 1 ]; then
+      rtl="${tl%.log}-local.log"
+      say "$name: RED on the remote gate VM, which does not bisect — re-running the same train locally to find the culprit (remote log $tl)"
+      launch_train 0 > "$rtl" 2>&1
+      rc=$?; tl="$rtl"
+    fi
     if [ "$rc" -eq 10 ] && grep -qE '^drain-pause:' "$tl"; then
       say "drain: $(grep -E '^drain-pause:' "$tl" | head -1 | sed 's/^drain-pause: //') — written while the train waited for the slot; it did not start"
       break

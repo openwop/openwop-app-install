@@ -10,19 +10,21 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { act, render, screen } from '@testing-library/react';
 import i18n from '../../../i18n/index.js';
-import type { AdMapReport, ReconciliationReport } from '../campaignIntelClient.js';
+import type { AdMapReport, CampaignDealRow, CampaignRevenueReport, DealCredit, ReconciliationReport } from '../campaignIntelClient.js';
 
 const getReconciliation = vi.fn();
 const getAdMap = vi.fn();
+const getCampaignRevenue = vi.fn();
 const getOverview = vi.fn();
 vi.mock('../../dashboard/useDashboardOrg.js', () => ({ useDashboardOrg: () => ({ orgId: 'o1', loading: false, error: false }) }));
 vi.mock('../campaignIntelClient.js', async (orig) => {
   const actual = await orig<Record<string, unknown>>();
-  return { ...actual, getReconciliation: (...a: unknown[]) => getReconciliation(...a), getAdMap: (...a: unknown[]) => getAdMap(...a), getOverview: (...a: unknown[]) => getOverview(...a) };
+  return { ...actual, getReconciliation: (...a: unknown[]) => getReconciliation(...a), getAdMap: (...a: unknown[]) => getAdMap(...a), getCampaignRevenue: (...a: unknown[]) => getCampaignRevenue(...a), getOverview: (...a: unknown[]) => getOverview(...a) };
 });
 
 import { ReconciliationSection } from '../ReconciliationSection.js';
 import { AdMapSection } from '../AdMapSection.js';
+import { CampaignRevenueSection } from '../CampaignRevenueSection.js';
 import CampaignKpisTile from '../tiles/CampaignKpisTile.js';
 import { formatDate, formatNumber } from '../../../i18n/format.js';
 import { FeatureDisabledError } from '../campaignIntelClient.js';
@@ -50,7 +52,7 @@ const admap: AdMapReport = {
   }],
 };
 
-beforeEach(() => { getReconciliation.mockReset(); getAdMap.mockReset(); getOverview.mockReset(); });
+beforeEach(() => { getReconciliation.mockReset(); getAdMap.mockReset(); getCampaignRevenue.mockReset(); getOverview.mockReset(); });
 
 describe('ReconciliationSection', () => {
   it('shows the sustained-inflation flag and the overlap line', async () => {
@@ -74,6 +76,46 @@ describe('ReconciliationSection', () => {
     getReconciliation.mockRejectedValueOnce(new Error('boom'));
     render(<ReconciliationSection orgId="o2" />);
     expect(await screen.findByText('Could not load the platform-claims comparison.')).toBeTruthy();
+  });
+});
+
+describe('CampaignRevenueSection (ADR 1296)', () => {
+  const none: DealCredit = { deals: 0, amounts: [], withoutAmount: 0 };
+  const row = (o: Partial<CampaignDealRow>): CampaignDealRow => ({ campaignId: null, name: null, won: none, open: none, lost: { ...none, reasons: [] }, ...o });
+  const report = (deals: CampaignRevenueReport['deals']): CampaignRevenueReport => ({ model: 'first_touch', lookbackDays: 30, computedAt: '2026-12-22T00:00:00Z', deals });
+  const coverage = { deals: 6, credited: 4, noContact: 1, noTouch: 1, fromOrders: 2 };
+
+  it('names the model, keeps currencies apart, and reads a missing amount as Not reported', async () => {
+    getCampaignRevenue.mockResolvedValue(report({ status: 'ok', coverage, unmapped: row({ open: { deals: 1, amounts: [], withoutAmount: 1 } }), rows: [
+      row({ campaignId: 'c1', name: 'Spring', won: { deals: 3, amounts: [{ currency: 'EUR', minor: 5000 }, { currency: 'JPY', minor: 700 }], withoutAmount: 1 }, lost: { deals: 2, amounts: [], withoutAmount: 2, reasons: [{ reason: 'price', deals: 1 }, { reason: null, deals: 1 }] } }),
+      row({ campaignId: 'c2', name: 'Quiet' }),
+    ] }));
+    render(<CampaignRevenueSection orgId="o1" />);
+    const spring = (await screen.findByText('Spring')).closest('tr')!;
+    expect(spring.textContent).toContain('€50.00 · ¥700');
+    expect(spring.textContent).toContain(i18n.t('campaign-intel:revenueWithoutAmount', { value: '1' }));
+    expect(spring.textContent).toContain('Price 1 · Not recorded 1');
+    const unmapped = screen.getByText(i18n.t('campaign-intel:modelUnmapped')).closest('tr')!;
+    expect(unmapped.textContent).toContain(i18n.t('campaign-intel:notReported'));
+    expect(screen.queryByText('Quiet')).toBeNull(); // no deals: nothing to show
+    expect(screen.getByText(/Model: First touch/).textContent).toContain('Only deals you are allowed to see are counted.');
+    expect(screen.getByText(/Credited deals: 4 of 6/)).toBeTruthy();
+  });
+
+  it('says CRM is off, says nothing is credited yet, and shows a failed read', async () => {
+    getCampaignRevenue.mockResolvedValue(report({ status: 'unavailable', reason: 'feature_off' }));
+    const { rerender } = render(<CampaignRevenueSection orgId="o1" />);
+    expect(await screen.findByText(i18n.t('campaign-intel:revenueCrmOff'))).toBeTruthy();
+    getCampaignRevenue.mockResolvedValue(report({ status: 'unavailable', reason: 'no_viewer' }));
+    rerender(<CampaignRevenueSection orgId="o4" />);
+    expect(await screen.findByText(i18n.t('campaign-intel:revenueNoViewer'))).toBeTruthy();
+    getCampaignRevenue.mockResolvedValue(report({ status: 'ok', coverage, rows: [], unmapped: row({}) }));
+    rerender(<CampaignRevenueSection orgId="o2" />);
+    expect(await screen.findByText(i18n.t('campaign-intel:revenueEmpty'))).toBeTruthy();
+    getCampaignRevenue.mockRejectedValue(new Error('raw server text'));
+    rerender(<CampaignRevenueSection orgId="o3" />);
+    expect((await screen.findAllByText(i18n.t('campaign-intel:revenueLoadFailed'))).length).toBeGreaterThan(0);
+    expect(screen.queryByText('raw server text')).toBeNull();
   });
 });
 

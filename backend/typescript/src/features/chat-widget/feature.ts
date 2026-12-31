@@ -22,7 +22,9 @@ import { registerChatWidgetRoutes } from './routes.js';
 import { registerChatWidgetPublicGateway } from './publicGateway.js';
 import { presentationEnabled } from '../../host/hostProfile.js';
 import { onRosterMemberDeleted } from '../../host/rosterLifecycle.js';
-import { disableWidgetsForDeletedAgent, purgeTenantWidgetTokens } from './widgetService.js';
+import { disableWidgetsForDeletedAgent, purgeTenantWidgetTokens, exportChatWidgetConfigs } from './widgetService.js';
+import { exportChatWidgetThreads } from './visitorThreads.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { registerAnonSurfaceWriteGate } from '../../host/anonymousActor.js';
 import { registerTenantPurgeHook } from '../../host/hostExtPersistence.js';
 import { declarePurgeHook } from '../../host/dataCatalog.js';
@@ -46,6 +48,7 @@ export const chatWidgetFeature: BackendFeature = {
   // correction note. The gate here unmounts the browser surface, the part that matters.)
   registerRoutes: (deps) => {
     registerChatWidgetRoutes(deps);
+    registerFeatureDataExporter('chat-widget', async (tenantId) => ({ ...await exportChatWidgetConfigs(tenantId), ...await exportChatWidgetThreads(tenantId) })); // ADR 1227 P5
     if (presentationEnabled('chatWidget')) registerChatWidgetPublicGateway(deps);
     // ADR 0469 A4 — the deferred-execution handler for a HELD anon write. Registered
     // unconditionally (not behind the presentation gate): an approval created while the

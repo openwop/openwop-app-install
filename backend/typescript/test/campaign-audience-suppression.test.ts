@@ -17,16 +17,19 @@
  * compare; treat 'suppressed' as clear / skip the consent check / hash a different input
  * in `buildAudienceUpload`; start `syncAudience` approved, re-mint the approval while
  * pending, or ignore the 'disabled' policy.
+ * An opt-out outlives a hold: return a held row unchanged on an unsubscribe; drop the carried
+ * opt-out when a new reason lands; let a manual hold replace a bounce or a complaint; delete
+ * the row on a plain release; or lift the whole held row in `removeSuppressionIf`.
  * Double guard (honest ceiling): the counter DECREMENT on remove is masked by the
  * boundary scan-verify (`reconcileCount`) — a stale-high counter never refuses, by design.
  */
 
 import { createHash } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { openStorage } from '../src/storage/index.js';
 import type { Storage } from '../src/storage/storage.js';
 import { __hostExtStorage, __resetHostExtPersistence, initHostExtPersistence } from '../src/host/hostExtPersistence.js';
-import { addSuppression, isSuppressed, removeSuppression, listSuppressions, __clearSuppressions } from '../src/features/crm/suppressionService.js';
+import { addSuppression, isSuppressed, removeSuppression, removeSuppressionIf, suppressionCheck, listSuppressions, __clearSuppressions, type SuppressionEntry } from '../src/features/crm/suppressionService.js';
 import { buildAudienceUpload } from '../src/features/campaign-connectors/audienceService.js';
 import { createSegment } from '../src/features/crm/segmentsService.js';
 import { createContact } from '../src/features/crm/contactsService.js';
@@ -70,6 +73,122 @@ describe('ADR 0217 — suppression service', () => {
     await addSuppression(T, 'hold@example.com', 'manual', 'test');
     expect(await removeSuppression(T, 'hold@example.com')).toBe(true);
     expect((await listSuppressions(T)).map((s) => s.email)).toEqual(['bounce@example.com']);
+  });
+
+  describe('an opt-out outlives a hold', () => {
+    const O = 'user:optout-hold';
+    const rowOf = async (address: string): Promise<SuppressionEntry | undefined> => (await listSuppressions(O)).find((s) => s.address === address);
+    const email = (address: string, purpose: 'marketing' | 'transactional') => suppressionCheck(O, { channel: 'email', address, purpose });
+
+    it('hold, then unsubscribe: both are on the row, and lifting the hold leaves the unsubscribe', async () => {
+      await addSuppression(O, 'held@x.com', 'manual', 'user:admin', 'dispute');
+      await addSuppression(O, 'held@x.com', 'unsubscribed', 'contact:c1', 'campaign:1');
+      expect(await rowOf('held@x.com')).toMatchObject({ reason: 'manual', actor: 'user:admin', note: 'dispute', unsubscribedBy: 'contact:c1', unsubscribedNote: 'campaign:1', unsubscribedAt: expect.any(String) });
+      expect(await email('held@x.com', 'transactional'), 'the hold still stops service mail').toBe('suppressed');
+
+      expect(await removeSuppression(O, 'held@x.com')).toBe(true);
+      const left = await rowOf('held@x.com');
+      expect(left).toMatchObject({ reason: 'unsubscribed', actor: 'contact:c1', note: 'campaign:1' });
+      expect(left?.unsubscribedAt, 'an unsubscribed row says it once').toBeUndefined();
+      expect(await email('held@x.com', 'marketing')).toBe('suppressed');
+      expect(await email('held@x.com', 'transactional'), 'the hold is gone').toBe('clear');
+      await expect(removeSuppression(O, 'held@x.com'), 'a second release is not a way round').rejects.toThrowError(/re-opting in/);
+    });
+
+    it('unsubscribe, then hold: the date and actor of the unsubscribe survive the hold and its release', async () => {
+      const no = await addSuppression(O, 'left@x.com', 'unsubscribed', 'contact:c2', 'campaign:2');
+      await addSuppression(O, 'left@x.com', 'manual', 'user:admin');
+      await addSuppression(O, 'left@x.com', 'manual', 'user:other', 'again');
+      expect(await rowOf('left@x.com')).toMatchObject({ reason: 'manual', actor: 'user:other', unsubscribedAt: no.at, unsubscribedBy: 'contact:c2' });
+      expect(await removeSuppression(O, 'left@x.com')).toBe(true);
+      expect(await rowOf('left@x.com')).toMatchObject({ reason: 'unsubscribed', at: no.at, actor: 'contact:c2', note: 'campaign:2' });
+    });
+
+    it.each(['bounced', 'complaint'] as const)('a manual hold never replaces a %s row, so a plain release cannot clear it', async (reason) => {
+      const address = `${reason}-kept@x.com`;
+      await addSuppression(O, address, reason, 'webhook:test', 'provider');
+      await addSuppression(O, address, 'manual', 'user:admin', 'mine');
+      expect(await rowOf(address)).toMatchObject({ reason, actor: 'webhook:test', note: 'provider' });
+      await expect(removeSuppression(O, address)).rejects.toThrowError(/re-opting in/);
+    });
+
+    it.each(['bounced', 'complaint', 'manual'] as const)('a forced release of a %s row leaves the opt-out; removing that takes a second one', async (reason) => {
+      const address = `${reason}-gone@x.com`;
+      const no = await addSuppression(O, address, 'unsubscribed', 'contact:c3', 'campaign:3');
+      await addSuppression(O, address, reason, 'webhook:test', 'provider');
+      expect(await rowOf(address)).toMatchObject({ reason, unsubscribedBy: 'contact:c3' });
+      expect(await removeSuppression(O, address, { force: true, shown: reason })).toBe(true);
+      // The same request again, or one from a page loaded before: the row now says something else.
+      await expect(removeSuppression(O, address, { force: true, shown: reason })).rejects.toMatchObject({ httpStatus: 409, details: { reason: 'suppression_changed', current: 'unsubscribed' } });
+      expect(await rowOf(address)).toMatchObject({ reason: 'unsubscribed', at: no.at, actor: 'contact:c3', note: 'campaign:3' });
+      expect(await email(address, 'marketing')).toBe('suppressed');
+      expect(await removeSuppression(O, address, { force: true, shown: 'unsubscribed' })).toBe(true);
+      expect(await rowOf(address)).toBeUndefined();
+    });
+
+    it('a forced release checks the reason it was shown on every try, and must name one', async () => {
+      const address = 'force-race@x.com';
+      await addSuppression(O, address, 'bounced', 'webhook:test');
+      await expect(removeSuppression(O, address, { force: true })).rejects.toMatchObject({ httpStatus: 400, details: { field: 'reason' } });
+      const s = storageOrThrow();
+      const cad = s.kvCompareAndDelete.bind(s);
+      let raced = false;
+      // Another operator's release, then the person's own unsubscribe, land after the first read.
+      const spy = vi.spyOn(s, 'kvCompareAndDelete').mockImplementation(async (k, ...rest) => {
+        if (!raced && k.endsWith(address)) {
+          raced = true;
+          await removeSuppression(O, address, { force: true, shown: 'bounced' });
+          await addSuppression(O, address, 'unsubscribed', 'contact:c5');
+        }
+        return cad(k, ...rest);
+      });
+      try { await expect(removeSuppression(O, address, { force: true, shown: 'bounced' })).rejects.toMatchObject({ httpStatus: 409 }); } finally { spy.mockRestore(); }
+      expect(raced).toBe(true);
+      expect(await rowOf(address)).toMatchObject({ reason: 'unsubscribed', actor: 'contact:c5' });
+    });
+
+    it('a forced release of a bounce nobody opted out under deletes it', async () => {
+      await addSuppression(O, 'only-bounced@x.com', 'bounced', 'webhook:test');
+      expect(await removeSuppression(O, 'only-bounced@x.com', { force: true, shown: 'bounced' })).toBe(true);
+      expect(await rowOf('only-bounced@x.com')).toBeUndefined();
+    });
+
+    it('a hold nobody opted out under is deleted when lifted, as before (rows without the new fields too)', async () => {
+      await addSuppression(O, 'plain@x.com', 'manual', 'user:admin');
+      expect(await removeSuppression(O, 'plain@x.com')).toBe(true);
+      expect(await rowOf('plain@x.com')).toBeUndefined();
+    });
+
+    it('a client-scoped SMS hold keeps the STOP under it, and a START lifts the STOP but not the hold', async () => {
+      const scope = { channel: 'sms' as const, senderOrgId: 'client-a' };
+      const n = '+15550107001';
+      await addSuppression(O, n, 'manual', 'user:admin', undefined, scope);
+      await addSuppression(O, n, 'unsubscribed', 'sms:stop', 'stop:client-a', scope);
+      const isStop = (r: SuppressionEntry): boolean => r.reason === 'unsubscribed' && r.actor === 'sms:stop';
+      expect(await removeSuppressionIf(O, n, scope, isStop)).toBe(true);
+      const row = await rowOf(n);
+      expect(row).toMatchObject({ reason: 'manual', senderOrgId: 'client-a' });
+      expect(row?.unsubscribedAt).toBeUndefined();
+      await addSuppression(O, n, 'unsubscribed', 'sms:stop', 'stop:client-a', scope);
+      expect(await removeSuppression(O, n, scope)).toBe(true);
+      expect(await rowOf(n)).toMatchObject({ reason: 'unsubscribed', senderOrgId: 'client-a', channel: 'sms' });
+    });
+
+    it('an unsubscribe that lands while the hold is being lifted is not deleted with it', async () => {
+      await addSuppression(O, 'race@x.com', 'manual', 'user:admin');
+      const s = storageOrThrow();
+      const key = `hostext:crm:suppression:${O}::race@x.com`;
+      const get = s.kvGet.bind(s);
+      let raced = false;
+      const spy = vi.spyOn(s, 'kvGet').mockImplementation(async (k) => {
+        const seen = await get(k);
+        if (!raced && k === key) { raced = true; await addSuppression(O, 'race@x.com', 'unsubscribed', 'contact:c4'); }
+        return seen;
+      });
+      try { expect(await removeSuppression(O, 'race@x.com')).toBe(true); } finally { spy.mockRestore(); }
+      expect(raced).toBe(true);
+      expect(await rowOf('race@x.com')).toMatchObject({ reason: 'unsubscribed', actor: 'contact:c4' });
+    });
   });
 
   // SUPP-1 — the fast per-tenant counter enforces the cap without a per-insert

@@ -93,7 +93,8 @@ export function resolveDeclaredInputs(
  * same shape a deferred `node.inputs` entry carries (issue #5897). This resolves a
  * top-level config value of exactly that shape from the bag, and DROPS the key when
  * the bag holds no value, so an unset `provider`/`model` falls through to the ADR
- * 0903 run default instead of reaching the node as a descriptor object.
+ * 0903 run default instead of reaching the node as a descriptor object. A key the node's
+ * manifest lists in `x-keepUnsetConfig` becomes `null` instead, so the node can refuse it.
  *
  * Replay-safe for the same reason inputs are: the bag is seeded once at run
  * creation and a `:fork` copies the source's recorded variables verbatim, so the
@@ -106,6 +107,7 @@ export function resolveDeclaredInputs(
 export function resolveNodeConfig(
   config: Record<string, unknown> | undefined,
   variableBag: Readonly<Record<string, unknown>> | null | undefined,
+  keepUnset?: readonly string[],
 ): Record<string, unknown> {
   const base = config ?? {};
   let out: Record<string, unknown> | undefined;
@@ -114,8 +116,9 @@ export function resolveNodeConfig(
     if (name === undefined) continue;
     out ??= { ...base };
     const bound = variableBag?.[name];
-    if (bound === undefined) delete out[key];
-    else out[key] = bound;
+    if (bound !== undefined) out[key] = bound;
+    else if (keepUnset?.includes(key)) out[key] = null;
+    else delete out[key];
   }
   const resolved = out ?? base;
   return hasInputTokens(resolved) ? interpolateRunInputs(resolved, variableBag) : resolved;

@@ -126,3 +126,25 @@ must call the same limit check.
 - A workflow node could mark its campaign as sample data to avoid the limit. That is closed.
 - **An archived client or campaign does not count**, because nothing else frees a slot. Making one active again is checked like
   a new one. This is the default until the owner answers question 8.
+
+## Corrections from building P2, contacts (2026-12-27)
+
+D1 for contacts is built. **D2 (counts on the billing page, notices at 80% and 100%) is not**, and stays open in P2.
+
+- The check is asked at the doors: the member's create route, the workflow surface and the import. `createContact` never asks, because
+  forms, chat, bookings and checkout use it too. A new way for a member to add contacts, such as the pull in ADR 1333, must call
+  `assertContactRoom` itself.
+- Every workflow run meets the limit, including one that no person started (matrix row 3). A step repeated at the same id gets its
+  contact back and is not refused.
+- An import counts what it would **create**: skipped duplicates and rows with errors take no room. To know that before the first write it
+  goes through the preview pass first, only when the plan has a limit. A dry run is not refused; it answers `planLimit` with `fits`.
+- All of a workspace's contacts count, across its clients. Merged and sample contacts do not. Sample contacts are known by their id
+  prefix, and the workflow surface refuses to make a contact at such an id.
+- A contact whose person was erased still counts: erasure keeps the row, without personal data. Deleting the row makes room.
+- "Over your plan" shows on the Contacts page, only to someone who sees every contact. A refusal gives the workspace's count to anyone
+  who may create, also an editor of one client: D1 asks for the count there, and the limit is the workspace's.
+- An import sent in several requests is checked per request. A caller that splits a file (ADR 1333) must check the whole file's room
+  before its first part, or "refused before the first row" is not true for it.
+- Counts read the workspace's rows with no cache, as in P1.
+- No number is set for contacts on any plan. The key is declared like the other two, so the super-admin plan settings screen (planned beside
+  PR #7748, not on `main` yet) can offer it.

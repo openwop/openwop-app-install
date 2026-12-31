@@ -22,7 +22,7 @@ import { useTranslation } from 'react-i18next';
 import { FEATURES, groupRank } from '../../chrome/features.js';
 import type { FeatureTier } from '../../chrome/featureTypes.js';
 import { useNavConfig } from '../../chrome/navConfig/NavConfigProvider.js';
-import { effectiveMenuConfig, adopterNav, adopterHeaderKeys, nextHeaderId, isCustomId, authorityAllows } from '../../chrome/navConfig/resolveNav.js';
+import { effectiveMenuConfig, adopterNarrowed, adopterNav, adopterHeaderKeys, nextHeaderId, isCustomId, authorityAllows, heldByRight } from '../../chrome/navConfig/resolveNav.js';
 import { ADOPTER_MENU_LAYER } from '../../chrome/navConfig/adopterMenu.js';
 import { EMPTY_MENU_CONFIG, EMPTY_MENU_CONFIG_BUNDLE, type HeaderDef, type ItemOverride, type MenuConfig } from '../../chrome/navConfig/types.js';
 import { useFeatureVisible } from '../../featureToggles/FeatureAccessContext.js';
@@ -34,7 +34,9 @@ import { IconButton } from '../../ui/IconButton.js';
 import { toast } from '../../ui/toast.js';
 import { confirm } from '../../ui/confirm.js';
 import { PlusIcon, TrashIcon, LockIcon, SettingsIcon } from '../../ui/icons/index.js';
-import { isAdminCaller, useEffectiveAccess } from '../../client/useEffectiveAccess.js';
+import { useEffectiveAccess } from '../../client/useEffectiveAccess.js';
+import { navAuthorityOf } from '../../chrome/navConfig/navAuthority.js';
+import { listMyWorkspaces } from '../../client/workspaceClient.js';
 import { useUnsavedRouteGuard } from '../../ui/useUnsavedChangesWarning.js';
 import type { NavGroup } from '../../chrome/features.js';
 import { resolveMenuPreview } from './menuPreview.js';
@@ -51,6 +53,8 @@ interface EditableItem {
   declaredGroup: string;
   alwaysOn: boolean;
   featureId?: string;
+  /** An admin screen they have by a right of its own: it can be hidden, not moved. */
+  inPlace?: boolean;
 }
 
 export function MenuSettingsPage(): JSX.Element {
@@ -59,11 +63,7 @@ export function MenuSettingsPage(): JSX.Element {
   const { bundle, loading, failed, saveTenant, saveUser } = useNavConfig();
   const isVisible = useFeatureVisible();
   const effectiveAccess = useEffectiveAccess();
-  const authority = useMemo(() => ({
-    admin: isAdminCaller(effectiveAccess),
-    superadmin: effectiveAccess.superadmin === true,
-    scopes: effectiveAccess.scopes,
-  }), [effectiveAccess]);
+  const authority = useMemo(() => navAuthorityOf(effectiveAccess), [effectiveAccess]);
 
   const [scope, setScope] = useState<Scope>('user');
   const [working, setWorking] = useState<MenuConfig>(EMPTY_MENU_CONFIG);
@@ -75,6 +75,17 @@ export function MenuSettingsPage(): JSX.Element {
       setScope('user');
     }
   }, [scope, authority.superadmin, bundle.user]);
+
+  // Whose default this is. Not read (yet): the text says "this workspace" without a name.
+  const [workspace, setWorkspace] = useState('');
+  useEffect(() => {
+    if (!authority.superadmin) return;
+    let live = true;
+    listMyWorkspaces()
+      .then((w) => { if (live) setWorkspace(w.workspaces.find((x) => x.workspaceId === w.active)?.name ?? ''); })
+      .catch(() => { /* the unnamed text stays */ });
+    return () => { live = false; };
+  }, [authority.superadmin]);
 
   const baseline = scope === 'tenant' ? bundle.tenant : bundle.user;
   const previousBaseline = useRef<MenuConfig>(EMPTY_MENU_CONFIG);
@@ -113,16 +124,22 @@ export function MenuSettingsPage(): JSX.Element {
   // and either always-on or an enabled feature — a disabled feature can't show).
   const items = useMemo<EditableItem[]>(() => {
     const out: EditableItem[] = [];
-    for (const f of FEATURES) {
+    for (const f of adopterNarrowed(FEATURES, adopter)) {
       if (!f.nav) continue;
       if (f.tier !== 'workspace' && f.tier !== 'admin') continue;
       if (!authorityAllows(f, authority)) continue;
+      // One they have by a right of its own stands in the main menu (`resolveNav` 2b): it can be
+      // hidden, and the administrator's arrangement of it does not apply.
+      const own = heldByRight(f, authority);
+      if (own && !f.nav.forOthers) continue;
+      const nav = own ? { ...f.nav, ...f.nav.forOthers } : f.nav;
       if (f.nav.featureId && !isVisible(f.nav.featureId)) continue;
       out.push({
         path: f.path,
-        label: navLabel(adopterNav(f.nav, adopter.items[f.path]), tn),
-        declaredTier: f.tier,
-        declaredGroup: f.nav.group,
+        label: navLabel(adopterNav(nav, adopter.items[f.path]), tn),
+        declaredTier: own ? 'workspace' : f.tier,
+        declaredGroup: nav.group,
+        ...(own ? { inPlace: true } : {}),
         alwaysOn: f.nav.lockVisible === true,
         ...(f.nav.featureId ? { featureId: f.nav.featureId } : {}),
       });
@@ -131,6 +148,7 @@ export function MenuSettingsPage(): JSX.Element {
   }, [isVisible, tn, authority, adopter]);
 
   const groupIn = (cfg: MenuConfig, it: EditableItem): string => {
+    if (it.inPlace) return it.declaredGroup;
     const want = cfg.items[it.path]?.group;
     if (want && (want === it.declaredGroup || !isCustomId(want) || cfg.headers.some((h) => h.id === want))) return want;
     return it.declaredGroup;
@@ -307,7 +325,7 @@ export function MenuSettingsPage(): JSX.Element {
           <Button aria-pressed={scope === 'tenant'} variant={scope === 'tenant' ? 'accent' : 'secondary'} size="sm" onClick={() => void switchScope('tenant')}>{t('scopeTenant')}</Button>
         ) : null}
       </div>
-      <p className="muted u-fs-12">{scope === 'user' ? t('scopeMineHint') : t('scopeTenantHint')}</p>
+      <p className="muted u-fs-12">{scope === 'user' ? t('scopeMineHint') : workspace ? t('scopeTenantHintNamed', { workspace }) : t('scopeTenantHint')}</p>
       <Notice variant="info">{scope === 'user' ? t('scopeMineConsequence') : t('scopeTenantConsequence')}</Notice>
       {/* Persistent aria-live region so the unsaved-changes notice is ANNOUNCED
           when it appears (a conditionally-mounted Notice never reaches AT). */}
@@ -444,9 +462,11 @@ function ItemRow({ item, groupId, hidden, suggestedGroupLabel, headerOptions, on
           route from a shell that cannot render it. */}
       <div className="u-flex u-items-center u-gap-3 u-flex-wrap">
         <span className="chip" title={t('tierLockedHint')}><LockIcon size={12} /> {declaredTierLabel}</span>
-        <SelectField label={t('headerLabel')} value={groupId} onChange={(e) => onHeader(e.target.value)}>
-          {headerOptions.map((h) => <option key={h.id} value={h.id}>{h.label}</option>)}
-        </SelectField>
+        {item.inPlace ? null : (
+          <SelectField label={t('headerLabel')} value={groupId} onChange={(e) => onHeader(e.target.value)}>
+            {headerOptions.map((h) => <option key={h.id} value={h.id}>{h.label}</option>)}
+          </SelectField>
+        )}
         {item.alwaysOn ? (
           <span className="chip" title={t('alwaysOnHint')}><LockIcon size={12} /> {t('alwaysOn')}</span>
         ) : (

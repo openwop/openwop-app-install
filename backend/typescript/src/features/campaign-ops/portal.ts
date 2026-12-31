@@ -691,3 +691,12 @@ export async function decideFromPortal(input: { token: string; ip: string; body:
 function stalePackage(): OpenwopError {
   return new OpenwopError('conflict', 'This change was updated after the link was sent. The agency will send you a new link.', 409, { reason: 'package_stale' });
 }
+
+/** ADR 1227 P5 (PRV-7) — the client approvers kept in the legacy store, through each store's tenant index with the tenant
+ *  re-checked on every row. Read only. */
+export async function exportClientApproverRows(tenantId: string): Promise<{ clientApprovers: ClientApprover[] }> {
+  if (!tenantId) return { clientApprovers: [] };
+  return {
+    clientApprovers: (await legacyApprovers.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId),
+  };
+}

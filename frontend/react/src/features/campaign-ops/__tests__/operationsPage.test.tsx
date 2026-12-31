@@ -318,6 +318,7 @@ describe('helpers', () => {
   });
   it('stepReasonKey maps unknown reasons to a plain fallback', () => {
     expect(stepReasonKey('preview_only')).toBe('reason_preview_only');
+    expect(['too_long', 'too_many'].map(stepReasonKey)).toEqual(['reason_too_long', 'reason_too_many']);
     expect(stepReasonKey('creative_blocked')).toBe('reason_creative_blocked'); // ADR 0945 D5
     expect(stepReasonKey('weird_code')).toBe('reason_other');
     expect(stepReasonKey(undefined)).toBeNull();

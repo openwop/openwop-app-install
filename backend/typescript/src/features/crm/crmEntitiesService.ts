@@ -50,6 +50,10 @@ export {
 export {
   type DealStatus,
   DEAL_STATUSES,
+  type DealLossReason,
+  DEAL_LOSS_REASONS,
+  orderDealId,
+  isOrderDeal,
   type Deal,
   type StageHistoryRow,
   getStageHistory,

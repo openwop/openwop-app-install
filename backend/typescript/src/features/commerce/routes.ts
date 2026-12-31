@@ -48,6 +48,7 @@ import { sendError } from '../../middleware/errorEnvelope.js';
 import { mintOneClickToken, verifyOneClickToken, ONE_CLICK_WINDOW_MS } from './oneClickToken.js';
 import { resolveStorefrontSettlement, settlementStamp } from '../commerce-connect/storefrontSettlement.js';
 import { resolvePublishedFunnelStep, getFunnel, type Funnel } from '../funnels/funnelsService.js';
+import { deviceClassOf } from '../../host/traffic/botTraffic.js';
 import { mintFunnelOfferToken, verifyFunnelOfferToken, offerParentValid, currentOfferStep, claimOfferDecision, settleOfferDecision, getOfferDecision, registerOfferParentReader, OFFER_STEP_KINDS } from '../funnels/offerDecisions.js';
 import { isNonRootWorkspaceOrg } from '../../host/accessControlService.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
@@ -138,6 +139,13 @@ const authz = async (req: Request, scope: Scope): Promise<Ctx> => {
   await checkEntitlement(req, 'commerce');
   return ctx;
 };
+
+/** ADR-1326 D1 — what the funnel's rules may read about a buyer: the tags the paid order
+ *  recorded, and the device they are on now (what the public `next` route reads). */
+function buyerFacts(req: Request, order: Order): Parameters<typeof currentOfferStep>[4] {
+  const device = deviceClassOf(req.get('user-agent'));
+  return { ...(order.source?.utm ? { utm: order.source.utm } : {}), ...(device ? { device } : {}) };
+}
 
 /** The public viewer URL of a funnel step (ADR 0948 P2c), `?step=` being its index. */
 function funnelStepUrl(base: string, orgId: string, r: { funnel: Funnel; checkoutIx: number }): string {
@@ -910,6 +918,21 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
     try { const ctx = await authz(req, 'workspace:read'); res.json({ payouts: await listPayouts(ctx.tenantId, ctx.orgId) }); } catch (err) { next(err); }
   });
 
+  /**
+   * ADR-1326 D1 — a buyer whose capability is already verified acts on an offer that is
+   * not open: its page was unpublished, the "serve defaults" switch changed the route, or
+   * the step was answered in another tab. "Nothing was charged" is said only when the
+   * step's record proves it: a charge is always preceded by a `charging` claim, so no
+   * record, or a declined one, means none was made.
+   */
+  async function offerNotOpen(tenantId: string, parentOrderId: string, funnelId: string, stepId: string): Promise<OpenwopError> {
+    const decision = (await getOfferDecision(tenantId, parentOrderId, funnelId, stepId))?.decision;
+    if (decision === undefined || decision === 'declined') {
+      return new OpenwopError('not_found', 'This offer is not available now. Nothing was charged for it.', 404, { code: 'offer_closed' });
+    }
+    return new OpenwopError('not_found', 'This offer was already answered for this order.', 404, { code: 'offer_decided' });
+  }
+
   // ── ADR 0296 P3 — one-click post-purchase upsell (env-gated, DEFAULT OFF).
   // Charges the parent purchase's SAVED payment method off-session for ONE
   // server-priced product. Money-movement posture: amount always resolved
@@ -1007,10 +1030,10 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
       let claim: Awaited<ReturnType<typeof claimOfferDecision>> = null;
       if (funnelOffer) {
         const { funnel, stepId } = funnelOffer;
-        const current = await currentOfferStep(tenantId, funnel, parent.funnelRef!.stepId, parent.orderId, parent.source?.utm);
-        if (current?.stepId !== stepId) throw new OpenwopError('not_found', 'Order not found.', 404, {});
+        const current = await currentOfferStep(tenantId, funnel, parent.funnelRef!.stepId, parent.orderId, buyerFacts(req, parent));
+        if (current?.stepId !== stepId) throw await offerNotOpen(tenantId, parent.orderId, funnel.funnelId, stepId);
         claim = await claimOfferDecision(tenantId, orgId, parent.orderId, funnel.funnelId, stepId, 'charging');
-        if (!claim) throw new OpenwopError('not_found', 'Order not found.', 404, {});
+        if (!claim) throw await offerNotOpen(tenantId, parent.orderId, funnel.funnelId, stepId);
       }
 
       let child: Awaited<ReturnType<typeof createOrder>>;
@@ -1112,10 +1135,10 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
       const { tenantId, orgId, parent, funnel, stepId } = await offerStepContext(req);
       const already = await getOfferDecision(tenantId, parent.orderId, funnel.funnelId, stepId);
       if (already?.decision === 'declined') { res.json({ declined: true, duplicate: true }); return; }
-      const current = await currentOfferStep(tenantId, funnel, parent.funnelRef!.stepId, parent.orderId, parent.source?.utm);
-      if (current?.stepId !== stepId) throw new OpenwopError('not_found', 'Order not found.', 404, {});
+      const current = await currentOfferStep(tenantId, funnel, parent.funnelRef!.stepId, parent.orderId, buyerFacts(req, parent));
+      if (current?.stepId !== stepId) throw await offerNotOpen(tenantId, parent.orderId, funnel.funnelId, stepId);
       if (!(await claimOfferDecision(tenantId, orgId, parent.orderId, funnel.funnelId, stepId, 'declined'))) {
-        throw new OpenwopError('not_found', 'Order not found.', 404, {});
+        throw await offerNotOpen(tenantId, parent.orderId, funnel.funnelId, stepId);
       }
       res.json({ declined: true });
     } catch (err) { next(err); }
@@ -1143,7 +1166,7 @@ export function registerCommerceRoutes(deps: RouteDeps): void {
       }
       if (!offerParentValid(tenantId, orgId, parent, funnelId, b.ft)) throw new OpenwopError('not_found', 'Order not found.', 404, {});
       const funnel = await getFunnel(tenantId, orgId, funnelId);
-      const current = funnel ? await currentOfferStep(tenantId, funnel, parent.funnelRef!.stepId, parent.orderId, parent.source?.utm) : null;
+      const current = funnel ? await currentOfferStep(tenantId, funnel, parent.funnelRef!.stepId, parent.orderId, buyerFacts(req, parent)) : null;
       const stepId = typeof ref.stepId === 'string' ? ref.stepId : '';
       res.json({ paid: true, open: Boolean(current && current.stepId === stepId) });
     } catch (err) { next(err); }

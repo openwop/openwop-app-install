@@ -114,6 +114,23 @@ assembled deterministically and ordered stable→volatile (volatile turns last).
 > it acts without the master (`lever = envBool(name) ?? master`), so A2 is live on every
 > Anthropic lane. ADR 1003 D3 adds a conversation breakpoint for tool-loop rounds.
 
+> **Correction note (2026-12-25).** A2 set `providerUsage.cacheHit: true` whenever a provider
+> reported reused prefix tokens, and this ADR and the code comments called that the right
+> signal. It was not. The run-event schema defines `cacheHit` as a call "served from the LLM
+> response cache" with "zero new provider cost"; a call that reuses a prefix was made and
+> billed, at a lower rate for the reused part. Three emit sites did this (own-key chat,
+> own-key tool rounds, managed tool rounds), and because OpenAI and MiniMax reuse prefixes by
+> themselves it happened whatever `…_PROVIDER_CACHE` was set to. The only stored
+> answers this host serves are recorded ones, on a replay or a recovery, so a live call now
+> never sets `cacheHit`; reuse is reported by `cacheReadTokens` and `cacheWriteTokens` only. The trace attribute `openwop.ai.cacheHit` had the same wrong
+> meaning and is gone; `openwop.ai.cachedReadTokens` and `openwop.ai.cacheWriteTokens` stay.
+> Events already recorded are not rewritten: an older event with `cacheHit: true` is a billed
+> call in the run that made it. A replay repeats the source's usage payload unchanged, and a
+> fork copies the events before its start, so those are copies and not new spend
+> (`isInheritedSpend`). The later passages that name `cacheHit` (the
+> phase table and the 2026-07-07 wire-emission note, whose "the MANAGED path never emits
+> `provider.usage`" is also no longer true) read as corrected here.
+
 ### A3 — Tool-surface diet
 Sub-allowlist tools **per task/agent** (the allowlist already filters by name;
 extend it to scope by the active agent's declared tool needs) and emit a

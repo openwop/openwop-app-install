@@ -22,7 +22,9 @@
  * through the caller's `safeLink`. `partial` (a locale overlay) keeps only the
  * fields present and skips the required-field checks.
  */
-import { cleanContent, cleanOpaqueToken, optionalCleanContent } from '../../host/boundedStrings.js';
+import { cleanOpaqueToken } from '../../host/boundedStrings.js';
+import { cleanContent, optionalCleanContent } from './cmsText.js';
+import { pictureWords } from './pictureAlt.js';
 import { strictCurrencyExponent } from '../../host/currencyUnits.js';
 import { isValidUploadDate } from '../../host/videoUploadDate.js';
 import { computeGaps, computeMargin, type GapLine } from './worksheetMath.js';
@@ -43,19 +45,19 @@ export const FILM_FILTERS = ['useCase', 'shape'] as const;
 export type MediaUrlRule = (v: unknown, field: string) => string | undefined;
 export type DesignSectionType = (typeof DESIGN_SECTION_TYPES)[number];
 
+/** How many items a list holds is in `cmsSectionFields.ts`; a count stays here only where code reads it. */
 export const DESIGN_MAX = {
-  label: 120, cell: 120, point: 160, tablePoints: 6, status: 40, note: 400, question: 200, answer: 800, ref: 40, alt: 200, token: 256, body: 600,
-  tableColumns: 6, tableRows: 24, exchanges: 8, refs: 6, numberCeiling: 520,
-  indexGroups: 24, indexItems: 16, indexKey: 8, indexId: 24,
-  queueRows: 6, cardActions: 2,
-  trees: 16, treeNodes: 16, treeOptions: 6, treeText: 300, nodeId: 40,
+  label: 120, cell: 120, point: 160, status: 40, note: 400, question: 200, answer: 800, ref: 40, token: 256, body: 600,
+  numberCeiling: 520,
+  indexKey: 8, indexId: 24,
+  treeText: 300, nodeId: 40,
   films: 24, useCase: 40, filmTitle: 160, filmDescription: 1000, // the `video` caps (MAX.title, MAX.videoDescription)
   // ADR 1112 D5: up to 1,500 decisions on 40 milestones, grouped by up to 20 phases,
   // categories and roles. The binding limit is bytes (`simSectionBytes`, D5 correction).
-  milestones: 40, simDecisions: 1500, simGroups: 20, simSectionBytes: 850_000, simOptions: 4, weeks: 260, delayDays: 365,
-  simDeps: 6, simPresets: 6, presetRules: 6, choiceText: 160, riskText: 400,
-  money: 1_000_000_000, markup: 1000, targetMargin: 99, gapLines: 12, // ADR 1105
-  parties: 4, partyNeeds: 6, partyRows: 8, needText: 240, stages: 14, chartGroups: 4, stageCount: 1_000_000, unit: 40,
+  simDecisions: 1500, simSectionBytes: 850_000, weeks: 260, delayDays: 365,
+  choiceText: 160, riskText: 400,
+  money: 1_000_000_000, markup: 1000, targetMargin: 99, // ADR 1105
+  needText: 240, stageCount: 1_000_000, unit: 40,
   // ADR 1243 D4 — the downtime estimator's lists and figures.
   dtIndustries: 24, dtOptions: 12, dtBands: 8, dtLevels: 8, dtGuesses: 6, dtRate: 100_000, dtMultiplier: 100, dtPoints: 100, dtHours: 24, dtBandMax: 1_000_000_000_000,
   embedTitle: 160, // ADR 1243 D3
@@ -206,9 +208,9 @@ export function alignSimOverlay(base: unknown, overlay: Raw): Raw {
   const out = (align(base, overlay) as Raw | undefined) ?? {};
   // Scenario rules match the decisions' shown names: carry the translated name over.
   const b = (typeof base === 'object' && base !== null ? base : {}) as Raw;
-  const baseDecisions = objects(b.decisions, DESIGN_MAX.simDecisions);
-  const basePresets = objects(b.presets, DESIGN_MAX.simPresets);
-  const byDecider = basePresets.some((p) => objects(p.rules, DESIGN_MAX.presetRules).some((r) => typeof r.decider === 'string'));
+  const baseDecisions = objects(b.decisions);
+  const basePresets = objects(b.presets);
+  const byDecider = basePresets.some((p) => objects(p.rules).some((r) => typeof r.decider === 'string'));
   if (byDecider && (Array.isArray(out.decisions) || Array.isArray(out.presets))) {
     const shown = new Map<string, string>();
     const mine = Array.isArray(out.decisions) ? out.decisions as Raw[] : baseDecisions;
@@ -219,8 +221,8 @@ export function alignSimOverlay(base: unknown, overlay: Raw): Raw {
     });
     const presets = (Array.isArray(out.presets) ? out.presets : structuredClone(basePresets)) as Raw[];
     presets.forEach((p, i) => {
-      const baseRules = objects(basePresets[i]?.rules, DESIGN_MAX.presetRules);
-      objects(p.rules, DESIGN_MAX.presetRules).forEach((r, j) => {
+      const baseRules = objects(basePresets[i]?.rules);
+      objects(p.rules).forEach((r, j) => {
         const from = baseRules[j]?.decider;
         if (typeof from === 'string') r.decider = shown.get(from) ?? from; else delete r.decider;
       });
@@ -246,8 +248,9 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const CHART_KEY_RE = /^[a-z0-9][a-z0-9-]{0,23}$/;
 
 type Raw = Record<string, unknown>;
-const objects = (v: unknown, cap: number): Raw[] =>
-  (Array.isArray(v) ? v : []).slice(0, cap).filter((x): x is Raw => typeof x === 'object' && x !== null && !Array.isArray(x));
+/** Never cuts: a save counts a list in `buildSectionData`, and what is stored is drawn whole. */
+const objects = (v: unknown): Raw[] =>
+  (Array.isArray(v) ? v : []).filter((x): x is Raw => typeof x === 'object' && x !== null && !Array.isArray(x));
 const pick = <T extends string>(set: readonly T[], v: unknown): T | undefined => set.find((s) => s === v);
 const required = (type: string, what: string): OpenwopError =>
   new OpenwopError('validation_error', `${type}.${what} is required.`, 400, {});
@@ -309,7 +312,7 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
       // ADR 1082 D1 — N films, each held to the `video` rules: https-only URLs
       // (the injected rule), plain text, `length` as m:ss, the upload-date rule.
       if (!mediaUrl) throw new Error('films: the caller must inject the media-URL rule');
-      const raw = objects(d.films, DESIGN_MAX.films);
+      const raw = objects(d.films);
       const films = raw.map((f, i) => {
         const at = (k: string): string => `films[${i}].${k}`;
         const src = mediaUrl(f.src, at('src'));
@@ -364,21 +367,19 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
       return { films, ...(filter ? { filter } : {}), ...player, ...initialCount };
     }
     case 'statusTable': {
-      const columns = (Array.isArray(d.columns) ? d.columns : []).slice(0, DESIGN_MAX.tableColumns)
+      const columns = (Array.isArray(d.columns) ? d.columns : [])
         .map((c) => cleanContent(c, DESIGN_MAX.label, 'columns')).filter((c) => c.length > 0);
       if (!partial && columns.length === 0) throw required('statusTable', 'columns');
-      const rows = objects(d.rows, DESIGN_MAX.tableRows).map((r) => ({
-        cells: (Array.isArray(r.cells) ? r.cells : []).slice(0, DESIGN_MAX.tableColumns)
+      const rows = objects(d.rows).map((r) => ({
+        cells: (Array.isArray(r.cells) ? r.cells : [])
           .map((c) => (typeof c === 'string' ? cleanContent(c, DESIGN_MAX.cell, 'cell') : '')),
         ...cleanStatus(r),
       })).filter((r) => r.cells.some((c) => c.length > 0));
       if (!partial && rows.length === 0) throw required('statusTable', 'rows');
       // #5765 — a short ruled list beside the table, under the head (with
       // `head: 'split'` the head and the list take the first column). Plain text.
-      // Blanks are dropped before the cap, so an empty row never costs a point.
       const points = (Array.isArray(d.points) ? d.points : [])
-        .map((p) => (typeof p === 'string' ? cleanContent(p, DESIGN_MAX.point, 'points') : '')).filter((p) => p.length > 0)
-        .slice(0, DESIGN_MAX.tablePoints);
+        .map((p) => (typeof p === 'string' ? cleanContent(p, DESIGN_MAX.point, 'points') : '')).filter((p) => p.length > 0);
       return {
         ...text('label', DESIGN_MAX.label),
         ...(points.length > 0 || (partial && has('points')) ? { points } : {}),
@@ -414,7 +415,7 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
     // ADR 1105 D4/D5 — a line's figures are item keys `restoreItemStates` copies
     // from the base (ITEM_BASE_KEYS), so an overlay's translated lines keep them.
     case 'allowanceGap': {
-      const lines = objects(d.lines, DESIGN_MAX.gapLines).map((l) => {
+      const lines = objects(d.lines).map((l) => {
         const name = opt(l.name, DESIGN_MAX.label, 'lines.name');
         const allowance = amount(l.allowance, DESIGN_MAX.money);
         const specified = amount(l.specified, DESIGN_MAX.money);
@@ -430,12 +431,12 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
     // ADR 1105 D1 — a project's parties: what each needs and what each sees. A
     // row's tone is kept only with its status word (ADR 1080 D1).
     case 'partyViews': {
-      const parties = objects(d.parties, DESIGN_MAX.parties).map((p) => {
+      const parties = objects(d.parties).map((p) => {
         const label = opt(p.label, DESIGN_MAX.label, 'parties.label');
         if (!label) return undefined;
-        const needs = (Array.isArray(p.needs) ? p.needs : []).slice(0, DESIGN_MAX.partyNeeds)
+        const needs = (Array.isArray(p.needs) ? p.needs : [])
           .map((n) => cleanContent(n, DESIGN_MAX.needText, 'parties.needs')).filter((n) => n.length > 0);
-        const rows = objects(p.rows, DESIGN_MAX.partyRows).map((r) => {
+        const rows = objects(p.rows).map((r) => {
           const title = opt(r.title, DESIGN_MAX.needText, 'parties.rows.title');
           const meta = opt(r.meta, DESIGN_MAX.needText, 'parties.rows.meta');
           return title ? { title, ...(meta ? { meta } : {}), ...cleanStatus(r) } : undefined;
@@ -454,13 +455,13 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
     // ADR 1105 D2 — counts by stage. A stage naming a group the section lacks is
     // a 400, not a silent drop. `count` and `group` follow the base (D5).
     case 'stageChart': {
-      const groups = objects(d.groups, DESIGN_MAX.chartGroups).map((g) => {
+      const groups = objects(d.groups).map((g) => {
         const key = typeof g.key === 'string' && CHART_KEY_RE.test(g.key) ? g.key : undefined;
         const label = opt(g.label, DESIGN_MAX.label, 'groups.label');
         return key && label ? { key, label } : undefined;
       }).filter((g): g is { key: string; label: string } => g !== undefined);
       const keys = new Set(groups.map((g) => g.key));
-      const stages = objects(d.stages, DESIGN_MAX.stages).map((x) => {
+      const stages = objects(d.stages).map((x) => {
         const label = opt(x.label, DESIGN_MAX.label, 'stages.label');
         const count = typeof x.count === 'number' && Number.isInteger(x.count) && x.count >= 0 && x.count <= DESIGN_MAX.stageCount ? x.count : undefined;
         if (!label || count === undefined) return undefined;
@@ -479,9 +480,9 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
       };
     }
     case 'conversation': {
-      const exchanges = objects(d.exchanges, DESIGN_MAX.exchanges).map((x) => {
+      const exchanges = objects(d.exchanges).map((x) => {
         const gate = opt(x.gate, DESIGN_MAX.question, 'gate');
-        const refs = (Array.isArray(x.refs) ? x.refs : []).slice(0, DESIGN_MAX.refs)
+        const refs = (Array.isArray(x.refs) ? x.refs : [])
           .map((r) => cleanContent(r, DESIGN_MAX.ref, 'refs')).filter((r) => r.length > 0);
         return {
           q: cleanContent(x.q, DESIGN_MAX.question, 'q'),
@@ -494,10 +495,10 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
       return { ...text('title', DESIGN_MAX.label), ...text('subtitle', DESIGN_MAX.label), ...(!partial || has('exchanges') ? { exchanges } : {}) };
     }
     case 'featureIndex': {
-      const groups = objects(d.groups, DESIGN_MAX.indexGroups).map((g) => {
+      const groups = objects(d.groups).map((g) => {
         const key = opt(g.key, DESIGN_MAX.indexKey, 'key');
         const lede = opt(g.lede, DESIGN_MAX.note, 'lede');
-        const items = objects(g.items, DESIGN_MAX.indexItems).map((it) => {
+        const items = objects(g.items).map((it) => {
           const id = opt(it.id, DESIGN_MAX.indexId, 'id');
           return { label: cleanContent(it.label, DESIGN_MAX.label, 'label'), ...(id ? { id } : {}) };
         }).filter((it) => it.label.length > 0);
@@ -512,11 +513,11 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
         const x = opt(v, DESIGN_MAX.nodeId, f);
         return x && /^[A-Za-z0-9_-]+$/.test(x) ? x : '';
       };
-      const trees = objects(d.trees, DESIGN_MAX.trees).map((tr) => {
-        const nodes = objects(tr.nodes, DESIGN_MAX.treeNodes).map((n) => ({
+      const trees = objects(d.trees).map((tr) => {
+        const nodes = objects(tr.nodes).map((n) => ({
           id: id(n.id, 'nodes.id'),
           text: cleanContent(n.text, DESIGN_MAX.treeText, 'nodes.text'),
-          options: objects(n.options, DESIGN_MAX.treeOptions).map((o) => {
+          options: objects(n.options).map((o) => {
             const next = id(o.next, 'options.next');
             const outcome = opt(o.outcome, DESIGN_MAX.treeText, 'options.outcome');
             return { label: cleanContent(o.label, DESIGN_MAX.label, 'options.label'), ...(next ? { next } : {}), ...(outcome ? { outcome } : {}) };
@@ -548,10 +549,10 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
         return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === v ? t : {};
       };
       const num = (v: unknown, max: number): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? Math.min(Math.max(Math.round(v), 0), max) : undefined);
-      const milestones = objects(d.milestones, DESIGN_MAX.milestones).map((m, i) => {
+      const milestones = objects(d.milestones).map((m, i) => {
         const id = opt(m.id, DESIGN_MAX.nodeId, 'milestones.id') ?? `m${i + 1}`;
         const rework = opt(m.rework, DESIGN_MAX.treeText, 'milestones.rework');
-        const items = (Array.isArray(m.items) ? m.items : []).slice(0, 8).map((x) => cleanContent(x, DESIGN_MAX.label, 'milestones.items')).filter(Boolean);
+        const items = (Array.isArray(m.items) ? m.items : []).map((x) => cleanContent(x, DESIGN_MAX.label, 'milestones.items')).filter(Boolean);
         return {
           id, label: cleanContent(m.label, DESIGN_MAX.label, 'milestones.label'),
           startWeek: num(m.startWeek, DESIGN_MAX.weeks) ?? 0, weeks: Math.max(num(m.weeks, DESIGN_MAX.weeks) ?? 1, 1), floatDays: num(m.floatDays, DESIGN_MAX.delayDays) ?? 0,
@@ -566,7 +567,7 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
       // them by key, so a key is closed-world like a milestone id. An overlay that leaves a
       // list out is not checked against it (it translates labels; the base holds the keys).
       const keyed = (name: 'phases' | 'categories' | 'roles'): { key: string; label: string }[] => {
-        const rows = objects(d[name], DESIGN_MAX.simGroups).map((k) => ({ key: opt(k.key, DESIGN_MAX.nodeId, `${name}.key`) ?? '', label: cleanContent(k.label, DESIGN_MAX.label, `${name}.label`) }))
+        const rows = objects(d[name]).map((k) => ({ key: opt(k.key, DESIGN_MAX.nodeId, `${name}.key`) ?? '', label: cleanContent(k.label, DESIGN_MAX.label, `${name}.label`) }))
           .filter((k) => k.key && k.label);
         // `|` joins a phase and a category into one cell key in the renderer.
         if (rows.some((k) => k.key.includes('|'))) refuse(`scheduleSim: a key in ${name} contains "|".`);
@@ -583,7 +584,7 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
         if (key && !partial && !rows.some((k) => k.key === key)) refuse(`scheduleSim: ${where} names a ${field} that does not exist (${key}).`);
         return key;
       };
-      const decisions = objects(d.decisions, DESIGN_MAX.simDecisions).map((x) => {
+      const decisions = objects(d.decisions).map((x) => {
         const milestone = opt(x.milestone, DESIGN_MAX.nodeId, 'decisions.milestone') ?? '';
         // A translation's references come from the base (`alignSimOverlay` + the restore), so only the base is checked.
         if (milestone && !partial && !ids.has(milestone)) refuse(`scheduleSim: decision "${String(x.title)}" names a milestone that does not exist (${milestone}).`);
@@ -598,7 +599,7 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
         const decider = opt(x.decider, DESIGN_MAX.status, 'decisions.decider');
         const risk = opt(x.risk, DESIGN_MAX.riskText, 'decisions.risk');
         const source = opt(x.source, DESIGN_MAX.status, 'decisions.source');
-        const dependsOn = (Array.isArray(x.dependsOn) ? x.dependsOn : []).slice(0, DESIGN_MAX.simDeps)
+        const dependsOn = (Array.isArray(x.dependsOn) ? x.dependsOn : [])
           .map((c) => opt(c, DESIGN_MAX.nodeId, 'decisions.dependsOn')).filter((c): c is string => Boolean(c));
         const leadDays = num(x.leadDays, DESIGN_MAX.delayDays);
         const lockWeek = num(x.lockWeek, DESIGN_MAX.weeks);
@@ -611,7 +612,7 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
           kind: pick(SIM_KINDS, x.kind) ?? 'selection', ...(owner ? { owner } : {}), ...(note ? { note } : {}),
           // Kept only when there are some: at 1,500 decisions an empty list on each is ~20 kB.
           ...((): Raw => {
-            const options = objects(x.options, DESIGN_MAX.simOptions).map((o) => ({ label: cleanContent(o.label, DESIGN_MAX.status, 'options.label'), delayDays: num(o.delayDays, DESIGN_MAX.delayDays) ?? 0 })).filter((o) => o.label.length > 0);
+            const options = objects(x.options).map((o) => ({ label: cleanContent(o.label, DESIGN_MAX.status, 'options.label'), delayDays: num(o.delayDays, DESIGN_MAX.delayDays) ?? 0 })).filter((o) => o.label.length > 0);
             return options.length > 0 ? { options } : {};
           })(),
           ...(id ? { id } : {}), ...(element ? { element } : {}), ...(decider ? { decider } : {}), ...(risk ? { risk } : {}), ...(source ? { source } : {}),
@@ -641,10 +642,10 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
       if (!partial) for (const x of decisions) for (const dep of x.dependsOn ?? []) {
         if (!decisionIds.has(dep)) refuse(`scheduleSim: decision "${x.title}" depends on a decision that does not exist (${dep}).`);
       }
-      const presets = objects(d.presets, DESIGN_MAX.simPresets).map((pr) => {
+      const presets = objects(d.presets).map((pr) => {
         const label = opt(pr.label, DESIGN_MAX.status, 'presets.label');
         const description = opt(pr.description, DESIGN_MAX.choiceText, 'presets.description');
-        const rules = objects(pr.rules, DESIGN_MAX.presetRules).map((r) => {
+        const rules = objects(pr.rules).map((r) => {
           const kind = pick(SIM_KINDS, r.kind);
           // An unknown kind drops the rule; it must never widen into "every decision".
           if (r.kind !== undefined && !kind) return undefined;
@@ -721,8 +722,8 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
           if (extra.length > 0) bad(`${k}[${i}]`, `has unknown field(s): ${extra.join(', ')}.`);
         });
       };
-      const labelled = <T extends Raw>(list: string, cap: number, shape: (r: Raw) => T | undefined): (T & { label: string })[] =>
-        objects(d[list], cap).map((r, i) => {
+      const labelled = <T extends Raw>(list: string, shape: (r: Raw) => T | undefined): (T & { label: string })[] =>
+        objects(d[list]).map((r, i) => {
           const label = opt(r.label, DESIGN_MAX.label, `${list}.label`);
           const rest = shape(r);
           if (strict && !(label && rest)) bad(`${list}[${i}]`, 'needs a label and every figure, each a number in range.');
@@ -733,24 +734,24 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
         const p = fig(r.points, DESIGN_MAX.dtPoints);
         return p !== undefined && Number.isInteger(p) ? p : undefined;
       };
-      const industries = labelled('industries', DESIGN_MAX.dtIndustries, (r) => {
+      const industries = labelled('industries', (r) => {
         const ecom = fig(r.ecom, DESIGN_MAX.money), retail = fig(r.retail, DESIGN_MAX.money), wholesale = fig(r.wholesale, DESIGN_MAX.money);
         return ecom !== undefined && retail !== undefined && wholesale !== undefined ? { ecom, retail, wholesale } : undefined;
       });
-      const sizes = labelled('sizes', DESIGN_MAX.dtOptions, (r) => (points(r) !== undefined ? { points: points(r)! } : undefined));
-      const hoursOptions = labelled('hoursOptions', DESIGN_MAX.dtOptions, (r) => {
+      const sizes = labelled('sizes', (r) => (points(r) !== undefined ? { points: points(r)! } : undefined));
+      const hoursOptions = labelled('hoursOptions', (r) => {
         const hours = fig(r.hours, DESIGN_MAX.dtHours);
         return hours && points(r) !== undefined ? { hours, points: points(r)! } : undefined;
       });
-      const durations = labelled('durations', DESIGN_MAX.dtOptions, (r) => {
+      const durations = labelled('durations', (r) => {
         const hours = fig(r.hours, DESIGN_MAX.weeks * 168);
         return hours ? { hours } : undefined;
       });
-      const supportLevels = labelled('supportLevels', DESIGN_MAX.dtLevels, (r) => {
+      const supportLevels = labelled('supportLevels', (r) => {
         const min = points({ points: r.min }), max = points({ points: r.max });
         return min !== undefined && max !== undefined && min <= max ? { min, max } : undefined;
       });
-      const bands = (key: string): { max: number; points: number }[] => objects(d[key], DESIGN_MAX.dtBands).map((r, i) => {
+      const bands = (key: string): { max: number; points: number }[] => objects(d[key]).map((r, i) => {
         const max = fig(r.max, DESIGN_MAX.dtBandMax);
         if (strict && !(max !== undefined && points(r) !== undefined)) bad(`${key}[${i}]`, 'needs a max and whole-number points, each in range.');
         return max !== undefined && points(r) !== undefined ? { max, points: points(r)! } : undefined;
@@ -762,7 +763,7 @@ export function buildDesignSectionData(type: DesignSectionType, d: Raw, partial:
         if (gs.length > DESIGN_MAX.dtGuesses) bad('guesses', `holds at most ${DESIGN_MAX.dtGuesses} amounts.`);
         gs.forEach((g, i) => { const n = fig(g, DESIGN_MAX.money); if (n === undefined || n <= 0) bad(`guesses[${i}]`, 'must be a positive number.'); });
       }
-      const guesses = (Array.isArray(d.guesses) ? d.guesses : []).slice(0, DESIGN_MAX.dtGuesses)
+      const guesses = (Array.isArray(d.guesses) ? d.guesses : [])
         .map((g) => fig(g, DESIGN_MAX.money)).filter((g): g is number => g !== undefined && g > 0);
       const laborRate = fig(d.laborRate, DESIGN_MAX.dtRate);
       const productivityLoss = fig(d.productivityLoss, 1);
@@ -870,7 +871,7 @@ export function cleanHeroQueue(raw: unknown): Raw | undefined {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
   const q = raw as Raw;
   const title = opt(q.title, DESIGN_MAX.label, 'queue.title');
-  const rows = objects(q.rows, DESIGN_MAX.queueRows).map((r) => {
+  const rows = objects(q.rows).map((r) => {
     const id = opt(r.id, DESIGN_MAX.indexId, 'queue.id');
     const meta = opt(r.meta, DESIGN_MAX.label, 'queue.meta');
     return { title: cleanContent(r.title, DESIGN_MAX.label, 'queue.title'), ...(id ? { id } : {}), ...(meta ? { meta } : {}), ...cleanStatus(r) };
@@ -888,9 +889,8 @@ export function cleanRichTextCard(raw: unknown, safeLink: (v: unknown, max: numb
   const title = opt(c.title, DESIGN_MAX.label, 'card.title');
   if (!title) return undefined;
   const imageToken = cleanOpaqueToken(c.imageToken, DESIGN_MAX.token);
-  const alt = opt(c.alt, DESIGN_MAX.alt, 'card.alt');
-  if (imageToken && !alt) throw new OpenwopError('validation_error', 'richText.card.alt is required when the card has an imageToken.', 400, {});
-  const actions = objects(c.actions, DESIGN_MAX.cardActions).map((a) => {
+  const words = pictureWords(imageToken, c, 'card.alt', 'richText.card.alt is required when the card has an imageToken.');
+  const actions = objects(c.actions).map((a) => {
     const label = opt(a.label, DESIGN_MAX.status, 'card.actions.label');
     return label ? { label, url: safeLink(a.url, 2048), ...(a.primary === true ? { primary: true } : {}) } : undefined;
   }).filter((a): a is { label: string; url: string; primary?: boolean } => a !== undefined);
@@ -899,7 +899,7 @@ export function cleanRichTextCard(raw: unknown, safeLink: (v: unknown, max: numb
   const note = opt(c.note, DESIGN_MAX.note, 'card.note');
   return {
     title,
-    ...(imageToken ? { imageToken, alt } : {}),
+    ...(imageToken ? { imageToken, ...words } : {}),
     ...(eyebrow ? { eyebrow } : {}), ...(body ? { body } : {}), ...(note ? { note } : {}),
     ...(actions.length > 0 ? { actions } : {}),
   };
@@ -917,12 +917,12 @@ const strings = (v: unknown): string[] => (Array.isArray(v) ? v.map(str) : []);
 function simProjection(d: Raw): { milestones: { label: string; start: string; rework: string }[]; phases: { label: string; n: number }[]; rows: Raw[] } {
   const parsed = /^\d{4}-\d{2}-\d{2}$/.test(str(d.startDate)) ? Date.parse(`${str(d.startDate)}T00:00:00Z`) : Number.NaN;
   const start = Number.isFinite(parsed) ? parsed : null; // a stored impossible date never breaks the page
-  const decisions = objects(d.decisions, DESIGN_MAX.simDecisions);
-  const milestones = objects(d.milestones, DESIGN_MAX.milestones).map((m) => ({
+  const decisions = objects(d.decisions);
+  const milestones = objects(d.milestones).map((m) => ({
     label: str(m.label), rework: str(m.rework),
     start: start === null ? '' : new Date(start + (typeof m.startWeek === 'number' ? m.startWeek : 0) * 7 * 86_400_000).toISOString().slice(0, 10),
   }));
-  const phases = objects(d.phases, DESIGN_MAX.simGroups).map((p) => ({ label: str(p.label), n: decisions.filter((x) => x.phase === p.key).length })).filter((p) => p.label && p.n > 0);
+  const phases = objects(d.phases).map((p) => ({ label: str(p.label), n: decisions.filter((x) => x.phase === p.key).length })).filter((p) => p.label && p.n > 0);
   const rows = decisions.length <= 80 ? decisions.filter((x) => str(x.element) || str(x.risk)) : [];
   return { milestones, phases, rows };
 }
@@ -934,7 +934,7 @@ export function designSectionHtml(type: string, d: Raw, head: string, escapeHtml
   switch (type) {
     case 'films':
       // ADR 1082 — each film as a figure crawlers read; its VideoObject rides jsonLdBlocks.
-      return `<section>\n${head}<ul>${objects(d.films, DESIGN_MAX.films).map((f) =>
+      return `<section>\n${head}<ul>${objects(d.films).map((f) =>
         `<li><figure>${/^https:\/\//i.test(str(f.poster)) ? `<img src="${e(str(f.poster))}" alt="${e(str(f.title))}">` : ''}<figcaption><strong>${e(str(f.title))}</strong>${str(f.length) ? ` (${e(str(f.length))})` : ''}${str(f.description) ? `. ${e(str(f.description))}` : ''}${/^https:\/\//i.test(str(f.src)) ? ` <a href="${e(str(f.src))}">${e(str(f.title))}</a>` : ''}${/^https:\/\//i.test(str(f.youtubeUrl)) ? ` <a href="${e(str(f.youtubeUrl))}">Watch on YouTube</a>` : ''}</figcaption></figure></li>`).join('')}</ul>\n</section>`;
     // ADR 1243 D3 — a crawler cannot run the framed page; it gets a link to it.
     case 'embed':
@@ -943,7 +943,7 @@ export function designSectionHtml(type: string, d: Raw, head: string, escapeHtml
     case 'downtimeCalc':
       return `<section>\n${head}${downtimeFacts(d).map((x) => `<p>${e(x)}</p>`).join('\n')}\n</section>`;
     case 'statusTable': {
-      const rows = objects(d.rows, DESIGN_MAX.tableRows);
+      const rows = objects(d.rows);
       const hasStatus = rows.some((r) => str(r.status));
       const headRow = [...strings(d.columns), ...(hasStatus ? ['Status'] : [])].map((c) => `<th>${e(c)}</th>`).join('');
       const body = rows.map((r) => `<tr>${[...strings(r.cells), ...(hasStatus ? [str(r.status)] : [])].map((c) => `<td>${e(c)}</td>`).join('')}</tr>`).join('\n');
@@ -961,23 +961,23 @@ export function designSectionHtml(type: string, d: Raw, head: string, escapeHtml
     }
     // ADR 1105 D9 — every party, so a crawler reads all of them.
     case 'partyViews':
-      return `<section>\n${head}${objects(d.parties, DESIGN_MAX.parties).map((p) => {
-        const rows = objects(p.rows, DESIGN_MAX.partyRows);
+      return `<section>\n${head}${objects(d.parties).map((p) => {
+        const rows = objects(p.rows);
         return `<h3>${e(str(p.label))}</h3>${strings(p.needs).length > 0 ? `\n${str(p.needsLabel) ? `<p>${e(str(p.needsLabel))}</p>\n` : ''}<ul>${strings(p.needs).map((n) => `<li>${e(n)}</li>`).join('')}</ul>` : ''}${rows.length > 0
           ? `\n${str(p.viewTitle) ? `<p>${e(str(p.viewTitle))}</p>\n` : ''}<ul>${rows.map((r) => `<li>${e(str(r.title))}${str(r.status) ? ` (${e(str(r.status))})` : ''}${str(r.meta) ? `: ${e(str(r.meta))}` : ''}</li>`).join('')}</ul>` : ''}${str(p.note) ? `\n<p>${e(str(p.note))}</p>` : ''}`;
       }).join('\n')}\n</section>`;
     case 'stageChart': {
       const unit = str(d.unit);
-      return `<section>\n${head}<ol>${objects(d.stages, DESIGN_MAX.stages).map((x) => `<li>${e(str(x.label))}: ${e(countText(x.count, unit))}</li>`).join('')}</ol>${chartTotals(d).length > 0
+      return `<section>\n${head}<ol>${objects(d.stages).map((x) => `<li>${e(str(x.label))}: ${e(countText(x.count, unit))}</li>`).join('')}</ol>${chartTotals(d).length > 0
         ? `\n<ul>${chartTotals(d).map((g) => `<li>${e(g.label)}: ${e(countText(g.total, unit))}</li>`).join('')}</ul>` : ''}${str(d.note) ? `\n<p>${e(str(d.note))}</p>` : ''}\n</section>`;
     }
     case 'conversation':
-      return `<section>\n${head}${objects(d.exchanges, DESIGN_MAX.exchanges).map((x) =>
+      return `<section>\n${head}${objects(d.exchanges).map((x) =>
         `<h3>${e(str(x.q))}</h3>\n<p>${e(str(x.a))}</p>${str(x.gate) ? `\n<p>${e(str(x.gate))}</p>` : ''}`).join('\n')}\n</section>`;
     case 'decisionTree':
-      return `<section>\n${head}${objects(d.trees, DESIGN_MAX.trees).map((tr) =>
-        `<h3>${e(str(tr.title))}</h3>\n${str(tr.question) ? `<p>${e(str(tr.question))}</p>\n` : ''}<ol>${objects(tr.nodes, DESIGN_MAX.treeNodes).map((n) =>
-          `<li>${e(str(n.text))}<ul>${objects(n.options, DESIGN_MAX.treeOptions).map((o) => `<li>${e(str(o.label))}${str(o.outcome) ? `: ${e(str(o.outcome))}` : ''}</li>`).join('')}</ul></li>`).join('')}</ol>`).join('\n')}\n</section>`;
+      return `<section>\n${head}${objects(d.trees).map((tr) =>
+        `<h3>${e(str(tr.title))}</h3>\n${str(tr.question) ? `<p>${e(str(tr.question))}</p>\n` : ''}<ol>${objects(tr.nodes).map((n) =>
+          `<li>${e(str(n.text))}<ul>${objects(n.options).map((o) => `<li>${e(str(o.label))}${str(o.outcome) ? `: ${e(str(o.outcome))}` : ''}</li>`).join('')}</ul></li>`).join('')}</ol>`).join('\n')}\n</section>`;
     case 'scheduleSim': {
       const sim = simProjection(d);
       return `<section>\n${head}<ol>${sim.milestones.map((m) =>
@@ -986,8 +986,8 @@ export function designSectionHtml(type: string, d: Raw, head: string, escapeHtml
         ? `\n<ul>${sim.rows.map((x) => `<li>${e(str(x.element) || str(x.title))}: ${e(str(x.title))}${str(x.risk) ? `. ${e(str(x.risk))}` : ''}</li>`).join('')}</ul>` : ''}${str(d.note) ? `\n<p>${e(str(d.note))}</p>` : ''}\n</section>`;
     }
     case 'featureIndex':
-      return `<section>\n${head}${objects(d.groups, DESIGN_MAX.indexGroups).map((g) =>
-        `<h3>${e(str(g.name))}</h3>\n${str(g.lede) ? `<p>${e(str(g.lede))}</p>\n` : ''}<ul>${objects(g.items, DESIGN_MAX.indexItems).map((it) => `<li>${e(str(it.label))}</li>`).join('')}</ul>`).join('\n')}\n</section>`;
+      return `<section>\n${head}${objects(d.groups).map((g) =>
+        `<h3>${e(str(g.name))}</h3>\n${str(g.lede) ? `<p>${e(str(g.lede))}</p>\n` : ''}<ul>${objects(g.items).map((it) => `<li>${e(str(it.label))}</li>`).join('')}</ul>`).join('\n')}\n</section>`;
   }
 }
 
@@ -1009,8 +1009,8 @@ function countText(v: unknown, unit: string): string {
 
 /** ADR 1105 D2 — each group with the sum of its stages, in group order; empty groups left out. */
 export function chartTotals(d: Raw): { key: string; label: string; total: number }[] {
-  const stages = objects(d.stages, DESIGN_MAX.stages);
-  return objects(d.groups, DESIGN_MAX.chartGroups)
+  const stages = objects(d.stages);
+  return objects(d.groups)
     .map((g) => ({ key: str(g.key), label: str(g.label), total: stages.filter((x) => x.group === g.key).reduce((sum, x) => sum + (num(x.count) ?? 0), 0) }))
     .filter((g) => g.label && g.total > 0);
 }
@@ -1029,7 +1029,7 @@ function marginFacts(d: Raw): [string, string][] {
 
 function gapFacts(d: Raw): { rows: string[][]; total: string } {
   const cur = str(d.currency);
-  const lines: GapLine[] = objects(d.lines, DESIGN_MAX.gapLines).map((l) => ({ name: str(l.name), ...(num(l.allowance) !== undefined ? { allowance: num(l.allowance) } : {}), ...(num(l.specified) !== undefined ? { specified: num(l.specified) } : {}) }));
+  const lines: GapLine[] = objects(d.lines).map((l) => ({ name: str(l.name), ...(num(l.allowance) !== undefined ? { allowance: num(l.allowance) } : {}), ...(num(l.specified) !== undefined ? { specified: num(l.specified) } : {}) }));
   const g = computeGaps(lines);
   const rows = [
     [str(d.label) || 'Line', str(d.allowanceLabel) || 'Allowance', str(d.specifiedLabel) || 'Expected', 'Over by'],
@@ -1042,7 +1042,7 @@ function gapFacts(d: Raw): { rows: string[][]; total: string } {
 /** ADR 1243 D4 — the estimator for a crawler: its question, the inputs it asks for, the
  *  model's rates (in English, like the other prerender words) and the authored note. */
 function downtimeFacts(d: Raw): string[] {
-  const labels = (k: string): string => objects(d[k], DESIGN_MAX.dtIndustries).map((x) => str(x.label)).filter(Boolean).join(', ');
+  const labels = (k: string): string => objects(d[k]).map((x) => str(x.label)).filter(Boolean).join(', ');
   const cur = str(d.currency) || 'USD';
   return [
     str(d.introQuestion), str(d.introLede),
@@ -1059,14 +1059,14 @@ export function designSectionMarkdown(type: string, d: Raw, head: string): strin
   if (!isDesignSectionType(type)) return null;
   switch (type) {
     case 'films':
-      return `${head}${objects(d.films, DESIGN_MAX.films).map((f) =>
+      return `${head}${objects(d.films).map((f) =>
         `- **${str(f.title)}**${str(f.length) ? ` (${str(f.length)})` : ''}${str(f.description) ? `: ${str(f.description)}` : ''}${/^https:\/\//i.test(str(f.src)) ? ` [Watch](${str(f.src)})` : ''}${/^https:\/\//i.test(str(f.youtubeUrl)) ? ` [Watch on YouTube](${str(f.youtubeUrl)})` : ''}`).join('\n')}`;
     case 'embed':
       return `${head}${/^https:\/\//i.test(str(d.src)) ? `[${str(d.title) || str(d.src)}](${str(d.src)})` : ''}${str(d.note) ? `\n\n${str(d.note)}` : ''}`.trim();
     case 'downtimeCalc':
       return `${head}${downtimeFacts(d).join('\n\n')}`.trim();
     case 'statusTable': {
-      const rows = objects(d.rows, DESIGN_MAX.tableRows);
+      const rows = objects(d.rows);
       const hasStatus = rows.some((r) => str(r.status));
       const cols = [...strings(d.columns), ...(hasStatus ? ['Status'] : [])];
       const row = (cells: string[]): string => `| ${cells.map((c) => c.replace(/\|/g, '\\|')).join(' | ')} |`;
@@ -1083,29 +1083,29 @@ export function designSectionMarkdown(type: string, d: Raw, head: string): strin
       return `${head}${[row(rows[0]!), row(rows[0]!.map(() => '---')), ...rows.slice(1).map(row)].join('\n')}\n\n${total}${str(d.note) ? `\n\n${str(d.note)}` : ''}`;
     }
     case 'partyViews':
-      return `${head}${objects(d.parties, DESIGN_MAX.parties).map((p) =>
-        `### ${str(p.label)}${strings(p.needs).length > 0 ? `\n\n${strings(p.needs).map((n) => `- ${n}`).join('\n')}` : ''}${objects(p.rows, DESIGN_MAX.partyRows).length > 0
-          ? `\n\n${objects(p.rows, DESIGN_MAX.partyRows).map((r) => `- ${str(r.title)}${str(r.status) ? ` (${str(r.status)})` : ''}${str(r.meta) ? `: ${str(r.meta)}` : ''}`).join('\n')}` : ''}${str(p.note) ? `\n\n${str(p.note)}` : ''}`).join('\n\n')}`;
+      return `${head}${objects(d.parties).map((p) =>
+        `### ${str(p.label)}${strings(p.needs).length > 0 ? `\n\n${strings(p.needs).map((n) => `- ${n}`).join('\n')}` : ''}${objects(p.rows).length > 0
+          ? `\n\n${objects(p.rows).map((r) => `- ${str(r.title)}${str(r.status) ? ` (${str(r.status)})` : ''}${str(r.meta) ? `: ${str(r.meta)}` : ''}`).join('\n')}` : ''}${str(p.note) ? `\n\n${str(p.note)}` : ''}`).join('\n\n')}`;
     case 'stageChart': {
       const unit = str(d.unit);
-      return `${head}${objects(d.stages, DESIGN_MAX.stages).map((x, i) => `${i + 1}. ${str(x.label)}: ${countText(x.count, unit)}`).join('\n')}${chartTotals(d).length > 0
+      return `${head}${objects(d.stages).map((x, i) => `${i + 1}. ${str(x.label)}: ${countText(x.count, unit)}`).join('\n')}${chartTotals(d).length > 0
         ? `\n\n${chartTotals(d).map((g) => `- ${g.label}: ${countText(g.total, unit)}`).join('\n')}` : ''}${str(d.note) ? `\n\n${str(d.note)}` : ''}`;
     }
     case 'conversation':
-      return `${head}${objects(d.exchanges, DESIGN_MAX.exchanges).map((x) =>
+      return `${head}${objects(d.exchanges).map((x) =>
         `### ${str(x.q)}\n\n${str(x.a)}${str(x.gate) ? `\n\n${str(x.gate)}` : ''}`).join('\n\n')}`;
     case 'decisionTree':
-      return `${head}${objects(d.trees, DESIGN_MAX.trees).map((tr) =>
-        `### ${str(tr.title)}\n\n${objects(tr.nodes, DESIGN_MAX.treeNodes).map((n) =>
-          `- ${str(n.text)}\n${objects(n.options, DESIGN_MAX.treeOptions).map((o) => `  - ${str(o.label)}${str(o.outcome) ? `: ${str(o.outcome)}` : ''}`).join('\n')}`).join('\n')}`).join('\n\n')}`;
+      return `${head}${objects(d.trees).map((tr) =>
+        `### ${str(tr.title)}\n\n${objects(tr.nodes).map((n) =>
+          `- ${str(n.text)}\n${objects(n.options).map((o) => `  - ${str(o.label)}${str(o.outcome) ? `: ${str(o.outcome)}` : ''}`).join('\n')}`).join('\n')}`).join('\n\n')}`;
     case 'scheduleSim': {
       const sim = simProjection(d);
       return `${head}${sim.milestones.map((m, i) => `${i + 1}. ${m.start ? `${m.start} ` : ''}${m.label}${m.rework ? ` (if late: ${m.rework})` : ''}`).join('\n')}${sim.phases.length > 0
         ? `\n\n${sim.phases.map((p) => `- ${p.label}: ${p.n} decisions`).join('\n')}` : ''}${str(d.note) ? `\n\n${str(d.note)}` : ''}`;
     }
     case 'featureIndex':
-      return `${head}${objects(d.groups, DESIGN_MAX.indexGroups).map((g) =>
-        `### ${str(g.name)}\n\n${str(g.lede) ? `${str(g.lede)}\n\n` : ''}${objects(g.items, DESIGN_MAX.indexItems).map((it) => `- ${str(it.label)}`).join('\n')}`).join('\n\n')}`;
+      return `${head}${objects(d.groups).map((g) =>
+        `### ${str(g.name)}\n\n${str(g.lede) ? `${str(g.lede)}\n\n` : ''}${objects(g.items).map((it) => `- ${str(it.label)}`).join('\n')}`).join('\n\n')}`;
   }
 }
 
@@ -1138,6 +1138,6 @@ export function richTextCardHtml(raw: unknown, escapeHtml: (s: string) => string
 function cleanHeroQueueForRender(raw: unknown): { title: string; note: string; rows: { id: string; title: string; meta: string; status: string }[] } | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const q = raw as Raw;
-  const rows = objects(q.rows, DESIGN_MAX.queueRows).map((r) => ({ id: str(r.id), title: str(r.title), meta: str(r.meta), status: str(r.status) })).filter((r) => r.title);
+  const rows = objects(q.rows).map((r) => ({ id: str(r.id), title: str(r.title), meta: str(r.meta), status: str(r.status) })).filter((r) => r.title);
   return str(q.title) && rows.length > 0 ? { title: str(q.title), note: str(q.note), rows } : null;
 }

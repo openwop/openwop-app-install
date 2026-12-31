@@ -125,6 +125,10 @@ interface Props {
   /** Fill the composer from the surface that owns it (a welcome-card pick).
    *  A new `nonce` applies `text`; the person still presses Enter to send. */
   seed?: { text: string; nonce: number } | undefined;
+  /** Add text from the surface that owns this composer (a portal section's "ask
+   *  about this") BELOW what is typed, and focus it. A new `nonce` applies it once;
+   *  the person still presses Enter to send. */
+  append?: { text: string; nonce: number } | undefined;
   /** Hint that the active provider supports audio input. When false, the
    *  "Send audio" option is hidden (a clip can't be read by this model). */
   supportsAudioInput?: boolean;
@@ -207,6 +211,7 @@ export function ChatInput({
   liveVoice,
   draftKey,
   seed,
+  append,
   plainText = false,
   uploadOwner,
   fileLane,
@@ -345,6 +350,14 @@ export function ChatInput({
     const off = subscribeLiveComposer(liveSink);
     return () => { off(); forgetSubmittingComposer(liveSink); };
   }, [liveSink]);
+  // By nonce, not by effect run: adding is not idempotent, and StrictMode runs
+  // an effect twice.
+  const appendedNonce = useRef<number | null>(null);
+  useEffect(() => {
+    if (!append || appendedNonce.current === append.nonce) return;
+    appendedNonce.current = append.nonce;
+    liveSink(append.text);
+  }, [append, liveSink]);
 
   // Mirror the live text to localStorage (debounced) so a refresh / crash
   // restores it. No-op when no key is supplied (ephemeral embeds).

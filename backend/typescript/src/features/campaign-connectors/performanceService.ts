@@ -228,3 +228,10 @@ export function summarizePerformance(all: CampaignPerformanceRecord[]): Omit<Kpi
 export async function __clearPerformance(): Promise<void> {
   await records.__clear();
 }
+
+/** ADR 1227 P5 (PRV-7) — the workspace's daily ad performance rows. Keys begin
+ *  with `${tenantId}::` and each row's tenant is re-checked. Read only. */
+export async function exportPerformanceRecords(tenantId: string): Promise<CampaignPerformanceRecord[]> {
+  if (!tenantId) return [];
+  return (await records.listByPrefix(`${tenantId}::`)).filter((r) => r.tenantId === tenantId);
+}

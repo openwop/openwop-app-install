@@ -43,6 +43,7 @@ vi.mock('../campaignIntelClient.js', async (orig) => {
     planBudget: vi.fn(async () => ({ plan: null })),
     // ADR 0956 D2 — the multi-touch sub-toggle is off by default: the section hides.
     getAttributionModels: vi.fn(async () => { throw new (actual.FeatureDisabledError as new (m: string) => Error)('not enabled'); }),
+    getCampaignRevenue: vi.fn(async () => { throw new (actual.FeatureDisabledError as new (m: string) => Error)('not enabled'); }),
     getReconciliation: vi.fn(async () => { throw new (actual.FeatureDisabledError as new (m: string) => Error)('not enabled'); }),
     getAdMap: vi.fn(async () => { throw new (actual.FeatureDisabledError as new (m: string) => Error)('not enabled'); }),
     // ADR 0952 D3 — the reallocation panel's read (no plans).

@@ -734,6 +734,9 @@
       "total": 2
      }
     }
+   ],
+   "livePictures": [
+    "t"
    ]
   },
   {
@@ -940,6 +943,10 @@
      "sectionId": "hub",
      "fixOn": "section"
     }
+   ],
+   "livePictures": [
+    "n1",
+    "old"
    ]
   },
   {
@@ -1107,6 +1114,1271 @@
      "level": "ok",
      "key": "checkA11yOk"
     }
+   ]
+  },
+  {
+   "name": "a note in a stored language says which",
+   "page": {
+    "title": "Launch",
+    "slug": "launch",
+    "sections": [
+     {
+      "sectionId": "c",
+      "type": "cta",
+      "data": {
+       "heading": "Talk to us"
+      },
+      "localizations": {
+       "es": {
+        "heading": "[TODO: Di qué hacer]"
+       }
+      }
+     }
+    ]
+   },
+   "resolvedSections": [
+    {
+     "sectionId": "c",
+     "type": "cta",
+     "data": {
+      "heading": "Talk to us"
+     },
+     "localizations": {
+      "es": {
+       "heading": "[TODO: Di qué hacer]"
+      }
+     }
+    }
+   ],
+   "seo": {
+    "metaDescription": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+   },
+   "baseLocale": "en",
+   "locales": [
+    "en",
+    "es"
+   ],
+   "formStates": {},
+   "sitePages": [
+    {
+     "slug": "pricing",
+     "status": "published",
+     "title": "Pricing"
+    },
+    {
+     "slug": "beta",
+     "status": "draft",
+     "title": "Beta programme"
+    },
+    {
+     "slug": "old",
+     "status": "archived",
+     "title": "  "
+    },
+    {
+     "slug": "launch",
+     "status": "draft",
+     "title": "Launch"
+    }
+   ],
+   "measured": true,
+   "expected": [
+    {
+     "id": "todo:c:es",
+     "level": "fix",
+     "key": "checkTodo",
+     "sectionId": "c",
+     "fixOn": "section",
+     "locale": "es"
+    },
+    {
+     "id": "measured",
+     "level": "ok",
+     "key": "checkMeasuredOk"
+    },
+    {
+     "id": "description",
+     "level": "ok",
+     "key": "checkDescriptionOk",
+     "values": {
+      "count": 100
+     }
+    },
+    {
+     "id": "a11y",
+     "level": "ok",
+     "key": "checkA11yOk"
+    }
+   ],
+   "livePictures": []
+  },
+  {
+   "name": "a picture new to readers needs a description, or the word that it is decoration; one they see already is a suggestion",
+   "page": {
+    "title": "Launch",
+    "slug": "launch",
+    "sections": [
+     {
+      "sectionId": "new",
+      "type": "hero",
+      "data": {
+       "heading": "Hi",
+       "imageToken": "p1"
+      }
+     },
+     {
+      "sectionId": "plain",
+      "type": "image",
+      "data": {
+       "token": "p2",
+       "decorative": true
+      }
+     },
+     {
+      "sectionId": "told",
+      "type": "image",
+      "data": {
+       "token": "p3",
+       "alt": "A lake"
+      }
+     },
+     {
+      "sectionId": "old",
+      "type": "image",
+      "data": {
+       "token": "p4"
+      }
+     }
+    ]
+   },
+   "resolvedSections": [
+    {
+     "sectionId": "new",
+     "type": "hero",
+     "data": {
+      "heading": "Hi",
+      "imageToken": "p1"
+     }
+    },
+    {
+     "sectionId": "plain",
+     "type": "image",
+     "data": {
+      "token": "p2",
+      "decorative": true
+     }
+    },
+    {
+     "sectionId": "told",
+     "type": "image",
+     "data": {
+      "token": "p3",
+      "alt": "A lake"
+     }
+    },
+    {
+     "sectionId": "old",
+     "type": "image",
+     "data": {
+      "token": "p4"
+     }
+    }
+   ],
+   "seo": {
+    "metaDescription": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+   },
+   "baseLocale": "en",
+   "locales": [
+    "en"
+   ],
+   "formStates": {},
+   "sitePages": [
+    {
+     "slug": "pricing",
+     "status": "published",
+     "title": "Pricing"
+    },
+    {
+     "slug": "beta",
+     "status": "draft",
+     "title": "Beta programme"
+    },
+    {
+     "slug": "old",
+     "status": "archived",
+     "title": "  "
+    },
+    {
+     "slug": "launch",
+     "status": "draft",
+     "title": "Launch"
+    }
+   ],
+   "measured": true,
+   "expected": [
+    {
+     "id": "words:new",
+     "level": "fix",
+     "key": "checkPictureWords",
+     "sectionId": "new",
+     "fixOn": "section"
+    },
+    {
+     "id": "measured",
+     "level": "ok",
+     "key": "checkMeasuredOk"
+    },
+    {
+     "id": "description",
+     "level": "ok",
+     "key": "checkDescriptionOk",
+     "values": {
+      "count": 100
+     }
+    },
+    {
+     "id": "a11y",
+     "level": "warn",
+     "key": "checkA11y",
+     "values": {
+      "count": 1
+     },
+     "fixOn": "section",
+     "sectionId": "old"
+    }
+   ],
+   "livePictures": [
+    "p4"
+   ]
+  },
+  {
+   "name": "a note in a language that is withheld stops nothing",
+   "page": {
+    "title": "Launch",
+    "slug": "launch",
+    "localePublishState": {
+     "es": "draft"
+    },
+    "sections": [
+     {
+      "sectionId": "c",
+      "type": "cta",
+      "data": {
+       "heading": "Talk to us"
+      },
+      "localizations": {
+       "es": {
+        "heading": "[TODO: Di qué hacer]"
+       }
+      }
+     }
+    ]
+   },
+   "resolvedSections": [
+    {
+     "sectionId": "c",
+     "type": "cta",
+     "data": {
+      "heading": "Talk to us"
+     },
+     "localizations": {
+      "es": {
+       "heading": "[TODO: Di qué hacer]"
+      }
+     }
+    }
+   ],
+   "seo": {
+    "metaDescription": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+   },
+   "baseLocale": "en",
+   "locales": [
+    "en",
+    "es"
+   ],
+   "formStates": {},
+   "sitePages": [
+    {
+     "slug": "pricing",
+     "status": "published",
+     "title": "Pricing"
+    },
+    {
+     "slug": "beta",
+     "status": "draft",
+     "title": "Beta programme"
+    },
+    {
+     "slug": "old",
+     "status": "archived",
+     "title": "  "
+    },
+    {
+     "slug": "launch",
+     "status": "draft",
+     "title": "Launch"
+    }
+   ],
+   "measured": true,
+   "expected": [
+    {
+     "id": "todo",
+     "level": "ok",
+     "key": "checkTodoOk"
+    },
+    {
+     "id": "measured",
+     "level": "ok",
+     "key": "checkMeasuredOk"
+    },
+    {
+     "id": "description",
+     "level": "ok",
+     "key": "checkDescriptionOk",
+     "values": {
+      "count": 100
+     }
+    },
+    {
+     "id": "a11y",
+     "level": "ok",
+     "key": "checkA11yOk"
+    }
+   ]
+  },
+  {
+   "name": "a note in a language the organisation no longer has stops nothing",
+   "page": {
+    "title": "Launch",
+    "slug": "launch",
+    "sections": [
+     {
+      "sectionId": "c",
+      "type": "cta",
+      "data": {
+       "heading": "Talk to us"
+      },
+      "localizations": {
+       "es": {
+        "heading": "[TODO: Di qué hacer]"
+       }
+      }
+     }
+    ]
+   },
+   "resolvedSections": [
+    {
+     "sectionId": "c",
+     "type": "cta",
+     "data": {
+      "heading": "Talk to us"
+     },
+     "localizations": {
+      "es": {
+       "heading": "[TODO: Di qué hacer]"
+      }
+     }
+    }
+   ],
+   "seo": {
+    "metaDescription": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+   },
+   "baseLocale": "en",
+   "locales": [
+    "en"
+   ],
+   "formStates": {},
+   "sitePages": [
+    {
+     "slug": "pricing",
+     "status": "published",
+     "title": "Pricing"
+    },
+    {
+     "slug": "beta",
+     "status": "draft",
+     "title": "Beta programme"
+    },
+    {
+     "slug": "old",
+     "status": "archived",
+     "title": "  "
+    },
+    {
+     "slug": "launch",
+     "status": "draft",
+     "title": "Launch"
+    }
+   ],
+   "measured": true,
+   "expected": [
+    {
+     "id": "todo",
+     "level": "ok",
+     "key": "checkTodoOk"
+    },
+    {
+     "id": "measured",
+     "level": "ok",
+     "key": "checkMeasuredOk"
+    },
+    {
+     "id": "description",
+     "level": "ok",
+     "key": "checkDescriptionOk",
+     "values": {
+      "count": 100
+     }
+    },
+    {
+     "id": "a11y",
+     "level": "ok",
+     "key": "checkA11yOk"
+    }
+   ]
+  },
+  {
+   "name": "a note stored under pt is read by a pt-BR reader",
+   "page": {
+    "title": "Launch",
+    "slug": "launch",
+    "sections": [
+     {
+      "sectionId": "c",
+      "type": "cta",
+      "data": {
+       "heading": "Talk to us"
+      },
+      "localizations": {
+       "pt": {
+        "heading": "[TODO: say what to do]"
+       }
+      }
+     }
+    ]
+   },
+   "resolvedSections": [
+    {
+     "sectionId": "c",
+     "type": "cta",
+     "data": {
+      "heading": "Talk to us"
+     },
+     "localizations": {
+      "pt": {
+       "heading": "[TODO: say what to do]"
+      }
+     }
+    }
+   ],
+   "seo": {
+    "metaDescription": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+   },
+   "baseLocale": "en",
+   "locales": [
+    "en",
+    "pt-BR"
+   ],
+   "formStates": {},
+   "sitePages": [
+    {
+     "slug": "pricing",
+     "status": "published",
+     "title": "Pricing"
+    },
+    {
+     "slug": "beta",
+     "status": "draft",
+     "title": "Beta programme"
+    },
+    {
+     "slug": "old",
+     "status": "archived",
+     "title": "  "
+    },
+    {
+     "slug": "launch",
+     "status": "draft",
+     "title": "Launch"
+    }
+   ],
+   "measured": true,
+   "expected": [
+    {
+     "id": "todo:c:pt",
+     "level": "fix",
+     "key": "checkTodo",
+     "sectionId": "c",
+     "fixOn": "section",
+     "locale": "pt"
+    },
+    {
+     "id": "measured",
+     "level": "ok",
+     "key": "checkMeasuredOk"
+    },
+    {
+     "id": "description",
+     "level": "ok",
+     "key": "checkDescriptionOk",
+     "values": {
+      "count": 100
+     }
+    },
+    {
+     "id": "a11y",
+     "level": "ok",
+     "key": "checkA11yOk"
+    },
+    {
+     "id": "locale:pt-BR",
+     "level": "warn",
+     "key": "checkUntranslated",
+     "values": {
+      "locale": "pt-BR",
+      "count": 1,
+      "total": 1
+     }
+    }
+   ],
+   "livePictures": []
+  },
+  {
+   "name": "a pt-BR reader who has words of their own does not get the note under pt",
+   "page": {
+    "title": "Launch",
+    "slug": "launch",
+    "sections": [
+     {
+      "sectionId": "c",
+      "type": "cta",
+      "data": {
+       "heading": "Talk to us"
+      },
+      "localizations": {
+       "pt-BR": {
+        "heading": "Fale conosco"
+       },
+       "pt": {
+        "heading": "[TODO: say what to do]"
+       }
+      }
+     }
+    ]
+   },
+   "resolvedSections": [
+    {
+     "sectionId": "c",
+     "type": "cta",
+     "data": {
+      "heading": "Talk to us"
+     },
+     "localizations": {
+      "pt-BR": {
+       "heading": "Fale conosco"
+      },
+      "pt": {
+       "heading": "[TODO: say what to do]"
+      }
+     }
+    }
+   ],
+   "seo": {
+    "metaDescription": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+   },
+   "baseLocale": "en",
+   "locales": [
+    "en",
+    "pt-BR"
+   ],
+   "formStates": {},
+   "sitePages": [
+    {
+     "slug": "pricing",
+     "status": "published",
+     "title": "Pricing"
+    },
+    {
+     "slug": "beta",
+     "status": "draft",
+     "title": "Beta programme"
+    },
+    {
+     "slug": "old",
+     "status": "archived",
+     "title": "  "
+    },
+    {
+     "slug": "launch",
+     "status": "draft",
+     "title": "Launch"
+    }
+   ],
+   "measured": true,
+   "expected": [
+    {
+     "id": "todo",
+     "level": "ok",
+     "key": "checkTodoOk"
+    },
+    {
+     "id": "measured",
+     "level": "ok",
+     "key": "checkMeasuredOk"
+    },
+    {
+     "id": "description",
+     "level": "ok",
+     "key": "checkDescriptionOk",
+     "values": {
+      "count": 100
+     }
+    },
+    {
+     "id": "a11y",
+     "level": "ok",
+     "key": "checkA11yOk"
+    }
+   ],
+   "livePictures": []
+  },
+  {
+   "name": "a note under pt that is withheld is not read by a pt-BR reader",
+   "page": {
+    "title": "Launch",
+    "slug": "launch",
+    "sections": [
+     {
+      "sectionId": "c",
+      "type": "cta",
+      "data": {
+       "heading": "Talk to us"
+      },
+      "localizations": {
+       "pt": {
+        "heading": "[TODO: say what to do]"
+       }
+      }
+     }
+    ],
+    "localePublishState": {
+     "pt": "draft"
+    }
+   },
+   "resolvedSections": [
+    {
+     "sectionId": "c",
+     "type": "cta",
+     "data": {
+      "heading": "Talk to us"
+     },
+     "localizations": {
+      "pt": {
+       "heading": "[TODO: say what to do]"
+      }
+     }
+    }
+   ],
+   "seo": {
+    "metaDescription": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+   },
+   "baseLocale": "en",
+   "locales": [
+    "en",
+    "pt-BR"
+   ],
+   "formStates": {},
+   "sitePages": [
+    {
+     "slug": "pricing",
+     "status": "published",
+     "title": "Pricing"
+    },
+    {
+     "slug": "beta",
+     "status": "draft",
+     "title": "Beta programme"
+    },
+    {
+     "slug": "old",
+     "status": "archived",
+     "title": "  "
+    },
+    {
+     "slug": "launch",
+     "status": "draft",
+     "title": "Launch"
+    }
+   ],
+   "measured": true,
+   "expected": [
+    {
+     "id": "todo",
+     "level": "ok",
+     "key": "checkTodoOk"
+    },
+    {
+     "id": "measured",
+     "level": "ok",
+     "key": "checkMeasuredOk"
+    },
+    {
+     "id": "description",
+     "level": "ok",
+     "key": "checkDescriptionOk",
+     "values": {
+      "count": 100
+     }
+    },
+    {
+     "id": "a11y",
+     "level": "ok",
+     "key": "checkA11yOk"
+    },
+    {
+     "id": "locale:pt-BR",
+     "level": "warn",
+     "key": "checkUntranslated",
+     "values": {
+      "locale": "pt-BR",
+      "count": 1,
+      "total": 1
+     }
+    }
+   ],
+   "livePictures": []
+  },
+  {
+   "name": "a reader of a script gets its words before those of the language",
+   "page": {
+    "title": "Launch",
+    "slug": "launch",
+    "sections": [
+     {
+      "sectionId": "c",
+      "type": "cta",
+      "data": {
+       "heading": "Talk to us"
+      },
+      "localizations": {
+       "zh-Hant": {
+        "heading": "[TODO: say what to do]"
+       },
+       "zh": {
+        "heading": "Fale conosco"
+       }
+      }
+     }
+    ]
+   },
+   "resolvedSections": [
+    {
+     "sectionId": "c",
+     "type": "cta",
+     "data": {
+      "heading": "Talk to us"
+     },
+     "localizations": {
+      "zh-Hant": {
+       "heading": "[TODO: say what to do]"
+      },
+      "zh": {
+       "heading": "Fale conosco"
+      }
+     }
+    }
+   ],
+   "seo": {
+    "metaDescription": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+   },
+   "baseLocale": "en",
+   "locales": [
+    "en",
+    "zh-Hant-TW"
+   ],
+   "formStates": {},
+   "sitePages": [
+    {
+     "slug": "pricing",
+     "status": "published",
+     "title": "Pricing"
+    },
+    {
+     "slug": "beta",
+     "status": "draft",
+     "title": "Beta programme"
+    },
+    {
+     "slug": "old",
+     "status": "archived",
+     "title": "  "
+    },
+    {
+     "slug": "launch",
+     "status": "draft",
+     "title": "Launch"
+    }
+   ],
+   "measured": true,
+   "expected": [
+    {
+     "id": "todo:c:zh-Hant",
+     "level": "fix",
+     "key": "checkTodo",
+     "sectionId": "c",
+     "fixOn": "section",
+     "locale": "zh-Hant"
+    },
+    {
+     "id": "measured",
+     "level": "ok",
+     "key": "checkMeasuredOk"
+    },
+    {
+     "id": "description",
+     "level": "ok",
+     "key": "checkDescriptionOk",
+     "values": {
+      "count": 100
+     }
+    },
+    {
+     "id": "a11y",
+     "level": "ok",
+     "key": "checkA11yOk"
+    },
+    {
+     "id": "locale:zh-Hant-TW",
+     "level": "warn",
+     "key": "checkUntranslated",
+     "values": {
+      "locale": "zh-Hant-TW",
+      "count": 1,
+      "total": 1
+     }
+    }
+   ],
+   "livePictures": []
+  },
+  {
+   "name": "texts past their limit, and list items a run had no room for, are said and stop nothing",
+   "page": {
+    "title": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "slug": "launch",
+    "leftOut": [
+     {
+      "field": "sections",
+      "count": 52,
+      "max": 50
+     },
+     {
+      "sectionId": "f",
+      "field": "items",
+      "count": 33,
+      "max": 20
+     }
+    ],
+    "sections": [
+     {
+      "sectionId": "f",
+      "type": "faq",
+      "data": {
+       "heading": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+       "items": [
+        {
+         "q": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+         "a": "A"
+        }
+       ]
+      }
+     }
+    ]
+   },
+   "resolvedSections": [
+    {
+     "sectionId": "f",
+     "type": "faq",
+     "data": {
+      "heading": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "items": [
+       {
+        "q": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "a": "A"
+       }
+      ]
+     }
+    }
+   ],
+   "seo": {
+    "metaDescription": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+   },
+   "baseLocale": "en",
+   "locales": [
+    "en"
+   ],
+   "formStates": {},
+   "sitePages": [
+    {
+     "slug": "pricing",
+     "status": "published",
+     "title": "Pricing"
+    },
+    {
+     "slug": "beta",
+     "status": "draft",
+     "title": "Beta programme"
+    },
+    {
+     "slug": "old",
+     "status": "archived",
+     "title": "  "
+    },
+    {
+     "slug": "launch",
+     "status": "draft",
+     "title": "Launch"
+    }
+   ],
+   "measured": true,
+   "expected": [
+    {
+     "id": "todo",
+     "level": "ok",
+     "key": "checkTodoOk"
+    },
+    {
+     "id": "long:title",
+     "level": "warn",
+     "key": "checkLongTitle",
+     "values": {
+      "limit": 160
+     },
+     "fixOn": "page"
+    },
+    {
+     "id": "long:f",
+     "level": "warn",
+     "key": "checkLongText",
+     "values": {
+      "count": 2
+     },
+     "sectionId": "f",
+     "fixOn": "section"
+    },
+    {
+     "id": "leftout:page:sections",
+     "level": "warn",
+     "key": "checkSectionsLeftOut",
+     "values": {
+      "count": 2,
+      "limit": 50
+     }
+    },
+    {
+     "id": "leftout:f:items",
+     "level": "warn",
+     "key": "checkLeftOut",
+     "values": {
+      "count": 13,
+      "limit": 20
+     },
+     "sectionId": "f",
+     "fixOn": "section"
+    },
+    {
+     "id": "measured",
+     "level": "ok",
+     "key": "checkMeasuredOk"
+    },
+    {
+     "id": "description",
+     "level": "ok",
+     "key": "checkDescriptionOk",
+     "values": {
+      "count": 100
+     }
+    },
+    {
+     "id": "a11y",
+     "level": "ok",
+     "key": "checkA11yOk"
+    }
+   ]
+  },
+  {
+   "name": "an address of one part is empty unless the host, another language or a redirect answers it",
+   "page": {
+    "title": "Launch",
+    "slug": "launch",
+    "sections": [
+     {
+      "sectionId": "n0",
+      "type": "cta",
+      "data": {
+       "label": "See it",
+       "url": "/contact"
+      }
+     },
+     {
+      "sectionId": "n1",
+      "type": "cta",
+      "data": {
+       "label": "See it",
+       "url": "/Contact/?a=1"
+      }
+     },
+     {
+      "sectionId": "n2",
+      "type": "cta",
+      "data": {
+       "label": "See it",
+       "url": "/old"
+      }
+     },
+     {
+      "sectionId": "n3",
+      "type": "cta",
+      "data": {
+       "label": "See it",
+       "url": "/caf%C3%A9"
+      }
+     },
+     {
+      "sectionId": "n4",
+      "type": "cta",
+      "data": {
+       "label": "See it",
+       "url": "/es"
+      }
+     },
+     {
+      "sectionId": "n5",
+      "type": "cta",
+      "data": {
+       "label": "See it",
+       "url": "/blog"
+      }
+     },
+     {
+      "sectionId": "n6",
+      "type": "cta",
+      "data": {
+       "label": "See it",
+       "url": "/pricing"
+      }
+     },
+     {
+      "sectionId": "n7",
+      "type": "cta",
+      "data": {
+       "label": "See it",
+       "url": "/fn/x"
+      }
+     },
+     {
+      "sectionId": "n8",
+      "type": "cta",
+      "data": {
+       "label": "See it",
+       "url": "/robots.txt"
+      }
+     },
+     {
+      "sectionId": "n9",
+      "type": "cta",
+      "data": {
+       "label": "See it",
+       "url": "/en"
+      }
+     }
+    ]
+   },
+   "resolvedSections": [
+    {
+     "sectionId": "n0",
+     "type": "cta",
+     "data": {
+      "label": "See it",
+      "url": "/contact"
+     }
+    },
+    {
+     "sectionId": "n1",
+     "type": "cta",
+     "data": {
+      "label": "See it",
+      "url": "/Contact/?a=1"
+     }
+    },
+    {
+     "sectionId": "n2",
+     "type": "cta",
+     "data": {
+      "label": "See it",
+      "url": "/old"
+     }
+    },
+    {
+     "sectionId": "n3",
+     "type": "cta",
+     "data": {
+      "label": "See it",
+      "url": "/caf%C3%A9"
+     }
+    },
+    {
+     "sectionId": "n4",
+     "type": "cta",
+     "data": {
+      "label": "See it",
+      "url": "/es"
+     }
+    },
+    {
+     "sectionId": "n5",
+     "type": "cta",
+     "data": {
+      "label": "See it",
+      "url": "/blog"
+     }
+    },
+    {
+     "sectionId": "n6",
+     "type": "cta",
+     "data": {
+      "label": "See it",
+      "url": "/pricing"
+     }
+    },
+    {
+     "sectionId": "n7",
+     "type": "cta",
+     "data": {
+      "label": "See it",
+      "url": "/fn/x"
+     }
+    },
+    {
+     "sectionId": "n8",
+     "type": "cta",
+     "data": {
+      "label": "See it",
+      "url": "/robots.txt"
+     }
+    },
+    {
+     "sectionId": "n9",
+     "type": "cta",
+     "data": {
+      "label": "See it",
+      "url": "/en"
+     }
+    }
+   ],
+   "seo": {},
+   "baseLocale": "en",
+   "locales": [
+    "en",
+    "es"
+   ],
+   "formStates": {},
+   "sitePages": [
+    {
+     "slug": "pricing",
+     "status": "published",
+     "title": "Pricing"
+    },
+    {
+     "slug": "beta",
+     "status": "draft",
+     "title": "Beta programme"
+    },
+    {
+     "slug": "old",
+     "status": "archived",
+     "title": "  "
+    },
+    {
+     "slug": "launch",
+     "status": "draft",
+     "title": "Launch"
+    }
+   ],
+   "measured": true,
+   "expected": [
+    {
+     "id": "todo",
+     "level": "ok",
+     "key": "checkTodoOk"
+    },
+    {
+     "id": "buttons",
+     "level": "ok",
+     "key": "checkButtonsOk",
+     "values": {
+      "count": 10
+     }
+    },
+    {
+     "id": "link:n0:/contact",
+     "level": "warn",
+     "key": "checkLinkNoAddress",
+     "values": {
+      "target": "/contact"
+     },
+     "sectionId": "n0",
+     "fixOn": "section"
+    },
+    {
+     "id": "link:n1:/Contact",
+     "level": "warn",
+     "key": "checkLinkNoAddress",
+     "values": {
+      "target": "/Contact"
+     },
+     "sectionId": "n1",
+     "fixOn": "section"
+    },
+    {
+     "id": "link:n9:/en",
+     "level": "warn",
+     "key": "checkLinkNoAddress",
+     "values": {
+      "target": "/en"
+     },
+     "sectionId": "n9",
+     "fixOn": "section"
+    },
+    {
+     "id": "measured",
+     "level": "ok",
+     "key": "checkMeasuredOk"
+    },
+    {
+     "id": "description",
+     "level": "warn",
+     "key": "checkNoDescription",
+     "fixOn": "page"
+    },
+    {
+     "id": "a11y",
+     "level": "ok",
+     "key": "checkA11yOk"
+    },
+    {
+     "id": "locale:es",
+     "level": "warn",
+     "key": "checkUntranslated",
+     "values": {
+      "locale": "es",
+      "count": 10,
+      "total": 10
+     }
+    }
+   ],
+   "redirectsFrom": [
+    "/OLD",
+    "/caf%C3%A9"
    ]
   }
  ]

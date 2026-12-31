@@ -19,7 +19,17 @@
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+
+// ADR 1377 item 27 — an installation's own launch post may hold a text past a limit. Armed, the
+// post reaches the real `createPage` with an alt text of 207 characters.
+const own = vi.hoisted(() => ({ alt: '' }));
+vi.mock('../src/features/cms/cmsService.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/features/cms/cmsService.js')>();
+  const longer = (sections: unknown): unknown => (!own.alt || !Array.isArray(sections) ? sections
+    : sections.map((s: { type: string; data: object }) => (s.type === 'image' ? { ...s, data: { ...s.data, alt: own.alt } } : s)));
+  return { ...actual, createPage: ((input) => actual.createPage({ ...input, sections: longer(input.sections) })) as typeof actual.createPage };
+});
 import { createApp } from '../src/index.js';
 import { ensureSystemSiteBlog, __resetSystemSiteBlogEnsure, LAUNCH_POST_PAGE_ID, LAUNCH_POST_SLUG } from '../src/host/systemSiteBlog.js';
 import { deletePage, getPage, transitionPage, updatePage } from '../src/features/cms/cmsService.js';
@@ -91,6 +101,14 @@ describe('ADR 0813 — the launch post seed', () => {
     const res = await fetch(`${BASE}/host/openwop-app/public/${SYSTEM_SITE_ORG}/blog`);
     const { posts } = (await res.json()) as { posts: Array<{ slug: string }> };
     expect(posts.map((p) => p.slug)).not.toContain(LAUNCH_POST_SLUG);
+  });
+
+  // Sabotage: drop `longText: 'keep'` from the seed.
+  it('a post whose alt text is past the limit is seeded whole, and the start goes on', async () => {
+    own.alt = 'a'.repeat(207);
+    try { await seedFresh(); } finally { own.alt = ''; }
+    const page = await getPage(SYSTEM_SITE_TENANT, SYSTEM_SITE_ORG, LAUNCH_POST_PAGE_ID);
+    expect(page?.sections.find((s) => s.type === 'image')?.data.alt).toBe('a'.repeat(207));
   });
 
   it('stores both diagrams as PNG media rows, referenced by the image sections and the social card', async () => {

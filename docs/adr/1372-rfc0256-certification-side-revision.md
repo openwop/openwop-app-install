@@ -228,6 +228,22 @@ What it does share:
 >   - **Why verification still holds.** The operator's signature covers `{entries, manifestSha256, pack, version}` (`operatorTrustedPacks.ts`), not `tenant`. The rewrite therefore verifies as prod's entry does. This also means the signature does not bind a trust entry to its tenant. That is an observation for ADR 0840's owner, not a change made here.
 > - **Two more guards.** `OPENWOP_CERT_IDT_ORIGIN` must be Google's origin or loopback, in both `cert-side.sh` and the driver, because that origin receives the deploy account's token. New cases cover: split prod traffic refused before anything is created, prod discovery unreachable during preflight, and a preflight sign-in 403 on its own.
 
+> **CORRECTED 2026-12-28 (fifth attempt): the real cut gets a NEW database, never a DROP.**
+> - **What happened.** The dry cut on prod `01522-pkp` (`sha256:5f4232938203…`) was fully clean: 657 pass, 0 fail, 0 blocked, all three profiles certified, all six `0256` rows passed, and the RFC 0158 rung passed under the derived ceiling. The digest guard and the key match then passed. Step C died: `fresh_database` dropped `openwop` with its error swallowed (`>/dev/null 2>&1 || true`) while the live side service still held connections. The Cloud SQL log reads `database "openwop" is being accessed by other users`. The next `create` then hit `already exists`. No real bundle was written, and `down` removed everything.
+> - **The fix (user decision: a new database per cut, no DROP).** Step C, now `switch_database` (also `cert-side.sh switch-db`), does four things:
+>   - creates `openwop_<UTC timestamp>_<6 hex>`;
+>   - adds a new version of the DSN secret with ONLY the database path swapped (`scripts/lib/cert-side-db.mjs`), through a 0600 file;
+>   - mints the fresh revision with all three DSN bindings pinned to that version number, never `latest`;
+>   - proves the serving revision is the latest created and ready one and carries that version on every DSN binding.
+>
+>   Any failure stops the run with a message. The real run's driver then passes `--expect-fresh-db` and stops unless the host CREATES the operator tenant's workspace root. A reused database already has one, so this proves from the host's side that the revision answers from the new database, before any suite row. Nothing in the script can drop a database: old ones go with the instance at `down`, and `down` keeps its no-die semantics.
+> - **Also:** `heavy.sh` grants a cut `--max-hold 10800`. Attempt 5's cut ran close to the 7200 s default.
+
+> **CORRECTED 2026-12-28 (sixth attempt): `up` waits out IAM propagation instead of dying on it.**
+> - **What happened.** Attempt 6 passed preflight. `up` created the service account, and the very next call, the `roles/cloudsql.client` project binding, answered `INVALID_ARGUMENT: Service account … does not exist`. A new service account is not visible to IAM's policy API for a few seconds. The up-failure rail tore everything down, and nothing was left.
+> - **The fix.** After the create, `up` waits until `iam service-accounts describe` succeeds. The project binding and every secret binding in `put_secret` go through `iam_retry`. It retries only an error containing `does not exist`, with backoff of 1, 2, 4 and then 8 s, for at most `OPENWOP_CERT_IAM_RETRY_S` (default 60 s). After that it prints gcloud's error and stops. Any other error stops at once, without a retry. Both waits are bounded, and either failure goes through the same up-failure teardown.
+> - **Known gap.** If the account were still invisible at teardown, `down` would skip its delete, because it checks with the same `describe`. `status` and the cost sentinel would still show the account. It costs nothing, and making `down` delete blind was left out of this change.
+
 ## Alternatives weighed
 
 - **A tagged revision of `openwop-app-backend`:**

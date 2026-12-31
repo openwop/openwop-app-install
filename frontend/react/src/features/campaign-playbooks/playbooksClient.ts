@@ -111,9 +111,13 @@ export async function planRollout(playbookId: string, toVersion: string, orgIds:
 export async function requestRollout(playbookId: string, toVersion: string, scope: RolloutScope): Promise<Rollout> {
   return (await send<{ rollout: Rollout }>('POST', `/playbooks/${enc(playbookId)}/rollouts`, { toVersion, ...scope })).rollout;
 }
-export async function applyTarget(rolloutId: string, orgId: string, overwrite: boolean): Promise<void> {
-  const result = await send<{ content?: { failed: Array<{ message: string }> } }>('POST', `/rollouts/${enc(rolloutId)}/targets/${enc(orgId)}/apply`, overwrite ? { overwrite: true } : {});
+/** A text kept over its limit, or a list that had no room for all its items. */
+export interface KeptContent { slot: string; reason: 'too_long' | 'too_many'; size: number; max: number }
+/** Resolves to what a person should look at in the applied content. */
+export async function applyTarget(rolloutId: string, orgId: string, overwrite: boolean): Promise<KeptContent[]> {
+  const result = await send<{ content?: { failed: Array<{ message: string }>; applied?: Array<{ slot: string; kept?: Array<Omit<KeptContent, 'slot'>> }> } }>('POST', `/rollouts/${enc(rolloutId)}/targets/${enc(orgId)}/apply`, overwrite ? { overwrite: true } : {});
   if (result.content?.failed.length) throw new PlaybooksError(result.content.failed.map((f) => f.message).join(' '), 409, 'content_partial');
+  return (result.content?.applied ?? []).flatMap((a) => (a.kept ?? []).map(({ reason, size, max }) => ({ slot: a.slot, reason, size, max })));
 }
 export async function rollbackTarget(rolloutId: string, orgId: string): Promise<void> {
   await send('POST', `/rollouts/${enc(rolloutId)}/targets/${enc(orgId)}/rollback`, {});

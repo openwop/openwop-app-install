@@ -12,6 +12,9 @@
  */
 
 import type { Storage } from '../storage/storage.js';
+import { OpenwopError } from '../types.js';
+import { AnalyticsBusyError, AnalyticsDeadlineError, AnalyticsEngineUnavailableError, runCostDailyFromRollups, type AnalyticsQueryDeps } from './analytics/analyticsQuery.js';
+import { resolveDashboardSource } from './analytics/dashboardReads.js';
 import type { RunRecord } from '../types.js';
 import { getRegisteredWorkflowAsync } from './workflowsRegistry.js';
 import { isV1ForkStamp } from '../observability/costEmitter.js';
@@ -230,4 +233,82 @@ async function aggregateFleetStatsUncached(storage: Storage, tenantId: string): 
     sinceOldest,
     workflows,
   };
+}
+
+// ── ADR 1226 D1/D2 (P4) — the daily cost history from the rollups ───────────
+
+/** How many closed days of history the warehouse answers (the live window has no day bound). */
+export const FLEET_HISTORY_DAYS = 90;
+
+const SOURCE_MEMO_MS = 60_000;
+const sourceMemo = new WeakMap<object, { src: Awaited<ReturnType<typeof resolveDashboardSource>>; until: number }>();
+
+export type FleetStatsWithSource = FleetStats & { source: 'live' } | FleetStats & { source: 'warehouse'; asOf: string | null };
+
+/**
+ * The fleet stats with each workflow's `costDaily` taken from the
+ * `run_cost_daily` rollups for every closed day that has fresh ones, over the
+ * last `FLEET_HISTORY_DAYS` days; days without them (today, a day the builder
+ * has not reached) keep the live window's figure. The recent-window figures
+ * (active, last run, top failures, percentiles) stay live, by D1. A workflow
+ * that is only in the rollups (no run in the live window) is not added: its
+ * row would have no recent figures. Never mutates `stats` (it is cached).
+ *
+ * `auto` falls back to live on any warehouse error; `warehouse` answers the
+ * error (503 without the engine or when busy or out of time, 429 over rate).
+ */
+export async function withWarehouseCostHistory(
+  storage: Storage,
+  tenantId: string,
+  stats: FleetStats,
+  env: NodeJS.ProcessEnv = process.env,
+  now: Date = new Date(),
+  query: Pick<AnalyticsQueryDeps, 'store' | 'engine'> = {},
+): Promise<FleetStatsWithSource> {
+  // `auto` is never an error (D2): a failed source check answers live. The
+  // decision is memoised per storage for a minute, so a polling dashboard does
+  // not count the outbox on every request.
+  const explicitWarehouse = (env.OPENWOP_ANALYTICS_DASHBOARD_READS ?? '').trim().toLowerCase() === 'warehouse';
+  let src: Awaited<ReturnType<typeof resolveDashboardSource>>;
+  const memo = explicitWarehouse ? undefined : sourceMemo.get(storage);
+  if (memo && memo.until > Date.now()) src = memo.src;
+  else {
+    try {
+      src = await resolveDashboardSource(storage, env, now);
+    } catch (err) {
+      if (explicitWarehouse) throw err;
+      return { ...stats, source: 'live' };
+    }
+    if (src.mode === 'auto') sourceMemo.set(storage, { src, until: Date.now() + SOURCE_MEMO_MS });
+  }
+  if (src.source === 'live') return { ...stats, source: 'live' };
+  if (src.source === 'unavailable') throw new OpenwopError('service_unavailable', 'The analytics engine is not installed on this server.', 503, { reason: 'analytics_engine_unavailable' });
+  const to = new Date(Math.floor(now.getTime() / 86_400_000) * 86_400_000 - 86_400_000);
+  const from = new Date(to.getTime() - (FLEET_HISTORY_DAYS - 1) * 86_400_000);
+  let history;
+  try {
+    history = await runCostDailyFromRollups({ tenantId, from: from.toISOString().slice(0, 10), to: to.toISOString().slice(0, 10) }, { env, ...query });
+  } catch (err) {
+    if (src.mode === 'auto') return { ...stats, source: 'live' };
+    if (err instanceof AnalyticsBusyError && err.kind === 'rate') throw new OpenwopError('rate_limited', err.message, 429, { reason: 'analytics_query_rate', retryAfterSeconds: err.retryAfterSeconds });
+    if (err instanceof AnalyticsBusyError || err instanceof AnalyticsDeadlineError || err instanceof AnalyticsEngineUnavailableError) {
+      throw new OpenwopError('service_unavailable', 'The analytics warehouse could not answer; retry shortly.', 503, { reason: 'analytics_query_busy', retryAfterSeconds: 10 });
+    }
+    throw err;
+  }
+  const rollupDays = new Set(history.rollupDays);
+  const byWorkflow = new Map<string, Map<string, number>>();
+  for (const r of history.rows) {
+    if (r.workflowId === null || r.costUsd <= 0) continue;
+    const m = byWorkflow.get(r.workflowId) ?? new Map<string, number>();
+    m.set(r.day, r.costUsd);
+    byWorkflow.set(r.workflowId, m);
+  }
+  const workflows = stats.workflows.map((w) => {
+    const days = new Map<string, number>();
+    for (const d of w.costDaily) if (!rollupDays.has(d.day)) days.set(d.day, d.usd);
+    for (const [day, usd] of byWorkflow.get(w.workflowId) ?? []) days.set(day, usd);
+    return { ...w, costDaily: [...days.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([day, usd]) => ({ day, usd: Number(usd.toFixed(6)) })) };
+  });
+  return { ...stats, workflows, source: 'warehouse', asOf: src.asOf };
 }

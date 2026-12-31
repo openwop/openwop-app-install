@@ -35,7 +35,7 @@
  */
 
 import { Client, Pool, type PoolClient, type PoolConfig } from 'pg';
-import { HOSTEXT_INDEX_NAME_RE, hostExtIndexDropDdl, postgresHostExtIndexDdl } from '../hostExtIndexDdl.js';
+import { HOSTEXT_INDEX_NAME_RE, HOSTEXT_NOCOPY_INDEX, hostExtIndexDropDdl, hostExtIndexRowMatches, hostExtFlatProjection, nestHostExtProjection, postgresHostExtIndexDdl, postgresHostExtIndexRead, postgresHostExtNoCopyIndexDdl, postgresHostExtNoCopyIndexDropDdl, hostExtNoCopyIndexDefMatches } from '../hostExtIndexDdl.js';
 import { jsonbStringify, nulSafe } from '../jsonbSafe.js';
 import { createPubSubListener } from './pubsubListener.js';
 import { aggregateHostExtTenantActivity, HOSTEXT_ACTIVITY_ROW_CAP } from '../hostExtActivity.js';
@@ -83,7 +83,7 @@ import { decodeRecord, foldConflictError, pageOf, planFoldCollisions, typedTable
 import { createLogger } from '../../observability/logger.js';
 import { beginTenantTx, beginTenantTxFolded, callSiteBelow, noteAutocommitStatement, probeTenantTxContext, resolveTxScope } from '../tenantTxContext.js';
 import { clearTxClientStamp, tenantRowShadowOn, txSiteOf, watchPgResult } from '../tenantRowShadow.js';
-import { dbShadowSnapshot, effectivePgRlsMode, noteDbShadowNotice, readEnforcedCatalog, readPgRlsMode, rlsModeBinds, rlsShadowGroup1, rlsShadowReconcileSettled, startRlsShadowReconcile, stopRlsShadowRetry, targetShadowTables } from './rlsShadowPolicies.js';
+import { dbShadowSnapshot, effectivePgRlsMode, noteDbShadowNotice, readEnforcedCatalog, readPgRlsMode, readRlsShadowGroups, rlsModeBinds, rlsShadowManagedTables, rlsShadowReconcileSettled, startRlsShadowReconcile, stopRlsShadowRetry, targetShadowTables } from './rlsShadowPolicies.js';
 import { addRlsBoundTables, AMBIENT_MARKER_CACHE_MS, boundStatementScope, cachedFor, enforceGateFromCensus, flushRlsCensus, readAmbientMarker, RLS_CENSUS_FLUSH_MS, RLS_CENSUS_META_KEY as RLS_CENSUS_KEY, rlsRuntimeTables, scopeStorageMethods, setRlsCensusUrgentFlush, setRlsRuntimeTables } from '../rlsEnforce.js';
 import { isForwardExecutionEvent, RunLogClosedError, TERMINAL_RUN_EVENT_TYPES } from '../runLogClosure.js';
 import { nextChatMessageCreatedAt } from '../chatMessageOrder.js';
@@ -815,7 +815,9 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
   // ADR 1185 ISO-6b — refuse an unknown OPENWOP_PG_RLS value (or one the tenant
   // switch contradicts) before anything connects: a typed boot error, never a
   // silent fallback to a weaker mode than the operator asked for.
-  readPgRlsMode();
+  // ADR 1185 group 2, step two — the same for OPENWOP_PG_RLS_GROUPS whenever the
+  // layer is on: a bad list would otherwise fail every reconcile, group 1 included.
+  if (readPgRlsMode() !== 'off') readRlsShadowGroups();
   // ADR 1185 correction 2026-12-03 — under `rehearse` / `enforce` the targeted
   // tables are bound from the first statement: every storage method that
   // touches one sends its scope with each statement it issues.
@@ -1049,7 +1051,7 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       const msg: unknown = JSON.parse(payload);
       if (typeof msg !== 'object' || msg === null) return;
       const raw: unknown = Reflect.get(msg, 'tables');
-      const tables = Array.isArray(raw) ? raw.filter((t): t is string => typeof t === 'string' && rlsShadowGroup1().includes(t)) : [];
+      const tables = Array.isArray(raw) ? raw.filter((t): t is string => typeof t === 'string' && rlsShadowManagedTables().includes(t)) : [];
       const kind: unknown = Reflect.get(msg, 'k');
       if (kind === 'intent') {
         const now = Date.now();
@@ -1344,6 +1346,14 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
         [runId, jsonbStringify(sets), new Date().toISOString(), opts?.ifAbsentKey ?? null, removals],
       );
       return (res.rowCount ?? 0) > 0;
+    },
+
+    async isRunMetadataFlagSet(runId, key) {
+      const { rows } = await pool.query<Row>(
+        `SELECT 1 AS hit FROM runs WHERE run_id = $1 AND metadata @> $2::jsonb`,
+        [runId, jsonbStringify({ [key]: true })],
+      );
+      return rows.length > 0;
     },
 
     async listRuns({ tenantId, workflowId, status, limit = 100, before }) {
@@ -1866,10 +1876,10 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
       return rows[0] ? rowToInterrupt(rows[0]) : null;
     },
 
-    async getInterruptByNode(runId, nodeId) {
+    async getInterruptByNode(runId, nodeId, opts) {
       const { rows } = await pool.query<Row>(
         `SELECT * FROM interrupts
-         WHERE run_id = $1 AND node_id = $2 AND resolved_at IS NULL
+         WHERE run_id = $1 AND node_id = $2 ${opts?.includeResolved ? '' : 'AND resolved_at IS NULL'}
          ORDER BY created_at DESC, interrupt_id DESC LIMIT 1`,
         [runId, nodeId],
       );
@@ -5240,6 +5250,78 @@ export async function openPostgresStorage(options: PostgresStorageOptions | stri
     },
     async dropHostExtIndex(name) {
       await pool.query(hostExtIndexDropDdl('postgres', name));
+    },
+    async ensureHostExtNoCopyIndex() {
+      // ADR 1220 P8c — CONCURRENTLY, so plain pool statements (never a transaction).
+      // A valid index whose definition is not this build's (a changed predicate
+      // or column list) counts as stale and is rebuilt, like an invalid one.
+      const valid = async (): Promise<boolean | undefined> => {
+        const row = (await pool.query<{ valid: boolean; def: string }>(
+          `SELECT i.indisvalid AS valid, pg_get_indexdef(i.indexrelid) AS def FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+            WHERE i.indrelid = 'host_ext_kv'::regclass AND c.relname = $1`, [HOSTEXT_NOCOPY_INDEX])).rows[0];
+        return row ? row.valid && hostExtNoCopyIndexDefMatches(row.def) : undefined;
+      };
+      const before = await valid();
+      if (before === true) return 'ready';
+      if (before === false) await pool.query(postgresHostExtNoCopyIndexDropDdl());
+      await pool.query(postgresHostExtNoCopyIndexDdl());
+      if ((await valid()) !== true) return 'failed';
+      return before === false ? 'rebuilt' : 'built';
+    },
+    async kvListByIndex(spec, q, onVersion) {
+      // ADR 1220 D3 / P8b — two legs, merged in key order (`postgresHostExtIndexRead`).
+      // The caller (`DurableCollection.listByIndex`) runs this only once the index
+      // is ready and kv-json-copy and kv-json-verify are done.
+      const read = postgresHostExtIndexRead(spec, q);
+      type Row = { k: string; v: string; version: string };
+      const select = (part: { where: string; params: unknown[] }, value = 'v') => pool.query<Row>(
+        `SELECT k, ${value} AS v, version FROM host_ext_kv WHERE ${part.where} ORDER BY k USING ~<~ LIMIT $${part.params.length}`, part.params);
+      // ADR 1220 P9 — a projected read builds the indexed leg's projection from the
+      // row's JSONB copy in the statement, and the no-copy leg's from `v::jsonb`
+      // (`read.noCopySelect`), so a row over the copy cap is not returned whole.
+      const indexed = (await select(read.indexed, read.select)).rows;
+      type NoCopyRow = { k: string; v: string | null; p?: string | null; version: string };
+      const noCopyPage = async (part: { where: string; params: unknown[] }): Promise<NoCopyRow[]> => {
+        if (read.noCopySelect) {
+          // A value that starts like an object and still does not parse fails the cast.
+          // This is one statement outside a transaction (as `withKvJsonCopy`), so the
+          // page is read again whole, the path every row took before P9's SQL projection.
+          try {
+            return (await pool.query<NoCopyRow>(
+              `SELECT k, ${read.noCopySelect}, version FROM host_ext_kv WHERE ${part.where} ORDER BY k USING ~<~ LIMIT $${part.params.length}`, part.params)).rows;
+          } catch (err) {
+            if (!isJsonbRefusal(err)) throw err;
+          }
+        }
+        return (await select(part)).rows;
+      };
+      // The no-copy leg only matters up to the indexed page's last key when that
+      // page is full; past it the next page will look again.
+      const upTo = indexed.length >= q.limit ? indexed[indexed.length - 1]!.k : null;
+      const extra: Row[] = [];
+      let after = q.afterKey ?? '';
+      for (;;) {
+        const page = await noCopyPage(read.noCopy(after, upTo, 500));
+        for (const r of page) {
+          if (typeof r.p === 'string') {
+            // Projected in SQL: the projection holds every field and `order`
+            // (declaration rule), so it is matched as the row would be.
+            if (hostExtIndexRowMatches(spec, q, nestHostExtProjection(JSON.parse(r.p) as Record<string, unknown>))) extra.push({ k: r.k, v: r.p, version: r.version });
+            continue;
+          }
+          if (r.v === null) continue;
+          let value: unknown;
+          try { value = JSON.parse(r.v); } catch { continue; }
+          if (hostExtIndexRowMatches(spec, q, value)) extra.push(q.project ? { k: r.k, v: JSON.stringify(hostExtFlatProjection(spec, value)), version: r.version } : { k: r.k, v: r.v, version: r.version });
+        }
+        if (page.length < 500 || (upTo === null && extra.length >= q.limit)) break;
+        after = page[page.length - 1]!.k;
+      }
+      // Byte order of the key, the `~<~` order both legs used.
+      const byteCmp = (a: string, b: string): number => Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+      const merged = [...indexed, ...extra].sort((a, b) => byteCmp(a.k, b.k)).slice(0, q.limit);
+      if (onVersion) for (const r of merged) onVersion(r.k, Number(r.version));
+      return merged.map((r) => ({ key: r.k, value: r.v }));
     },
     async kvCountExpired(q) {
       const { rows } = await pool.query<{ n: number }>(

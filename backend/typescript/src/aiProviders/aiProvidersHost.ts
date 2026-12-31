@@ -331,14 +331,12 @@ async function emitProviderUsage(
   model: string,
   inputTokens: number | undefined,
   outputTokens: number | undefined,
-  /** ADR 0148 A2 — set the wire-legal `providerUsage.cacheHit` (already in the
-   *  RFC 0026 schema) when a prompt-cache READ occurred this call. The finer
-   *  token split stays internal (OTel span); it is NOT added to the payload
-   *  (schema is additionalProperties:false). */
-  cacheHit?: boolean,
   /** RFC 0116 — cost-only prompt-prefix cache token split (provider-reported).
    *  Emitted on the wire-legal `providerUsage.cacheReadTokens`/`cacheWriteTokens`
-   *  (1.43.0 schema); cost-only, NOT replay-asserted. */
+   *  (1.43.0 schema); cost-only, NOT replay-asserted. This is the ONLY signal for
+   *  provider prefix reuse. Never `cacheHit`: that field says no provider call was
+   *  made and nothing was billed, and every call that reaches here was billed
+   *  (ADR 0148 A2, correction 2026-12-25). */
   cacheReadTokens?: number,
   cacheWriteTokens?: number,
 ): Promise<ProviderUsagePayload | undefined> {
@@ -349,7 +347,6 @@ async function emitProviderUsage(
     const payload = buildProviderUsagePayloadFromTokens(provider, model, inputTokens, outputTokens, {
       nodeId: scope.nodeId,
       ...(traceId ? { traceId } : {}),
-      ...(cacheHit ? { cacheHit: true } : {}),
       ...(typeof cacheReadTokens === 'number' ? { cacheReadTokens } : {}),
       ...(typeof cacheWriteTokens === 'number' ? { cacheWriteTokens } : {}),
     });
@@ -785,6 +782,7 @@ function decodeProviderUsage(v: unknown): ProviderUsagePayload | undefined {
   const totalTokens = optNumber(v.totalTokens); if (totalTokens !== undefined) out.totalTokens = totalTokens;
   const costEstimateUsd = optNumber(v.costEstimateUsd); if (costEstimateUsd !== undefined) out.costEstimateUsd = costEstimateUsd;
   const currency = optString(v.currency); if (currency !== undefined) out.currency = currency;
+  // Kept so a record written before ADR 0148's 2026-12-25 correction replays unchanged.
   if (typeof v.cacheHit === 'boolean') out.cacheHit = v.cacheHit;
   const cacheReadTokens = optNumber(v.cacheReadTokens); if (cacheReadTokens !== undefined) out.cacheReadTokens = cacheReadTokens;
   const cacheWriteTokens = optNumber(v.cacheWriteTokens); if (cacheWriteTokens !== undefined) out.cacheWriteTokens = cacheWriteTokens;
@@ -1390,7 +1388,7 @@ async function callAIWithTools(scope: AdapterScope, req: AiToolCallRequest, nati
         });
         await res.arrayBuffer().catch(() => undefined);
       }
-      await emitProviderUsage(scope, 'mock', req.model, round.inputTokens, round.outputTokens, false, undefined, undefined);
+      await emitProviderUsage(scope, 'mock', req.model, round.inputTokens, round.outputTokens);
       return {
         content: round.text,
         toolCalls: round.toolUses,
@@ -1748,7 +1746,7 @@ async function dispatchByokTools(scope: AdapterScope, req: AiToolCallRequest, cr
   // billing reconciliation captures per-call records inside multi-turn
   // tool flows. The pack orchestrates subsequent rounds; each round
   // re-enters this function and emits its own event.
-  const usage = await emitProviderUsage(scope, req.provider, req.model, result.inputTokens, result.outputTokens, (result.cachedReadTokens ?? 0) > 0, result.cachedReadTokens, result.cacheWriteTokens);
+  const usage = await emitProviderUsage(scope, req.provider, req.model, result.inputTokens, result.outputTokens, result.cachedReadTokens, result.cacheWriteTokens);
 
   const aiResult: AiToolCallResult = {
     content: result.text,
@@ -1873,7 +1871,7 @@ async function dispatchManagedTools(scope: AdapterScope, req: AiToolCallRequest,
       ...(req.maxTokens != null ? { maxTokens: req.maxTokens } : {}),
       ...(req.cacheConversation ? { cacheConversation: true } : {}),
     });
-    const usage = await emitProviderUsage(scope, userFacingProvider, userFacingProvider, round.inputTokens, round.outputTokens, (round.cachedReadTokens ?? 0) > 0, round.cachedReadTokens);
+    const usage = await emitProviderUsage(scope, userFacingProvider, userFacingProvider, round.inputTokens, round.outputTokens, round.cachedReadTokens);
     const result: AiToolCallResult = {
       ...toolRoundResult(round),
       usage: { inputTokens: round.inputTokens, outputTokens: round.outputTokens },
@@ -3154,7 +3152,7 @@ async function dispatchPlain(
           inputTokens: raw.usage?.inputTokens,
           outputTokens: raw.usage?.outputTokens,
           // ADR 0148 A2 — carry the prompt-cache read count through so the
-          // emit site can set the wire-legal `providerUsage.cacheHit`.
+          // emit site can report `providerUsage.cacheReadTokens`.
           ...(raw.usage?.cachedReadTokens != null ? { cachedReadTokens: raw.usage.cachedReadTokens } : {}),
         },
         finishReason: normalizeFinishReason(raw.finishReason),
@@ -3180,7 +3178,7 @@ async function dispatchPlain(
   // `dispatchStructured`'s parse-retry loop — which calls dispatchPlain
   // up to STRUCTURED_OUTPUT_RETRIES + 1 times — emits one event per
   // attempt rather than collapsing N invocations into a single event.
-  await emitProviderUsage(scope, req.provider, req.model, result.usage?.inputTokens, result.usage?.outputTokens, (result.usage?.cachedReadTokens ?? 0) > 0, result.usage?.cachedReadTokens, undefined);
+  await emitProviderUsage(scope, req.provider, req.model, result.usage?.inputTokens, result.usage?.outputTokens, result.usage?.cachedReadTokens);
   if (meter) {
     if (typeof result.usage?.outputTokens === 'number') { meter.outputTokens += result.usage.outputTokens; meter.reportedAny = true; } else meter.usageComplete = false;
   }

@@ -22,7 +22,7 @@ export const messages = {
   noMatchBody: 'No promotion matches your search.',
   clearSearch: 'Clear search',
   noPromotionsTitle: 'No promotions yet',
-  noPromotionsBody: 'Add a promotion above — a cart threshold, a product discount, or a budget-capped loss-leader.',
+  noPromotionsBody: 'Add a promotion: a cart threshold, a product discount, or a budget-capped loss-leader.',
 
   captionPromotions: 'Promotions',
   colName: 'Name',

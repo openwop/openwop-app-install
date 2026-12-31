@@ -14,19 +14,42 @@
  * Toggles stay with each caller: the route needs `requireFeatureEnabled` (the
  * SPA's 404 signal and the paywall), the tool needs a fail-empty boolean.
  */
-import { resolveEffectiveAccess } from '../../host/accessControlService.js';
+import type { Request } from 'express';
+import { resolveEffectiveAccess, type Scope } from '../../host/accessControlService.js';
 import { describePolicy, type PolicyReadModel } from '../../host/autonomyPolicy/index.js';
 import { getCampaign } from './campaignService.js';
 import type { MarketingCampaign } from './types.js';
 
 export type AutonomyReader = { subject: string } | { tenantPrincipal: true };
 
+/** The request's reader, as every campaign route names its caller. */
+export function campaignReaderOf(req: Request): AutonomyReader {
+  const subject = req.userId ?? req.principal?.principalId;
+  return subject ? { subject } : { tenantPrincipal: true };
+}
+
+async function readerHolds(tenantId: string, reader: AutonomyReader, orgId: string, scope: Scope): Promise<boolean> {
+  const access = await resolveEffectiveAccess(tenantId, { ...('subject' in reader ? { subject: reader.subject } : {}), orgId });
+  return access.scopes.includes(scope);
+}
+
+/** The campaign routes' client check for a read over many campaigns (ADR-1302): the same
+ *  rule as `readableCampaign`, asked once per client and scope. */
+export function campaignScopeChecker(tenantId: string, reader: AutonomyReader): (orgId: string, scope: Scope) => Promise<boolean> {
+  const answers = new Map<string, Promise<boolean>>();
+  return (orgId, scope) => {
+    const key = `${scope}::${orgId}`;
+    let answer = answers.get(key);
+    if (!answer) { answer = readerHolds(tenantId, reader, orgId, scope); answers.set(key, answer); }
+    return answer;
+  };
+}
+
 /** The campaign, if the reader may read it (`workspace:read` on its client org). Else null. */
 export async function readableCampaign(tenantId: string, reader: AutonomyReader, campaignId: string): Promise<MarketingCampaign | null> {
   const campaign = campaignId ? await getCampaign(tenantId, campaignId) : null;
   if (!campaign) return null;
-  const access = await resolveEffectiveAccess(tenantId, { ...('subject' in reader ? { subject: reader.subject } : {}), orgId: campaign.orgId });
-  return access.scopes.includes('workspace:read') ? campaign : null;
+  return (await readerHolds(tenantId, reader, campaign.orgId, 'workspace:read')) ? campaign : null;
 }
 
 /** The campaign's review-policy read model, or null when it is missing or not readable. */

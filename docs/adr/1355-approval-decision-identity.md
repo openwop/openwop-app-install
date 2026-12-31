@@ -47,6 +47,8 @@ applies on the approvals lane as it already did on the in-run lane.
 
 **D6. A payee is a submitter.** Approving a commission statement, and marking it paid,
 refuse the person being paid under any id they are known by.
+Marking paid checks this on the same read of the statement that the write compares
+against, so an approval that lands during the request cannot skip it.
 
 ## What happens to work already pending
 

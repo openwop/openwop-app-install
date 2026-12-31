@@ -35,16 +35,16 @@
  * typeId is held back here, and current refusal/revocation admission precedes
  * serving. A `pure` declaration cannot lower any floor.
  *
- * Manifest census at generation time (802 distinct typeIds):
- *    340  side-effect
- *    283  action
+ * Manifest census at generation time (805 distinct typeIds):
+ *    342  side-effect
+ *    284  action
  *    114  pure
  *     39  read
  *     16  streaming-output
  *     10  gate
  *
- * Floor 418 = served 345 + held 73:
- *     39  held: ai-invocation-log
+ * Floor 420 = served 346 + held 74:
+ *     40  held: ai-invocation-log
  *      9  held: ai-opaque-not-logged
  *     24  held: deferred-role-semantics
  *      1  held: unresolved
@@ -336,7 +336,9 @@ export const MANIFEST_SIDE_EFFECT_FLOOR: ReadonlySet<string> = new Set([
   'feature.cms.nodes.open-live-draft',
   'feature.cms.nodes.outline-pages',
   'feature.cms.nodes.set-page-seo',
+  'feature.cms.nodes.simulate-visitors',
   'feature.cms.nodes.store-draft-pages',
+  'feature.cms.nodes.store-simulated-visits',
   'feature.cms.nodes.store-translations',
   'feature.cms.nodes.submit-page',
   'feature.cms.nodes.submit-release',
@@ -713,6 +715,7 @@ export const MANIFEST_FAST_PATH_SERVED: ReadonlySet<string> = new Set([
   'feature.cms.nodes.open-live-draft',
   'feature.cms.nodes.set-page-seo',
   'feature.cms.nodes.store-draft-pages',
+  'feature.cms.nodes.store-simulated-visits',
   'feature.cms.nodes.store-translations',
   'feature.cms.nodes.submit-page',
   'feature.cms.nodes.submit-release',
@@ -1331,7 +1334,9 @@ export const MANIFEST_DECLARED_TYPE_IDS: ReadonlySet<string> = new Set([
   'feature.cms.nodes.outline-pages',
   'feature.cms.nodes.run-page-checks',
   'feature.cms.nodes.set-page-seo',
+  'feature.cms.nodes.simulate-visitors',
   'feature.cms.nodes.store-draft-pages',
+  'feature.cms.nodes.store-simulated-visits',
   'feature.cms.nodes.store-translations',
   'feature.cms.nodes.submit-page',
   'feature.cms.nodes.submit-release',
@@ -1595,6 +1600,7 @@ export const MANIFEST_DECLARED_TYPE_IDS: ReadonlySet<string> = new Set([
   'feature.territories.nodes.preview',
   'feature.territories.nodes.set-quota',
   'feature.tool-output-compaction.nodes.compact',
+  'feature.twin3d.nodes.render',
   'feature.users.nodes.deactivate',
   'feature.users.nodes.reactivate',
   'feature.walkthroughs.nodes.list',

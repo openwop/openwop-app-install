@@ -12,6 +12,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import i18n from '../../../i18n/index.js';
 import { CrmRequestError } from '../crmRequestError.js';
+import { deleteContact, updateContactFields } from '../crmClient.js';
 import { contactSourceLabel, crmActionError, crmActionReason, revertedErr } from '../crmUiHelpers.js';
 
 const toastError = vi.hoisted(() => vi.fn());
@@ -44,6 +45,19 @@ describe('crmActionError — status → localized copy, never the wire string', 
       expect(out).not.toContain('crm:write');
     });
   }
+
+  it('a contact whose refusal has nowhere to be kept: the change says why and what to do', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: 'conflict', message: 'wire', details: { reason: 'suppression_list_full' } }), { status: 409 })));
+    try {
+      for (const change of [() => deleteContact('c1'), () => updateContactFields('c1', { email: 'new@x.test' })]) {
+        const err = await change().then(() => null, (e: unknown) => e);
+        const out = crmActionError(err, 'deleteFailed');
+        expect(out).toBe(i18n.t('crm:deleteRefusalListFull'));
+        expect(out).toMatch(/asked not to be contacted.*Release holds/);
+      }
+    } finally { vi.unstubAllGlobals(); }
+  });
 
   it('a status the user cannot act on (401, 418) falls back to the caller\'s own key', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});

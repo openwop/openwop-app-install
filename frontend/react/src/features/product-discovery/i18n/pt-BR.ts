@@ -20,7 +20,7 @@ export const messages = {
   notEnabledTitle: 'A descoberta não está ativada',
   notEnabledBody: 'Peça a um administrador para ativar o recurso Descoberta em Admin → Interruptores de recurso.',
   noCollectionsTitle: 'Ainda não há coleções',
-  noCollectionsBody: 'Adicione uma coleção acima — uma dinâmica se preenche por categoria, uma manual é curada à mão.',
+  noCollectionsBody: 'Adicione uma coleção: uma dinâmica se preenche por categoria, uma manual é curada à mão.',
 
   captionCollections: 'Coleções',
   captionRules: 'Regras de merchandising',

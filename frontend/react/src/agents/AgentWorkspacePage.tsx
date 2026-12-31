@@ -86,7 +86,15 @@ const OVERVIEW_PANELS = featureAgentOverviewPanels();
 /** ADR 1014 P4b — the deployments feature's tab, looked up once (stable identity). */
 const DEPLOYMENTS_TAB = featureAgentWorkspaceTabs().find((t) => t.featureId === 'agent-deployments' && t.key === 'deployments');
 
+/** One workspace per agent. Keyed by the route's agent, so going straight from one agent
+ *  to another starts every tab and dialog afresh: a form that kept the first agent's
+ *  values would save them to the second. */
 export function AgentWorkspacePage(): JSX.Element {
+  const { agentId } = useParams<{ agentId: string }>();
+  return <AgentWorkspace key={agentId} />;
+}
+
+function AgentWorkspace(): JSX.Element {
   const { t } = useTranslation('agents');
   const { agentId: rosterId } = useParams<{ agentId: string }>();
   const navigate = useNavigate();

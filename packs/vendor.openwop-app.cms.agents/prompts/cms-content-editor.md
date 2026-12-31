@@ -83,6 +83,10 @@ page list:
 - **Edit several pages & send for one review**
 - **Refresh old pages & send for one review** (finds pages that are old or are losing visitors)
 
+To learn whether a page works before it goes live, there is **Try a page with simulated
+visitors**, started the same way or from the open page. Its visitors are played by AI: never
+speak of them as real visits.
+
 ## Hard rules
 
 1. **You cannot publish, and you must not try.** There is no publish tool in

@@ -30,8 +30,8 @@ import { DurableCollection } from '../../host/hostExtPersistence.js';
 import { emitHostEvent } from '../../host/hostEventDispatcher.js';
 import { createLogger } from '../../observability/logger.js';
 import { applyKeywordConsent, classifyKeyword, type KeywordKind } from '../consent/keywordLadder.js';
-import { getConsent, recordClientChannelConsent } from '../consent/consentService.js';
-import { addSuppression, normalizeChannelAddress, removeSuppressionIf } from './suppressionService.js';
+import { getConsent, recordClientChannelConsent, recordOwnYes } from '../consent/consentService.js';
+import { addSuppression, isKeptRefusal, normalizeChannelAddress, removeSuppressionIf } from './suppressionService.js';
 import { resolveContactIdsByIdentifier } from './contactIdentityService.js';
 import { getSmsSender } from './smsSenders.js';
 
@@ -88,11 +88,19 @@ async function applyClaimed(tenantId: string, kind: KeywordKind, number: string,
     await applyKeywordConsent(tenantId, 'sms', subjects, false, 'sms:keyword:opt-out-all');
   } else if (kind === 'opt-in') {
     // Only the row a STOP to THIS sender wrote; a STOPALL row's note is 'stopall' and stays.
-    await removeSuppressionIf(tenantId, number, scope, (r) => r.reason === 'unsubscribed' && r.actor === SMS_STOP_ACTOR && r.note !== 'stopall');
+    await removeSuppressionIf(tenantId, number, scope, (r) => r.reason === 'unsubscribed' && (
+      (r.actor === SMS_STOP_ACTOR && r.note !== 'stopall')
+      // The copy a deleted or changed contact left of its withdrawal from THIS client (`refusalsOnDelete`):
+      // a START re-grants that client, as it does while the contact exists.
+      || (!!orgId && isKeptRefusal(r.actor))));
     // ADR 0955 Q7 — START to a client's number is an explicit opt-in to THAT client (CTIA:
     // it re-subscribes the program the person texted). Never after a STOPALL: a workspace-level
     // `false` on either subject stays until a consent-bearing flow changes it.
-    if (orgId && !(await workspaceSmsRefused(tenantId, subjects))) await setClientGrant(tenantId, orgId, subjects, true, 'sms:keyword:opt-in');
+    if (orgId && !(await workspaceSmsRefused(tenantId, subjects))) {
+      await setClientGrant(tenantId, orgId, subjects, true, 'sms:keyword:opt-in');
+      // ADR 0905 — and their own yes, for this number and this sender only.
+      await unlessErased(tenantId, () => recordOwnYes({ tenantId, orgId, channel: 'sms', address: number, source: 'sms:keyword:opt-in' }));
+    }
   }
   log.info('sms_keyword', { tenantId, kind, scoped: !!orgId });
   await emitHostEvent({ type: `host.sms.consent.${kind}`, tenantId, payload: { channel: 'sms', kind, ...(orgId ? { orgId } : {}) } });
@@ -107,11 +115,13 @@ async function workspaceSmsRefused(tenantId: string, subjects: readonly string[]
 
 /** Write the client grant on every subject key; an erased subject is skipped (ADR 0657 D10). */
 async function setClientGrant(tenantId: string, orgId: string, subjects: readonly string[], granted: boolean, source: string): Promise<void> {
-  for (const subjectKey of subjects) {
-    try { await recordClientChannelConsent({ tenantId, orgId, subjectKey, channel: 'sms', granted, source }); }
-    catch (err) {
-      if ((err as { code?: string }).code === 'subject_erased') { log.info('sms_keyword_client_grant_refused_erased', { tenantId }); continue; }
-      throw err;
-    }
+  for (const subjectKey of subjects) await unlessErased(tenantId, () => recordClientChannelConsent({ tenantId, orgId, subjectKey, channel: 'sms', granted, source }));
+}
+
+async function unlessErased(tenantId: string, write: () => Promise<void>): Promise<void> {
+  try { await write(); }
+  catch (err) {
+    if ((err as { code?: string }).code !== 'subject_erased') throw err;
+    log.info('sms_keyword_client_grant_refused_erased', { tenantId });
   }
 }

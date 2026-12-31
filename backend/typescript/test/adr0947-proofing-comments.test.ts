@@ -260,26 +260,37 @@ describe('ADR 0947 D2 — anchors, intent, visibility', () => {
     ]);
   });
 
-  it('a comment posted while the published draft is being deleted is kept', async () => {
+  // A published draft's threads are moved, its row is deleted, and its threads are moved once more.
+  // Sabotage: `deletePage` without its `moveThreads`.
+  it.each(['after its threads were listed to move', 'just before its row is deleted'] as const)('a comment posted on a published draft %s is kept', async (moment) => {
     const w = await workspace();
     const live = w.page.pageId;
     await transitionPage(w.tenantId, w.orgId, live, 'publish', w.ownerId);
     const { draft } = await openLiveDraft(w.tenantId, w.orgId, live, w.ownerId);
-    const real = DurableCollection.prototype.delete;
-    let posted = false;
-    const late = vi.spyOn(DurableCollection.prototype, 'delete').mockImplementation(async function (this: DurableCollection<unknown>, ...args: Parameters<typeof real>) {
-      if (!posted && args[0].includes(draft.pageId)) {
-        posted = true; // the page is still there, and its threads were already moved
-        const r = await w.owner.post<Comment>(w.C, { resourceType: 'cms_page', resourceId: draft.pageId, body: 'Just in time.' });
-        expect(r.status, JSON.stringify(r.body)).toBe(201);
-      }
-      return real.apply(this, args);
+    const early = await w.owner.post<Comment>(w.C, { resourceType: 'cms_page', resourceId: draft.pageId, body: 'Early.' });
+    expect(early.status, JSON.stringify(early.body)).toBe(201);
+    // The answer is judged below: a refusal thrown in here would be caught by the publish.
+    let late: { status: number; draftThere: boolean } | undefined;
+    const post = async (): Promise<void> => {
+      late = { status: 0, draftThere: false };
+      const { status } = await w.owner.post<Comment>(w.C, { resourceType: 'cms_page', resourceId: draft.pageId, body: 'Just in time.' });
+      late = { status, draftThere: await getPage(w.tenantId, w.orgId, draft.pageId) !== null };
+    };
+    const { listForTenantIndexed, compareAndDelete } = DurableCollection.prototype;
+    const listed = vi.spyOn(DurableCollection.prototype, 'listForTenantIndexed').mockImplementation(async function (this: DurableCollection<unknown>, ...args: Parameters<typeof listForTenantIndexed>) {
+      const rows = await listForTenantIndexed.apply(this, args);
+      if (!late && moment.startsWith('after') && rows.some((r) => (r as { commentId?: unknown }).commentId === early.body.commentId)) await post();
+      return rows;
     });
-    try { await publishLiveDraft(w.tenantId, w.orgId, draft.pageId, w.ownerId); } finally { late.mockRestore(); }
-    expect(posted).toBe(true);
+    const removed = vi.spyOn(DurableCollection.prototype, 'compareAndDelete').mockImplementation(async function (this: DurableCollection<unknown>, expected) {
+      if (!late && moment.startsWith('just') && (expected as { entityId?: unknown }).entityId === draft.pageId) await post();
+      return compareAndDelete.call(this, expected);
+    });
+    try { await publishLiveDraft(w.tenantId, w.orgId, draft.pageId, w.ownerId); } finally { listed.mockRestore(); removed.mockRestore(); }
+    expect(late).toEqual({ status: 201, draftThere: true });
     expect(await getPage(w.tenantId, w.orgId, draft.pageId)).toBeNull();
-    const rows = (await __commentsForTenant(w.tenantId)).map((c) => [c.resourceId, c.body]);
-    expect(rows).toEqual([[live, 'Just in time.']]);
+    const rows = byBody(await __commentsForTenant(w.tenantId)).map((c) => [c.resourceId, c.body]);
+    expect(rows).toEqual([[live, 'Early.'], [live, 'Just in time.']]);
   });
 
   it('a section of another page is refused exactly as one that does not exist', async () => {

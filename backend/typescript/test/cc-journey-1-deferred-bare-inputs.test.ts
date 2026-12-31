@@ -40,6 +40,13 @@ describe('CC-JOURNEY-1: bare param names in run inputs reach a deferred workflow
     expect(bag[aliases.orgId]).toBe('org-qa'); // install-time default, untouched
   });
 
+  it('the client a sweep sends to its child is the client the child enrolls under', () => {
+    const enroll = def.nodes.find((n) => n.nodeId.endsWith('_enroll'))!;
+    expect(enroll.inputs?.orgId).toEqual({ type: 'variable', variableName: aliases.orgId });
+    seedRunVariables('cc-j1-client', def.variables, deferredConfigurableInputs(def, undefined, { contactId: LEAD, orgId: 'org-client-b' }));
+    expect(snapshotRunVariables('cc-j1-client')![aliases.orgId]).toBe('org-client-b');
+  });
+
   it('a prefixed input beats its bare alias, and configurable beats both', () => {
     seedRunVariables('cc-j1-b', def.variables, deferredConfigurableInputs(def, undefined, { contactId: 'crm:bare', [aliases.contactId]: 'crm:prefixed' }));
     expect(snapshotRunVariables('cc-j1-b')![aliases.contactId]).toBe('crm:prefixed');

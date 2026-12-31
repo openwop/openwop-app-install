@@ -13,6 +13,9 @@ pass=0; fail=0
 check() { if [ "$2" = 0 ]; then echo "  ✓ $1"; pass=$((pass+1)); else echo "  ✗ $1${3:+ — $3}"; fail=$((fail+1)); fi; }
 
 mkdir -p "$T/bin" "$T/tools"
+# systemd-analyze --user needs a runtime directory. A session without a login (the remote gate
+# VM's) has none, and every install case would fail there on the machine, not on the units.
+if [ ! -d "${XDG_RUNTIME_DIR:-/nonexistent}" ]; then mkdir -m 700 "$T/runtime"; export XDG_RUNTIME_DIR="$T/runtime"; fi
 cat > "$T/bin/systemctl" <<'F'
 #!/bin/bash
 echo "systemctl $*" >> "$FAKE_LOG"

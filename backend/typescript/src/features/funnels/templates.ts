@@ -14,7 +14,7 @@
  * from a template and a page from a blueprint edit alike.
  */
 import { OpenwopError } from '../../types.js';
-import { createPage, deletePage } from '../cms/cmsService.js';
+import { CMS_FIELD_LIMITS, createPage, deletePage } from '../cms/cmsService.js';
 import { getForm } from '../forms/formsService.js';
 import { createFunnel, type Funnel, type FunnelStepKind } from './funnelsService.js';
 import { TEMPLATE_COPY, TEMPLATE_LOCALES, type TemplateLocale, type StepCopy } from './templateCopy.js';
@@ -91,6 +91,12 @@ export interface FromTemplateInput {
 
 const str = (v: unknown, max = 200): string => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 
+/** `<funnel> — <step>`. Nobody typed this title, so a long funnel name is shortened in it and the step stays whole. */
+function stepTitle(funnel: string, step: string): string {
+  const room = CMS_FIELD_LIMITS.title - ` — ${step}`.length;
+  return `${funnel.length > room ? `${funnel.slice(0, room - 1).trimEnd()}…` : funnel} — ${step}`;
+}
+
 /**
  * Create the template's step pages (drafts) and a draft funnel bound to them. All or
  * nothing: when the funnel create refuses (a bad binding, a name taken), the pages
@@ -122,7 +128,7 @@ export async function createFromTemplate(input: FromTemplateInput): Promise<Funn
       const copy = copies[i]!;
       const page = await createPage({
         tenantId: input.tenantId, orgId: input.orgId, createdBy: input.createdBy,
-        title: `${name} — ${copy.name}`, sections: stepSections(kind, copy, formId || undefined), baseLocale: locale,
+        title: stepTitle(name, copy.name), sections: stepSections(kind, copy, formId || undefined), baseLocale: locale,
         ...(input.mayDesign ? { mayDesign: input.mayDesign } : {}),
       });
       made.push(page.pageId);

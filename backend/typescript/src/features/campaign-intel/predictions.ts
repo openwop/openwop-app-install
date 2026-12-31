@@ -299,3 +299,10 @@ export async function erasePredictionCreators(tenantId: string, forms: ReadonlyS
   guard.done();
   return touched;
 }
+
+/** ADR 1227 P5 (PRV-7) — the saved budget plans and forecasts. Keys begin with `${tenantId}::` and each row's
+ *  tenant is re-checked. Read only. */
+export async function exportPredictions(tenantId: string): Promise<Prediction[]> {
+  if (!tenantId) return [];
+  return (await predictions.listByPrefix(`${tenantId}::`)).filter((r) => r.tenantId === tenantId);
+}

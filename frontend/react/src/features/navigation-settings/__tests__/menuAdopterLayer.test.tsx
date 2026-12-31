@@ -30,7 +30,11 @@ import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatu
 const nav = vi.hoisted(() => ({
   bundle: null as MenuConfigBundle | null,
   saveUser: null as ((cfg: MenuConfig) => Promise<void>) | null,
+  access: { roles: ['admin'], scopes: [] as string[], basis: 'member' },
+  superadmin: false,
+  workspaces: vi.fn(),
 }));
+vi.mock('../../../client/workspaceClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), listMyWorkspaces: nav.workspaces }));
 vi.mock('../../../chrome/navConfig/NavConfigProvider.js', () => ({
   useNavConfig: () => ({ bundle: nav.bundle, loading: false, failed: false, saveTenant: vi.fn(), saveUser: nav.saveUser }),
 }));
@@ -39,6 +43,7 @@ vi.mock('../../../chrome/navConfig/adopterMenu.js', () => {
     items: {
       '/builder': { group: 'Pinned', order: 1, label: 'Pipelines' },
       '/prompts': { hidden: true },
+      '/models': { superadminOnly: true },
     },
     headers: [],
   };
@@ -49,9 +54,9 @@ vi.mock('../../../featureToggles/FeatureAccessContext.js', () => ({
   useFeatureVisible: () => () => true,
   useFeatureAccess: () => makeFeatureAccess({ enabled: true, loading: false, status: 'on', isBeta: false, variant: null }),
 }));
-vi.mock('../../../client/useEffectiveAccess.js', () => ({
-  useEffectiveAccess: () => ({ roles: ['admin'], scopes: [], basis: 'member' }),
-  isAdminCaller: () => true,
+vi.mock('../../../client/useEffectiveAccess.js', async (orig) => ({
+  ...(await orig<Record<string, unknown>>()),
+  useEffectiveAccess: () => ({ ...nav.access, superadmin: nav.superadmin }),
 }));
 
 import { MenuSettingsPage } from '../MenuSettingsPage.js';
@@ -59,6 +64,7 @@ import { MenuSettingsPage } from '../MenuSettingsPage.js';
 const saved: MenuConfig[] = [];
 beforeEach(() => {
   saved.length = 0;
+  nav.superadmin = false;
   nav.bundle = { tenant: EMPTY_MENU_CONFIG, user: EMPTY_MENU_CONFIG };
   nav.saveUser = async (cfg) => { saved.push(cfg); };
 });
@@ -72,6 +78,22 @@ const row = (label: string): HTMLElement => {
   if (!(card instanceof HTMLElement)) throw new Error(`no editor row for ${label}`);
   return card;
 };
+
+// Sabotage: name the first workspace instead of the active one; let a failed read blank the text.
+describe('Menu settings, the workspace default', () => {
+  it('names the workspace it is for, and says "this workspace" when the name could not be read', async () => {
+    nav.superadmin = true;
+    nav.workspaces.mockResolvedValue({ active: 'ws:b', workspaces: [{ workspaceId: 'ws:a', name: 'Harbour Bakery' }, { workspaceId: 'ws:b', name: 'Fern Garden Studio' }] });
+    view();
+    fireEvent.click(screen.getByRole('button', { name: 'Workspace default' }));
+    expect(await screen.findByText('The default for everyone in “Fern Garden Studio” (admins only).')).toBeTruthy();
+    cleanup();
+    nav.workspaces.mockRejectedValue(new Error('offline'));
+    view();
+    fireEvent.click(screen.getByRole('button', { name: 'Workspace default' }));
+    expect(await screen.findByText('The shared default for everyone in this workspace (admins only).')).toBeTruthy();
+  }, 30_000);
+});
 
 describe('Menu settings over the adopter layer', () => {
   it('shows the adopter rename and placement in the editor and the preview', () => {
@@ -87,6 +109,17 @@ describe('Menu settings over the adopter layer', () => {
     view();
     expect(within(row('Prompts')).getByRole('checkbox', { name: 'Visible' })).toHaveProperty('checked', false);
     expect(within(preview()).queryByText('Prompts')).toBeNull();
+  }, 30_000);
+
+  // ADR 1236 O2. Sabotage: loop over `FEATURES` in the editor.
+  it('offers an operator-only entry to a superadmin and not to a workspace admin', () => {
+    view();
+    expect(screen.queryByText('Models', { selector: 'div.u-fs-13' })).toBeNull();
+    expect(within(preview()).queryByText('Models')).toBeNull();
+    cleanup();
+    nav.superadmin = true;
+    view();
+    expect(row('Models')).toBeTruthy();
   }, 30_000);
 
   it('showing an adopter-hidden entry saves an explicit hidden:false', async () => {
@@ -117,6 +150,22 @@ describe('Menu settings over the adopter layer', () => {
     expect(screen.queryByText('You have unsaved changes.')).toBeNull();
     expect(screen.getByRole('button', { name: 'Save' })).toHaveProperty('disabled', true);
     expect(within(preview()).queryByText('Memory')).toBeNull();
+  }, 30_000);
+
+  // ADR 1377 D5. Sabotage: leave out what `heldByRight` names; offer its Header choice.
+  it('someone with a website role and no admin role can hide Website, and is not offered to move it', async () => {
+    const admin = nav.access;
+    nav.access = { roles: [], scopes: ['workspace:read', 'workspace:write'], basis: 'member' };
+    try {
+      view();
+      expect(within(preview()).getByText('Website')).toBeTruthy();
+      expect(within(row('Website')).queryByRole('combobox', { name: 'Header' })).toBeNull();
+      fireEvent.click(within(row('Website')).getByRole('checkbox', { name: 'Visible' }));
+      expect(within(preview()).queryByText('Website')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      await waitFor(() => expect(saved).toHaveLength(1));
+      expect(saved[0]).toEqual({ items: { '/cms': { hidden: true } }, headers: [] });
+    } finally { nav.access = admin; }
   }, 30_000);
 
   it('moving an adopter-placed entry back to its stock group writes an override (no snap-back)', async () => {

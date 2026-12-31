@@ -182,3 +182,12 @@ export async function exportAgentDeploymentPolicySubject(tenantId: string, subje
   return out.length ? { agentDeploymentPolicies: out } : {};
 }
 registerSubjectExporter(exportAgentDeploymentPolicySubject, { mirrors: ['eraseAgentDeploymentPolicySubject'] });
+
+/** ADR 1227 P5 (PRV-7) — the workspace's stored promotion policies (tombstones
+ *  included: a tombstone records that an operator cleared one). The reserved
+ *  agents' fixed floor is code, not a row, so it is not here. Tenant re-checked
+ *  on each row. Read only. */
+export async function exportPolicyRows(tenant: string): Promise<StoredPolicy[]> {
+  if (!tenant) return [];
+  return (await policies.listByPrefix(`${tenant}::`)).filter((p) => p.tenant === tenant);
+}

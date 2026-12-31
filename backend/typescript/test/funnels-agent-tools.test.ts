@@ -30,6 +30,7 @@ import { archiveFunnel, __resetFunnels } from '../src/features/funnels/funnelsSe
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { createOrg, listOrgs } from '../src/host/accessControlService.js';
+import { createPage } from '../src/features/cms/cmsService.js';
 
 const TENANT = 'default';
 const ALL_IDS = [FUNNELS_LIST_TOOL_ID, FUNNELS_GET_TOOL_ID, FUNNELS_STEP_STATS_TOOL_ID, FUNNELS_DRAFT_TOOL_ID, FUNNELS_BLUEPRINTS_TOOL_ID, FUNNELS_GENERATE_TOOL_ID];
@@ -109,6 +110,23 @@ describe('CFP-1 — authority parity: reads FAIL EMPTY without an acting user', 
   });
 });
 
+describe('CFP-1 — org authority: a person without access to the org is refused', () => {
+  it('a non-member of the org can neither read nor draft its funnels through the agent', async () => {
+    await setFunnels('on');
+    const funnelId = await seedDraft('Members Only');
+    const outsider = provider({ actingUserId: 'u-not-a-member' });
+    for (const [name, input] of [
+      [FUNNELS_LIST_TOOL_ID, {}], [FUNNELS_GET_TOOL_ID, { funnelId }], [FUNNELS_DRAFT_TOOL_ID, { funnelId, name: 'Taken over' }],
+    ] as const) {
+      const out = await outsider.executeTool({ name, input });
+      expect(out.isError, name).toBe(true);
+      expect(parse(out.content), name).toMatchObject({ error: 'forbidden_scope' });
+    }
+    const kept = parse((await provider({ actingUserId: 'u-1' }).executeTool({ name: FUNNELS_GET_TOOL_ID, input: { funnelId } })).content);
+    expect((kept.funnel as { name: string }).name).toBe('Members Only');
+  });
+});
+
 describe('CFP-1 — toggle honesty: every tool fails closed when funnels is off', () => {
   it('reads fail EMPTY and only the write stays typed when the toggle is off', async () => {
     await setFunnels('on');
@@ -155,6 +173,16 @@ describe('CFP-1 — happy path: draft → list → get → step-stats (draft-onl
 
     const stats = parse((await p.executeTool({ name: FUNNELS_STEP_STATS_TOOL_ID, input: { funnelId } })).content);
     expect(stats).toMatchObject({ funnelId, steps: {}, days: 0 });
+  });
+
+  it('a fallback on the first step is refused, and the agent is told why (ADR-1326 D1)', async () => {
+    await setFunnels('on');
+    const [org] = await listOrgs(TENANT);
+    const { pageId } = await createPage({ tenantId: TENANT, orgId: org!.orgId, title: 'Entry', createdBy: 'u-1' });
+    const draft = (first: Record<string, unknown>) => provider({ actingUserId: 'u-1' }).executeTool({ name: FUNNELS_DRAFT_TOOL_ID, input: { name: 'Entry Funnel', orgId: org!.orgId, steps: [{ stepId: 'a', kind: 'landing', pageId, ...first }, { stepId: 'b', kind: 'thankyou', pageId }] } });
+    const refused = await draft({ whenUnavailable: 'b' });
+    expect([refused.isError, refused.content.includes('The first step cannot name a step to use')]).toEqual([true, true]);
+    expect((await draft({})).isError, 'the same funnel without it').toBeFalsy();
   });
 
   it('revising a NON-draft funnel is refused (the public surface stays human-owned)', async () => {

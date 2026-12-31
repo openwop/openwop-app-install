@@ -117,9 +117,12 @@ export interface PortalTurn { role: 'collaborator' | 'agent'; text: string; at: 
 export async function listPortalTurns(grantId: string): Promise<PortalTurn[]> {
   return (await asJson<{ messages: PortalTurn[] }>(await fetch(`${base}/grants/${encodeURIComponent(grantId)}/turns`, fetchOpts({ headers: authedHeaders() })))).messages;
 }
-export async function sendPortalTurn(grantId: string, message: string, attachmentIds: readonly string[] = []): Promise<string> {
-  const body = { message, ...(attachmentIds.length > 0 ? { attachmentIds } : {}) };
-  return (await asJson<{ reply: string }>(await fetch(`${base}/grants/${encodeURIComponent(grantId)}/turn`, fetchOpts({ method: 'POST', headers: authedHeaders({ 'content-type': 'application/json' }), body: JSON.stringify(body) })))).reply;
+/** ADR 1099 D13 — `about` is the item this message is about. `aboutSent` says a message
+ *  went to the firm carrying it, so the page can stop offering it. */
+export async function sendPortalTurn(grantId: string, message: string, opts: { attachmentIds?: readonly string[]; about?: { kind: string; id: string } } = {}): Promise<{ reply: string; aboutSent?: boolean }> {
+  const { attachmentIds = [], about } = opts;
+  const body = { message, ...(attachmentIds.length > 0 ? { attachmentIds } : {}), ...(about ? { about: { kind: about.kind, id: about.id } } : {}) };
+  return asJson<{ reply: string; aboutSent?: boolean }>(await fetch(`${base}/grants/${encodeURIComponent(grantId)}/turn`, fetchOpts({ method: 'POST', headers: authedHeaders({ 'content-type': 'application/json' }), body: JSON.stringify(body) })));
 }
 
 // ── ADR 1197 P4 — files on a portal turn ──

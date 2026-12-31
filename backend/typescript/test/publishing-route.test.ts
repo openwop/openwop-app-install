@@ -28,12 +28,13 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { readFileSync } from 'node:fs';
 import { pageCheckResults, type CheckedPage, type PageCheckInputs } from '../src/features/publishing/pageChecks.js';
-import { createSharedSection, getPage, PAGE_SECTIONS_MAX_BYTES, recordPageChecks, transitionPage, updatePage } from '../src/features/cms/cmsService.js';
+import { createSharedSection, getPage, migratePagesToKernel, PAGE_SECTIONS_MAX_BYTES, recordPageChecks, transitionPage, updatePage } from '../src/features/cms/cmsService.js';
 import { buildCmsSurface } from '../src/features/cms/surface.js';
 import { createForm, setFormStatus } from '../src/features/forms/formsService.js';
 import type { FormPublishState } from '../src/host/publicFormPort.js';
 import type { PageCheckResult, PageChecks } from '../src/host/pageCheckPort.js';
 import { getOrg } from '../src/host/accessControlService.js';
+import { DurableCollection } from '../src/host/hostExtPersistence.js';
 import { getSeo, pageSeoEtag, putSeo } from '../src/features/publishing/publishingService.js';
 
 let BASE: string;
@@ -372,12 +373,12 @@ describe('publishing — public surface (unauthenticated)', () => {
 });
 
 // ── ADR-1316 P1 (Campaign Studio PAG-12) — the pre-publish checks on the server ──
-interface PageCheckCase extends Omit<PageCheckInputs, 'formStates'> { name: string; page: CheckedPage; formStates: Record<string, FormPublishState>; expected: PageCheckResult[] }
+interface PageCheckCase extends Omit<PageCheckInputs, 'formStates' | 'livePictures'> { name: string; livePictures?: string[]; page: CheckedPage; formStates: Record<string, FormPublishState>; expected: PageCheckResult[] }
 const PAGE_CHECK_CASES = (JSON.parse(readFileSync(new URL('./fixtures/page-check-cases.json', import.meta.url), 'utf8')) as { cases: PageCheckCase[] }).cases;
 
 describe('publishing — page checks (ADR-1316 P1)', () => {
   it.each(PAGE_CHECK_CASES.map((c) => [c.name, c] as const))('answers like the editor: %s', (_name, c) => {
-    expect(pageCheckResults(c.page, { ...c, formStates: new Map(Object.entries(c.formStates)) })).toEqual(c.expected);
+    expect(pageCheckResults(c.page, { ...c, livePictures: new Set(c.livePictures), formStates: new Map(Object.entries(c.formStates)) })).toEqual(c.expected);
   });
 
   it('every rule on the server has a case in the shared table, except the two that are the server\'s alone', () => {
@@ -393,7 +394,7 @@ describe('publishing — page checks (ADR-1316 P1)', () => {
     const size = (ref: boolean, length: number): PageCheckResult | undefined => {
       const section = { sectionId: 'big', type: 'richText' as const, data: { text: 'x'.repeat(length) } };
       const page: CheckedPage = { ...c.page, sections: [ref ? { ...section, data: {}, ref: { sharedSectionId: 'shsec:1' } } : section] };
-      return pageCheckResults(page, { ...c, resolvedSections: [section], formStates: new Map() }).find((r) => r.key === 'checkTooLarge');
+      return pageCheckResults(page, { ...c, livePictures: new Set(c.livePictures), resolvedSections: [section], formStates: new Map() }).find((r) => r.key === 'checkTooLarge');
     };
     expect(size(true, PAGE_SECTIONS_MAX_BYTES)).toEqual({ id: 'size', level: 'fix', key: 'checkTooLarge', values: { kb: 976, limit: 975 } });
     expect(size(true, PAGE_SECTIONS_MAX_BYTES - 1_000), 'under the limit').toBeUndefined();
@@ -433,6 +434,48 @@ describe('publishing — page checks (ADR-1316 P1)', () => {
     });
     expect(patched.status).toBe(200);
     expect((await owner.get<ChecksBody>(url)).body.checks, 'page changed').toBeNull();
+  });
+
+  it('a button to `/contact` is a dead end until a redirect that works answers it, or the app does', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const url = checksUrl(orgId, await draft(owner, orgId, [{ type: 'cta', data: { label: 'Write', url: '/contact' } }]));
+    const link = (c: PageChecks | null): string[] => (c?.results ?? []).filter((r) => r.id.startsWith('link:')).map((r) => `${r.key} ${String(r.values?.target)}`);
+    expect(link((await owner.post<ChecksBody>(url)).body.checks)).toEqual(['checkLinkNoAddress /contact']);
+    const redirects = `/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}/redirects`;
+    const saved = await owner.post(redirects, { fromPath: '/contact', target: { page: await draft(owner, orgId, []) }, status: 301 });
+    expect(saved.status, saved.text).toBe(201);
+    expect(link((await owner.post<ChecksBody>(url)).body.checks), 'its page is not published').toEqual(['checkLinkNoAddress /contact']);
+    // The operator chose this organization's site as the app's own: the app may answer there.
+    process.env.OPENWOP_PUBLIC_SITE_ORG_ID = orgId;
+    try {
+      expect(link((await owner.post<ChecksBody>(url)).body.checks), 'the app may answer').toEqual([]);
+      expect((await owner.get<{ site: { withApp?: true } }>(redirects)).body.site.withApp).toBe(true);
+    } finally { delete process.env.OPENWOP_PUBLIC_SITE_ORG_ID; }
+    expect((await owner.get<{ site: { withApp?: true } }>(redirects)).body.site.withApp).toBeUndefined();
+    expect(link((await owner.post<ChecksBody>(url)).body.checks)).toEqual(['checkLinkNoAddress /contact']);
+    const id = (await owner.get<{ redirects: { redirectId: string }[] }>(redirects)).body.redirects[0]!.redirectId;
+    const changed = await owner.patch(`${redirects}/${encodeURIComponent(id)}`, { target: { path: '/blog' } });
+    expect(changed.status, changed.text).toBe(200);
+    expect((await owner.get<ChecksBody>(url)).body.checks, 'the kept result no longer holds').toBeNull();
+    expect(link((await owner.post<ChecksBody>(url)).body.checks)).toEqual([]);
+  });
+
+  // Sabotage: leave `liveNotes` out of what the run reads.
+  it('a note readers of a live page see already is a warning; on a draft it is a `fix`', async () => {
+    const { owner, orgId } = await ownerWithMember('viewer');
+    const pageId = await draft(owner, orgId, [{ type: 'hero', data: { heading: 'Hello', subheading: '[TODO: say what you do]' } }]);
+    const notes = async (id: string): Promise<string[]> => ((await owner.post<ChecksBody>(checksUrl(orgId, id))).body.checks?.results ?? []).filter((r) => r.key === 'checkTodo').map((r) => r.level);
+    expect(await notes(pageId), 'a draft').toEqual(['fix']);
+    // Published before a note stopped a page: stored as such a page was, and moved over as at a start.
+    const tenantId = (await owner.get<{ tenantId: string }>(`/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}/pages/${encodeURIComponent(pageId)}`)).body.tenantId;
+    const page = (await getPage(tenantId, orgId, pageId))!;
+    const old = { ...page, pageId: `${pageId}-old`, slug: `${page.slug}-old`, status: 'published' as const };
+    const rows = new DurableCollection<typeof old>('cms:page', (p) => p.pageId);
+    await rows.put(old);
+    await migratePagesToKernel();
+    await rows.delete(old.pageId);
+    expect((await getPage(tenantId, orgId, old.pageId))?.status).toBe('published');
+    expect(await notes(old.pageId), 'live').toEqual(['warn']);
   });
 
   it('a result for a page that changed while the checks ran is dropped', async () => {

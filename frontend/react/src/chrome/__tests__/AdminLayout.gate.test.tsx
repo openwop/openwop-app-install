@@ -13,9 +13,10 @@ import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import { AdminLayout } from '../AdminLayout.js';
 import type { EffectiveAccess } from '../../client/accessClient.js';
 
-const state: { access: EffectiveAccess; resolved: boolean } = {
+const state: { access: EffectiveAccess; resolved: boolean; failed: boolean } = {
   access: { roles: [], scopes: [], basis: 'none' },
   resolved: true,
+  failed: false,
 };
 
 vi.mock('../../client/useEffectiveAccess.js', async (importOriginal) => {
@@ -31,12 +32,12 @@ vi.mock('../../featureToggles/FeatureAccessContext.js', () => ({
   useFeatureLocked: () => () => false,
 }));
 
-function mount() {
+function mount(at = '/orgs') {
   return render(
-    <MemoryRouter initialEntries={['/orgs']}>
+    <MemoryRouter initialEntries={[at]}>
       <Routes>
         <Route element={<AdminLayout />}>
-          <Route path="/orgs" element={<div>ORG PAGE BODY</div>} />
+          {['/orgs', '/domains', '/analytics', '/cms', '/cms/styles', '/cms/releases/:org'].map((path) => <Route key={path} path={path} element={<div>ORG PAGE BODY</div>} />)}
         </Route>
       </Routes>
     </MemoryRouter>,
@@ -46,6 +47,7 @@ function mount() {
 beforeEach(() => {
   state.access = { roles: [], scopes: [], basis: 'none' };
   state.resolved = true;
+  state.failed = false;
 });
 afterEach(cleanup);
 
@@ -77,6 +79,29 @@ describe('AdminLayout gate (ADR 0203 / ADM-8)', () => {
     expect(screen.getByRole('status', { name: 'Loading…' })).toBeTruthy();
     expect(screen.queryByText('Administrator access required')).toBeNull();
     expect(screen.queryByText('ORG PAGE BODY')).toBeNull();
+  });
+
+  // ADR 1377 item 8. Sabotage: drop `opensFor` from /cms; let the right open every admin page;
+  // ask only the workspace-wide rights; put the deny card before the failed read.
+  it('a website right in one organization opens the website screens, without the admin rail, and no other admin page', () => {
+    state.access = { roles: [], scopes: [], basis: 'member', orgs: [{ orgId: 'o2', scopes: ['workspace:read', 'workspace:write'] }] };
+    for (const [at, opens] of [['/cms', true], ['/cms/styles', true], ['/cms/releases/o2', true], ['/domains', false], ['/orgs', false], ['/analytics', false]] as const) {
+      const { unmount } = mount(at);
+      expect([at, screen.queryByText('ORG PAGE BODY') !== null, screen.queryByText('Administrator access required') !== null]).toEqual([at, opens, !opens]);
+      expect(screen.queryByRole('navigation', { name: 'Admin sections' })).toBeNull();
+      unmount();
+    }
+    // Rights that do not read the website open nothing, and neither does none.
+    for (const orgs of [[{ orgId: 'o2', scopes: ['runs:read'] }], []]) {
+      state.access = { roles: [], scopes: [], basis: 'member', orgs };
+      const { unmount } = mount('/cms');
+      expect(screen.queryByText('ORG PAGE BODY')).toBeNull();
+      unmount();
+    }
+    state.failed = true;
+    mount('/cms');
+    expect(screen.queryByText('Administrator access required'), 'a failed read is not an answer').toBeNull();
+    expect(screen.getByRole('button', { name: /again|retry/i })).toBeTruthy();
   });
 
   // Issue 5890 — a state with no rail must not sit in the rail's 232px column.

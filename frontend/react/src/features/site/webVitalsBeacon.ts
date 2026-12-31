@@ -3,24 +3,24 @@
  * page to the analytics beacon. Rides the EXISTING beacon contract (same
  * `sessionKey`, keepalive fetch, server-side consent gate — a non-consented
  * visitor's samples are dropped 202, the client never implements a second consent
- * rule) exactly like `sendPageview`. Each vital is one
- * `{ type:'event', name:'web-vital', props:{ metric, value } }` — no new event
- * type, no backend schema change; `summarize()` computes the p75 + rating.
+ * rule) exactly like `sendPageview`. A visit sends ONE request with every reading:
+ * `{ type:'event', name:'web-vital', props:{ LCP, CLS, … } }`; the server computes the
+ * p75 and the rating.
  */
 import { visitorApiBase, visitorPath } from './visitorApi.js';
 import { measureWebVitals, type VitalSample } from '../../platform/measureWebVitals.js';
 import { consentTokenFor, repairConsentTokenFrom } from './visitorConsent.js';
 
-function sendVital(orgId: string, sessionKey: string, path: string, sample: VitalSample): void {
+function sendVitals(orgId: string, sessionKey: string, path: string, samples: readonly VitalSample[]): void {
   try {
     // Round to a sane precision: CLS is a small unitless float, the rest are ms.
-    const value = sample.metric === 'CLS' ? Math.round(sample.value * 1000) / 1000 : Math.round(sample.value);
+    const props = Object.fromEntries(samples.map((s) => [s.metric, s.metric === 'CLS' ? Math.round(s.value * 1000) / 1000 : Math.round(s.value)]));
     const url = `${visitorApiBase()}/host/openwop-app/public-analytics/${encodeURIComponent(orgId)}/collect`;
     void fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       keepalive: true,
-      body: JSON.stringify({ type: 'event', name: 'web-vital', path, sessionKey, ...(consentTokenFor(orgId) ? { consentToken: consentTokenFor(orgId) } : {}), props: { metric: sample.metric, value } }), // ADR 0860 D5
+      body: JSON.stringify({ type: 'event', name: 'web-vital', path, sessionKey, ...(consentTokenFor(orgId) ? { consentToken: consentTokenFor(orgId) } : {}), props }), // ADR 0860 D5
     }).then((res) => repairConsentTokenFrom(orgId, res)).catch(() => undefined); // grade-code M4
   } catch { /* never break the page for measurement */ }
 }
@@ -38,7 +38,5 @@ export function reportWebVitals(orgId: string, sessionKey: string): void {
   if (!orgId || !sessionKey || reported) return;
   reported = true;
   const path = visitorPath(); // ADR 1370 D4 — the page that loaded, for the by-page view
-  measureWebVitals((samples) => {
-    for (const s of samples) sendVital(orgId, sessionKey, path, s);
-  });
+  measureWebVitals((samples) => sendVitals(orgId, sessionKey, path, samples));
 }

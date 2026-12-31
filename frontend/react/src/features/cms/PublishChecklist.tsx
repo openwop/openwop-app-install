@@ -10,13 +10,16 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '../../ui/Button.js';
 import { Modal } from '../../ui/Modal.js';
 import { AlertIcon, CheckIcon } from '../../ui/icons/index.js';
+import { localeLabel } from './contentLocale.js';
 import { sectionLabel } from './sectionLabel.js';
 import type { Page, WorkflowAction } from './cmsClient.js';
 import type { PublishCheck } from './publishChecks.js';
 import './cmsEditor.css';
 
-export function PublishChecklist({ page, action, checks, busy, onConfirm, onFix, onClose }: {
+export function PublishChecklist({ page, sharedName, action, checks, busy, onConfirm, onFix, onClose }: {
   page: Page;
+  /** What a shared section is called: a finding inside one is fixed there. */
+  sharedName?: (sharedSectionId: string) => string | undefined;
   action: WorkflowAction;
   checks: readonly PublishCheck[];
   busy: boolean;
@@ -34,7 +37,9 @@ export function PublishChecklist({ page, action, checks, busy, onConfirm, onFix,
   const label = (c: PublishCheck): string => {
     const s = c.sectionId ? page.sections.find((x) => x.sectionId === c.sectionId) : undefined;
     const where = s ? sectionLabel(s) || t(`sectionType_${s.type}`, { defaultValue: s.type }) : '';
-    return t(c.key, { ...(c.values ?? {}), section: where });
+    const shared = c.sharedSectionId ? sharedName?.(c.sharedSectionId) ?? where : null;
+    const named = shared === null ? where : t('checkInShared', { name: shared });
+    return t(c.key, { ...(c.values ?? {}), section: c.locale ? t('checkInLanguage', { section: named, language: localeLabel(c.locale) }) : named });
   };
   const row = (c: PublishCheck): JSX.Element => (
     <li key={c.id} className="cms-check-row" data-level={c.level}>

@@ -960,6 +960,7 @@ describe('Storage parity: PG_MEM_INCOMPAT skip-set integrity guard', () => {
  *  real-Postgres leg runs every one of them. Keys are case titles. */
 const CONTRACT_PG_MEM_INCOMPAT: ReadonlyMap<string, string> = new Map([
   ['routing rules: a rule with neither a workflow nor an agent is refused, on insert and on update (MSG-2)', 'pg-mem cannot parse `ADD CONSTRAINT … NOT VALID`, so mig 66 skips it there; SQLite and the real-Postgres lane run it'],
+  ['kvListByIndex: one tenant\'s matching rows in key order, keyset paged, versions reported; a row with no JSONB copy is not missed', 'pg-mem cannot build the declared index (no CREATE INDEX CONCURRENTLY, ADR 1220 D3); SQLite and real Postgres run it'],
   ['declared host_ext_kv indexes: build, list valid, build again is a no-op, drop; a foreign name is refused', 'pg-mem has no pg_index catalog and no CREATE INDEX CONCURRENTLY (ADR 1220 D3: the reconciler reports unsupported there); SQLite and real Postgres run it'],
   ['cleanRunChildOrphans never counts or deletes a live run\'s rows, with or without holds (ADR 1222 P7c)', 'pg-mem silently matches nothing for `= ANY($1)` and cannot parse `count(*) FILTER`; SQLite and real Postgres run it'],
   ['media bytes: put, whole read, ranged read, replace and delete, each under its own tenant', 'pg-mem does not round-trip a bytea parameter byte for byte; the real-Postgres lane runs it (ADR 1219 P4)'],
@@ -1044,6 +1045,8 @@ const STORAGE_CONTRACT_NOT_YET_COVERED: Readonly<Partial<Record<StoragePortMetho
   tableQuery: TYPED_TABLES_COVERED,
   tableCount: TYPED_TABLES_COVERED,
   tablePurgeBefore: TYPED_TABLES_COVERED,
+  // ADR 1220 P8c: Postgres only (SQLite has no partial no-copy index to build).
+  ensureHostExtNoCopyIndex: 'Postgres-only optional method; storage-contract-postgres-live "ADR 1220 P8c" builds it on real Postgres and checks the no-copy leg plans on it',
 };
 
 /** Methods called on the storage under test (`s.<m>(` / `s.<m>!(`) in the

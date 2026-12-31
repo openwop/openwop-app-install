@@ -151,6 +151,7 @@ export type WriteRefusal =
   | 'edit_mismatch'       // `before` / `find` no longer matches the source
   | 'not_authorized'      // the acting user lacks the destination's own authority
   | 'publish_blocked'     // the destination refused the content (e.g. a live page's publish blockers)
+  | 'too_long' | 'too_many' // a text, or a list, holds more than its field does (ADR 1377)
   | 'email_already_sent'  // ADR 0922 D5: a campaign sending or sent this template; sent email is never changed
   | 'destination_unavailable' // the destination's own feature is off for this tenant
   | 'creative_blocked'    // ADR 0945 D5 — the edit puts AI creative that failed the publish gate on the page

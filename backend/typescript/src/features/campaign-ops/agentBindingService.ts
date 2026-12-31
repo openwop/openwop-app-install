@@ -214,3 +214,12 @@ registerCredentialRefConsumer({
       .map((b) => `campaign agent binding (client ${b.orgId}, ${b.pinnedAgentId} → ${b.agentId})`);
   },
 });
+
+/** ADR 1227 P5 (PRV-7) — the client agent bindings, through each store's tenant index with the tenant
+ *  re-checked on every row. Read only. */
+export async function exportAgentBindingRows(tenantId: string): Promise<{ agentBindings: ClientAgentBinding[] }> {
+  if (!tenantId) return { agentBindings: [] };
+  return {
+    agentBindings: (await bindings.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId),
+  };
+}

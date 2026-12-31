@@ -13,7 +13,7 @@ export type CampaignStep = (typeof CAMPAIGN_STEPS)[number];
 export type StepState = 'not-started' | 'in-progress' | 'needs-you' | 'done' | 'unknown';
 export type NextAction =
   | 'write-brief' | 'complete-brief' | 'approve-message' | 'confirm-brief'
-  | 'set-goal' | 'make-plan' | 'draft-channels' | 'redo-rejected'
+  | 'set-goal' | 'make-plan' | 'draft-channels' | 'redo-rejected' | 'redraft-out-of-date'
   | 'review-waiting' | 'launch' | 'resume' | 'view-results';
 
 /** ADR 1246 D6 — why a step is not done. MIRRORS the backend's `REASON_CODES`
@@ -21,7 +21,7 @@ export type NextAction =
 export const REASON_CODES = [
   'brief_unreadable', 'brief_missing', 'brief_message_waiting', 'brief_incomplete', 'brief_message_missing', 'brief_not_confirmed',
   'plan_goal_missing', 'plan_plan_missing',
-  'create_unreadable', 'create_no_channels', 'create_not_started', 'create_waiting_review', 'create_rejected', 'create_drafting',
+  'create_unreadable', 'create_no_channels', 'create_not_started', 'create_waiting_review', 'create_rejected', 'create_out_of_date', 'create_drafting',
   'review_unreadable', 'review_waiting', 'review_drafts_pending',
   'launch_ready', 'launch_earlier_steps',
   'measure_live', 'measure_paused', 'measure_not_live',
@@ -34,6 +34,8 @@ export interface StepProgress {
   /** Absent when the step is done, and from a server older than ADR 1246 P3. */
   reason?: ReasonCode;
   missing?: string[];
+  /** Brief: optional setup that improves the drafts. Absent from an older server, which lists it in `missing`. */
+  recommended?: string[];
   channels?: Array<{ channel: string; state: string; runId?: string; at?: string;
     /** CMP-06 (ADR 1274 D3) — made from a messaging kernel the brief no longer holds. */
     outOfDate?: true }>;
@@ -62,7 +64,9 @@ export interface CampaignProgress {
     runs: Detail<{ count: number }>;
     /** Channels whose recorded run ended before its draft was approved (ADR 1154
      *  D4). Absent from a server that predates the read. */
-    channelRuns?: Detail<{ ended: Array<{ channel: string; how: 'rejected' | 'stopped' }> }>;
+    channelRuns?: Detail<{ ended: Array<{ channel: string; how: 'rejected' | 'stopped' }>;
+      /** Approved, out-of-date channels the server will draft again. */
+      redraftable?: string[] }>;
     /** Campaign Studio CMP-08 — AI steps per channel and a cost floor for them.
      *  `null` is unknown, never 0. Absent from a server that predates the read. */
     estimate?: Detail<{ channels: Array<{ channel: string; aiSteps: number | null; floorUsd: number | null }>; floorUsd: number | null; model: string | null; tokensPerStep: { input: number; output: number } }>;
@@ -116,7 +120,7 @@ export const clientRequestPath = (i: Pick<ClientRequestAttention, 'orgId' | 'req
 export class ChannelRetryError extends Error {
   constructor(message: string, readonly status: number, readonly reason?: string) { super(message); this.name = 'ChannelRetryError'; }
 }
-export interface ChannelRetryResult { runId: string; campaignId: string; channel: string; replaced: { runId: string; how: 'rejected' | 'stopped' } }
+export interface ChannelRetryResult { runId: string; campaignId: string; channel: string; replaced: { runId: string; how: 'rejected' | 'stopped' | 'out-of-date' } }
 
 /** AGT-03 — start a new run for one channel whose run ended before approval
  *  (`POST …/campaigns/:id/channels/:channel/retry`). The server decides whether

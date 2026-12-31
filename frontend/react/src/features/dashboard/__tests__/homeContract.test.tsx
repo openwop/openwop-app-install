@@ -14,6 +14,10 @@ import { describe, it, expect, vi } from 'vitest';
 import { render, waitFor } from '@testing-library/react';
 import { MemoryRouter, Routes, Route, useLocation } from 'react-router-dom';
 import { RootRedirect } from '../routes.js';
+import { lazy, Suspense } from 'react';
+import { adopterHomeProblems, loadHome, withTileDefaults, type AdopterHome } from '../adopterHome.js';
+import { ALL_DASHBOARD_TILES } from '../allTiles.js';
+import { resolveTiles } from '../resolveTiles.js';
 
 const listAssignedToMe = vi.fn<typeof import('../../../kanban/kanbanClient.js')['listAssignedToMe']>();
 vi.mock('../../../kanban/kanbanClient.js', () => ({ listAssignedToMe: () => listAssignedToMe() }));
@@ -68,5 +72,57 @@ describe('todos auth-gated state', () => {
     expect(await findByText(/could not load/i)).toBeTruthy();
     expect(queryByText(/no tasks assigned/i)).toBeNull();
     expect(queryByText(/sign in/i)).toBeNull();
+  });
+});
+
+// ADR 1107 D2 — red when: the loader ignores `element` or returns a `lazy()` unwrapped,
+// stops handing `tiles` to the stock page, or the defaults beat a saved layout.
+describe('an adopter home (src/adopter/home.ts)', () => {
+  const Stock = ({ tileDefaults }: { tileDefaults?: unknown }): JSX.Element => <p>stock {JSON.stringify(tileDefaults ?? null)}</p>;
+  const stock = vi.fn(async () => ({ DashboardPage: Stock }));
+  const at = (ADOPTER_HOME?: AdopterHome) => ({ '/src/adopter/home.ts': async () => (ADOPTER_HOME ? { ADOPTER_HOME } : {}) });
+  const show = (files: Parameters<typeof loadHome>[1]) => {
+    const Home = lazy(() => loadHome(stock, files));
+    return render(<Suspense fallback={null}><Home /></Suspense>);
+  };
+
+  it('no file, or a file with no home, draws the stock dashboard itself', async () => {
+    expect((await loadHome(stock, {})).default).toBe(Stock);
+    expect((await loadHome(stock, at())).default).toBe(Stock);
+  });
+
+  it('draws the adopter\'s element, a lazy() one too, and never loads the stock page', async () => {
+    stock.mockClear();
+    const element = lazy(async () => ({ default: () => <p>Studio home</p> }));
+    expect(await show(at({ element })).findByText('Studio home')).toBeTruthy();
+    expect(stock).not.toHaveBeenCalled();
+  });
+
+  it('hands tiles to the stock dashboard', async () => {
+    expect(await show(at({ tiles: { todos: { order: 1 } } })).findByText('stock {"todos":{"order":1}}')).toBeTruthy();
+  });
+
+  it('tiles change what a person starts with; a saved layout wins; the rest is untouched', () => {
+    const [a, b] = ALL_DASHBOARD_TILES as [typeof ALL_DASHBOARD_TILES[number], typeof ALL_DASHBOARD_TILES[number]];
+    const registry = withTileDefaults(ALL_DASHBOARD_TILES, { [a.id]: { enabled: !a.defaultEnabled, order: 9999, size: a.defaultSize === 'half' ? 'full' : 'half' } });
+    const pick = (saved: Parameters<typeof resolveTiles>[0]['saved'], id: string) => {
+      const r = resolveTiles({ registry, saved, toggleEnabled: () => true, isAdmin: true }).find((x) => x.def.id === id)!;
+      return { order: r.order, size: r.size, enabled: r.enabled };
+    };
+    expect(pick(null, a.id)).toEqual({ order: 9999, size: a.defaultSize === 'half' ? 'full' : 'half', enabled: !a.defaultEnabled });
+    expect(pick(null, b.id)).toEqual({ order: b.defaultOrder, size: b.defaultSize, enabled: b.defaultEnabled });
+    const saved = { id: a.id, order: 3, size: a.defaultSize, enabled: a.defaultEnabled };
+    expect(pick([saved], a.id)).toEqual({ order: 3, size: a.defaultSize, enabled: a.defaultEnabled });
+    expect(withTileDefaults(ALL_DASHBOARD_TILES, undefined)).toBe(ALL_DASHBOARD_TILES);
+  });
+
+  it('adopterHomeProblems names every mistake', () => {
+    const fixed = ALL_DASHBOARD_TILES.find((t) => !t.resizable)!;
+    const bad = { extra: 1, element: () => null, tiles: { 'no-such-tile': {}, todos: { colour: 'red' }, [fixed.id]: { size: fixed.defaultSize === 'half' ? 'full' : 'half' } } } as unknown as AdopterHome;
+    expect(adopterHomeProblems(bad, ALL_DASHBOARD_TILES)).toEqual([
+      'unknown field extra', 'tiles is not read when there is an element', 'tiles: no dashboard tile "no-such-tile"',
+      'tiles.todos: unknown field colour', `tiles.${fixed.id}: this tile has one size`,
+    ]);
+    expect(adopterHomeProblems({ tiles: { todos: { enabled: true, order: 1 } } }, ALL_DASHBOARD_TILES)).toEqual([]);
   });
 });

@@ -13,14 +13,18 @@
  * Every case runs through the real `eraseSubject` fan-out of a booted app, so the
  * eraser registration is pinned along with the eraser.
  */
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
-import { DurableCollection } from '../src/host/hostExtPersistence.js';
+import { DurableCollection, hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { eraseSubject } from '../src/host/subjectErasure.js';
 import { ERASED, ERASED_USER_REF } from '../src/host/subjectErasureRedaction.js';
-import { createContact, getContact } from '../src/features/crm/contactsService.js';
+import { createContact, getContact, getContactForCas } from '../src/features/crm/contactsService.js';
+import { mergeContacts, unmergeContacts } from '../src/features/crm/crmMergeService.js';
+import { listMergeEvents } from '../src/features/crm/crmMergeEventsService.js';
+import { createDeal, getDeal } from '../src/features/crm/entities/deals.js';
+import { clearRetentionHold, RetentionHoldError, setRetentionHold } from '../src/host/retentionHold.js';
 import { resolveContactIdByIdentifier } from '../src/features/crm/contactIdentityService.js';
-import { resolveCrmSubjectKeys } from '../src/features/crm/erasure.js';
+import { exportCrmTaskAssignees, resolveCrmSubjectKeys } from '../src/features/crm/erasure.js';
 import { recordInboundMessage, getConversation } from '../src/features/whatsapp/whatsappService.js';
 import { recordNoTrainAttestation, getAttestation } from '../src/features/whatsapp/compliance.js';
 import { eraseCollaboratorRows } from '../src/features/campaign-ops/erasure.js';
@@ -86,6 +90,124 @@ describe('a member id on a workspace record is replaced, and the record kept', (
     await stageHistory.put({ historyId: `dsh:${elsewhere}:x`, tenantId: elsewhere, orgId: elsewhere, dealId: 'd', pipelineId: 'p', fromStageId: null, toStageId: 's1', actor: SUBJECT, at: now() });
     await eraseSubject(t, SUBJECT);
     expect(await stageHistory.get(`dsh:${elsewhere}:x`)).toMatchObject({ actor: SUBJECT });
+  });
+
+  // ADR 0464 §11 — the OWNER of a contact and a deal, and the owner a merge filled in.
+  const owned = async (t: string, owner: string, name: string) => {
+    const contact = await createContact({ tenantId: t, name, email: `${name.toLowerCase()}@owned.test`, stage: 'lead', owner });
+    const deal = await createDeal({ tenantId: t, orgId: t, title: `${name} deal`, amount: 5000, owner, createdBy: 'user:rep', validateCompany: async () => true, validateContact: async () => true });
+    return { contact, deal };
+  };
+
+  it('contacts and deals an erased member owned are kept with no owner; other owners and other tenants are untouched', async () => {
+    const t = tenant();
+    const elsewhere = tenant();
+    const mine = await owned(t, SUBJECT, 'Mine');
+    const scoped = await owned(t, `user:${SUBJECT}`, 'Scoped');
+    const theirs = await owned(t, OTHER, 'Theirs');
+    const foreign = await owned(elsewhere, SUBJECT, 'Foreign');
+    // The access export shows what the erasure reaches, and no other person's details.
+    const exported = await exportCrmTaskAssignees(t, SUBJECT);
+    expect(exported.crmContactsOwned).toHaveLength(2);
+    expect(exported.crmContactsOwned).toContainEqual({ contactId: 'other-participant', createdAt: mine.contact.createdAt });
+    expect((exported.crmDealsOwned as Array<{ dealId: string }>).map((d) => d.dealId).sort()).toEqual([mine.deal.dealId, scoped.deal.dealId].sort());
+    expect(JSON.stringify(exported)).not.toMatch(/Mine|Theirs|owned\.test/);
+
+    const out = await eraseSubject(t, SUBJECT);
+    expect(out.failed, JSON.stringify(out)).toBe(0);
+
+    for (const { contact, deal } of [mine, scoped]) {
+      const c = await getContact(contact.contactId);
+      expect(c).toMatchObject({ name: contact.name, stage: 'lead', updatedAt: contact.updatedAt }); // not engagement
+      expect(c).not.toHaveProperty('owner');
+      const d = await getDeal(t, t, deal.dealId);
+      expect(d).toMatchObject({ title: deal.title, amount: 5000, updatedAt: deal.updatedAt });
+      expect(d).not.toHaveProperty('owner');
+    }
+    expect((await getContact(theirs.contact.contactId))?.owner).toBe(OTHER);
+    expect((await getDeal(t, t, theirs.deal.dealId))?.owner).toBe(OTHER);
+    expect((await getContact(foreign.contact.contactId))?.owner).toBe(SUBJECT);
+    expect((await getDeal(elsewhere, elsewhere, foreign.deal.dealId))?.owner).toBe(SUBJECT);
+  });
+
+  it('a merged-away contact and the merge record lose the owner too, so an unmerge does not bring them back', async () => {
+    const t = tenant();
+    const survivor = await createContact({ tenantId: t, name: 'Survivor', email: 'survivor@owned.test', stage: 'lead' });
+    const source = await createContact({ tenantId: t, name: 'Source', email: 'source@owned.test', stage: 'lead', owner: SUBJECT });
+    await mergeContacts(t, survivor.contactId, source.contactId, OTHER);
+    expect((await getContact(survivor.contactId))?.owner, 'precondition: the merge filled the owner').toBe(SUBJECT);
+    expect((await listMergeEvents(t))[0]?.filledFields.owner, 'precondition').toBe(SUBJECT);
+
+    const out = await eraseSubject(t, SUBJECT);
+    expect(out.failed, JSON.stringify(out)).toBe(0);
+    const [event] = await listMergeEvents(t);
+    expect(event).toMatchObject({ actor: OTHER, filledFields: { owner: ERASED_USER_REF } });
+    expect(await getContactForCas(source.contactId)).not.toHaveProperty('owner');
+
+    await unmergeContacts(t, event!.mergeEventId, { actor: OTHER });
+    for (const id of [survivor.contactId, source.contactId]) expect((await getContact(id))?.owner).toBeUndefined();
+  });
+
+  it('a merge that read the owner before they were erased does not bring them back', async () => {
+    const t = tenant();
+    const survivor = await createContact({ tenantId: t, name: 'Survivor', email: 'survivor2@owned.test', stage: 'lead' });
+    const source = await createContact({ tenantId: t, name: 'Source', email: 'source2@owned.test', stage: 'lead', owner: SUBJECT });
+    // A merge holds a fenced lock, so its writes go through `kvFenced` (ADR 1223 D3).
+    const storage = hostExtStorage();
+    if (!storage.kvFenced) throw new Error('this storage has no fenced write');
+    const fenced = storage.kvFenced.bind(storage);
+    let raced = 0; let wrote = false;
+    const spy = vi.spyOn(storage as Required<Pick<typeof storage, 'kvFenced'>>, 'kvFenced').mockImplementation(async (fence, op) => {
+      const fillsOwner = op.kind === 'cas' && op.key === `hostext:crm:contact:${survivor.contactId}` && JSON.parse(op.next).owner === SUBJECT;
+      if (fillsOwner && raced === 0) { raced += 1; expect((await eraseSubject(t, SUBJECT)).failed).toBe(0); }
+      const out = await fenced(fence, op);
+      if (fillsOwner && !out.fenced && typeof out.result !== 'boolean' && out.result.swapped) wrote = true;
+      return out;
+    });
+    let merged: Awaited<ReturnType<typeof mergeContacts>>;
+    try { merged = await mergeContacts(t, survivor.contactId, source.contactId, OTHER); } finally { spy.mockRestore(); }
+    expect({ raced, wrote }, 'the race happened').toEqual({ raced: 1, wrote: true });
+    expect(merged.owner).toBeUndefined();
+    expect(await getContactForCas(survivor.contactId)).not.toHaveProperty('owner');
+    expect(await getContactForCas(source.contactId)).toMatchObject({ mergedInto: survivor.contactId });
+    expect((await listMergeEvents(t))[0]?.filledFields.owner).toBe(ERASED_USER_REF);
+  });
+
+  it('one contact and one deal that cannot be written do not keep the owner on the others; the erasure fails and a retry finishes', async () => {
+    const t = tenant();
+    const all = [await owned(t, SUBJECT, 'One'), await owned(t, SUBJECT, 'Two'), await owned(t, SUBJECT, 'Three')];
+    const left = async () => ({
+      contacts: (await Promise.all(all.map((x) => getContact(x.contact.contactId)))).filter((c) => c?.owner === SUBJECT).length,
+      deals: (await Promise.all(all.map((x) => getDeal(t, t, x.deal.dealId)))).filter((d) => d?.owner === SUBJECT).length,
+    });
+    expect(await left()).toEqual({ contacts: 3, deals: 3 });
+    const storage = hostExtStorage(); const cas = storage.kvCompareAndSwap.bind(storage);
+    const mark = `"owner":"${SUBJECT}"`;
+    const bad: { contact?: string; deal?: string } = {};
+    const spy = vi.spyOn(storage, 'kvCompareAndSwap').mockImplementation(async (key, expected, next) => {
+      if (expected?.includes(mark) && !next.includes(mark)) {
+        const kind = key.startsWith('hostext:crm:contact:') ? 'contact' : 'deal';
+        bad[kind] ??= key; // the first one tried, so the others come after it
+        if (bad[kind] === key) throw new Error('row cannot be written');
+      }
+      return cas(key, expected, next);
+    });
+    try { expect((await eraseSubject(t, SUBJECT)).failed).toBeGreaterThan(0); } finally { spy.mockRestore(); }
+    expect(await left()).toEqual({ contacts: 1, deals: 1 });
+    expect((await eraseSubject(t, SUBJECT)).failed).toBe(0);
+    expect(await left()).toEqual({ contacts: 0, deals: 0 });
+  });
+
+  it('under a legal hold the erasure is refused and the owner stays; after the hold is lifted it goes', async () => {
+    const t = tenant();
+    const { contact, deal } = await owned(t, SUBJECT, 'Held');
+    await setRetentionHold(t, 'litigation');
+    try { await expect(eraseSubject(t, SUBJECT)).rejects.toBeInstanceOf(RetentionHoldError); } finally { await clearRetentionHold(t); }
+    expect((await getContact(contact.contactId))?.owner).toBe(SUBJECT);
+    expect((await getDeal(t, t, deal.dealId))?.owner).toBe(SUBJECT);
+    await eraseSubject(t, SUBJECT);
+    expect((await getContact(contact.contactId))?.owner).toBeUndefined();
+    expect((await getDeal(t, t, deal.dealId))?.owner).toBeUndefined();
   });
 });
 

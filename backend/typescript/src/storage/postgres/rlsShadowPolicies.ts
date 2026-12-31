@@ -74,9 +74,59 @@ export const SHADOW_RETRY_MS = 3 * 60_000;
 /** Retries after an unreadable catalog, at most (a lock wait retries without limit). */
 export const SHADOW_CATALOG_RETRIES = 10;
 
-/** The tables this PR may shadow: group 1 of the shape map. */
+/** The tables of one rollout group of the shape map that Postgres creates. */
+function rlsGroupTables(groups: readonly number[]): string[] {
+  return Object.entries(RLS_SHAPE_MAP).filter(([, e]) => typeof e.group === 'number' && groups.includes(e.group) && e.backends.includes('postgres')).map(([t]) => t).sort();
+}
+
+/** Group 1 of the shape map: the tables every install with `OPENWOP_PG_RLS` set gets. */
 export function rlsShadowGroup1(): string[] {
-  return Object.entries(RLS_SHAPE_MAP).filter(([, e]) => e.group === 1 && e.backends.includes('postgres')).map(([t]) => t).sort();
+  return rlsGroupTables([1]);
+}
+
+/**
+ * ADR 1185 group 2, step two — the rollout groups this build can put a policy
+ * on. Group 3 waits for its ports (ISO-5c) and group 4 is `host_ext_kv`.
+ */
+export const RLS_SHADOW_GROUPS_AVAILABLE: readonly number[] = Object.freeze([1, 2]);
+
+/**
+ * Every table the reconciler manages: all available groups, whatever the env
+ * asks for. A table outside the selected groups is still read and, if it
+ * carries our shadow policy, has it removed. So setting the groups back to `1`
+ * takes group 2's policies off, as `OPENWOP_PG_RLS=off` does for group 1.
+ */
+export function rlsShadowManagedTables(): string[] {
+  return rlsGroupTables(RLS_SHADOW_GROUPS_AVAILABLE);
+}
+
+/**
+ * `OPENWOP_PG_RLS_GROUPS`: a comma list of the rollout groups to put a policy
+ * on. Unset means `1`, which is what every install ran before this setting
+ * existed. Groups are cumulative, so the list must include 1. An unknown
+ * group, or a list without 1, is refused like an unknown `OPENWOP_PG_RLS`.
+ */
+export function readRlsShadowGroups(env: NodeJS.ProcessEnv = process.env): number[] {
+  const raw = env.OPENWOP_PG_RLS_GROUPS;
+  if (raw === undefined || raw.trim() === '') return [1];
+  const parts = raw.split(',').map((x) => x.trim()).filter((x) => x.length > 0);
+  const out: number[] = [];
+  for (const p of parts) {
+    const n = /^[0-9]+$/.test(p) ? Number(p) : NaN;
+    if (!RLS_SHADOW_GROUPS_AVAILABLE.includes(n)) {
+      throw new PgRlsModeRefusedError(raw, `OPENWOP_PG_RLS_GROUPS=${JSON.stringify(raw.slice(0, 40))} names a group this build cannot cover. Use a list of ${RLS_SHADOW_GROUPS_AVAILABLE.join(', ')}.`);
+    }
+    if (!out.includes(n)) out.push(n);
+  }
+  if (!out.includes(1)) {
+    throw new PgRlsModeRefusedError(raw, `OPENWOP_PG_RLS_GROUPS=${JSON.stringify(raw.slice(0, 40))} leaves out group 1. Groups are rolled out in order, so the list must include 1.`);
+  }
+  return out.sort((a, b) => a - b);
+}
+
+/** The tables of the groups the env selects (group 1 when unset). */
+export function rlsShadowSelectedTables(env: NodeJS.ProcessEnv = process.env): string[] {
+  return rlsGroupTables(readRlsShadowGroups(env));
 }
 
 // ── the mode ────────────────────────────────────────────────────────────────
@@ -157,14 +207,14 @@ export function rlsModeBinds(mode: PgRlsMode): boolean {
   return mode === 'rehearse' || mode === 'enforce';
 }
 
-/** The group-1 tables the env asks to shadow (empty when off). */
+/** The tables of the selected groups the env asks to shadow (empty when off). */
 export function targetShadowTables(env: NodeJS.ProcessEnv = process.env): { tables: string[]; ignored: string[] } {
   if (readPgRlsMode(env) === 'off') return { tables: [], ignored: [] };
-  const group1 = rlsShadowGroup1();
+  const selected = rlsShadowSelectedTables(env);
   const raw = env.OPENWOP_PG_RLS_TABLES;
-  if (raw === undefined) return { tables: group1, ignored: [] };
+  if (raw === undefined) return { tables: selected, ignored: [] };
   const named = raw.split(',').map((s) => s.trim().toLowerCase()).filter((s) => s.length > 0);
-  return { tables: group1.filter((t) => named.includes(t)), ignored: named.filter((t) => !group1.includes(t)) };
+  return { tables: selected.filter((t) => named.includes(t)), ignored: named.filter((t) => !selected.includes(t)) };
 }
 
 /**
@@ -447,16 +497,18 @@ export async function reconcileRlsShadow(pool: ReconcilePool, env: NodeJS.Proces
   const mode = readPgRlsMode(env);
   const effective = effectivePgRlsMode(env);
   const { tables: want, ignored } = targetShadowTables(env);
-  if (ignored.length > 0) log.warn('pg_rls_tables_ignored', { ignored, note: 'only group-1 tables can carry a policy in this release (ADR 1185 ISO-6b)' });
+  if (ignored.length > 0) log.warn('pg_rls_tables_ignored', { ignored, note: 'only tables of the groups in OPENWOP_PG_RLS_GROUPS (default 1) can carry a policy (ADR 1185)' });
   const enforceWant = targetEnforceTables(env);
-  const group1 = rlsShadowGroup1();
+  // Every managed table, not only the selected groups: a table whose group was
+  // deselected must have its policy removed, and that needs it in the catalog read.
+  const managed = rlsShadowManagedTables();
   const at = (): string => new Date().toISOString();
   const c = await pool.connect();
   let broken = false;
   try {
     let catalog: Awaited<ReturnType<typeof readCatalog>>;
     try {
-      catalog = await readCatalog(c, group1);
+      catalog = await readCatalog(c, managed);
     } catch (err) {
       const code = sqlstate(err);
       // Only "no such relation / function" means this database has no row-level
@@ -487,7 +539,7 @@ export async function reconcileRlsShadow(pool: ReconcilePool, env: NodeJS.Proces
       log.warn('pg_rls_enforce_kept', { table, mode, wanted: otherwise, note: 'this boot does not ask to enforce the table, and only OPENWOP_PG_RLS_ESCAPE=1 removes an enforcing policy; the table stays enforced and is bound here (ADR 1185 correction 2026-12-03, review)' });
       return true;
     };
-    for (const table of group1) {
+    for (const table of managed) {
       const cur = catalog.tables.get(table);
       if (!cur) continue; // the migrations did not create it (cannot happen on a migrated database)
       if (!want.includes(table)) { if (!keep(table, cur, 'off')) target.set(table, { want: 'off' }); continue; }
@@ -512,7 +564,7 @@ export async function reconcileRlsShadow(pool: ReconcilePool, env: NodeJS.Proces
     }
     const needFns = [...target.values()].some((t) => t.want === 'shadow');
     // Review HIGH-2: tell every instance first, give them a moment to bind, then apply.
-    const toEnforce = group1.filter((t) => target.get(t)?.want === 'enforce' && catalog.tables.get(t)?.enforce !== true);
+    const toEnforce = managed.filter((t) => target.get(t)?.want === 'enforce' && catalog.tables.get(t)?.enforce !== true);
     if (toEnforce.length > 0 && opts.announce) {
       try {
         await opts.announce(toEnforce);
@@ -533,7 +585,7 @@ export async function reconcileRlsShadow(pool: ReconcilePool, env: NodeJS.Proces
       }
       ddl += CREATE_SHADOW_FUNCTIONS_SQL.length;
     }
-    for (const table of group1) {
+    for (const table of managed) {
       const cur = catalog.tables.get(table);
       const tgt = target.get(table);
       if (!cur || !tgt) continue;
@@ -604,7 +656,7 @@ export async function reconcileRlsShadow(pool: ReconcilePool, env: NodeJS.Proces
         }
       }
     }
-    const before = group1.filter((t) => catalog.tables.get(t)?.enforce === true);
+    const before = managed.filter((t) => catalog.tables.get(t)?.enforce === true);
     const after = statuses.filter((s) => s.enforcedInDb === true).map((s) => s.table).sort();
     if (opts.enforcedChanged && (before.length !== after.length || before.some((t) => !after.includes(t)))) opts.enforcedChanged(after);
     return finish({ mode, applicable: true, tables: statuses, ddl, ignoredTables: ignored }, pool, env, opts);

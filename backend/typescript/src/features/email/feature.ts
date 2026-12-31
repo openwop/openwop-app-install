@@ -11,7 +11,10 @@
 import { startScheduledSendSweep } from './scheduledSendSweep.js';
 import { startUnconfirmedSendSweep } from './unconfirmedSendSweep.js';
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportEmailData } from './exportData.js';
 import { registerEmailRoutes } from './routes.js';
+import { registerScheduledSendCalendar } from './calendarSource.js';
 import { registerEmailEgressGuard } from './egressGuard.js';
 import { registerEmailUnsubscribeMinter } from './marketingUnsubscribeMinter.js';
 import { registerChainEmailSenderLookup } from '../../host/chainEmailPolicy.js';
@@ -26,15 +29,19 @@ import { registerEmailPlaybookContent } from './playbookContent.js';
 import { emailDemo } from './demoSeeders.js';
 import { registerEmailClientSetupCheck } from './clientSetupCheck.js';
 import { registerEmailExperimentSurface } from './experimentSurface.js';
+import { registerEmailCommentTarget } from './commentTarget.js';
 
 export const emailFeature: BackendFeature = {
   id: 'email',
   demo: emailDemo, // ADR 1241 S4 — this feature's example-data seeders
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('email', exportEmailData); // ADR 1227 P5
     registerEmailPlaybookContent(); // ADR 0959 D5 — this feature owns its playbook content kind
     registerEmailRoutes(deps);
+    registerScheduledSendCalendar(); // ADR-1302 P1 — scheduled sends on the campaign calendar
     // ADR 1278 (PLT-01) — this feature's area of the client guided setup.
     registerEmailClientSetupCheck();
+    registerEmailCommentTarget(); // ADR-1307 D1 — comments on a template
     registerEmailExperimentSurface(); // ADR 0955 D9 — the `email.campaign` experiment adapter
     // ADR 1257 D4 — the minute sweep that sends scheduled campaigns. Started for
     // every boot; each run re-checks the toggle per workspace.

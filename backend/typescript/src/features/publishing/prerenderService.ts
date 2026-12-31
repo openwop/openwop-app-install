@@ -31,6 +31,7 @@ import type { PublicFormPlacement } from '../../host/publicFormPort.js';
 import { resolveContentSection, isEssentialSectionType, type ResolvedContentSection } from '../../host/contentDataSources.js';
 import { TtlLruCache } from './publicReadCache.js';
 import { readSiteContentSeq } from '../../host/siteState.js';
+import { aiCrawlerOf } from '../../host/traffic/aiCrawlers.js';
 import { configuredPublicBaseUrl, vendorPublicBase } from '../featureRoute.js';
 import type { VisitorConsentContext } from '../../host/consentSeam.js';
 import { systemSiteProfile } from '../../host/systemSiteProfile.js';
@@ -67,11 +68,12 @@ function extraBotTokens(): string[] {
     .filter(Boolean);
 }
 
-/** Case-insensitive substring match against the allowlist. */
+/** Case-insensitive substring match against the allowlist, and every crawler the AI report
+ *  names: one that is counted must also get the page (ADR 1377 item 19). */
 export function isBotUserAgent(userAgent: string | undefined): boolean {
   if (!userAgent) return false;
   const ua = userAgent.toLowerCase();
-  return [...BOT_UA_TOKENS, ...extraBotTokens()].some((t) => ua.includes(t));
+  return aiCrawlerOf(ua) !== null || [...BOT_UA_TOKENS, ...extraBotTokens()].some((t) => ua.includes(t));
 }
 
 /** Operator kill-switch (env, NOT a tenant toggle — ADR 0384 "why no toggle"). */

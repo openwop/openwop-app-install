@@ -95,6 +95,18 @@ describe('ADR 0828 — rewrite one section', () => {
     expect(dispatch).toHaveBeenCalledTimes(2);
   });
 
+  // ADR 1377 item 27. Sabotage: cut at the limit in `cmsText.ts`; drop the try in `usable`.
+  it('a rewrite past the limit is asked for again with the reason, and never cut', async () => {
+    const long = JSON.stringify({ heading: 'word '.repeat(60) });
+    const dispatch = vi.fn(async (_m: unknown) => long);
+    mockResolve.mockResolvedValue(dispatch);
+    const r = await call('POST', path(), { sectionType: 'cta', data: { heading: 'Try it' }, action: 'improve' });
+    expect([r.status, r.body?.error]).toEqual([502, 'rewrite_invalid']);
+    expect(JSON.stringify(r.body)).toMatch(/does not fit.*heading.*299 characters.*at most \d+/);
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(dispatch.mock.calls[1]?.[0])).toMatch(/heading.*299 characters.*at most \d+/);
+  });
+
   it('no provider is a 503, not a 500', async () => {
     mockResolve.mockResolvedValue(null);
     const r = await call('POST', path(), { sectionType: 'cta', data: cta, action: 'improve' });

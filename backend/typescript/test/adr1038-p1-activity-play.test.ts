@@ -50,8 +50,8 @@ describe('hero play', () => {
 
 describe('activity result', () => {
   it('is kept, scrubbed and capped like the rows', () => {
-    const d = validateSection({ type: 'hero', data: { heading: 'H', activity: { ...ACTIVITY, result: 'x'.repeat(300) } } }).data;
-    expect(((d.activity as { result: string }).result).length).toBe(80);
+    expect(validateSection({ type: 'hero', data: { heading: 'H', activity: { ...ACTIVITY, result: 'x'.repeat(80) } } }).data.activity).toMatchObject({ result: 'x'.repeat(80) });
+    expect(() => validateSection({ type: 'hero', data: { heading: 'H', activity: { ...ACTIVITY, result: 'x'.repeat(81) } } })).toThrow(/at most 80/);
     const blank = validateSection({ type: 'hero', data: { heading: 'H', activity: { ...ACTIVITY, result: '   ' } } }).data;
     expect('result' in (blank.activity as object)).toBe(false);
   });

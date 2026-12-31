@@ -177,6 +177,11 @@ describe('kanban service (pure)', () => {
     expect(operationalView[0]?.source).toEqual({ kind: 'plan.reviewed' });
     expect(operationalView[0]).toMatchObject({ dependencyCount: 0 });
     expect(operationalView[0]?.execution).not.toHaveProperty('claimToken');
+    // ADR 1220 P9b — the board read comes off the rows: a tenant-index marker with
+    // no row behind it, carrying a well-formed projection for this board, is not listed.
+    const ghost = { ...operationalView[0]!, workItemId: 'wi-ghost-p9b', cardId: 'card-ghost' };
+    await storage.kvSet('hostextidx:kanban:work-item:t1:wi-ghost-p9b', JSON.stringify({ id: 'wi-ghost-p9b', p: ghost }));
+    expect((await listWorkItemProjectionsForBoard('t1', board.id)).map((item) => item.workItemId)).toEqual(first.workItems.map((item) => item.workItemId));
     expect((await listCards(board.id)).filter((card) => card.workItemId)).toHaveLength(2);
     expect(await listPendingWorkItemOutbox('t1')).toHaveLength(2);
 

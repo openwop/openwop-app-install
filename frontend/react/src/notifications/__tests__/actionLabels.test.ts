@@ -49,6 +49,7 @@ describe('actionLabelKeyFor', () => {
     expect(actionLabelKeyFor('comment.added')).toBe('actionViewComment');
     expect(actionLabelKeyFor('task.assigned')).toBe('actionViewCard');
     expect(actionLabelKeyFor('chat.channel_post')).toBe('actionOpenChannel');
+    expect(actionLabelKeyFor('chat.reply_waiting')).toBe('actionReply');
   });
 
   it('falls back to the generic view label for an unknown open-wire type', () => {

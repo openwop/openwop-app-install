@@ -13,7 +13,9 @@ import { createApp } from '../src/index.js';
 import { buildHostSurfaceBundle, type BundleScope } from '../src/host/inMemorySurfaces.js';
 import {
   createCanvasForTenant,
+  getCanvasForCaller,
   getCanvasForTenant,
+  getCanvasForWriter,
   listCanvasVersions,
   restoreCanvasVersion,
   updateCanvasForTenant,
@@ -25,6 +27,7 @@ import { createMember, createWorkspace } from '../src/host/accessControlService.
 import { DurableCollection, hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { makeDataIntegrationAdapter } from '../src/host/dataIntegrationAdapter.js';
 import { OpenwopError } from '../src/types.js';
+import { runWithEffectContext } from '../src/host/runEffectContext.js';
 import { createProject, setProjectVisibility } from '../src/features/projects/projectsService.js';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
@@ -133,6 +136,68 @@ describe('ADR 0865 B17 — the run-lane canvas gate (ctx.canvas)', () => {
     const system = canvasOf({ tenantId: WS, runId: 'run-system' });
     expect((await system.write(org.canvasId, { a: 2 })).newVersion).toBe(2);
     expect(await codeOf(system.write(priv.canvasId, { a: 2 }))).toBe('canvas_not_found');
+  });
+});
+
+describe("a person's own canvas opens for a run that person started, not one they merely caused", () => {
+  it('read, write and applyBinding: the actor passes; the cause is told why; anyone else gets the not-found', async () => {
+    const mine = await createCanvasForTenant(WS, { canvasTypeId: 'doc', initialState: { a: 1 }, ownerSubject: { kind: 'user', id: MEMBER } });
+    const caused: BundleScope = { tenantId: WS, runId: 'run-caused', orgScopeSubject: MEMBER };
+    const told = { code: 'forbidden', httpStatus: 403, message: expect.stringMatching(/private to one person.*started on their behalf.*share it with a project/), details: { canvasId: mine.canvasId, reason: 'private_canvas_needs_its_owner' } };
+    await expect(canvasOf(caused).read(mine.canvasId)).rejects.toMatchObject(told);
+    await expect(canvasOf(caused).write(mine.canvasId, { a: 2 })).rejects.toMatchObject(told);
+    await expect(bindingOf(caused).applyBinding({ targetType: 'canvas.state', canvasId: mine.canvasId, targetPath: '/a', value: 2 })).rejects.toMatchObject(told);
+    // Another member, as cause or as actor, and a run with nobody, learn nothing.
+    for (const who of [{ orgScopeSubject: OTHER }, { actingUserId: OTHER }, {}]) {
+      expect(await codeOf(canvasOf({ tenantId: WS, ...who }).read(mine.canvasId))).toBe('canvas_not_found');
+    }
+    // Somebody else's actor is not rescued by the owner being the cause.
+    expect(await codeOf(canvasOf({ tenantId: WS, actingUserId: OTHER, orgScopeSubject: MEMBER }).read(mine.canvasId))).toBe('canvas_not_found');
+    expect((await getCanvasForTenant(WS, mine.canvasId))?.version).toBe(1);
+    expect((await canvasOf(member()).write(mine.canvasId, { a: 2 })).newVersion).toBe(2);
+    // Control: a canvas of the organization still opens for a caused run.
+    const org = await createCanvasForTenant(WS, { canvasTypeId: 'doc', initialState: { a: 1 } });
+    expect((await canvasOf(caused).write(org.canvasId, { a: 2 })).newVersion).toBe(2);
+    // Control: so does a private PROJECT's canvas, when the cause is a member of the project.
+    const team = await privateCanvas({ a: 1 });
+    const byMember = canvasOf({ tenantId: WS, runId: 'run-caused', orgScopeSubject: OTHER });
+    expect((await byMember.read(team.canvasId)).state).toEqual({ a: 1 });
+    expect((await byMember.write(team.canvasId, { a: 2 })).newVersion).toBe(2);
+  });
+
+  it('a run a colleague started as the owner: read, write and applyBinding answer for a private canvas exactly as for a missing one, and say why it may be; an organization canvas still opens', async () => {
+    const mine = await createCanvasForTenant(WS, { canvasTypeId: 'doc', initialState: { a: 1 }, ownerSubject: { kind: 'user', id: MEMBER } });
+    const org = await createCanvasForTenant(WS, { canvasTypeId: 'doc', initialState: { a: 1 } });
+    const inRun = <T>(startedByOther: boolean, fn: () => Promise<T>): Promise<T> =>
+      runWithEffectContext({ runId: 'run-member', replaying: false, ...(startedByOther ? { startedByOther: true as const } : {}) }, fn);
+    /** Everything a caller can read off a refusal, with the id it asked for taken out. */
+    const refusal = async (scope: BundleScope, startedByOther: boolean, canvasId: string, door: 'read' | 'write' | 'bind') => inRun(startedByOther, async () => {
+      try {
+        if (door === 'read') await canvasOf(scope).read(canvasId);
+        else if (door === 'write') await canvasOf(scope).write(canvasId, { a: 2 });
+        else await bindingOf(scope).applyBinding({ targetType: 'canvas.state', canvasId, targetPath: '/a', value: 2 });
+      } catch (err) {
+        return { ...(err as object), message: (err as Error).message.replaceAll(canvasId, '<id>') };
+      }
+      throw new Error(`${door} was not refused`);
+    });
+    const caused: BundleScope = { tenantId: WS, runId: 'run-caused', orgScopeSubject: MEMBER };
+    for (const door of ['read', 'write', 'bind'] as const) {
+      const missing = await refusal(member(), true, 'canvas-does-not-exist', door);
+      expect(missing).toEqual({ code: door === 'bind' ? 'binding_target_not_found' : 'canvas_not_found', message: expect.stringMatching(/not found\. If it is private to the person this run acts for/) });
+      expect(await refusal(member(), true, mine.canvasId, door)).toEqual(missing);
+      // A nested run of such a run has only the owner as its cause: the same answer.
+      expect(await refusal(caused, true, mine.canvasId, door)).toEqual(missing);
+      // Control: nobody else is behind this run, so a missing canvas is only missing.
+      expect((await refusal(member(), false, 'canvas-does-not-exist', door)).message).not.toContain('private');
+    }
+    // The surfaces that go through the shared predicates directly answer not-found.
+    expect(await inRun(true, () => getCanvasForCaller(WS, mine.canvasId, { subject: MEMBER }))).toBeNull();
+    expect(await inRun(true, () => getCanvasForWriter(WS, mine.canvasId, { subject: MEMBER }))).toBeNull();
+    expect((await getCanvasForTenant(WS, mine.canvasId))?.version).toBe(1);
+    // Controls: the same run on an organization canvas, and the owner's own run.
+    expect((await inRun(true, () => canvasOf(member()).write(org.canvasId, { a: 2 }))).newVersion).toBe(2);
+    expect((await inRun(false, () => canvasOf(member()).write(mine.canvasId, { a: 2 }))).newVersion).toBe(2);
   });
 });
 

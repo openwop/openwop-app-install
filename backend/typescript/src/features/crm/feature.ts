@@ -63,6 +63,7 @@ import { crmAppMigrations } from './appMigrations.js';
 import { registerCrmShareResolvers } from './shareResolver.js';
 import { crmDemo } from './demoSeeders.js';
 import { startCrmSnapshotDaemon } from './snapshotDaemon.js';
+import { PLAN_LIMIT_CONTACTS } from './contactsService.js';
 import { listCrmOrgScopes } from './crmEntitiesService.js';
 
 /** ADR 0955 D3 — the `twilio` inbound observer (a stable fn: re-registering at re-boot is a no-op). */
@@ -90,6 +91,7 @@ export const crmFeature: BackendFeature = {
   // replay fork (role "side-effect"); their current admission (ADR 0954 D4: an
   // erased lead cannot replay) is checked by the executor BEFORE serving.
   hostContributions: {
+    enforcedPlanLimitKeys: [PLAN_LIMIT_CONTACTS], // ADR-1346 D1
     appMigrations: crmAppMigrations, // ADR 1241 S4 — this feature's app-migration bodies
     replayAdmissions: Object.fromEntries(QUALIFICATION_REPLAY_ADMITTED_NODES.map((typeId) => [typeId, qualificationReplayAdmission])),
   },

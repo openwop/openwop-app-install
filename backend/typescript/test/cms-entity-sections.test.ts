@@ -27,17 +27,27 @@ describe('ADR 0407 entity-backed sections — validation', () => {
     });
   });
 
-  it('keeps the list look, at most three details and filters, and no unknown layout (ADR 1367 D3)', () => {
+  // ADR 1377 item 27 — one item over the cap is refused by name; it used to be left out without a word.
+  // Sabotage: `metaFields: values(9, …)` or `filters: list(9, …)` in cmsSectionFields.
+  it('keeps the list look and up to three details and filters, refuses a fourth, and stores no unknown layout (ADR 1367 D3)', () => {
     const base = { tenantId: 'a', typeName: 't', titleField: 'n' };
     const [s] = validateSections(sec('entityList', {
-      ...base, layout: 'table', imageField: 'photo', linkField: 'url', metaFields: ['a', '', 'b', 'c', 'd'],
-      filters: [{ key: 'kind', value: 'talk' }, { key: 'x' }, { key: 'y', value: 'z' }, { key: 'over', value: 'cap' }],
+      ...base, layout: 'table', imageField: 'photo', linkField: 'url', metaFields: ['a', '', 'b', 'c'],
+      filters: [{ key: 'kind', value: 'talk' }, { key: 'x' }, { key: 'y', value: 'z' }],
       paged: true, emptyText: 'Nothing yet.', hideEmpty: false,
     }));
     expect(s?.data).toEqual({
-      ...base, layout: 'table', imageField: 'photo', linkField: 'url', metaFields: ['a', 'b'],
+      ...base, layout: 'table', imageField: 'photo', linkField: 'url', metaFields: ['a', 'b', 'c'],
       filters: [{ key: 'kind', value: 'talk' }, { key: 'y', value: 'z' }], paged: true, emptyText: 'Nothing yet.',
     });
+    const refused = (data: Record<string, unknown>): unknown => {
+      try { validateSections(sec('entityList', { ...base, ...data })); return 'stored'; } catch (err) { return (err as { details?: unknown }).details; }
+    };
+    const full = [{ key: 'a', value: '1' }, { key: 'b', value: '2' }, { key: 'c', value: '3' }];
+    expect(refused({ metaFields: ['a', '', 'b', 'c', 'd'] })).toMatchObject({ field: 'sections[0].metaFields', reason: 'too_many', count: 4, max: 3 });
+    expect(refused({ filters: [...full, { key: 'over', value: 'cap' }] })).toMatchObject({ field: 'sections[0].filters', reason: 'too_many', count: 4, max: 3 });
+    // An empty or half-filled filter is not one of the three, and is not stored.
+    expect(validateSections(sec('entityList', { ...base, filters: [{}, { key: 'x' }, ...full] }))[0]?.data).toEqual({ ...base, filters: full });
     expect(validateSections(sec('entityList', { ...base, layout: 'mosaic', filters: 'no', metaFields: 3 }))[0]?.data).toEqual(base);
   });
 
@@ -70,7 +80,7 @@ describe('ADR 0407 entity-backed sections — validation', () => {
     const [s] = validateSections(sec('entityDetail', {
       tenantId: 'a', typeName: 'team-member', entityId: 'e-42', titleField: 'name', imageField: 'photo', metaFields: ['a', '', 'b', 'c'], linkField: 'x',
     }));
-    expect(s?.data).toEqual({ tenantId: 'a', typeName: 'team-member', entityId: 'e-42', titleField: 'name', imageField: 'photo', metaFields: ['a', 'b'] });
+    expect(s?.data).toEqual({ tenantId: 'a', typeName: 'team-member', entityId: 'e-42', titleField: 'name', imageField: 'photo', metaFields: ['a', 'b', 'c'] });
     expect(() => validateSections(sec('entityDetail', { tenantId: 'a', typeName: 't', titleField: 'n' }))).toThrow(/entityId/);
   });
 });

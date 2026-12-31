@@ -412,3 +412,13 @@ export async function eraseReportActors(tenantId: string, forms: ReadonlySet<str
   }
   return n;
 }
+
+/** ADR 1227 P5 (PRV-7) — the report definitions and generated reports, through each store's tenant index with the tenant
+ *  re-checked on every row. Read only. */
+export async function exportReportRows(tenantId: string): Promise<{ reportDefinitions: ReportDefinition[]; reports: ClientReport[] }> {
+  if (!tenantId) return { reportDefinitions: [], reports: [] };
+  return {
+    reportDefinitions: (await definitions.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId),
+    reports: (await reports.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId),
+  };
+}

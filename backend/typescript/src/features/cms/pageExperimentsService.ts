@@ -28,6 +28,7 @@ import { cleanString } from '../../host/boundedStrings.js';
 import { assignArm } from '../../host/experiments/assign.js';
 import { deleteFirstExposures, stickyAssign } from '../../host/experiments/sticky.js';
 import { assignAt } from '../../host/experiments/runFreeze.js';
+import { withRunCauses } from '../../host/runLimits.js';
 import { checkPromotionGates } from '../../host/experiments/promotion.js';
 import type { GateReport } from '../../host/experiments/gates.js';
 import { deleteExperimentRow, getExperimentRow, insertExperimentRowIfAbsent, listExperimentRows, listTenantExperimentRows, mutateExperimentRow, putExperimentRow } from '../../host/experiments/store.js';
@@ -41,12 +42,15 @@ import { listEventsForExperiment } from '../analytics/analyticsService.js';
 import { registerExperimentStampResolver } from '../analytics/experimentStampResolver.js';
 import { goalOf, tallyExperiment } from './experimentConversions.js';
 import { isApprovalGateOn, liveEditGateActive, queueContentApproval } from './contentApproval.js';
+import { rollback } from '../../host/experiments/promote.js';
+import { endHold, heldRollbacks, holdChanged, holdRollback, tellHeld } from './heldRollback.js';
 import type { PlanExemptScope } from '../../host/operatorPlanExemption.js';
 import { assertComponentsExist } from './componentStore.js';
 import type { MayDesign } from '../../host/designPolicy.js';
-import { advancePagePromotion, captureOneChangeVersion, preparePagePromotion, assertNoPublishBlockers, assertResolvedPageFits, recordPageUnpublishedByRestore, getPage, getVersion, restoreVersion, transitionPage, type Page, type PageVersion } from './cmsService.js';
+import { advancePagePromotion, captureOneChangeVersion, preparePagePromotion, assertReadyForReaders, contentDigest, getPage, getVersion, liveDraftIdFor, openLiveDraft, restoreVersion, rollbackLiveVersion, transitionPage, withdrawProposal, type Page, type PageVersion } from './cmsService.js';
 
 const log = createLogger('feature.cms.experiments');
+const SWEEP = 'system:cms-scheduler';
 
 const MAX = {
   name: 120,
@@ -590,8 +594,7 @@ export async function startExperiment(tenantId: string, orgId: string, pageId: s
       await assertVariantSnapshotReviewed(tenantId, orgId, v.key, version, opts.exemption);
       // ADR 0836 D9 — START serves the variant to visitors, so it meets the
       // publish blockers (a seed offer is a version row too, and may carry one).
-      assertNoPublishBlockers({ pageId, sections: version.snapshot.sections });
-      await assertVariantFits(tenantId, orgId, pageId, version.snapshot.sections);
+      await assertVariantReady(tenantId, orgId, pageId, version.snapshot.sections);
     }
     const next: PageExperiment = { ...exp, status: 'running', startedAt: nowIso(), updatedAt: nowIso() };
     delete next.stoppedAt;
@@ -643,6 +646,22 @@ export async function experimentGates(tenantId: string, orgId: string, pageId: s
   return row ? checkPromotionGates(row, nowIso()) : null;
 }
 
+/** Whose request the review of a promotion or a rollback is: everyone in its receipt, whoever files it (ADR 0859 D4).
+ *  The sweep files for them, so it needs a name: nobody could be kept from approving their own otherwise. */
+async function askersOf(page: Page, receiptId: string, actor?: string): Promise<{ submittedBy: string; causedBy: string[] }> {
+  const people = (await getPage(page.tenantId, page.orgId, page.pageId))?.promotionReceipts?.[receiptId]?.askedBy ?? [];
+  const submittedBy = actor ?? people[0];
+  if (submittedBy === undefined) throw new OpenwopError('conflict', 'It is not known who asked for this. Ask for it again.', 409, { reason: 'nobody_asked' });
+  return { submittedBy, causedBy: people.filter((s) => s !== submittedBy) };
+}
+
+/** The same people for a page or draft that was left by a promotion the server stopped in, before its review was filed.
+ *  A person who submits it now asks for the words as they are: `now` leaves out a promotion of an earlier version. */
+export async function askersOfWaiting(page: Page, now = false): Promise<string[]> {
+  const owner = page.draftOf ? await getPage(page.tenantId, page.orgId, page.draftOf) : page;
+  return [...new Set(Object.entries(owner?.promotionReceipts ?? {}).flatMap(([id, r]) => ((page.draftOf && id !== page.promotes) || (now && r.ownedVersion !== owner?.version) ? [] : r.askedBy ?? [])))];
+}
+
 /** ADR 0950: reconcile the CMS-owned receipt, using the existing restore,
  * transition and approval owners. Every content write advances the receipt in
  * its primary CAS, so lost acknowledgements never replay a publish. */
@@ -653,12 +672,16 @@ async function reconcilePagePromotion(
   // chain reaches this through the experiments surface, never a request), so the
   // operator's promotion is gated as their own publish is.
   exemption?: PlanExemptScope,
+  // The sweep: a rollback that goes on without its caller was asked for behind the gate, and stays behind it.
+  review = false,
 ): Promise<{ baselineRef: string | null; pendingApproval: boolean }> {
+  const askers = review ? [] : withRunCauses([actor]);
+  const asker = review ? undefined : actor;
   for (let attempt = 0; attempt < 12; attempt++) {
     try {
-      const page = await preparePagePromotion(tenantId, orgId, pageId, experimentId, winnerRef, actor, operation);
+      const page = await preparePagePromotion(tenantId, orgId, pageId, experimentId, winnerRef, actor, operation, askers);
       const receipt = page.promotionReceipts![experimentId]!;
-      const guard = (to: typeof receipt.phase, pendingApproval?: boolean) => ({ experimentId, from: receipt.phase, to,
+      const guard = (to: typeof receipt.phase, pendingApproval?: boolean) => ({ experimentId, from: receipt.phase, to, read: receipt,
         ...(pendingApproval === undefined ? {} : { pendingApproval }) });
       const result = () => ({ baselineRef: receipt.baselineRef, pendingApproval: receipt.pendingApproval === true });
       if (operation === 'finalize') {
@@ -669,16 +692,20 @@ async function reconcilePagePromotion(
           const content = await checkArmPromotable(tenantId, orgId, pageId, winnerRef, 'winner', exemption);
           if (!content.ok) throw new OpenwopError('conflict', 'The winner cannot be published now.', 409, { reason: 'gate_failed', gates: ['G8'] });
           const gated = await isApprovalGateOn(tenantId, orgId, exemption);
-          await restoreVersion(tenantId, orgId, pageId, winnerRef!, actor,
-            `Closed automatically — superseded by the promotion of "${title}".`,
-            { republishing: !gated, promotion: guard('restored') });
+          const note = `Closed automatically — superseded by the promotion of "${title}".`;
+          // A live page goes from one content to the other in one write: whatever refuses it, readers keep the page they have.
+          if (!gated && page.status === 'published') await rollbackLiveVersion(tenantId, orgId, pageId, winnerRef!, actor, { closeReviewNote: note, promotion: guard('finalized', false), announce: true });
+          else if (page.status === 'published') {
+            await proposeToLivePage(page, winnerRef!, experimentId, actor, `Publish the promoted winner of "${title}" (page "${page.title}")`, asker);
+            await advancePagePromotion(tenantId, orgId, pageId, guard('finalized', true));
+          } else await restoreVersion(tenantId, orgId, pageId, winnerRef!, actor, note, { republishing: !gated, promotion: guard('restored') });
         } else if (receipt.phase === 'restored') {
           const gated = await isApprovalGateOn(tenantId, orgId, exemption);
           await transitionPage(tenantId, orgId, pageId, gated ? 'submit' : 'publish', actor,
             { promotion: guard(gated ? 'submitted' : 'finalized', gated) });
         } else if (receipt.phase === 'submitted') {
           if (page.status === 'in_review') {
-            await queueContentApproval(tenantId, orgId, page, `Publish the promoted winner of "${title}" (page "${page.title}")`, { submittedBy: actor, notify: true });
+            await queueContentApproval(tenantId, orgId, page, `Publish the promoted winner of "${title}" (page "${page.title}")`, { ...(await askersOf(page, experimentId, asker)), notify: true });
           } else if (page.status !== 'published') {
             throw new OpenwopError('conflict', 'The promotion review was closed or the page changed.', 409, { reason: 'promotion_changed' });
           }
@@ -687,17 +714,24 @@ async function reconcilePagePromotion(
       } else {
         if (receipt.phase === 'rolled_back') return result();
         if (receipt.phase === 'superseded') throw new OpenwopError('conflict', 'A later promotion owns this page.', 409, { reason: 'promotion_changed' });
-        if (receipt.phase === 'prepared' || (receipt.phase === 'finalized' && winnerRef === null)) {
-          // No content write happened: close only, preserving the original posture.
+        const waits = receipt.pendingApproval === true && receipt.ownedStatus === 'published'; // its draft is in review, the live page as it was
+        if (receipt.phase === 'prepared' || (receipt.phase === 'finalized' && (winnerRef === null || waits))) {
+          // No content write happened: close only, preserving the original posture. The draft goes first,
+          // so an approval in the same moment either finds nothing or makes this write start over.
+          await withdrawProposal(tenantId, orgId, pageId, experimentId, `Closed automatically — the promotion of "${title}" was rolled back.`);
           await advancePagePromotion(tenantId, orgId, pageId, guard('rolled_back', false));
         } else if (!['rolling_back', 'rollback_restored', 'rollback_submitted'].includes(receipt.phase)) {
           // This CAS closes admission before any restoration; a paused finalizer
           // cannot commit its stale prepared/restored/submitted phase afterwards.
-          await advancePagePromotion(tenantId, orgId, pageId, guard('rolling_back'));
+          await advancePagePromotion(tenantId, orgId, pageId, { ...guard('rolling_back'), askedBy: askers }); // whoever asks for the rollback, not for the promotion
         } else if (receipt.phase === 'rolling_back') {
-          const gated = receipt.baselinePublished && await isApprovalGateOn(tenantId, orgId, exemption);
-          await restoreVersion(tenantId, orgId, pageId, receipt.restoreRef, actor,
-            `Closed automatically — the promotion of "${title}" was rolled back.`,
+          const gated = receipt.baselinePublished && (review || await isApprovalGateOn(tenantId, orgId, exemption));
+          const note = `Closed automatically — the promotion of "${title}" was rolled back.`;
+          if (receipt.baselinePublished && !gated && page.status === 'published') await rollbackLiveVersion(tenantId, orgId, pageId, receipt.restoreRef, actor, { closeReviewNote: note, promotion: guard('rolled_back', false), announce: true });
+          else if (gated && page.status === 'published') {
+            await proposeToLivePage(page, receipt.restoreRef, experimentId, actor, `Restore the page after rolling back "${title}" (page "${page.title}")`, asker);
+            await advancePagePromotion(tenantId, orgId, pageId, guard('rolled_back', true));
+          } else await restoreVersion(tenantId, orgId, pageId, receipt.restoreRef, actor, note,
             { republishing: receipt.baselinePublished && !gated, promotion: guard(receipt.baselinePublished ? 'rollback_restored' : 'rolled_back', false) });
         } else if (receipt.phase === 'rollback_restored') {
           const gated = await isApprovalGateOn(tenantId, orgId, exemption);
@@ -705,7 +739,7 @@ async function reconcilePagePromotion(
             { promotion: guard(gated ? 'rollback_submitted' : 'rolled_back', gated) });
         } else if (receipt.phase === 'rollback_submitted') {
           if (page.status === 'in_review') {
-            await queueContentApproval(tenantId, orgId, page, `Restore the page after rolling back "${title}" (page "${page.title}")`, { submittedBy: actor, notify: true });
+            await queueContentApproval(tenantId, orgId, page, `Restore the page after rolling back "${title}" (page "${page.title}")`, { ...(await askersOf(page, experimentId, asker)), notify: true });
           } else if (page.status !== 'published') throw new OpenwopError('conflict', 'The baseline review was closed or the page changed.', 409, { reason: 'promotion_changed' });
           await advancePagePromotion(tenantId, orgId, pageId, guard('rolled_back', page.status === 'in_review'));
         }
@@ -714,7 +748,11 @@ async function reconcilePagePromotion(
       // A competing receipt write is re-read; an acknowledgement failure and
       // content/approval refusal propagate without guessing that no write landed.
       if (err instanceof OpenwopError && err.httpStatus === 409
-        && (err.details?.reason === undefined || err.details.reason === 'promotion_changed')) continue;
+        && (err.details?.reason === undefined || err.details.reason === 'promotion_changed' || err.details.reason === 'not_live')) continue;
+      if (operation === 'rollback' && err instanceof OpenwopError && err.details?.reason === 'draft_exists') {
+        const page = await getPage(tenantId, orgId, pageId);
+        if (page) await holdRollback(page, experimentId, liveDraftIdFor(pageId));
+      }
       throw err;
     }
   }
@@ -727,6 +765,46 @@ export async function finalizePagePromotion(tenantId: string, orgId: string, pag
 
 export async function restorePageBaseline(tenantId: string, orgId: string, pageId: string, _baselineVersionId: string | null, actor: string, title: string, experimentId: string, winnerRef: string | null, exemption?: PlanExemptScope): Promise<void> {
   await reconcilePagePromotion(tenantId, orgId, pageId, experimentId, winnerRef, actor, title, 'rollback', exemption);
+  await endHold(tenantId, orgId, experimentId); // one that had waited, asked for again by hand
+}
+
+/** The most rollbacks one tick of the sweep looks at. */
+export const HELD_PER_TICK = 100;
+let heldFrom: string | undefined;
+
+/** The sweep's half of a held rollback: once the draft that was in the way is gone, the old content goes to
+ *  review. If that draft was published, its author replaced the version that lost, and nothing is left to do. */
+export async function continueHeldRollbacks(): Promise<void> {
+  // Runs every minute for all workspaces. The store holds only rollbacks that wait (none, as a rule), and
+  // one tick reads one page of it; the next tick goes on from there, and after the last page from the start.
+  const { items, lastId } = await heldRollbacks.listByPrefixPage('', { ...(heldFrom !== undefined ? { afterId: heldFrom } : {}), limit: HELD_PER_TICK });
+  heldFrom = lastId;
+  for (const held of items) {
+    const { tenantId, orgId, pageId, experimentId } = held;
+    try {
+      const live = await getPage(tenantId, orgId, pageId);
+      const receipt = live?.promotionReceipts?.[experimentId];
+      if (live && receipt?.phase === 'rolling_back') {
+        const draft = await getPage(tenantId, orgId, held.draftId);
+        if (draft && draft.promotes !== experimentId) { await tellHeld(held, live.title); continue; }
+        const [person] = receipt.askedBy ?? [];
+        if (person === undefined) { log.warn('cms_held_rollback_names_nobody', { tenantId, pageId, experimentId }); continue; } // it goes on when a person asks again
+        if (live.status !== 'published') continue; // nobody sees it now; it goes on when the page is back
+        if (receipt.ownedVersion === live.version) {
+          const exp = await getExperimentRow(tenantId, orgId, experimentId);
+          await reconcilePagePromotion(tenantId, orgId, pageId, experimentId, receipt.winnerRef, SWEEP, exp?.name ?? '', 'rollback', undefined, true);
+          // The page has it on record now; the test's own record is written by its owner, which asks the page again.
+          if (exp?.status === 'rolled_back') await rollback(tenantId, orgId, experimentId, { actor: person, via: SWEEP, now: nowIso(), reason: 'draft_gone', ...(exp.promotionRunId ? { runId: exp.promotionRunId } : {}) });
+        } else {
+          const earlier = await getVersion(tenantId, orgId, pageId, receipt.restoreRef);
+          if (!earlier || contentDigest(earlier.snapshot) !== contentDigest(live)) { await holdChanged(held, live.title); continue; } // else a person put it back
+        }
+      }
+      await endHold(tenantId, orgId, experimentId);
+    } catch (err) {
+      log.warn('cms_held_rollback_failed', { tenantId, pageId, experimentId, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
 }
 
 /** ADR 0950 G8 — may this arm's content go live now? The live page (a null
@@ -735,9 +813,9 @@ export async function restorePageBaseline(tenantId: string, orgId: string, pageI
 /** ADR 1112 Phase E — a running variant is served with its shared sections resolved
  *  (`publishingService` serves `{...page, sections: snapshot.sections}`), so it meets the
  *  same resolved page limit as a publish. */
-async function assertVariantFits(tenantId: string, orgId: string, pageId: string, sections: Page['sections']): Promise<void> {
+async function assertVariantReady(tenantId: string, orgId: string, pageId: string, sections: Page['sections']): Promise<void> {
   const page = await getPage(tenantId, orgId, pageId);
-  if (page) await assertResolvedPageFits({ ...page, sections });
+  if (page) await assertReadyForReaders({ ...page, sections });
 }
 
 export async function checkArmPromotable(tenantId: string, orgId: string, pageId: string, versionId: string | null, armKey: string, exemption?: PlanExemptScope): Promise<{ ok: boolean; reason?: string }> {
@@ -747,8 +825,7 @@ export async function checkArmPromotable(tenantId: string, orgId: string, pageId
   try {
     await assertComponentsExist(tenantId, orgId, [], version.snapshot.sections);
     await assertVariantSnapshotReviewed(tenantId, orgId, armKey, version, exemption);
-    assertNoPublishBlockers({ pageId, sections: version.snapshot.sections });
-    await assertVariantFits(tenantId, orgId, pageId, version.snapshot.sections);
+    await assertVariantReady(tenantId, orgId, pageId, version.snapshot.sections);
     return { ok: true };
   } catch (err) {
     const details = (err as { details?: { reason?: string } }).details;
@@ -793,8 +870,8 @@ export async function orgRunsPageTest(tenantId: string, orgId: string): Promise<
 export interface PromoteResult {
   experiment: PageExperiment;
   /** True when the org gates publishing: the restore landed and the page was
-   *  SUBMITTED to the approvals inbox — it is NOT live yet (and the page left
-   *  the public surface until the reviewer decides). Honest, not hidden. */
+   *  SUBMITTED to the approvals inbox — it is NOT live yet. A live page stays as
+   *  it is until the reviewer decides; `page` is then the draft that waits. */
   pendingApproval: boolean;
   /** The page after the promote verbs ran (null on the holdout no-op path). */
   page: Page | null;
@@ -809,14 +886,13 @@ export interface PromoteResult {
  * page is gone.
  */
 async function publishVersionAsPage(
-  tenantId: string, orgId: string, pageId: string, versionId: string, actor: string, restoreNote: string, approvalTitle: string,
+  tenantId: string, orgId: string, pageId: string, experimentId: string, versionId: string, actor: string, restoreNote: string, approvalTitle: string,
   exemption?: PlanExemptScope,
 ): Promise<{ page: Page | null; pendingApproval: boolean } | null> {
-  let page: Page | null = null;
-  let pendingApproval = false;
+  const before = await getPage(tenantId, orgId, pageId);
   const winner = await getVersion(tenantId, orgId, pageId, versionId);
   if (winner) {
-    assertNoPublishBlockers({ pageId, sections: winner.snapshot.sections });
+    await assertVariantReady(tenantId, orgId, pageId, winner.snapshot.sections);
     await assertComponentsExist(tenantId, orgId, [], winner.snapshot.sections); // ADR 1365 D2
   }
   // ADR 0593 (CMSA-4 / CMSAWF-2) — ONE gate predicate (`isApprovalGateOn`),
@@ -828,41 +904,85 @@ async function publishVersionAsPage(
   // and republishes in one operation, so the restore must not announce an
   // `unpublished` that would race the `published` into the docs KB.)
   const gated = await isApprovalGateOn(tenantId, orgId, exemption);
-  page = await restoreVersion(
-    tenantId, orgId, pageId, versionId, actor,
-    restoreNote,
-    { republishing: !gated },
-  );
-  if (!page) return null; // page deleted between read and restore
-  if (gated) {
-    page = await transitionPage(tenantId, orgId, pageId, 'submit', actor);
-    if (page) {
-      // ADR 0859 D3/D4 — the promoting admin is the submitter: they cannot approve
-      // their own promotion while another manager can.
-      await queueContentApproval(tenantId, orgId, page, `${approvalTitle} (page "${page.title}")`, { submittedBy: actor, notify: true });
-    }
-    pendingApproval = true;
-  } else {
+  // ADR 1377 — a live page takes the winner in one write (ADR 1280 D2). Restore and publish were
+  // two, and a refusal between them left the site without the page.
+  if (!gated && before?.status === 'published') {
+    const page = await rollbackLiveVersion(tenantId, orgId, pageId, versionId, actor, { closeReviewNote: restoreNote, announce: true });
+    return page ? { page, pendingApproval: false } : null;
+  }
+  if (!before) return null;
+  const ask = (name: string) => `${approvalTitle} (page "${name}")`;
+  if (before.status === 'published') return askForWinner(before, experimentId, versionId, actor, ask(before.title));
+  if (!await restoreVersion(tenantId, orgId, pageId, versionId, actor, restoreNote, { republishing: !gated })) return null; // deleted between read and restore
+  const page = await transitionPage(tenantId, orgId, pageId, gated ? 'submit' : 'publish', actor);
+  // ADR 0859 D3/D4 — the promoting admin is the submitter: they cannot approve
+  // their own promotion while another manager can.
+  if (gated && page) await queueContentApproval(tenantId, orgId, page, ask(page.title), { submittedBy: actor, notify: true });
+  return { page, pendingApproval: gated };
+}
+/**
+ * Behind the gate the live page stays, and the winner waits as its draft. The receipt carries the
+ * test's id: a promotion that a server stop cut short, or that two people ask for at once, goes on
+ * from what is stored, and ends as one review.
+ */
+async function askForWinner(page: Page, experimentId: string, versionId: string, actor: string, proposal: string): Promise<{ page: Page; pendingApproval: boolean } | null> {
+  const { tenantId, orgId, pageId } = page;
+  const test = `by-hand:${experimentId}:`;
+  for (let attempt = 1; ; attempt++) {
+    const live = await getPage(tenantId, orgId, pageId);
+    if (!live) return null;
+    const mine = Object.entries(live.promotionReceipts ?? {}).filter(([id, r]) => id.startsWith(test) && r.winnerRef === versionId);
+    if (mine.some(([, r]) => r.phase === 'finalized' && !r.pendingApproval)) return { page: live, pendingApproval: false }; // approved already
+    const open = mine.find(([, r]) => r.ownedVersion === live.version && (r.phase === 'prepared' || r.phase === 'finalized'));
+    const receipt = open?.[0] ?? test + randomUUID();
     try {
-      page = await transitionPage(tenantId, orgId, pageId, 'publish', actor);
+      const read = open?.[1].phase === 'finalized' ? undefined
+        : (await preparePagePromotion(tenantId, orgId, pageId, receipt, versionId, actor, 'finalize', withRunCauses([actor]))).promotionReceipts?.[receipt];
+      const draft = await proposeToLivePage(live, versionId, receipt, actor, proposal, actor);
+      if (read) await advancePagePromotion(tenantId, orgId, pageId, { experimentId: receipt, from: 'prepared', to: 'finalized', read, pendingApproval: true });
+      return { page: draft, pendingApproval: true };
     } catch (err) {
-      // ADR 0836 D8 — the restore above suppressed its `unpublished` because this
-      // publish was meant to follow. It did not: the page IS offline now, so say so.
-      if (page) recordPageUnpublishedByRestore(page);
+      // Somebody else wrote first: read again, and go on from there.
+      if (attempt < 12 && isRace(err)) continue;
+      if (!isRace(err)) await closeByHand(live, receipt).catch((e: unknown) => log.error('cms_promotion_close_failed', { tenantId, pageId, error: e instanceof Error ? e.message : String(e) }));
       throw err;
     }
   }
-  return { page, pendingApproval };
+}
+const isRace = (err: unknown): boolean => err instanceof OpenwopError && err.httpStatus === 409
+  && (err.details?.reason === undefined || err.details.reason === 'promotion_changed' || err.details.reason === 'promotion_in_progress');
+/** Asks for a stored version as the draft of the live page: one review, and readers keep the page they have until its answer. */
+async function proposeToLivePage(live: Page, versionId: string, receipt: string, actor: string, proposal: string, asker: string | undefined): Promise<Page> {
+  const { tenantId, orgId, pageId } = live;
+  const people = await askersOf(live, receipt, asker); // before the draft: one that is sent without a name could be approved by anybody
+  const version = await getVersion(tenantId, orgId, pageId, versionId);
+  if (!version) throw new OpenwopError('not_found', 'Version not found for this page.', 404, { versionId });
+  const { draft } = await openLiveDraft(tenantId, orgId, pageId, actor, { title: version.snapshot.title, sections: version.snapshot.sections, promotes: receipt });
+  const asked = draft.status === 'in_review' ? draft : await transitionPage(tenantId, orgId, draft.pageId, 'submit', actor, { expectedVersion: draft.version }).catch((err: unknown) => {
+    // Somebody wrote in it before it was asked for: it is theirs now, and not the version of the test.
+    if (err instanceof OpenwopError && err.details?.reason === 'stale_review') throw new OpenwopError('conflict', 'This page has a draft with other changes. Publish or discard that draft first.', 409, { pageId, draftId: draft.pageId, reason: 'draft_exists' });
+    throw err;
+  });
+  if (!asked) throw new OpenwopError('conflict', 'The draft was removed while it was submitted.', 409, { reason: 'promotion_changed' });
+  await queueContentApproval(tenantId, orgId, asked, proposal, { ...people, notify: true });
+  return asked;
+}
+/** A promotion by hand that was refused leaves nothing behind. One that already waits for its review is left alone. */
+async function closeByHand(live: Page, receipt: string): Promise<void> {
+  const draft = await getPage(live.tenantId, live.orgId, liveDraftIdFor(live.pageId));
+  if ((draft?.promotes === receipt && draft.status === 'in_review') || (await getPage(live.tenantId, live.orgId, live.pageId))?.promotionReceipts?.[receipt]?.phase !== 'prepared') return;
+  await withdrawProposal(live.tenantId, live.orgId, live.pageId, receipt, 'Closed automatically — the promotion could not finish.');
+  await advancePagePromotion(live.tenantId, live.orgId, live.pageId, { experimentId: receipt, from: 'prepared', to: 'rolled_back', pendingApproval: false });
 }
 
 /**
  * Promote a variant of a RUNNING experiment, then stop it (status `promoted`).
  *   holdout (versionId null) → nothing to publish; the live page already IS the
  *     winner — the experiment just ends.
- *   version variant → `restoreVersion` (existing verb; page → draft) then the
- *     `publish` transition — or, when `cms-approval-gate` is ON, `submit` + the
- *     shared approvals queue (the inbox is the ONLY publish path for a gated
- *     org; promote reports `pendingApproval: true` rather than bypassing it).
+ *   version variant → a live page takes it in one write; when `cms-approval-gate`
+ *     is ON it waits as the live page's draft in the shared approvals queue (the
+ *     inbox is the ONLY publish path for a gated org; promote reports
+ *     `pendingApproval: true`). A page that is not live goes through `restoreVersion`.
  */
 export async function promoteExperiment(
   tenantId: string,
@@ -900,7 +1020,7 @@ export async function promoteExperiment(
     // ADR 0836 D9 — the blockers on the WINNER's content, before anything moves.
     // Checked after the restore, a `[TODO …]` in the variant took the live page
     // down to draft and then refused to republish it.
-    const shipped = await publishVersionAsPage(tenantId, orgId, pageId, variant.versionId, actor,
+    const shipped = await publishVersionAsPage(tenantId, orgId, pageId, experimentId, variant.versionId, actor,
       `Closed automatically — superseded by promoting experiment winner "${variant.key}".`,
       `Publish experiment winner "${variant.key}" of "${exp.name}"`, exemption);
     if (!shipped) return null; // page deleted between read and restore

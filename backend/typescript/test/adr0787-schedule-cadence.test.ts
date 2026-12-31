@@ -47,18 +47,37 @@ import {
 const MIN = 60_000;
 const DAY = 24 * 60 * MIN;
 
-/** The oracle: the pre-0787 evaluator, minute by minute, written independently. */
+/** The oracle: a minute-by-minute scan, written independently of `localClock`. It watches the
+ *  wall clock jump. For a cron that names times of day (2026-12-23), the readings a forward
+ *  jump skipped count during the gap's length after it, and those a backward jump repeats do
+ *  not count the second time. A rhythm (`*`, a step, a range) is matched as read. */
 function bruteNextFire(cronExpr: string, afterMs: number, timezone: string, capMs: number): number | null {
   const c = parseCron(cronExpr)!;
-  const dtf = new Intl.DateTimeFormat('en-US', { timeZone: timezone, hour12: false, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', weekday: 'short' });
-  const WD: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-  for (let t = Math.floor(afterMs / MIN) * MIN + MIN; t <= afterMs + capMs; t += MIN) {
+  const fixed = cronExpr.split(' ').slice(0, 2).every((f) => !/[*/-]/.test(f));
+  const dtf = new Intl.DateTimeFormat('en-US', { timeZone: timezone, hour12: false, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric' });
+  /** The wall clock at `t`, as minutes on a line. */
+  const wall = (t: number): number => {
     const p = Object.fromEntries(dtf.formatToParts(new Date(t)).map((x) => [x.type, x.value]));
-    const minute = Number(p.minute), hour = Number(p.hour) % 24, day = Number(p.day), month = Number(p.month), dow = WD[p.weekday!]!;
-    if (!c.minute.has(minute) || !c.hour.has(hour) || !c.month.has(month)) continue;
-    const domOk = c.dom.has(day), dowOk = c.dow.has(dow);
-    const dayOk = c.domRestricted && c.dowRestricted ? domOk || dowOk : c.domRestricted ? domOk : c.dowRestricted ? dowOk : true;
-    if (dayOk) return t;
+    return Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day), Number(p.hour) % 24, Number(p.minute)) / MIN;
+  };
+  const hits = (reading: number): boolean => {
+    const d = new Date(reading * MIN);
+    if (!c.minute.has(d.getUTCMinutes()) || !c.hour.has(d.getUTCHours()) || !c.month.has(d.getUTCMonth() + 1)) return false;
+    const domOk = c.dom.has(d.getUTCDate()), dowOk = c.dow.has(d.getUTCDay());
+    return c.domRestricted && c.dowRestricted ? domOk || dowOk : c.domRestricted ? domOk : c.dowRestricted ? dowOk : true;
+  };
+  const first = Math.floor(afterMs / MIN) * MIN + MIN;
+  let prev: number | null = null;
+  let jump = { at: -Infinity, by: 0 };
+  // Four hours early, so a jump just before `afterMs` is seen.
+  for (let t = first - 240 * MIN; t <= afterMs + capMs; t += MIN) {
+    const now = wall(t);
+    if (prev !== null && now - prev !== 1) jump = { at: t, by: now - prev - 1 };
+    prev = now;
+    if (t < first) continue;
+    const within = fixed && t < jump.at + Math.abs(jump.by) * MIN;
+    if (hits(now) && !(within && jump.by < 0)) return t;
+    if (within && jump.by > 0 && hits(now - jump.by)) return t;
   }
   return null;
 }
@@ -75,7 +94,7 @@ describe('ADR 0787 D6 — the jumping search never skips a match', () => {
   const STARTS = ['2026-03-07', '2026-03-28', '2026-04-04', '2026-09-26', '2026-10-03', '2026-10-24', '2026-10-31'].map((d) => Date.parse(`${d}T12:34:56Z`));
   // Cadences that hit the moved hours on purpose (01:xx-03:xx local), plus
   // hour/day/weekday restrictions that force every kind of jump.
-  const DAILY = ['30 2 * * *', '0 1 * * *', '59 1 * * *', '15 3 * * *', '0 0 * * *', '45 23 * * 1-5', '*/20 2 * * 0', '0 */6 * * *', '5 4 * * 6'];
+  const DAILY = ['30 2 * * *', '0 1 * * *', '59 1 * * *', '15 3 * * *', '0 0 * * *', '45 23 * * 1-5', '*/20 2 * * 0', '0 */6 * * *', '5 4 * * 6', '30 1-3 * * *', '0 1,2,3 * * *'];
   for (const zone of ZONES) {
     it(`matches the brute-force scan in ${zone}`, () => {
       for (const start of STARTS) {
@@ -120,6 +139,10 @@ describe('ADR 0787 D6 — the horizon, honoured', () => {
 
   it('an unparseable cron and an unknown zone are typed refusals; computeNextFire never throws on a bad zone', () => {
     expect(validateCadence('every tuesday', undefined)?.code).toBe('invalid_cron');
+    // Longer than any schedule needs is refused; every value of every field, listed, is not.
+    const list = (lo: number, hi: number): string => Array.from({ length: hi - lo + 1 }, (_, i) => lo + i).join(',');
+    expect(validateCadence(`${'0,'.repeat(200)}0 9 * * *`, 'UTC')?.code).toBe('invalid_cron');
+    expect(validateCadence([list(0, 59), list(0, 23), list(1, 31), list(1, 12), list(0, 7)].join(' '), 'UTC')).toBeNull();
     expect(validateCadence('0 9 * * *', 'Mars/Olympus_Mons')?.code).toBe('invalid_timezone');
     expect(() => computeNextFire('0 9 * * *', FEB1, 'Mars/Olympus_Mons')).not.toThrow();
     expect(computeNextFire('0 9 * * *', FEB1, 'Mars/Olympus_Mons')).toBeNull();

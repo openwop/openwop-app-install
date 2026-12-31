@@ -51,4 +51,5 @@ export {
   eraseConversationToolApprovalsSubject,
   registerConversationToolApprovalsErasure,
   exportConversationToolApprovalsSubject,
+  exportConversationToolApprovals,
 } from '../../host/conversationTools/approvalLedger.js';

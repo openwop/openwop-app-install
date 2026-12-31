@@ -22,6 +22,7 @@ import { registerSubjectDependent } from '../../host/subjectDependents.js';
 import { deleteCanvasForTenant, listCanvasIdsOwnedBy } from '../../host/canvasSurface.js';
 import { registerProjectsAgentTools } from './agentTools.js';
 import { registerProjectsRoutes } from './routes.js';
+import { registerMilestoneCalendar } from './calendarSource.js';
 import { ADDRESSABLE_PROJECT_ROLES, getProject, listProjects, projectRoleOf, resolveProjectAccess, registerProjectsErasure, exportProjectRows } from './projectsService.js';
 import { registerPrivateProjectProbe } from '../../host/runProjectAccess.js';
 import { PROJECTS_CLIENT_PORTAL_TOGGLE, registerProjectClientPortal } from './clientPortal.js';
@@ -38,6 +39,7 @@ export const projectsFeature: BackendFeature = {
     // ADR 1227 P5 — read-only workspace export.
     registerFeatureDataExporter('projects', async (tenantId) => ({ ...await exportProjectRows(tenantId), ...await exportClientThreadEntries(tenantId), ...await exportMemoryProposals(tenantId) }));
     registerProjectsRoutes(deps);
+    registerMilestoneCalendar(); // ADR-1302 P1 — campaign milestones on the campaign calendar
     registerProjectsAgentTools(); // XCH-HOLE-2 (Wave 4) — openwop:projects.list (ADR 0308 seam)
     registerMemoryProposalLifecycle(); // ADR 1092 D2 — proposals' eraser and project-delete cascade
     registerProjectsErasure(); // D2 (chat-first port) — DSAR anonymizes a member's ref in place

@@ -182,8 +182,10 @@ function sampleFor(prop: unknown, name: string): unknown {
   if (type === 'boolean') return false;
   if (type === 'array') return [];
   if (type === 'object') { const o: Record<string, unknown> = {}; fitToSchema(o, p, new Set()); return o; }
-  return `probe-${name}`;
+  // The one required string shape that `probe-…` never matches: a calendar day.
+  return p.pattern === DAY_PATTERN ? '2026-01-01' : `probe-${name}`;
 }
+const DAY_PATTERN = '^[0-9]{4}-[0-9]{2}-[0-9]{2}$';
 
 function fitsType(value: unknown, prop: unknown): boolean {
   const p = (prop ?? {}) as Record<string, unknown>;

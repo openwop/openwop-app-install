@@ -534,6 +534,21 @@ export function contextBudgetedFromEvent(
 }
 
 /**
+ * Issue 7729 — the provider is rate-limiting or overloaded and the server is waiting
+ * this long before it asks again (`openwop-app.conversation.provider-wait`). Null for
+ * a replayed, malformed or other event.
+ */
+export function providerWaitFromEvent(
+  ev: { type?: string; sequence?: number; payload?: unknown },
+  startSeq: number,
+): number | null {
+  if (ev.type !== 'openwop-app.conversation.provider-wait') return null;
+  if (typeof ev.sequence !== 'number' || ev.sequence <= startSeq) return null;
+  const ms = (ev.payload as { waitMs?: unknown } | undefined)?.waitMs;
+  return typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
+/**
  * RCL-UX-1 — did THIS exchange's composition draw on twin borrowed recall?
  * The backend emits `openwop-app.conversation.recall-used` (best-effort) when
  * owner-corpus chunks were actually composed; the send path uses it to stamp

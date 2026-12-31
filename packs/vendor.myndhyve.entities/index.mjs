@@ -318,6 +318,9 @@ async function dispatchEgress(ctx, envelope) {
     });
     return result;
   } catch (err) {
+    // The host throws these codes when nobody knows whether the message went out, or while
+    // another attempt is still sending it. As an output they would let the run go on.
+    if (/_(unconfirmed|in_flight)$/.test(String(err?.code ?? ''))) throw err;
     return {
       success: false,
       error: err instanceof Error ? err.message : String(err),

@@ -59,7 +59,7 @@ function client() {
 const funnelsAt = (orgId: string, suffix = ''): string => `/host/openwop-app/funnels/orgs/${encodeURIComponent(orgId)}/funnels${suffix}`;
 
 interface Rule { when?: { outcome?: string; utm?: { key: string; value: string } }; goto: string }
-interface Step { stepId: string; kind: string; pageId: string; name?: string; routing?: Rule[]; experiment?: unknown }
+interface Step { stepId: string; kind: string; pageId: string; name?: string; whenUnavailable?: string; routing?: Rule[]; experiment?: unknown }
 interface FunnelRow { funnelId: string; name: string; slug: string; status: string; steps: Step[]; createdBy: string; updatedAt: string; publishedAt?: string; completionCta?: { label: string; url: string }; primaryHostname?: string }
 interface FunnelBody { funnel: FunnelRow }
 interface ListBody { funnels: FunnelRow[] }
@@ -82,7 +82,7 @@ async function owner() {
     name: 'Spring launch', slug: 'spring',
     steps: [
       { stepId: 'st-land', kind: 'landing', pageId: pages[0], name: 'Welcome', routing: [{ when: { utm: { key: 'utm_source', value: 'partner' } }, goto: 'st-thanks' }] },
-      { stepId: 'st-offer', kind: 'sales', pageId: pages[1], routing: [{ when: { outcome: 'declined' }, goto: 'st-land' }, { when: { outcome: 'accepted' }, goto: 'st-thanks' }] },
+      { stepId: 'st-offer', kind: 'sales', pageId: pages[1], routing: [{ when: { outcome: 'declined' }, goto: 'st-land' }, { when: { outcome: 'accepted' }, goto: 'st-thanks' }], whenUnavailable: 'st-thanks' },
       { stepId: 'st-thanks', kind: 'thankyou', pageId: pages[2], name: 'Thanks' },
     ],
   });
@@ -113,6 +113,7 @@ describe('cloning a funnel', () => {
     // Each rule keeps its condition and points at the copy's own step in the same place.
     expect(copy.steps[0]!.routing).toEqual([{ when: { utm: { key: 'utm_source', value: 'partner' } }, goto: copyIds[2] }]);
     expect(copy.steps[1]!.routing).toEqual([{ when: { outcome: 'declined' }, goto: copyIds[0] }, { when: { outcome: 'accepted' }, goto: copyIds[2] }]);
+    expect(copy.steps[1]!.whenUnavailable).toBe(copyIds[2]);
 
     // It is stored, and the original is exactly as it was.
     expect(await read(user, orgId, copy.funnelId)).toEqual(copy);
@@ -226,6 +227,20 @@ describe('FUN-05 — the funnel template gallery (ADR 1277)', () => {
     expect(landing.sections[1]).toMatchObject({ type: 'richText', data: { heading: 'En la llamada vamos a' } });
     expect(String(landing.sections[1]!.data.text)).toContain('- [Encontrar el mayor obstáculo]');
     expect(await read(user, orgId, f.funnelId)).toEqual(f);
+  });
+
+  // Sabotage: join the two names whole (`stepTitle` in funnels/templates.ts).
+  it('a long funnel name is shortened in its page titles, and the step stays whole', async () => {
+    const { user, orgId } = await owner();
+    const name = 'Summer offer '.repeat(12).trim(); // 155 characters
+    const made = await user.post<FunnelBody>(funnelsAt(orgId, '/from-template'), { templateId: 'consultation', name });
+    expect(made.status, made.text).toBe(201);
+    expect(made.body.funnel.name).toBe(name);
+    for (const s of made.body.funnel.steps) {
+      const { title } = await pageOf(user, orgId, s.pageId);
+      const [start, step] = title.split('… — ');
+      expect([step, name.startsWith(start!), title.length <= 160, start!.length > 120]).toEqual([s.name, true, true, true]);
+    }
   });
 
   it('an opt-in template needs one of this org\'s forms, and its opt-in page captures with it', async () => {

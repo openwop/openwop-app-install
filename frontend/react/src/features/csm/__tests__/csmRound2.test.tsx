@@ -133,6 +133,12 @@ describe('CS-SP-1 — company-read failure is visible and retryable', () => {
   });
 });
 
+/** The create form opens from a button (issue 5921); an empty list offers it twice. */
+async function openAdd(): Promise<void> {
+  fireEvent.click((await screen.findAllByRole('button', { name: /add account/i }))[0]!);
+  await screen.findByRole('dialog', { name: /add account/i });
+}
+
 describe('CS-SP-3 — owner is rendered', () => {
   it('a legacy typed owner still shows, marked as a typed name', async () => {
     listAccounts.mockResolvedValue([acct('a1', 'Globex', { owner: 'dana@example.com' })]);
@@ -152,8 +158,8 @@ describe('ADR 0882 D3 — the owner is a member', () => {
     ]);
     renderPage();
     await screen.findByText('MineCo');
-    // The name renders in the Owner cell (and as an option in the picker).
-    await waitFor(() => expect(screen.getAllByText('Dana Diaz').length).toBeGreaterThan(1));
+    // The name renders in the Owner cell.
+    await waitFor(() => expect(screen.getAllByText('Dana Diaz')).toHaveLength(1));
     expect(screen.getByText('You')).toBeTruthy();
     expect(screen.getByText('Former member')).toBeTruthy();
     fireEvent.change(screen.getByLabelText(/filter by owner/i), { target: { value: 'mine' } });
@@ -171,11 +177,12 @@ describe('ADR 0882 D3 — the owner is a member', () => {
     listAccounts.mockResolvedValue([]);
     createAccount.mockResolvedValue(acct('n1', 'New'));
     renderPage();
+    await openAdd();
     const owner = await screen.findByLabelText(/^owner$/i);
     await waitFor(() => expect((owner as HTMLSelectElement).disabled).toBe(false));
     fireEvent.change(screen.getByLabelText(/^account$/i), { target: { value: 'New' } });
     fireEvent.change(owner, { target: { value: 'user:dana' } });
-    fireEvent.click(screen.getByRole('button', { name: /add account/i }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /add account/i }));
     await waitFor(() => expect(createAccount).toHaveBeenCalled());
     expect(createAccount.mock.calls[0]![0]).toMatchObject({ name: 'New', ownerUserId: 'user:dana' });
     expect(createAccount.mock.calls[0]![0]).not.toHaveProperty('owner');
@@ -306,19 +313,22 @@ describe('CS-SP-2 / CSM-R2-3 — currency truth', () => {
     listAccounts.mockResolvedValue([]);
     renderPage();
     await screen.findByText(/no accounts/i);
+    await openAdd();
     fireEvent.change(screen.getByLabelText(/^account$/i), { target: { value: 'NewCo' } });
     fireEvent.change(screen.getByLabelText(/^arr$/i), { target: { value: '5000' } });
     fireEvent.change(screen.getByLabelText(/^currency$/i), { target: { value: 'eur' } });
-    fireEvent.click(screen.getByRole('button', { name: /add account/i }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /add account/i }));
     await waitFor(() => expect(createAccount).toHaveBeenCalled());
     expect(createAccount.mock.calls[0]![0]).toMatchObject({ arr: 5000, arrCurrency: 'EUR' });
 
     // …and a currency with NO amount is not sent: a unit on nothing.
     createAccount.mockClear();
-    await waitFor(() => expect((screen.getByLabelText(/^account$/i) as HTMLInputElement).value).toBe(''));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await openAdd();
+    expect((screen.getByLabelText(/^account$/i) as HTMLInputElement).value).toBe('');
     fireEvent.change(screen.getByLabelText(/^account$/i), { target: { value: 'OtherCo' } });
     fireEvent.change(screen.getByLabelText(/^currency$/i), { target: { value: 'usd' } });
-    fireEvent.click(screen.getByRole('button', { name: /add account/i }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /add account/i }));
     await waitFor(() => expect(createAccount).toHaveBeenCalled());
     expect(createAccount.mock.calls[0]![0]).toMatchObject({ name: 'OtherCo' });
     expect(createAccount.mock.calls[0]![0]).not.toHaveProperty('arrCurrency');
@@ -336,9 +346,10 @@ describe('CS-SP-7 / ADR 0582 §4 — an emptied score field is UNSCORED, never a
     listAccounts.mockResolvedValue([]);
     renderPage();
     await screen.findByText(/no accounts/i);
+    await openAdd();
     fireEvent.change(screen.getByLabelText(/^account$/i), { target: { value: 'NewCo' } });
     fireEvent.change(screen.getByLabelText(/^health \(0/i), { target: { value: '' } });
-    fireEvent.click(screen.getByRole('button', { name: /add account/i }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /add account/i }));
     await waitFor(() => expect(createAccount).toHaveBeenCalled());
     const payload = createAccount.mock.calls[0]![0];
     expect('healthScore' in payload, 'an unscored account must carry NO score').toBe(false);
@@ -356,10 +367,11 @@ describe('CS-SP-7 / ADR 0582 §4 — an emptied score field is UNSCORED, never a
     listAccounts.mockResolvedValue([]);
     renderPage();
     await screen.findByText(/no accounts/i);
+    await openAdd();
     const score = screen.getByLabelText(/^health \(0/i) as HTMLInputElement;
     fireEvent.change(score, { target: { value: '140' } });
     expect(score.checkValidity()).toBe(false);
-    fireEvent.click(screen.getByRole('button', { name: /add account/i }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /add account/i }));
     // Native validation blocks the submit synchronously; drain, don't sleep.
     for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
     expect(createAccount).not.toHaveBeenCalled();

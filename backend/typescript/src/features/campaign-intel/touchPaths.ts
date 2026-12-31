@@ -110,6 +110,38 @@ export interface BuildPathsInput {
   currencyExponent: (currency: string) => number;
 }
 
+const lookbackMs = (days: number): number => Math.min(Math.max(days, 1), 90) * 86_400_000;
+
+/** The touches among time-ordered `candidates` at or before `atMs` and inside the
+ *  window, consecutive identical ones from one session collapsed to the first. */
+function collectTouches(candidates: readonly AnalyticsEvent[], atMs: number, windowMs: number, resolveCampaign: (utmCampaign: string) => string | null): Touch[] {
+  const touches: Touch[] = [];
+  for (const e of candidates) {
+    const t = Date.parse(e.ts);
+    if (t > atMs || atMs - t > windowMs) continue;
+    const touch = toTouch(e, resolveCampaign);
+    const prev = touches[touches.length - 1];
+    if (prev && sameTouch(prev, touch)) continue;
+    touches.push(touch);
+  }
+  return touches;
+}
+
+/** ADR 1296 D2 — a reader of one contact's touches up to a moment, over the same
+ *  events, window and collapse rule the conversion paths use. */
+export function contactTouchIndex(input: Omit<BuildPathsInput, 'currencyExponent'>): (contactId: string, atMs: number) => Touch[] {
+  const byContact = new Map<string, AnalyticsEvent[]>();
+  for (const e of [...input.events].sort(byTime)) {
+    const contact = e.sessionKey && isTouch(e) ? input.contactBySession.get(e.sessionKey) : undefined;
+    if (!contact) continue;
+    const arr = byContact.get(contact) ?? [];
+    arr.push(e);
+    byContact.set(contact, arr);
+  }
+  const windowMs = lookbackMs(input.lookbackDays);
+  return (contactId, atMs) => collectTouches(byContact.get(contactId) ?? [], atMs, windowMs, input.resolveCampaign);
+}
+
 export function buildTouchPaths(input: BuildPathsInput): { paths: TouchPath[]; coverage: PathCoverage } {
   const sorted = [...input.events].sort(byTime);
   // Touches per session (in time order); a session's contact joins sessions into one unit.
@@ -129,7 +161,7 @@ export function buildTouchPaths(input: BuildPathsInput): { paths: TouchPath[]; c
       touchesBySession.set(e.sessionKey, arr);
     }
   }
-  const windowMs = Math.min(Math.max(input.lookbackDays, 1), 90) * 86_400_000;
+  const windowMs = lookbackMs(input.lookbackDays);
   const coverage: PathCoverage = { conversions: 0, contactPaths: 0, sessionPaths: 0, noTouch: 0 };
   const paths: TouchPath[] = [];
   for (const conv of sorted) {
@@ -149,16 +181,8 @@ export function buildTouchPaths(input: BuildPathsInput): { paths: TouchPath[]; c
       candidates = isTouch(conv) ? [conv] : [];
     }
     const convMs = Date.parse(conv.ts);
-    const touches: Touch[] = [];
-    for (const e of candidates) {
-      const t = Date.parse(e.ts);
-      // At or before the conversion (the converting hit included), inside the window.
-      if (t > convMs || convMs - t > windowMs || (t === convMs && e.eventId !== conv.eventId && byTime(e, conv) > 0)) continue;
-      const touch = toTouch(e, input.resolveCampaign);
-      const prev = touches[touches.length - 1];
-      if (prev && sameTouch(prev, touch)) continue;
-      touches.push(touch);
-    }
+    // The converting hit itself counts; another hit at the same instant only if it sorts before it.
+    const touches = collectTouches(candidates.filter((e) => !(Date.parse(e.ts) === convMs && e.eventId !== conv.eventId && byTime(e, conv) > 0)), convMs, windowMs, input.resolveCampaign);
     if (touches.length === 0) coverage.noTouch += 1;
     else if (unit.kind === 'contact') coverage.contactPaths += 1;
     else coverage.sessionPaths += 1;

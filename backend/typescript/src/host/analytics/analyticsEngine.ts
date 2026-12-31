@@ -82,6 +82,13 @@ export interface AnalyticsEngine {
    */
   buildRollups?(input: { files: readonly string[]; tenantId: string; day: string; out: Readonly<Record<RollupName, string>> }): Promise<void>;
   /**
+   * ADR 1226 D2 (P4) — read back rollup files of ONE kind, every row of every
+   * file. Each file is one tenant-day (the reader hands only the caller's
+   * tenant's keys); BIGINT columns come back as numbers. Optional: an engine
+   * without it serves every day from the part files.
+   */
+  readRollup?(input: { files: readonly string[]; rollup: RollupName }): Promise<Array<Record<string, string | number | null>>>;
+  /**
    * ADR 1192 D8 / ANA-7b — subject erasure of one part file. Counts the rows of
    * `tenantId` whose `subject_ref` is exactly one of `subjectRefs` (`removed`)
    * and every other row (`kept`). When both are non-zero, writes the kept rows,
@@ -297,6 +304,18 @@ function createDuckEngine(mod: DuckModule): AnalyticsEngine {
                  GROUP BY ALL ORDER BY workflow_id NULLS FIRST, provider NULLS FIRST, model)
            TO ${sqlString(out.run_cost_daily)} (FORMAT parquet, COMPRESSION zstd)`,
         );
+      } finally {
+        conn.close();
+      }
+    },
+
+    async readRollup({ files }) {
+      if (files.length === 0) return [];
+      const conn = await openLocked(mod, files);
+      try {
+        // hive_partitioning off: the `tenant=`/`day=` path segments are not columns.
+        const rows = await conn.readRows(`SELECT * FROM read_parquet([${files.map(sqlString).join(', ')}], hive_partitioning = false)`);
+        return rows.map((r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, typeof v === 'bigint' ? Number(v) : typeof v === 'number' || typeof v === 'string' || v === null ? v : String(v)])));
       } finally {
         conn.close();
       }

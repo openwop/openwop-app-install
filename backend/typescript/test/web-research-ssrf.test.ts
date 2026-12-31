@@ -4,15 +4,15 @@
  * targets (SSRF) when private egress is not explicitly allowed — closing the
  * one path that previously bypassed the host's pinned-resolution egress guard.
  *
- * TWO GUARDS sit in `ssrfGuardedFetch` (`host/webResearchSurface.ts`): a hostname
+ * TWO GUARDS sit on each fetch in `host/webResearchSurface.ts`: a hostname
  * PRECHECK (`isDeniedWebhookHost`, a clear `webhook egress denied: …` error before any
- * socket) and the pinned-resolution DISPATCHER (`webhookEgressDispatcher`, re-resolves
+ * socket) and the pinned-resolution DISPATCHER (re-resolves
  * at connect time and on every redirect). Only the precheck is visible here: `fetchOne`
  * records `err.message`, and a dispatcher denial surfaces as undici's generic
  * `fetch failed` — the same text as an ordinary ECONNREFUSED. So these cases assert
- * the PRECHECK's own message (round-1 probe 8fw4g1-ssrf-precheck: witnessed) and the
- * shared opt-in flag both guards read (8fw4g1-ssrf-flag: witnessed). The dispatcher is
- * witnessed by the webhook egress tests, not here — an honest ceiling, not a hole.
+ * the PRECHECK's own message (round-1 probe 8fw4g1-ssrf-precheck: witnessed). The
+ * dispatcher of a page fetch is witnessed by the listener case below, which counts
+ * connections; the search call's by the webhook egress tests.
  *
  * undici's `fetch` is wrapped (pass-through) so the searchLive case can assert the
  * request was NEVER made — `search()` falls back to the demo engine on ANY failure, so
@@ -97,17 +97,22 @@ describe('web-research SSRF guard', () => {
     expect(fetchedUrls().filter((u) => u.includes(METADATA_HOST))).toEqual([]);
   });
 
-  it('allows the call to proceed when private egress is explicitly enabled', async () => {
-    // With the opt-in flag the guard no longer pre-rejects the host; the
-    // request fails for an ordinary connection reason instead of an egress
-    // denial (port 9 / discard is closed), proving the precheck was bypassed.
-    // Ceiling: `fetch failed` is also what a DISPATCHER denial reads as (see header).
+  it('the private-network setting opens the operator\'s search address, and no page address', async () => {
     process.env.OPENWOP_WEBHOOK_ALLOW_PRIVATE = 'true';
+    process.env.OPENWOP_WEBSEARCH_API_KEY = 'k-live';
+    process.env.OPENWOP_WEBSEARCH_BASE_URL = 'http://127.0.0.1:9/search'; // port 9 is closed
     const surface = createWebResearchSurface(scope);
     const { pages } = await surface.fetchBatch({ urls: ['http://127.0.0.1:9/'], perRequestTimeoutMs: 1500 });
-    expect(pages[0]!.status).toBe(0);
-    expect(pages[0]!.error).toBe('fetch failed');
-    expect(fetchedUrls(), 'the request reached the network layer').toEqual(['http://127.0.0.1:9/']);
+    expect([pages[0]!.status, pages[0]!.error]).toEqual([0, 'webhook egress denied: 127.0.0.1 resolved to 127.0.0.1 (loopback / link-local / private range; RFC 0093 §A.1)']);
+    expect(fetchedUrls(), 'the page was never requested').toEqual([]);
+    await surface.search({ query: 'anything' });
+    expect(fetchedUrls().map((u) => new URL(u).pathname), 'the search was').toEqual(['/search']);
+  });
+
+  it('a page on the public web may be plain http', async () => {
+    fetchSpy.mockResolvedValueOnce(new Response('<title>Plain</title>', { headers: { 'content-type': 'text/html' } }) as unknown as Awaited<ReturnType<typeof undiciFetch>>);
+    const { pages } = await createWebResearchSurface(scope).fetchBatch({ urls: ['http://site.example/a'] });
+    expect([pages[0]!.status, pages[0]!.title]).toEqual([200, 'Plain']);
   });
 });
 
@@ -174,6 +179,9 @@ describe('page import reader (ADR-1320)', () => {
       const picture = readPublicResource(checkAddress(`${origin}/a.png`), { accept: 'image/png', maxBytes: 1_000, signal: AbortSignal.timeout(5_000) });
       await expect(picture).rejects.toMatchObject({ details: { reason: 'unreachable' } });
       expect(connections, 'the reader opened no connection').toBe(0);
+      const { pages } = await createWebResearchSurface(scope).fetchBatch({ urls: [`${origin}/`], perRequestTimeoutMs: 5_000 });
+      expect(pages.map((p) => p.status)).toEqual([0]);
+      expect(connections, 'web research opened no connection').toBe(0);
     } finally {
       spy.mockRestore();
       syncBuiltinESMExports();

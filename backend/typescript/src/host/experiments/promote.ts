@@ -29,7 +29,7 @@ const notFound = (): never => { throw new OpenwopError('not_found', 'Experiment 
 
 /** `exemption`: the promote run's ADR 1108 scope, so a surface's own approval gate
  *  reads it (CC-GATE-3, #7180 review). Absent ⇒ the plan alone decides. */
-export interface PromotionContext { actor: string; runId?: string; now: string; exemption?: PlanExemptScope }
+export interface PromotionContext { actor: string; /** The part of the host that went on with what `actor` asked for. */ via?: string; runId?: string; now: string; exemption?: PlanExemptScope }
 
 /** D3 — the winner's share at each stage: 50, 90, then everything but the holdout. */
 export function stagePct(stage: number, holdoutPct: number): number {
@@ -121,7 +121,7 @@ export async function releasePromotionRun(tenantId: string, orgId: string, exper
 async function logDecision(exp: Experiment, action: 'ramp' | 'finalize' | 'rollback', ctx: PromotionContext, detail: Record<string, unknown>): Promise<void> {
   await appendAudit(exp.tenantId, 'experiment.decision', {
     experimentId: exp.experimentId, orgId: exp.orgId, ...(exp.campaignId ? { campaignId: exp.campaignId } : {}),
-    ...(ctx.runId ? { runId: ctx.runId } : {}), action, planHash: exp.plan?.planHash ?? null, actor: ctx.actor, ...detail,
+    ...(ctx.runId ? { runId: ctx.runId } : {}), action, planHash: exp.plan?.planHash ?? null, actor: ctx.actor, ...(ctx.via ? { via: ctx.via } : {}), ...detail,
   });
 }
 

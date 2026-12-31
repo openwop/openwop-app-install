@@ -17,6 +17,12 @@
  * Also sabotage-witnessed: the ledger dedup key (qr-dedup), the veto threshold
  * (qr-veto) and the accept threshold (qr-accept).
  *
+ * The last block runs `core.hitl.approval-request` (pack `core.openwop.hitl`) on the
+ * same host. Red when the pack stops sending `approverRefs`, `requiredApprovals` or
+ * `timeoutSec`, accepts settings that leave the approval open, or reads an accepted
+ * answer as anything but accept; when the host drops a setting bound to an unset run input
+ * (`x-keepUnsetConfig`); or when an answer to a request version 1 raised still counts.
+ *
  * HONEST CEILING — `pollWaiting` is a 20 ms real-time poll of the run status:
  * the run has no settle hook a test can await. A "still waiting" read right
  * after a vote can therefore pass before the vote is processed; the
@@ -26,24 +32,34 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { getSetCookies } from './headerCookies.js';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import { bareRunId } from './support/bareRunId.js';
 import { projectBoundId } from '../src/host/boundIdProjection.js';
 import { toWireRunId } from '../src/host/v2Ids.js';
+import type { Storage } from '../src/storage/storage.js';
 
 let BASE: string;
 let server: http.Server;
+let storage: Storage;
+/** This file writes more than the per-minute budget of one address. */
+const RATE_LIMIT_BEFORE = process.env.OPENWOP_RATELIMIT_DISABLED;
 
 beforeAll(async () => {
   process.env.OPENWOP_STORAGE_DSN = 'memory://';
+  process.env.OPENWOP_RATELIMIT_DISABLED = 'true';
   process.env.OPENWOP_SESSION_SECRET = 'test-session-secret-at-least-32-characters-long';
   process.env.OPENWOP_TEST_AUTH_ENABLED = 'true';
   delete process.env.OPENWOP_AUTH_DISABLE_COOKIES;
   const app = await createApp({ port: 0, storageDsn: 'memory://', serviceName: 'test', serviceVersion: '0.0.1', enableConsoleTracer: false });
+  storage = app.locals.storage;
   await new Promise<void>((res) => { server = app.listen(0, '127.0.0.1', () => { BASE = `http://127.0.0.1:${(server.address() as AddressInfo).port}`; res(); }); });
 });
-afterAll(async () => { await new Promise<void>((res) => server.close(() => res())); });
+afterAll(async () => {
+  await new Promise<void>((res) => server.close(() => res()));
+  if (RATE_LIMIT_BEFORE === undefined) delete process.env.OPENWOP_RATELIMIT_DISABLED;
+  else process.env.OPENWOP_RATELIMIT_DISABLED = RATE_LIMIT_BEFORE;
+});
 
 interface Res<T> { status: number; body: T }
 interface Client { get: <T>(p: string) => Promise<Res<T>>; post: <T>(p: string, b?: unknown) => Promise<Res<T>> }
@@ -223,5 +239,155 @@ describe('quorum gate — unified rejection semantics (ADR 0070, shared evaluate
     expect((await vote(owner, runId, 'reject')).status).toBe(200);
     const done = await pollWaiting(owner, runId);
     expect(done).toBe('failed'); // one reject vetoed — not 'waiting', not 'completed'
+  });
+});
+
+describe('core.hitl.approval-request — approvers, quorum and deadlineSeconds hold on this host', () => {
+  interface Ev { type: string; payload?: { outputs?: { decision?: unknown }; error?: { code?: string; message?: string }; reason?: string } }
+  interface Step { owner: Client; member: Client; runId: string; status: string }
+
+  /** Run a workflow of this one step, in a workspace of two people. */
+  async function runStep(config: (ownerId: string, memberId: string) => Record<string, unknown>, bound: { variables?: unknown[]; inputs?: (memberId: string) => Record<string, unknown> } = {}): Promise<Step> {
+    const tenantId = `org:test-${Date.now()}-${n++}`;
+    const owner = client();
+    const member = client();
+    const ownerId = await signup(owner, tenantId);
+    const memberId = await signup(member, tenantId);
+    const workflowId = `hitl.test.${n++}`;
+    const made = await owner.post('/host/openwop-app/workflows', {
+      workflowId,
+      nodes: [{ nodeId: 'gate', typeId: 'core.hitl.approval-request', config: config(ownerId, memberId), inputs: { prompt: { type: 'static', value: 'Approve release' } } }],
+      edges: [],
+      ...(bound.variables ? { variables: bound.variables } : {}),
+    });
+    expect([200, 201], JSON.stringify(made.body)).toContain(made.status);
+    const create = await owner.post<{ runId: string }>('/runs', { workflowId, ...(bound.inputs ? { inputs: bound.inputs(memberId) } : {}) });
+    expect(create.status, JSON.stringify(create.body)).toBe(201);
+    return { owner, member, runId: create.body.runId, status: await pollWaiting(owner, create.body.runId) };
+  }
+  const eventsOf = async ({ owner, runId }: Step): Promise<Ev[]> => {
+    const read = await owner.get<{ events: Ev[] }>(`/runs/${runId}/events/poll`);
+    expect(read.status, JSON.stringify(read.body)).toBe(200);
+    return read.body.events;
+  };
+  /** The run's end, and what the step said (`undefined` when it never completed). */
+  async function settled(step: Step): Promise<{ status: string; decision: unknown }> {
+    let status = '';
+    for (let i = 0; i < 200 && !['completed', 'failed', 'cancelled'].includes(status); i++) {
+      await new Promise((r) => setTimeout(r, 20));
+      status = (await step.owner.get<{ status: string }>(`/runs/${step.runId}`)).body.status;
+    }
+    return { status, decision: (await eventsOf(step)).find((e) => e.type === 'node.completed')?.payload?.outputs?.decision };
+  }
+
+  it('approvers: only a person on the list may decide', async () => {
+    const step = await runStep((_owner, memberId) => ({ approvers: [memberId] }));
+    expect(step.status).toMatch(/^waiting/);
+    const refused = await vote(step.owner, step.runId, 'accept');
+    expect(refused.status, JSON.stringify(refused.body)).toBe(403);
+    expect(refused.body.message).toBe('You are not an eligible approver for this gate.');
+    expect(await pollWaiting(step.owner, step.runId), 'the refused answer decided nothing').toMatch(/^waiting/);
+    expect((await vote(step.member, step.runId, 'accept')).status).toBe(200);
+    expect(await settled(step)).toEqual({ status: 'completed', decision: 'accept' });
+  });
+
+  it('quorum: two different people must accept, and then the step says accept', async () => {
+    const step = await runStep((ownerId, memberId) => ({ approvers: [ownerId, memberId], quorum: 2 }));
+    for (let i = 0; i < 2; i++) {
+      expect((await vote(step.owner, step.runId, 'approve')).status).toBe(200);
+      expect(await pollWaiting(step.owner, step.runId), 'one person, however often').toMatch(/^waiting/);
+    }
+    // This step offers no override, so one is not a vote.
+    expect((await vote(step.member, step.runId, 'override', { reason: 'in a hurry' })).status).toBe(400);
+    expect((await vote(step.member, step.runId, 'approve')).status).toBe(200);
+    expect(await settled(step)).toEqual({ status: 'completed', decision: 'accept' });
+  });
+
+  it('quorum: a reject after an accept ends the run, and the step never says accept', async () => {
+    const step = await runStep((ownerId, memberId) => ({ approvers: [ownerId, memberId], quorum: 2 }));
+    expect((await vote(step.owner, step.runId, 'accept')).status).toBe(200);
+    expect((await vote(step.member, step.runId, 'reject')).status).toBe(200);
+    expect(await settled(step)).toEqual({ status: 'failed', decision: undefined });
+  });
+
+  it('deadlineSeconds: once it has passed an accept is refused, and the step never says accept', async () => {
+    const step = await runStep(() => ({ deadlineSeconds: 1 }));
+    expect(step.status).toMatch(/^waiting/);
+    await new Promise((r) => setTimeout(r, 1_100));
+    const late = await vote(step.owner, step.runId, 'accept');
+    expect(late.status, JSON.stringify(late.body)).toBe(409);
+    expect(await settled(step)).toEqual({ status: 'failed', decision: undefined });
+    expect((await eventsOf(step)).find((e) => e.type === 'interrupt.resolved')?.payload?.reason).toBe('timeout');
+  });
+
+  it('settings that would leave it open to anyone fail the step, and nobody is asked', async () => {
+    for (const [config, why] of [[{ approvers: [''] }, 'approvers must list'], [{ quorum: 0 }, 'quorum must be']] as const) {
+      const step = await runStep(() => config);
+      expect(step.status, JSON.stringify(config)).toBe('failed');
+      const events = await eventsOf(step);
+      const error = events.find((e) => e.type === 'node.failed')?.payload?.error;
+      expect(error?.message).toContain(why);
+      expect(error?.code, 'the pack code, which a v2 read may prefix').toMatch(/config_invalid$/i);
+      expect(events.some((e) => e.type === 'interrupt.requested')).toBe(false);
+    }
+  });
+
+  it('every way of saying yes that the host takes is an accept from the step', async () => {
+    for (const resumeValue of [{ action: 'approve' }, { action: 'approved' }, { decision: 'approved' }, { approved: true }]) {
+      const step = await runStep(() => ({}));
+      const answered = await step.owner.post<ErrBody>(`/runs/${step.runId}/interrupts/gate`, { resumeValue });
+      expect(answered.status, JSON.stringify(answered.body)).toBe(200);
+      expect(await settled(step), JSON.stringify(resumeValue)).toEqual({ status: 'completed', decision: 'accept' });
+    }
+  });
+
+  it.each(['approvers', 'quorum', 'deadlineSeconds'])('%s bound to a run input with no value fails the step, and nobody is asked', async (setting) => {
+    const step = await runStep(() => ({ [setting]: { type: 'variable', variableName: 'given' } }), { variables: [{ name: 'given', type: 'string' }] });
+    expect(step.status).toBe('failed');
+    const events = await eventsOf(step);
+    expect(events.find((e) => e.type === 'node.failed')?.payload?.error?.message).toContain(`${setting} must`);
+    expect(events.some((e) => e.type === 'interrupt.requested')).toBe(false);
+  });
+
+  it('a setting bound to a run input that has a value holds', async () => {
+    const step = await runStep(() => ({ approvers: { type: 'variable', variableName: 'given' } }), {
+      variables: [{ name: 'given', type: 'array' }], inputs: (memberId) => ({ given: [memberId] }),
+    });
+    expect(step.status).toMatch(/^waiting/);
+    expect((await vote(step.owner, step.runId, 'accept')).status).toBe(403);
+    expect((await vote(step.member, step.runId, 'accept')).status).toBe(200);
+    expect(await settled(step)).toEqual({ status: 'completed', decision: 'accept' });
+  });
+
+  it('a request version 1 raised with settings is asked once more, and then they hold', async () => {
+    const insert = storage.insertInterrupt.bind(storage);
+    const spy = vi.spyOn(storage, 'insertInterrupt');
+    const keyOf = (call: number): unknown => (spy.mock.calls[call]?.[0].data as Record<string, unknown> | undefined)?.__resumeKey;
+    try {
+      await runStep(() => ({}));
+      const defaultKey = keyOf(0);
+      expect(defaultKey, 'fixture: the key version 1 used').toBeTruthy();
+      // Store the next request as version 1 did: the default key, no setting a host reads.
+      spy.mockImplementationOnce(async (record) => {
+        const { approverRefs: _a, approversList: _l, resumeKey: _r, ...old } = record.data as Record<string, unknown>;
+        await insert({ ...record, data: { ...old, __resumeKey: defaultKey } });
+      });
+      const step = await runStep((_owner, memberId) => ({ approvers: [memberId] }));
+      expect((await vote(step.owner, step.runId, 'accept')).status, 'the old request holds nobody back').toBe(200);
+      await vi.waitFor(() => { expect(spy).toHaveBeenCalledTimes(3); }, { timeout: 4_000 });
+      expect(keyOf(2)).toBe('approval-settings');
+      expect(await pollWaiting(step.owner, step.runId)).toMatch(/^waiting/);
+      expect((await eventsOf(step)).some((e) => e.type === 'node.completed'), 'the old answer decided nothing').toBe(false);
+      expect((await vote(step.owner, step.runId, 'accept')).status).toBe(403);
+      expect((await vote(step.member, step.runId, 'accept')).status).toBe(200);
+      expect(await settled(step)).toEqual({ status: 'completed', decision: 'accept' });
+      expect(spy, 'asked once more, not twice').toHaveBeenCalledTimes(3);
+    } finally { spy.mockRestore(); }
+  });
+
+  it('the host records an override as a yes when votes are not counted, and the step still does not', async () => {
+    const step = await runStep(() => ({}));
+    expect((await vote(step.owner, step.runId, 'override')).status).toBe(200);
+    expect(await settled(step)).toEqual({ status: 'completed', decision: 'reject' });
   });
 });

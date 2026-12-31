@@ -26,6 +26,7 @@ import { registerSubjectEraser, type SubjectEraseReport } from '../../host/subje
 import { registerSubjectExporter, type SubjectExportSections } from '../../host/subjectExport.js';
 import { subjectKeyForms } from '../../host/subjectErasureRedaction.js';
 import { reattributeSubjectActors, exportRowsNamingSubject } from '../../host/subjectActorReattribution.js';
+import type { FeatureDataSections } from '../../host/featureDataExport.js';
 
 /** Honest ceiling (architect R5): decoded canonical bytes per mesh asset.
  *  Derived from MAX_MESH_TRIANGLES (50k tris x 50 B/tri = 2.5 MB canonical) and
@@ -61,6 +62,15 @@ declareCollection('cad:mesh', { // ADR 1169 P2
   owner: 'cad', description: 'One content-addressed imported CAD mesh: hash, storage ref and serve token of its canonical STL bytes, size, triangle count, bounding box, source format, dropped features, name and the importing user', tenantKey: 'indexed', pii: ['createdBy'], erasure: 'eraser', eraser: 'eraseCadMeshSubject', retention: { kind: 'permanent', reason: 'no delete path exists; capped at 100 distinct meshes per tenant and removed only by tenant teardown' },
   references: [{ field: 'storageRef', target: 'media:asset', onDelete: 'keep' }],
 });
+
+/** ADR 1227 P5 batch seven (PRV-7) — the workspace's imported CAD meshes for its
+ *  business export: the mesh records without their serve token (a capability
+ *  URL credential). The canonical STL bytes are referenced by `storageRef`; they
+ *  are not inlined here. */
+export async function exportCadMeshes(tenantId: string): Promise<FeatureDataSections> {
+  const rows = (await meshes.listForTenantIndexed(tenantId)).filter((m) => m.tenantId === tenantId);
+  return { meshes: rows.map(({ serveToken: _serveToken, ...rest }) => rest) };
+}
 
 // RI-11 — mesh bytes ride the durable media byte lane but have no `media:asset`
 // library row, so the ADR 0579 orphan sweep would reclaim them as unreferenced

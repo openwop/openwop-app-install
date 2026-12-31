@@ -1,6 +1,6 @@
 {
   "name": "vendor.openwop-app.cms.agents",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "kind": "node",
   "description": "CMS feature agent pack (content-editor C6) — manifest agents shipped by the CMS feature whose tools are the CFP-1 `openwop:cms.<verb>` agent tools (registerFeatureAgentTool, over the same ctx.features.cms surface owner as the feature.cms.nodes workflow nodes). `localizer` reads a published page's base content and drafts per-locale overlays (review-ready; never persists). `content-editor` additionally uses the governed write verbs — it can patch DRAFT sections and SUBMIT a page for review, but its allowlist has no publish tool: publishing stays a human action (route or ApprovalsInbox).",
   "author": "OpenWOP App",

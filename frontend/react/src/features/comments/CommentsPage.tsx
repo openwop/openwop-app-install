@@ -8,7 +8,7 @@
  */
 import { Button } from '../../ui/Button.js';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { PageHeader } from '../../ui/PageHeader.js';
 import { StateCard } from '../../ui/StateCard.js';
@@ -22,8 +22,8 @@ import { listPages } from '../cms/cmsClient.js';
 import { listCollections } from '../kb/kbClient.js';
 import { CommentsPanel } from './CommentsPanel.js';
 import {
-  listOrgs, RESOURCE_TYPES, isResourceType,
-  type Org, type ResourceType,
+  listOrgs, RESOURCE_TYPES, isPageResourceType,
+  type Org, type PageResourceType,
 } from './commentsClient.js';
 
 // Dynamic-key maps (ResourceType → catalog key) so a persisted enum value never
@@ -39,7 +39,7 @@ import {
 // § "CMNT-1 — the frontend ResourceType union matches the backend set"), so the
 // compile error is real: a new backend type fails that parity test, and adding it
 // to the union fails these two maps.
-const RESOURCE_TYPE_KEY: Record<ResourceType, string> = {
+const RESOURCE_TYPE_KEY: Record<PageResourceType, string> = {
   cms_page: 'resourceTypeCmsPage',
   kb_collection: 'resourceTypeKbCollection',
   chat_message: 'resourceTypeChatMessage',
@@ -48,8 +48,12 @@ const RESOURCE_TYPE_KEY: Record<ResourceType, string> = {
   creative_brief: 'resourceTypeCreativeBrief',
   canvas_slides: 'resourceTypeCanvasSlides',
   media_asset: 'resourceTypeMediaAsset',
+  'campaign-orchestration.campaign': 'resourceTypeCampaign',
+  'email.template': 'resourceTypeEmailTemplate',
+  'funnels.funnel': 'resourceTypeFunnel',
+  'campaign-orchestration.channel': 'resourceTypeCampaignChannel',
 };
-const NO_RESOURCES_KEY: Record<ResourceType, string> = {
+const NO_RESOURCES_KEY: Record<PageResourceType, string> = {
   cms_page: 'noResourcesCmsPage',
   kb_collection: 'noResourcesKbCollection',
   chat_message: 'noResourcesChatMessage',
@@ -58,9 +62,25 @@ const NO_RESOURCES_KEY: Record<ResourceType, string> = {
   creative_brief: 'noResourcesCreativeBrief',
   canvas_slides: 'noResourcesCanvasSlides',
   media_asset: 'noResourcesMediaAsset',
+  'campaign-orchestration.campaign': 'noResourcesCampaign',
+  'email.template': 'noResourcesEmailTemplate',
+  'funnels.funnel': 'noResourcesFunnel',
+  'campaign-orchestration.channel': 'noResourcesCampaignChannel',
 };
+/** ADR-1307 D1 — the screen of a linked resource that has one, for "Open". */
+function resourcePath(rt: PageResourceType, resourceId: string, orgId: string): string | null {
+  const [id = ''] = resourceId.split('#');
+  const org = `?org=${encodeURIComponent(orgId)}`;
+  switch (rt) {
+    case 'campaign-orchestration.campaign': return `/campaign-studio/campaigns/${encodeURIComponent(id)}`;
+    case 'campaign-orchestration.channel': return `/campaign-studio/campaigns/${encodeURIComponent(id)}/review`;
+    case 'email.template': return `/email/templates/${encodeURIComponent(id)}${org}`;
+    case 'funnels.funnel': return `/funnels/${encodeURIComponent(id)}${org}`;
+    default: return null;
+  }
+}
 /** Does this type have a resource picker on this page? */
-const isPickable = (rt: ResourceType): boolean => (RESOURCE_TYPES as readonly string[]).includes(rt);
+const isPickable = (rt: PageResourceType): boolean => (RESOURCE_TYPES as readonly string[]).includes(rt);
 
 interface ResourceOpt { id: string; label: string }
 /**
@@ -74,14 +94,14 @@ interface ResourceOpt { id: string; label: string }
  * id with the org's first CMS page, so a notification landed the reader in a
  * stranger's populated thread with a confident picker label and no error.
  */
-interface Seed { orgId: string; resourceType: ResourceType | null; rawType: string; resourceId: string }
+interface Seed { orgId: string; resourceType: PageResourceType | null; rawType: string; resourceId: string }
 const seedFrom = (search: string): Seed => {
   const q = new URLSearchParams(search);
   const rt = q.get('resourceType');
   const resourceId = q.get('resourceId') ?? '';
   // No `resourceType` param at all is not an error — it is the bare `/comments`
   // entry point, which defaults to the first pickable type.
-  let resourceType: ResourceType | null = rt == null || rt === '' ? 'cms_page' : (isResourceType(rt) ? rt : null);
+  let resourceType: PageResourceType | null = rt == null || rt === '' ? 'cms_page' : (isPageResourceType(rt) ? rt : null);
   // A picker-less type with NO id names no thread and has no list to fall back
   // on, so it would strand the page. Fall back to the picker rather than
   // rendering a linked-thread card with an empty id.
@@ -104,7 +124,7 @@ export function CommentsPage(): JSX.Element {
   // organization first" over a failed read. `seed.orgId` rides through so a
   // deep-linked resource still lands where the link says.
   const { orgs, orgId, setOrgId, orgsFailed, retry: retryOrgs } = useOrgSelection<Org>(listOrgs, access.enabled, seed.orgId);
-  const [resourceType, setResourceType] = useState<ResourceType>(seed.resourceType ?? 'cms_page');
+  const [resourceType, setResourceType] = useState<PageResourceType>(seed.resourceType ?? 'cms_page');
   const [resources, setResources] = useState<ResourceOpt[] | null>(null);
   // UX-CMT-2 — the resources read failed. Distinct from an org that genuinely
   // has none, because the empty branch below makes a FACTUAL CLAIM about the org
@@ -141,7 +161,7 @@ export function CommentsPage(): JSX.Element {
     setResourceId(seed.resourceId);
   }, [location.key, seed, setOrgId]);
 
-  const loadResources = useCallback((org: string, rt: ResourceType) => {
+  const loadResources = useCallback((org: string, rt: PageResourceType) => {
     setResources(null);
     setResourcesFailed(false);
     const p = rt === 'cms_page'
@@ -220,6 +240,8 @@ export function CommentsPage(): JSX.Element {
     && resources && !resourcesFailed && !resources.some((r) => r.id === resourceId),
   );
 
+  const linkedPath = resourceId ? resourcePath(resourceType, resourceId, orgId) : null;
+
   const orgPicker = orgs && orgs.length > 0 ? (
     <select value={orgId} onChange={(e) => setOrgId(e.target.value)} className="u-w-auto" aria-label={t('orgPickerLabel')}>{orgs.map((o) => <option key={o.orgId} value={o.orgId}>{o.name}</option>)}</select>
   ) : undefined;
@@ -259,12 +281,13 @@ export function CommentsPage(): JSX.Element {
                   navigate(`/slides/${encodeURIComponent(deckId)}?${q.toString()}`);
                 }}>{t('openSlide')}</Button>
               ) : null}
+              {linkedPath ? <Link className="btn secondary btn-sm" to={linkedPath}>{t('openResource')}</Link> : null}
               <Button variant="quiet" size="sm" onClick={() => { linkedId.current = ''; setResourceId(''); setResourceType('cms_page'); }}>{t('backToPicker')}</Button>
             </div>
           ) : (
           <div className="surface-card u-p-4 surface-form">
             <label className="u-grid u-gap-1"><span className="u-label-sm">{t('resourceTypeLabel')}</span>
-              <select value={resourceType} onChange={(e) => { linkedId.current = ''; setResourceType(e.target.value as ResourceType); }} aria-label={t('resourceTypeLabel')}>
+              <select value={resourceType} onChange={(e) => { linkedId.current = ''; setResourceType(e.target.value as PageResourceType); }} aria-label={t('resourceTypeLabel')}>
                 {RESOURCE_TYPES.map((rt) => <option key={rt} value={rt}>{t(RESOURCE_TYPE_KEY[rt])}</option>)}
               </select>
             </label>

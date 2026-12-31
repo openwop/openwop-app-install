@@ -225,6 +225,15 @@ describe('ADR 0925 — completion comes from reading the destination back', () =
     expect(byAsset[bad.assetId]).toMatchObject({ state: 'incomplete', reason: 'publish_blocked' });
   });
 
+  // ADR 1377 item 27. Sabotage: let the CMS refusal of a long text read as an unknown outcome.
+  it('a change that makes a text too long is refused with its reason, not left unknown', async () => {
+    const a = await livePageAsset('Long page');
+    const cs = await proposed([{ assetId: a.assetId, field: a.field, find: 'Tuesday, Nov 3', replace: `Thursday, Nov 5, ${'and more '.repeat(90)}` }]);
+    const approvalId = await toReview(cs);
+    expect((await approve(approverCookie, approvalId, cs.hash)).status).toBe(200);
+    expect((await settledJob(approvalId)).steps[0]).toMatchObject({ state: 'incomplete', reason: 'too_long' });
+  });
+
   it('a destination that reports success but did not change is conflicted, not done', async () => {
     const a = await livePageAsset('Liar page');
     const cs = await proposed([{ assetId: a.assetId, field: a.field, find: 'Tuesday, Nov 3', replace: 'Thursday, Nov 5' }]);

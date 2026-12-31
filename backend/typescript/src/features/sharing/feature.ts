@@ -50,7 +50,8 @@
 
 import { registerShareLinkAssetGrantProvider } from './assetGrantProvider.js';
 import type { BackendFeature } from '../types.js';
-import { rekeySharingAtRest, backfillLinkDeadAt } from './sharingService.js';
+import { rekeySharingAtRest, backfillLinkDeadAt, exportSharingData } from './sharingService.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { registerSharingRoutes } from './routes.js';
 import { registerShareCodeTemplate } from './shareCodeMail.js';
 import { createLogger } from '../../observability/logger.js';
@@ -60,6 +61,7 @@ const log = createLogger('features.sharing');
 export const sharingFeature: BackendFeature = {
   id: 'sharing',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('sharing', exportSharingData); // ADR 1227 P5
     registerShareLinkAssetGrantProvider(); // ADR 1122 P1b — a live share link grants what it exposes
     registerShareCodeTemplate(); // ADR 1141 — the recipient code email's kind (4 locales)
     registerSharingRoutes(deps);

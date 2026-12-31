@@ -101,20 +101,20 @@ describe('AppearancePanel', () => {
     expect(sentIdentity()?.typography).toBeUndefined();
   });
 
-  it('issue 5913 — the footer text is an editable field: a stored value shows, an edit saves, empty clears it', async () => {
-    getAppBrand.mockResolvedValue(brand({ footerText: '© 2026 Old Name' }));
+  it.each([['Public site footer text', 'footerText'], ['App footer text', 'appFooterText']] as const)('issue 5913, ADR 1107 D4 — "%s" is an editable field: a stored value shows, an edit saves, empty clears it', async (label, field) => {
+    getAppBrand.mockResolvedValue(brand({ [field]: '© 2026 Old Name' }));
     render(<AppearancePanel />);
     await screen.findByRole('heading', { name: 'Appearance' });
-    const footer = inputByLabel('Footer text');
+    const footer = inputByLabel(label);
     expect(footer.value).toBe('© 2026 Old Name');
     fireEvent.change(footer, { target: { value: '© 2026 New Name' } });
     fireEvent.click(screen.getByRole('button', { name: /Save/ }));
     await waitFor(() => expect(putAppBrand).toHaveBeenCalledTimes(1));
-    expect(sentIdentity()?.footerText).toBe('© 2026 New Name');
-    fireEvent.change(inputByLabel('Footer text'), { target: { value: '' } });
+    expect(sentIdentity()?.[field]).toBe('© 2026 New Name');
+    fireEvent.change(inputByLabel(label), { target: { value: '' } });
     fireEvent.click(screen.getByRole('button', { name: /Save/ }));
     await waitFor(() => expect(putAppBrand).toHaveBeenCalledTimes(2));
-    expect(putAppBrand.mock.calls[1]?.[0].identity?.footerText).toBe('');
+    expect(putAppBrand.mock.calls[1]?.[0].identity?.[field]).toBe('');
   });
 
   it('saves the public-page motion preset, and "Calm (default)" removes it (ADR 1029 D6)', async () => {

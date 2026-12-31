@@ -16,9 +16,9 @@
  *
  * Fixture coupling, recorded: the members are keyed on the env key's principal id
  * (`envKeyPrincipalId`; `bearer:<first 8 chars>` until ADR 1045 TST-FUD-GC-1) because
- * this gate reads `callerSubject` (the env key's subject string), not
- * `credentialAuthority` as the content gate does. The split is a tracker row
- * (TST-BRA-5 product note); changing the keys here would hide it.
+ * this gate lets a member row decide for an env key, in its own tenant too. Only a
+ * key with no row there is its tenant's owner (`decideCallerScope`); the content gate
+ * reads the credential alone.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { AddressInfo } from 'node:net';

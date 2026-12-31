@@ -41,14 +41,16 @@ import { createApp } from '../src/index.js';
 import { DurableCollection, __hostExtStorage, initHostExtPersistence } from '../src/host/hostExtPersistence.js';
 import type { Storage } from '../src/storage/storage.js';
 import {
-  eraseCrmSubject, resolveCrmSubjectKeys, ERASED_VALUE,
+  eraseCrmSubject, exportCrmSubject, resolveCrmSubjectKeys, ERASED_VALUE,
 } from '../src/features/crm/erasure.js';
-import { createContact, getContact, __resetCrmStore } from '../src/features/crm/contactsService.js';
+import { createContact, deleteContact, getContact, __resetCrmStore } from '../src/features/crm/contactsService.js';
 import { resolveContactIdByIdentifier } from '../src/features/crm/contactIdentityService.js';
 import { mergeContacts } from '../src/features/crm/crmMergeService.js';
+import { deleteSubject, recordConsent, recordOwnYes, __resetConsentStore } from '../src/features/consent/consentService.js';
+import { ownYesTo } from '../src/features/consent/clientChannelConsent.js';
 import { listMergeEvents } from '../src/features/crm/crmMergeEventsService.js';
 import {
-  addSuppression, listSuppressions, isSuppressed, __clearSuppressions,
+  addSuppression, listSuppressions, isSuppressed, removeSuppression, __clearSuppressions,
 } from '../src/features/crm/suppressionService.js';
 import type { Booking } from '../src/features/crm/entities/bookings.js';
 import type { SignRequest, SignatureRecord } from '../src/features/crm/entities/signRequests.js';
@@ -301,6 +303,84 @@ describe('CRM-2 — suppression is RETAINED on purpose, and the reason matters',
     expect(row!.note, 'the free-text context does not').toBeUndefined();
     expect(row!.actor).toBe(ERASED_VALUE);
     expect(row!.reason, 'the reason is the compliance fact, not PII').toBe('complaint');
+  });
+
+  it('a full suppression list stops an ordinary delete, saying why, but never an erasure', async () => {
+    const contactId = await seedContact();
+    await recordConsent({ tenantId: T, subjectKey: contactId, categories: { 'marketing.email': false }, source: 'test' });
+    await addSuppression(T, 'other@acme.test', 'manual', 'user:admin');
+    process.env.OPENWOP_SUPPRESSION_MAX = '1';
+    try {
+      await expect(deleteContact(contactId)).rejects.toMatchObject({ httpStatus: 409, details: { reason: 'suppression_list_full' }, message: expect.stringMatching(/asked not to be contacted.*full.*Release holds/) });
+      expect((await getContact(contactId))?.email, 'the contact is still there').toBe(EMAIL);
+
+      // With the refusal still on record, and then through the whole request.
+      await expect(eraseCrmSubject(T, contactId)).resolves.toBeUndefined();
+      expect((await getContact(contactId))?.email).not.toBe(EMAIL);
+      expect((await deleteSubject(T, contactId)).erasure.failed).toBe(0);
+      expect(await resolveContactIdByIdentifier(T, 'email', EMAIL, {})).toBeNull();
+    } finally { delete process.env.OPENWOP_SUPPRESSION_MAX; await __resetConsentStore(); }
+  });
+
+  it('an erasure asked for by address after the contact was deleted still redacts every row for it', async () => {
+    const contactId = await seedContact();
+    await addSuppression(T, EMAIL, 'unsubscribed', `contact:${contactId}`, 'asked Jane to stop');
+    await addSuppression(T, EMAIL, 'bounced', 'user:admin@acme.test', 'Jane left Acme');
+    await addSuppression(T, EMAIL, 'manual', 'user:admin@acme.test', 'client note', { channel: 'email', senderOrgId: 'org:client' });
+    await addSuppression(T, 'other@acme.test', 'manual', 'user:admin@acme.test', 'not theirs');
+    const phone = '+15550109901';
+    await addSuppression(T, phone, 'unsubscribed', 'sms:stop', 'text from Jane', { channel: 'sms' });
+    await deleteContact(contactId);
+    expect((await exportCrmSubject(T, EMAIL)).suppressions, 'an access request by address shows them').toHaveLength(2);
+
+    await eraseCrmSubject(T, EMAIL.toUpperCase());
+    await eraseCrmSubject(T, phone);
+
+    const rows = await listSuppressions(T);
+    const theirs = rows.filter((r) => r.address !== 'other@acme.test');
+    expect(theirs).toHaveLength(3);
+    for (const r of theirs) {
+      expect([r.actor, r.note, r.unsubscribedNote], r.key).toEqual([ERASED_VALUE, undefined, undefined]);
+    }
+    expect(theirs.find((r) => r.reason === 'bounced')).toMatchObject({ unsubscribedBy: ERASED_VALUE, unsubscribedAt: expect.any(String) });
+    expect(await isSuppressed(T, EMAIL), 'and the address is still not contacted').toBe(true);
+    expect(rows.find((r) => r.address === 'other@acme.test')).toMatchObject({ actor: 'user:admin@acme.test', note: 'not theirs' });
+  });
+
+  it('a yes kept by address is exported and erased, asked for by contact or, once that is gone, by address', async () => {
+    const phone = '+15550109999';
+    const yes = async (): Promise<void> => {
+      await recordOwnYes({ tenantId: T, orgId: undefined, channel: 'email', address: EMAIL, source: 'form-optin:f:s' });
+      await recordOwnYes({ tenantId: T, orgId: 'org:a', channel: 'sms', address: phone, source: 'sms:keyword:opt-in' });
+    };
+    const left = async () => [!!(await ownYesTo(T, undefined, 'email', EMAIL)), !!(await ownYesTo(T, 'org:a', 'sms', phone))];
+    const contactId = await seedContact();
+    await yes();
+    expect((await exportCrmSubject(T, contactId)).addressOwnYes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ orgId: '*', subjectKey: EMAIL, channel: 'email' }), expect.objectContaining({ orgId: 'org:a', subjectKey: phone, channel: 'sms' }),
+    ]));
+    await eraseCrmSubject(T, contactId);
+    expect(await left()).toEqual([false, false]);
+    try {
+      await yes();
+      expect((await deleteSubject(T, EMAIL.toUpperCase())).erasure.failed).toBe(0);
+      expect((await left())[0]).toBe(false);
+      await expect(yes(), 'and an erased address records no new one').rejects.toMatchObject({ code: 'subject_erased' });
+    } finally { await __resetConsentStore(); }
+  });
+
+  it('an opt-out kept beside a hold is redacted with it, and still stands when the hold is lifted', async () => {
+    const contactId = await seedContact();
+    await addSuppression(T, EMAIL, 'unsubscribed', `contact:${contactId}`, 'asked Jane to stop');
+    await addSuppression(T, EMAIL, 'manual', 'user:admin@acme.test');
+
+    await eraseCrmSubject(T, contactId);
+
+    const [row] = await listSuppressions(T);
+    expect(row).toMatchObject({ reason: 'manual', actor: ERASED_VALUE, unsubscribedBy: ERASED_VALUE, unsubscribedAt: expect.any(String) });
+    expect(row!.unsubscribedNote).toBeUndefined();
+    expect(await removeSuppression(T, EMAIL)).toBe(true);
+    expect(await isSuppressed(T, EMAIL)).toBe(true);
   });
 });
 

@@ -128,8 +128,10 @@ async function publishedForm(orgId: string, extra: Record<string, unknown> = {})
   const form = await createForm({ tenantId: ws, orgId, title: 'Contact', fields: CONTACT_FIELDS, createdBy: 'own', ...extra });
   return (await setFormStatus(ws, orgId, form.formId, 'published'))!;
 }
-const raw = new DurableCollection<Record<string, unknown> & { submissionId: string }>('forms:submission', (s) => s.submissionId);
-const rawForms = new DurableCollection<FormDef>('forms:def', (f) => f.formId);
+// The last handle built on a store owns its registry slot, and warm-pool files share a process:
+// without the tenant, a later file's index build skips this store (adr1215-upgrade-fixtures).
+const raw = new DurableCollection<Record<string, unknown> & { submissionId: string }>('forms:submission', (s) => s.submissionId, undefined, (s) => s.tenantId as string);
+const rawForms = new DurableCollection<FormDef>('forms:def', (f) => f.formId, undefined, (f) => f.tenantId);
 
 describe('ADR 0850 D1 — a support ticket is a per-form opt-in, filed in the form\'s own org', () => {
   const ticketsFor = async (orgId: string, submissionId: string) => (await listTickets(ws, orgId)).filter((t) => JSON.stringify(t).includes(submissionId));

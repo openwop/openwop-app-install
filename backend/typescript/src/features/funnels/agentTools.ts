@@ -31,6 +31,8 @@ import { registerFeatureAgentTool } from '../../host/agentToolProvider.js';
 import { listOrgs, resolveEffectiveAccess } from '../../host/accessControlService.js';
 import type { BundleScope } from '../../host/inMemorySurfaces.js';
 import { listFunnels, getFunnel, createFunnel, updateFunnel, FUNNEL_STEP_KINDS } from './funnelsService.js';
+import { STEP_DEVICES, STEP_OUTCOMES } from './funnelRouting.js';
+import { EDGE_CONDITION_TYPES } from '../../host/edgeConditionMapping.js';
 import { describeStructureProblem, funnelStructureProblems } from './funnelStructure.js';
 import type { StartRunDeps } from '../../host/runStarter.js';
 import { OpenwopError } from '../../types.js';
@@ -165,7 +167,7 @@ export function registerFunnelsAgentTools(deps: StartRunDeps): void {
         funnel: {
           funnelId: funnel.funnelId, name: funnel.name, slug: funnel.slug, status: funnel.status,
           steps: funnel.steps.map((s) => ({
-            stepId: s.stepId, kind: s.kind, pageId: s.pageId, ...(s.name ? { name: s.name } : {}), ...(s.routing ? { routing: s.routing } : {}),
+            stepId: s.stepId, kind: s.kind, pageId: s.pageId, ...(s.name ? { name: s.name } : {}), ...(s.routing ? { routing: s.routing } : {}), ...(s.whenUnavailable ? { whenUnavailable: s.whenUnavailable } : {}),
             // Read before write: the bindings a revision must keep (or deliberately clear).
             ...(s.offer ? { offer: s.offer } : {}), ...(s.webinar ? { webinar: s.webinar } : {}), ...(s.application ? { application: s.application } : {}),
           })),
@@ -233,7 +235,11 @@ export function registerFunnelsAgentTools(deps: StartRunDeps): void {
           campaignId: { type: 'string', description: 'Optional: link the funnel to a campaign of this organization (ADR 0941 canonical campaign id).' },
           steps: {
             type: 'array',
-            description: `Ordered steps. Each: { kind: ${FUNNEL_STEP_KINDS.join('|')}, pageId, name?, routing?, offer?, webinar?, application? }. `
+            description: `Ordered steps. Each: { kind: ${FUNNEL_STEP_KINDS.join('|')}, pageId, name?, routing?, offer?, webinar?, application?, whenUnavailable? }. `
+              // ADR-1326 D1 — the rule shape, from the lists the validator uses.
+              + `routing = up to 10 rules { goto: stepId, when? }, tried in order, first match wins, no match = the next step. Every part given in \`when\` must hold; no \`when\` = always: `
+              + `outcome: ${STEP_OUTCOMES.join('|')}; utm: { key, value }; answers: 1-5 of { type: ${EDGE_CONDITION_TYPES.join('|')}, left: "fields.<key>", right? } on a question of THIS step's form; device: list of ${STEP_DEVICES.join('|')}. `
+              + 'whenUnavailable = the stepId to use instead while this step\'s page is not published (never on the first step or a checkout; null clears it). '
               + 'webinar (webinar only) = { marketingEventId } of a webinar of this organization; application (application only) = { formId } of a form of this organization. '
               + 'A webinar or application step\'s routing outcome is decided by the server (attendance; a qualification verdict), never by the visitor. '
               + 'offer (checkout|upsell|downsell only) = { productIds: 1-5 product ids, bumpProductIds?: 0-5 (checkout only), oneClickProductId?: (upsell|downsell only) }; '

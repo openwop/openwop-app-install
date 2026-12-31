@@ -64,6 +64,9 @@ vi.mock('../../brand/BrandProvider.js', () => ({
   }),
 }));
 
+const home = vi.hoisted(() => ({ href: '/dashboard' }));
+vi.mock('../appHome.js', async (importOriginal) => ({ ...(await importOriginal<typeof import('../appHome.js')>()), appHomeHref: () => home.href }));
+
 import { Sidebar } from '../Sidebar.js';
 import { __resetWorkspaceIdentityForTests } from '../../brand/useWorkspaceIdentity.js';
 
@@ -120,4 +123,13 @@ describe('Sidebar — workspace logo (ADR 1193 D4)', () => {
     expect(brandSrcs(home)).toContain('/acme-lockup.svg');
     expect(getWorkspaceIdentity).not.toHaveBeenCalled();
   });
+});
+
+// ADR 1236 N4 — red when the logo's address is written out again.
+it.each(['/dashboard', '/open-app'])('the logo goes to the app home (%s)', async (href) => {
+  getWorkspaceIdentity.mockResolvedValue({ identity: null } as unknown as WorkspaceIdentityRead);
+  home.href = href;
+  const { container } = mount();
+  expect(container.querySelector('a.app-sidebar-brand')?.getAttribute('href')).toBe(href);
+  home.href = '/dashboard';
 });

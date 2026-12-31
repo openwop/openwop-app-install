@@ -89,6 +89,8 @@ export const messages = {
   portalChatLede: "The firm’s assistant answers from this project only. Anything you send for the firm to act on is reviewed by them first.",
   portalChatEmpty: "Ask what is due from you, or what happens next.",
   portalChatPlaceholder: "Ask about this project…",
+  portalAbout: "About: {{label}}",
+  portalAboutRemove: "Don’t link this message to {{label}}",
   portalChatLoadFailed: "Your earlier conversation couldn’t be loaded.",
   portalChatLimit: "The assistant has reached its limit for today. Try again tomorrow.",
   portalChatUnavailable: "The assistant can’t answer right now. Try again in a moment.",

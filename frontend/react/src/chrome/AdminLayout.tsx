@@ -5,7 +5,7 @@ import '../features/featureExtensions.js';
 import { useTranslation } from 'react-i18next';
 import { Link, Outlet, matchPath, useLocation } from 'react-router-dom';
 import { setNavSource } from './navSource.js';
-import { chromeFor, navItemIsActive, FEATURES } from './features.js';
+import { chromeFor, featureFor, navItemIsActive, FEATURES } from './features.js';
 import { ChevronDownIcon, ChevronRightIcon } from '../ui/icons/index.js';
 import { IconButton } from '../ui/IconButton.js';
 import { useFeatureBadge, useFeatureLocked } from '../featureToggles/FeatureAccessContext.js';
@@ -25,6 +25,7 @@ import { AdminRouteProvider, type AdminParentRoute } from './AdminRouteContext.j
 import { NavRailItemContent, NavRailSection } from './NavRailPrimitives.js';
 import { navGroupTitle, navHint, navLabel } from './navText.js';
 import { adopterNav } from './navConfig/resolveNav.js';
+import { opensWithoutAdmin } from './navConfig/navAuthority.js';
 import { ADOPTER_MENU_LAYER } from './navConfig/adopterMenu.js';
 
 const COLLAPSE_KEY = 'openwop.admin.railCollapsed';
@@ -155,6 +156,14 @@ export function AdminLayout(): JSX.Element {
           <div className="u-mt-2"><Skeleton width="80%" height={14} /></div>
           <span className="sr-only">{t('common:loading')}</span>
         </div>
+      </div>
+    );
+  }
+  // ADR 1377 item 8: a screen that opens for a right of its own, and only that one. No admin rail.
+  if (!isAdminCaller(access) && opensWithoutAdmin(featureFor(location.pathname), access)) {
+    return (
+      <div className="admin-shell admin-shell--bare">
+        <div className={narrow ? 'admin-content admin-content--narrow' : 'admin-content'}><Outlet /></div>
       </div>
     );
   }

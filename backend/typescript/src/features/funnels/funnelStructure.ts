@@ -15,12 +15,19 @@
  * - `no_way_out`: a visitor can arrive at it, and from there can never finish.
  *   (The only way to build one is a loop of unconditional rules.)
  * - `rule_never_used`: a rule placed after a rule that always matches.
+ * - `answer_before_offer` (ADR-1326 D1): a rule by answer on a step that sits between a
+ *   checkout and an upsell or downsell. After payment the server works out the buyer's
+ *   offer from the order (`offerDecisions.ts` `currentOfferStep`), and an order does not
+ *   hold the answers, so it would refuse the very offer the rule sent the buyer to.
  *
- * The first two refuse a publish (`assertFunnelPublishable`); the third is a warning.
+ * All but `rule_never_used` refuse a publish (`assertFunnelPublishable`); that one is a
+ * warning. `answer_before_offer` also refuses a save of a LIVE funnel (`updateFunnel`).
+ * A step's `whenUnavailable` counts as a way to REACH its target, never as a way to
+ * finish: it is used only while the step's own page is not published.
  */
-import type { StepRule } from './funnelRouting.js';
+import { alwaysMatches, type StepRule } from './funnelRouting.js';
 
-export const FUNNEL_STRUCTURE_PROBLEM_KINDS = ['unreachable_step', 'no_way_out', 'rule_never_used'] as const;
+export const FUNNEL_STRUCTURE_PROBLEM_KINDS = ['unreachable_step', 'no_way_out', 'rule_never_used', 'answer_before_offer'] as const;
 export type FunnelStructureProblemKind = (typeof FUNNEL_STRUCTURE_PROBLEM_KINDS)[number];
 
 export interface FunnelStructureProblem {
@@ -34,7 +41,7 @@ export interface FunnelStructureProblem {
   blocksPublish: boolean;
 }
 
-interface CheckedStep { stepId: string; routing?: StepRule[] }
+interface CheckedStep { stepId: string; kind?: string; routing?: StepRule[]; whenUnavailable?: string }
 
 /** `steps.length` stands for "the funnel is complete". */
 function waysOn(steps: readonly CheckedStep[], ix: number): { next: number[]; unused: number[] } {
@@ -46,10 +53,19 @@ function waysOn(steps: readonly CheckedStep[], ix: number): { next: number[]; un
     const target = steps.findIndex((s) => s.stepId === rule.goto);
     if (target === -1) return; // skipped at request time too
     next.add(target);
-    if (!rule.when || (rule.when.outcome === undefined && rule.when.utm === undefined)) always = true;
+    if (alwaysMatches(rule)) always = true;
   });
   if (!always) next.add(ix + 1);
   return { next: [...next], unused };
+}
+
+/** Every step a visitor can arrive at from `starts`, `starts` included. */
+function reach(starts: readonly number[], next: ReadonlyArray<readonly number[]>): Set<number> {
+  const seen = new Set<number>(starts);
+  for (const queue = [...starts]; queue.length > 0;) {
+    for (const to of next[queue.pop()!] ?? []) if (to < next.length && !seen.has(to)) { seen.add(to); queue.push(to); }
+  }
+  return seen;
 }
 
 export function funnelStructureProblems(steps: readonly CheckedStep[]): FunnelStructureProblem[] {
@@ -57,12 +73,13 @@ export function funnelStructureProblems(steps: readonly CheckedStep[]): FunnelSt
   const done = steps.length;
   const ways = steps.map((_, ix) => waysOn(steps, ix));
 
-  const reachable = new Set<number>([0]);
-  for (const queue = [0]; queue.length > 0;) {
-    for (const to of ways[queue.pop()!]!.next) {
-      if (to !== done && !reachable.has(to)) { reachable.add(to); queue.push(to); }
-    }
-  }
+  const arrivals = ways.map((w, ix) => {
+    const fallback = steps.findIndex((s) => s.stepId === steps[ix]!.whenUnavailable);
+    return fallback === -1 ? w.next : [...w.next, fallback];
+  });
+  const reachable = reach([0], arrivals);
+  const afterCheckout = reach(steps.flatMap((s, ix) => (s.kind === 'checkout' ? [ix] : [])), arrivals);
+  const isOffer = (ix: number): boolean => steps[ix]!.kind === 'upsell' || steps[ix]!.kind === 'downsell';
 
   // Walk backwards from "complete": a step finishes if one of its ways on does.
   const finishes = new Set<number>([done]);
@@ -78,6 +95,9 @@ export function funnelStructureProblems(steps: readonly CheckedStep[]): FunnelSt
     const at = { stepId: step.stepId, position: ix + 1 };
     if (!reachable.has(ix)) out.push({ kind: 'unreachable_step', ...at, blocksPublish: true });
     else if (!finishes.has(ix)) out.push({ kind: 'no_way_out', ...at, blocksPublish: true });
+    if (afterCheckout.has(ix) && step.routing?.some((r) => r.when?.answers) && [...reach(arrivals[ix]!.filter((to) => to < done), arrivals)].some(isOffer)) {
+      out.push({ kind: 'answer_before_offer', ...at, blocksPublish: true });
+    }
     for (const ruleIx of ways[ix]!.unused) out.push({ kind: 'rule_never_used', ...at, rule: ruleIx + 1, blocksPublish: false });
   });
   return out;
@@ -89,5 +109,6 @@ export function describeStructureProblem(p: FunnelStructureProblem, steps: Reado
   const label = `Step ${p.position} (${step?.name || step?.kind || p.stepId})`;
   if (p.kind === 'unreachable_step') return `${label} can never be reached: no route leads to it.`;
   if (p.kind === 'no_way_out') return `${label} has no way out: its routing rules loop back and a visitor can never finish.`;
+  if (p.kind === 'answer_before_offer') return `${label}: a rule by answer cannot sit between a checkout and an upsell or downsell. Move it before the checkout.`;
   return `${label}: rule ${p.rule} is never used, because a rule before it always matches.`;
 }

@@ -11,7 +11,9 @@ import { authorizeOrgScope, publicBaseUrl } from '../featureRoute.js';
 import { forwardedPlanExemption, planExemptScopeOfRequest } from '../../host/operatorPlanExemption.js';
 import { runnableBlueprints, FILLED_BY_GENERATE } from './blueprints.js';
 import { generateFunnelFromBlueprint } from './generateService.js';
-import { resolveServerOutcome } from './stepOutcome.js';
+import { resolveServerOutcome, stepAnswers } from './stepOutcome.js';
+import { servedStep, visitorFacts } from './routingFacts.js';
+import { answerFieldsOnStep } from './stepForms.js';
 import { resolveToggle } from '../../host/featureToggles/service.js';
 import { ownerPublicRuntimeLapsed } from '../../host/publicLapse.js';
 import { getOrg } from '../../host/accessControlService.js';
@@ -32,10 +34,9 @@ import {
 } from './funnelsService.js';
 import { stepExperimentResults, FUNNEL_STATS_PERIOD_DAYS, funnelStatsInPeriod, funnelStatsSince, type FunnelStatsPeriodDays } from './funnelStats.js';
 import { getFunnelStats, rebuildFunnelStats, typicalStepTime, FUNNEL_STATS_EVENT_WINDOW, STEP_DEVICES, STEP_SOURCES, stepSplitTotals, type StepDevice, type StepSource, type StepSplitBy } from './funnelStats.js';
-import { resolveNextStepIx, STEP_OUTCOMES, type RoutingContext, type StepOutcome } from './funnelRouting.js';
+import { resolveNextStepVia, STEP_OUTCOMES, type RoutingContext, type StepOutcome } from './funnelRouting.js';
 import { funnelStructureProblems } from './funnelStructure.js';
 import { funnelTestRun } from './funnelTestRun.js';
-import { servingDefaults } from '../../host/experiments/serveDefaults.js';
 import { holdsCmsScope } from '../cms/cmsScope.js';
 import { createFromTemplate, isTemplateLocale, listFunnelTemplates } from './templates.js';
 import { forgetVisit, keepVisit, readVisit, resumeTarget, type VisitIdentity } from './funnelVisits.js';
@@ -115,12 +116,17 @@ async function consentedVisit(tenantId: string, req: Request): Promise<{ vk: str
   } catch { return none; }
 }
 
+/** ADR-1326 D1 — why a completion led where it did: the 1-based rule that matched (as
+ *  the editor and the test run number them), `next` for the order, `unavailable` when
+ *  the chosen step could not be served and a fallback was. Never what the rule read. */
+interface StepRoute { rule: number | 'next' | 'unavailable'; to: string }
+
 /** Best-effort step event onto the CDP spine (ADR 0269) — callers pass a vk
  *  that already passed the consent gate. An ingest failure must never break
  *  public serving. */
 async function emitStepEvent(
   tenantId: string, orgId: string, funnel: Funnel, eventType: 'funnel.step_viewed' | 'funnel.step_completed',
-  step: { stepId: string; kind: string; ix: number; experiment?: PublicFunnelStep['experiment'] }, vk: string, visit: StepVisit, outcome?: StepOutcome,
+  step: { stepId: string; kind: string; ix: number; experiment?: PublicFunnelStep['experiment'] }, vk: string, visit: StepVisit, outcome?: StepOutcome, route?: StepRoute,
 ): Promise<void> {
   if (!vk) return;
   try {
@@ -133,6 +139,7 @@ async function emitStepEvent(
       ...(visit.device ? { device: visit.device } : {}),
       source: visit.source,
       ...(outcome ? { outcome } : {}),
+      ...(route ? { route } : {}),
     }, undefined, { source: 'first-party' }); // ADR 1024 D4.2 — gated above by consentedVisit
   } catch (err) {
     log.warn('funnel_step_event_failed', { eventType, funnelId: funnel.funnelId, err: err instanceof Error ? err.message : String(err) });
@@ -189,7 +196,9 @@ export function registerFunnelsRoutes(deps: RouteDeps): void {
       // funnels are served; never a link that would not work).
       // FUN-06 — the routing mistakes of the funnel AS SAVED, so the editor can show
       // them before anyone presses Publish (which refuses the blocking ones).
-      res.json({ funnel, publicUrl: await funnelPublicUrl(funnel, publicBaseUrl(req)), structureProblems: funnelStructureProblems(funnel.steps) });
+      res.json({ funnel, publicUrl: await funnelPublicUrl(funnel, publicBaseUrl(req)), structureProblems: funnelStructureProblems(funnel.steps),
+        // ADR-1326 D1 — the questions each step's form asks, which a rule may name.
+        answerFields: Object.fromEntries(await Promise.all(funnel.steps.map(async (s) => [s.stepId, await answerFieldsOnStep(tenantId, orgId, funnel.funnelId, s)] as const))) });
     } catch (err) { next(err); }
   });
 
@@ -585,14 +594,20 @@ async function funnelAdvance(req: Request): Promise<FunnelAnswer> {
       ...(offerOrder && offerToken ? { offer: { orderId: offerOrder.slice(0, 128), token: offerToken.slice(0, 128) } } : {}),
     });
   }
-  // RTE-07 — an org on defaults ignores rules keyed on the visitor's link tags
-  // (outcome rules are the funnel's own flow and still apply). Read only when
-  // this funnel has such a rule and the visitor carries a tag.
-  const tagRules = Object.keys(utm).length > 0 && funnel.steps.some((s) => s.routing?.some((r) => r.when?.utm));
-  const plain = tagRules && await servingDefaults(tenantId, orgId);
-  const ctx: RoutingContext = { ...(outcome ? { outcome } : {}), ...(Object.keys(utm).length && !plain ? { utm } : {}) };
-  const resolved = resolveNextStepIx(funnel.steps, from, ctx);
+  // ADR-1326 D1 — answers come from the stored submission the address (or the kept
+  // visit) names, never from the address; tags and device from the visit (RTE-07:
+  // neither while the org is on defaults).
+  const answers = fromStepPre ? await stepAnswers(tenantId, orgId, funnel, fromStepPre, submissionId || kept?.submissions[from] || '') : undefined;
+  const ctx: RoutingContext = { ...(outcome ? { outcome } : {}), ...(answers ? { answers } : {}), ...await visitorFacts(tenantId, funnel, { utm, ...(sv.device ? { device: sv.device } : {}) }) };
+  const resolved = resolveNextStepVia(funnel.steps, from, ctx);
   if ('error' in resolved) throw new OpenwopError('validation_error', 'Unknown from step.', 400, { field: 'from' });
+  // A step whose page is not published gives way to its fallback; one that is never
+  // skipped, and has none, is the same 404 as before.
+  const landed = 'ix' in resolved ? await servedStep(tenantId, funnel, resolved.ix) : null;
+  const route: StepRoute | undefined = landed && 'ix' in resolved
+    ? { rule: landed.skipped.length > 0 ? 'unavailable' : resolved.rule !== undefined ? resolved.rule + 1 : 'next', to: funnel.steps[landed.ix]!.stepId }
+    : undefined;
+  if (landed && landed.skipped.length > 0) log.warn('funnel_step_unavailable_skipped', { tenantId, funnelId: funnel.funnelId, skipped: landed.skipped.map((ix) => funnel.steps[ix]!.stepId), to: route?.to });
   const fromIx = funnel.steps.findIndex((s) => s.stepId === from);
   const fromStep = funnel.steps[fromIx];
   // The completion carries the SAME variant stamp the visitor was served
@@ -608,14 +623,14 @@ async function funnelAdvance(req: Request): Promise<FunnelAnswer> {
   // oracle. An unknown or cross-tenant id reads as not-held.
   const held = submissionId ? await isSubmissionHeld(tenantId, submissionId) : false;
   if (held) log.info('funnel_completion_withheld', { funnelId: funnel.funnelId, stepId: fromStep.stepId, reason: 'submission_quarantined' });
-  else await emitStepEvent(tenantId, orgId, funnel, 'funnel.step_completed', { stepId: fromStep.stepId, kind: fromStep.kind, ix: fromIx, ...(fromServed?.experiment ? { experiment: fromServed.experiment } : {}) }, vk, sv, outcome);
+  else await emitStepEvent(tenantId, orgId, funnel, 'funnel.step_completed', { stepId: fromStep.stepId, kind: fromStep.kind, ix: fromIx, ...(fromServed?.experiment ? { experiment: fromServed.experiment } : {}) }, vk, sv, outcome, route);
   if ('complete' in resolved) {
     if (visit.who) await forgetVisit(tenantId, funnel.funnelId, visit.who.subject); // finished: nothing to continue
     // VP-R2-3 — the operator-authored next step rides the complete payload
     // (already validated/bounded at write time).
     return { tenantId, funnel, complete: true, ...(fromServed ? { completed: fromServed } : {}) };
   }
-  const step = await publicFunnelStep(tenantId, orgId, funnel, resolved.ix, vk);
+  const step = landed ? await publicFunnelStep(tenantId, orgId, funnel, landed.ix, vk) : null;
   if (!step) throw new OpenwopError('not_found', 'Funnel not found.', 404, {});
   await emitStepEvent(tenantId, orgId, funnel, 'funnel.step_viewed', step, vk, sv);
   // ADR 1326 D2 — keep where this consented visitor is now, the tags of THIS

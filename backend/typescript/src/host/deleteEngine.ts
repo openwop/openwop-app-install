@@ -617,7 +617,7 @@ export const REF2B_BEHAVIOUR_CHANGE: Readonly<Record<string, string>> = {
   'access-orgs': 'deleteOrg deletes teams, members, groups and custom roles by orgId in ANY tenant; the engine scopes to the deleted org\'s tenant and would leave another tenant\'s row',
   // ADR 1235 A2 — found by the edge-coverage test's keep rows and whole-store diff.
   // ADR 1222 D9 declared `cdp:contact-ident` as a cascade, so its rows left this entry.
-  'crm:contact': 'deleteContact also writes an erasure tombstone and closes its lead-profile binding; the engine would do neither',
+  'crm:contact': 'deleteContact also writes an erasure tombstone, keeps the contact\'s refusals under its address and closes its lead-profile binding; the engine would do none of these',
   // ADR 1222 D7: the engine now matches the comments (`<conversationId>#<messageId>`); the SQL step is what remains.
   'chat:conversation': 'the bespoke delete removes the conversation\'s messages in SQL (chat_messages); the catalog engine has no SQL step and would leave them',
   'connections:connection': 'revokeConnection deletes the connection\'s stored secret in SQL (byok_secrets); the catalog engine has no SQL step and would leave the credential behind',

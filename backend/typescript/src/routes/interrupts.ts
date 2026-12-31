@@ -40,23 +40,26 @@ import { resolveRunDefinition } from '../host/resolveRunDefinition.js';
 import { createHostAdapterSuite, type HostAdapterSuite } from '../host/index.js';
 import { isDispatchWaitInterrupt } from '../host/dispatchWaitAll.js';
 import { handleConversationResolve } from '../host/conversationExchange.js';
+import { markClosedByOther } from '../host/runOwnerActor.js';
 import { startWorkflowRun } from '../host/runStarter.js';
+import { decideStanding, gateOverrideScopes, interruptTitleOnly, mayOverrideGate, mayReadInterruptData, overrideScopesOf, type InterruptDecider, type InterruptReadCtx } from '../host/interruptAuthority.js';
+import { runPayloadReader } from '../host/runPayloadAccess.js';
 import { AGENT_MENTION_WORKFLOW_ID, agentMentionConfigurable } from '../host/agentMentionWorkflows.js';
 import { recordPersonDecision, tallyDecisions, clearDecisions, evaluateQuorumTally, readRejectionPolicy, type DecisionOutcome } from '../host/reviewDecisionLedger.js';
-import { listTenantMembers, resolveEffectiveAccess } from '../host/accessControlService.js';
+import { listTenantMembers } from '../host/accessControlService.js';
 import { isEligibleApprover, consumeVoteIdentity, gateAclOf, gateApproverRefs } from '../host/approverResolution.js';
 import { isAutonomyGateData, isAutonomyRequester, isHumanSignInSubject, soleAdminSelfApproval, type SoleAdminVerdict } from '../host/autonomyPolicy/selfApproval.js';
 import { verifyVoterBinding } from '../host/interruptVoterBinding.js';
 import { tokenResolvedVia } from '../host/interruptResolvedVia.js';
 import { loadOwnedRun } from '../host/runAccess.js';
 import { holdsRunApprovalGrant } from '../host/runApprovalGrant.js';
-import { holdsProtocolScope, grantMayStandIn, requireProtocolScope, withdrawScopeChallenge } from '../host/protocolAuthorization.js';
+import { holdsProtocolScope, grantAllowedFor, grantMayStandIn, requireProtocolScope, withdrawScopeChallenge } from '../host/protocolAuthorization.js';
 import { keyDeclarationPermits } from '../host/delegatedSubject.js';
 import { assertRunClientReadable, runClientFloor } from '../host/runClientAccess.js';
 import { runClientStamp } from '../host/runClientOrg.js';
 import { isRunControlKind, runControlScope } from '../host/reviewProjection.js';
 import { resolveCallerUser } from '../features/users/usersGuards.js';
-import { callerHoldsTenantScope, callerSubjectSpellings, deciderIdentityOf } from '../features/featureRoute.js';
+import { callerHoldsTenantScope, callerSpellingsIn, callerSubjectSpellings, deciderIdentityOf } from '../features/featureRoute.js';
 import { recordedIdentity, voteOwner, type DeciderIdentity, type VoteOwner } from '../host/approvalIdentity.js';
 import { emitReviewUpdatedSignal } from '../notifications/notify.js';
 import { recordInterruptResolved } from '../observability/metricSeams.js';
@@ -309,8 +312,12 @@ export function registerInterruptRoutes(app: Express, deps: Deps): void {
           {
             policyResolver: hostSuite.providerPolicyResolver,
             ...(caller ? { callerUserId: caller.userId } : {}),
+            // #4543 — the person whose message this is decides which earlier outputs the model reads.
+            mayReadRunPayload: async (r) => (await runPayloadReader(req, r.tenantId))(r),
             // ADR 0834 D3 — the run-stamp derivation, for the bypass authority check.
             ...(callerPrincipal ? { callerPrincipal } : {}),
+            // ADR 0787 D5 — only for "did the run's own person post this?".
+            ...(currentRun ? { callerSpellings: await callerSpellingsIn(req, currentRun.tenantId) } : {}),
             // ADR 0089 Phase 4 (Option B) — dispatch a deep-investigation
             // @mentioned agent's tool loop as a SEPARATE persisted run via the
             // standard run path (the synthetic `openwop-app.agent-mention`
@@ -561,7 +568,12 @@ ${bodyHtml}
         if (await timeoutExpiringPromptIfDue(it)) continue;
         stillOpen.push(it);
       }
-      const withToken = await Promise.all(stillOpen.map((it) => mayHoldToken(it)));
+      // #4543 — `data` is what the gate asks, so it goes to the people who may act on
+      // it, the run's owner and admins. The token follows it: `GET /interrupts/{token}`
+      // answers with the same `data`, so nobody else is handed one.
+      const readCtx = await interruptReadCtx(req, run.tenantId);
+      const reads = await Promise.all(stillOpen.map((it) => mayReadInterruptData(it, run, readCtx)));
+      const withToken = await Promise.all(stillOpen.map(async (it, i) => reads[i] === true && (await mayHoldToken(it))));
       res.json({
         runId: run.runId,
         interrupts: stillOpen.map((it, i) => ({
@@ -569,8 +581,7 @@ ${bodyHtml}
           nodeId: it.nodeId,
           kind: it.kind,
           ...(withToken[i] ? { token: it.token } : {}),
-          data: it.data,
-          resumeSchema: it.resumeSchema,
+          ...(reads[i] ? { data: it.data, resumeSchema: it.resumeSchema } : { data: interruptTitleOnly(it.data) }),
           createdAt: it.createdAt,
           ...(it.expiresAt ? { expiresAt: it.expiresAt } : {}),
         })),
@@ -1010,6 +1021,8 @@ async function assertEligibleApprover(
   interrupt: InterruptRecord,
   reviewerRef: string,
   resumeValue: unknown,
+  /** The reviewer's `DeciderIdentity.grantIds`, for the override's scopes. */
+  grantIds: readonly string[] = [],
 ): Promise<{ countAs: string; actedBy?: string } | undefined> {
   const data = (interrupt.data ?? {}) as { requiredApprovals?: number; approverRefs?: unknown; approversList?: unknown; approverGroupRefs?: unknown; approverRoleRefs?: unknown; overrideScopes?: unknown };
   const requiredApprovals = typeof data.requiredApprovals === 'number' && data.requiredApprovals > 1 ? data.requiredApprovals : 0;
@@ -1034,20 +1047,19 @@ async function assertEligibleApprover(
   if (requiredApprovals === 0 && !declaresAcl) return undefined; // open, non-quorum → no eligibility gate
   const run = await storage.getRun(interrupt.runId);
   const tenantId = run?.tenantId ?? 'default';
-  const access = await resolveEffectiveAccess(tenantId, { subject: reviewerRef });
 
   const rv = (resumeValue ?? {}) as { action?: string; override?: unknown; actedFor?: unknown };
   const isOverride = rv.action === 'override' || (rv.action === 'accept' && rv.override === true);
-  const overrideScopes = Array.isArray(data.overrideScopes) ? data.overrideScopes.filter((s): s is string => typeof s === 'string') : [];
   // ADR 0677 D1 part 4 — the override branch stays QUORUM-ONLY on purpose. Making the ACL
   // bind (above) newly reaches this code on single-approver gates, where it would return
   // `{countAs}` WITHOUT consulting the ACL — and because `recordQuorumVote` returns null for
   // a non-quorum gate (`:603`), the RFC 0093 §D.2 `approval.overridden` event and its
   // audit-sink row are never written. That is an ACL bypass with NO audit trail: a new
   // defect shipped inside the fix for the old one. Gating on `requiredApprovals > 1` keeps
-  // override semantics exactly as they were and leaves the non-quorum path to the ACL check.
-  if (requiredApprovals > 1 && isOverride && overrideScopes.length > 0) {
-    if (!overrideScopes.some((s) => (access.scopes as readonly string[]).includes(s))) {
+  // override semantics exactly as they were and leaves the non-quorum path to the ACL check
+  // (`gateOverrideScopes`, which the read side asks too).
+  if (isOverride && gateOverrideScopes(data).length > 0) {
+    if (!mayOverrideGate(data, await overrideScopesOf(tenantId, [reviewerRef, ...grantIds]))) {
       throw new OpenwopError('forbidden', 'Override requires one of the gate\'s override scopes.', 403, { interruptId: interrupt.interruptId });
     }
     // An override is the principal's OWN authority — it never rides a delegation.
@@ -1352,6 +1364,36 @@ async function holdsWorkspaceScope(req: Request, tenantId: string, scope: 'appro
   return (await listTenantMembers(tenantId)).length === 0;
 }
 
+/** The caller as every decide question sees them: the floor, their reviewer identity, and
+ *  a feature's run-scoped grant (ADR 0975 D1). */
+async function interruptDeciderOf(req: Request, tenantId: string): Promise<InterruptDecider> {
+  const reviewer = await reviewerOf(req);
+  return {
+    // ADR 1121 — the floor is the scope in the workspace AND in the run's client
+    // (`holdsDecideFloor`), so its client half is asked per run.
+    holdsRespond: await holdsWorkspaceScope(req, tenantId, 'approvals:respond'),
+    respondsOnRun: runClientFloor(req, tenantId, 'approvals:respond'),
+    // ADR 0778 D2 correction — a refinement or a cancellation is answered by what
+    // `runControlAnswerer` says, not by `approvals:respond`.
+    answersRun: runControlAnswerer(req, tenantId),
+    ...('subjectRef' in reviewer ? { reviewerRef: reviewer.subjectRef, grantIds: reviewer.decider.grantIds } : { capabilityToken: reviewer.capabilityToken }),
+    holdsRunGrant: async (run) => grantAllowedFor(req, 'approvals:respond') && holdsRunApprovalGrant(req, run),
+  };
+}
+
+/** The authority half of a `ReviewAuthCtx`, computed ONCE per request for every
+ *  read that shows an interrupt: who may decide it (ADR 0778 D8) and who may read what
+ *  it says (#4543). */
+export async function interruptReadCtx(req: Request, tenantId: string): Promise<InterruptReadCtx> {
+  return {
+    tenantId,
+    decider: await interruptDeciderOf(req, tenantId),
+    mayReadPayload: await runPayloadReader(req, tenantId),
+    mayAnswer: await holdsProtocolScope(req, 'approvals:respond'),
+    mayAnswerWithoutRespond: grantAllowedFor(req, 'approvals:respond'),
+  };
+}
+
 /**
  * ADR 0778 D2 correction (2026-12-23) — may this caller answer a refinement or a
  * cancellation on `run`? The answer steers the run, so it takes the scope
@@ -1453,8 +1495,9 @@ export async function requireInterruptDecider(req: Request, storage: Storage, in
   }
   if (await holdsDecideFloor(req, run)) return;
   // ADR 0975 D1 — a feature's run-scoped grant (e.g. a KickTodo operator on the
-  // Factory runs they started) decides without the tenant-wide scope.
-  if (await holdsRunApprovalGrant(req, run)) return;
+  // Factory runs they started) decides without the tenant-wide scope. The other
+  // refusals (no voter, not an approver) are `resolveAndResume`'s, with their own words.
+  if ((await decideStanding(interrupt, run, await interruptDeciderOf(req, run.tenantId))) !== 'no-scope') return;
   throw new OpenwopError('forbidden_scope', 'Missing required scope: approvals:respond', 403, { requiredScope: 'approvals:respond' });
 }
 
@@ -2192,7 +2235,7 @@ export async function resolveAndResume(
   // (with `actedBy` preserving who really clicked). The ledger dedups on the
   // consumed identity, so a principal + delegate pair can never count twice.
   let voteIdentity: { countAs: string; actedBy?: string } | undefined;
-  if (reviewerRef) voteIdentity = await assertEligibleApprover(storage, interrupt, reviewerRef, resumeValue);
+  if (reviewerRef) voteIdentity = await assertEligibleApprover(storage, interrupt, reviewerRef, resumeValue, decider?.grantIds);
   else voteIdentity = await assertTokenQuorumVote(interrupt, resumeValue, reviewer?.capabilityToken === true, storage);
 
   // ADR 0942 D10.2 — no self-approval on an autonomy gate, on EVERY vote lane
@@ -2210,6 +2253,11 @@ export async function resolveAndResume(
     // A link proves no session, so the sole-admin exemption cannot be asked here.
     if (conflict === 'self') refuseSelfApproval('You requested this step, so this link cannot approve it. Someone else has to approve it. If you are the only person who can, sign in and approve it in the app.');
   }
+
+  // ADR 0787 D5 (2026-12-23) — a link closes a conversation gate without saying who
+  // holds it, so the run is not its actor's own from here (`runOwnerActor.ts`). After every
+  // check of who may answer, so a refused answer marks nothing; before the claim and the resume.
+  if (hostRun && interrupt.kind === 'conversation' && reviewer?.tokenPresented === true) await markClosedByOther(storage, hostRun);
 
   // Quorum-gate handling: accumulate votes (durable ledger) until threshold met.
   // Returns null when not a quorum gate (fall-through to normal resume).

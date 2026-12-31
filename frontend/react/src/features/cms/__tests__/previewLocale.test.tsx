@@ -17,7 +17,8 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, within, cleanup, fireEvent, waitFor } from '@testing-library/react';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import type { ReactNode } from 'react';
-import { resolvePreviewSection, resolvePreviewSections } from '../resolvePreviewLocale.js';
+import { resolvePreviewSection, resolvePreviewSections, servedOverlayTags } from '../resolvePreviewLocale.js';
+import { resolveSection, servedLocalizationTags } from '../../../../../../backend/typescript/src/host/i18n/resolveSection.js';
 import type { LanguageSettings, Page, Section } from '../cmsClient.js';
 
 vi.mock('../PublicPreviewFrame.js', () => ({
@@ -100,6 +101,16 @@ describe('resolvePreviewSection — the normative merge, mirrored', () => {
     const r = resolvePreviewSection(sec({ localizations: { pt: { heading: 'Olá' } } }), 'pt-BR', 'en');
     expect(r.data.heading).toBe('Olá');
     expect(r.fellBack).toBe(false);
+  });
+  // Sabotage: drop the script step, or the withheld filter, on either side.
+  it('says of every language what the server serves: exact, script, language, base', () => {
+    const words = { pt: { heading: 'pt' }, 'zh-Hant': { heading: 'zh-Hant' }, zh: { heading: 'zh' }, 'es-MX': { heading: 'es-MX' } };
+    const offered = ['pt-BR', 'zh-Hant-TW', 'zh-CN', 'es-MX', 'es', 'de'];
+    for (const l of offered) expect(resolvePreviewSection(sec({ localizations: words }), l, 'en').data, l).toEqual(resolveSection({ data: { heading: 'Base' }, localizations: words }, l, 'en'));
+    for (const withheld of [[], ['pt'], ['pt-BR'], ['zh-Hant'], ['zh-Hant-TW', 'es-MX']]) {
+      expect([...servedOverlayTags(words, offered, withheld, 'en')], withheld.join()).toEqual([...servedLocalizationTags(words, offered, withheld, 'en')]);
+    }
+    expect([...servedOverlayTags(words, offered, ['zh-Hant'], 'en')]).toEqual(['pt', 'zh', 'es-MX']);
   });
   it('no overlay → base, marked as fallen back (never throws, never invents)', () => {
     const r = resolvePreviewSection(sec({}), 'fr', 'en');

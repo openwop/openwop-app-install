@@ -54,6 +54,11 @@ services:
       OPENWOP_STORAGE_DSN: postgres://${POSTGRES_USER:-openwop}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-openwop}
       # Durable host surfaces (kv/table/cache/queue) over the same Postgres.
       OPENWOP_SURFACE_BACKEND: ${OPENWOP_SURFACE_BACKEND:-durable}
+      # `durable` has no adapter for these two, and the backend refuses to start on a
+      # backend it cannot wire. Blob becomes durable with `--profile blob` (s3, below).
+      OPENWOP_SURFACE_OBSERVABILITY: ${OPENWOP_SURFACE_OBSERVABILITY:-memory}
+      # Needed by OPENWOP_DEPLOY_POSTURE=auth without the blob profile (see README.md).
+      OPENWOP_ALLOW_INMEMORY_SURFACES: ${OPENWOP_ALLOW_INMEMORY_SURFACES:-}
       # ADR 1201 — with no backups this stack is the evaluation tier. Adding
       # docker-compose.backup.yml raises it to small-team. Compose is for
       # evaluation and small teams; production belongs on a managed Postgres.
@@ -71,7 +76,7 @@ services:
       OPENWOP_OIDC_AUDIENCE: ${OPENWOP_OIDC_AUDIENCE:-}
       OPENWOP_OIDC_JWKS_URL: ${OPENWOP_OIDC_JWKS_URL:-}
       # Optional S3-compatible blob (enabled by the `blob` profile + MinIO).
-      OPENWOP_SURFACE_BLOB: ${OPENWOP_SURFACE_BLOB:-}
+      OPENWOP_SURFACE_BLOB: ${OPENWOP_SURFACE_BLOB:-memory}
       OPENWOP_BLOB_S3_BUCKET: ${OPENWOP_BLOB_S3_BUCKET:-}
       OPENWOP_BLOB_S3_REGION: ${OPENWOP_BLOB_S3_REGION:-us-east-1}
       OPENWOP_BLOB_S3_ENDPOINT: ${OPENWOP_BLOB_S3_ENDPOINT:-}
@@ -102,6 +107,7 @@ services:
         VITE_BRAND_MARK_SUB: ${VITE_BRAND_MARK_SUB:-}
         VITE_BRAND_TAGLINE: ${VITE_BRAND_TAGLINE:-}
         VITE_BRAND_FOOTER_TEXT: ${VITE_BRAND_FOOTER_TEXT:-}
+        VITE_BRAND_APP_FOOTER_TEXT: ${VITE_BRAND_APP_FOOTER_TEXT:-}
         VITE_BRAND_ASSISTANT_NAME: ${VITE_BRAND_ASSISTANT_NAME:-}
         VITE_BRAND_MARK_SRC: ${VITE_BRAND_MARK_SRC:-}
         VITE_BRAND_MARK_SRC_DARK: ${VITE_BRAND_MARK_SRC_DARK:-}

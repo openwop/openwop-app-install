@@ -73,6 +73,7 @@ import { createContact } from '../src/features/crm/contactsService.js';
 import { createStrategy } from '../src/features/strategy/strategyService.js';
 import type { Storage } from '../src/storage/storage.js';
 import { issueApiKey } from '../src/features/developer-keys/apiKeyService.js';
+import { registerRunApprovalGrant } from '../src/host/runApprovalGrant.js';
 import { classCoverage } from '../src/host/retentionClassConfirm.js';
 import { stateKey } from '../src/host/backfill/backfillRunner.js';
 import { EXPIRY_STAMP_CONVERSION_ID, runRetentionClassSweepOnce } from '../src/host/retentionClassSweep.js';
@@ -141,7 +142,7 @@ interface Res<T = unknown> { status: number; body: T }
 /** The error envelope (`{ error: <code>, message, details? }`). */
 interface ErrBody { error?: string; message?: string; details?: Record<string, unknown> }
 interface RunBody { status?: string }
-interface InterruptRow { interruptId: string; nodeId: string; token?: string }
+interface InterruptRow { interruptId: string; nodeId: string; kind?: string; token?: string; data?: unknown; resumeSchema?: unknown }
 interface InterruptList { interrupts?: InterruptRow[] }
 /** A bearer-carrying client with a cookie jar (the SPA shape: bearer + __session).
  *  Each call site names the body shape it reads. */
@@ -230,17 +231,17 @@ async function pollWaiting(c: Client, runId: string): Promise<string> {
 
 let wfSeq = 0;
 /** The owner stands up a one-gate run in the shared workspace. */
-async function gateRun(owner: Client, gate: { typeId: string; config: Record<string, unknown> }): Promise<{ runId: string; interruptId: string; token?: string }> {
+async function gateRun(owner: Client, gate: { typeId: string; config: Record<string, unknown> }, inputs: Record<string, unknown> = {}): Promise<{ runId: string; interruptId: string; token?: string; workflowId: string }> {
   const workflowId = `wf.adr0778.http.${Date.now()}.${++wfSeq}`;
   const made = await owner.post(`${H}/workflows`, { workflowId, nodes: [{ nodeId: 'gate', ...gate }], edges: [] });
   expect(made.status, JSON.stringify(made.body)).toBeLessThan(300);
-  const started = await owner.post<{ runId: string }>('/runs', { workflowId, inputs: {} });
+  const started = await owner.post<{ runId: string }>('/runs', { workflowId, inputs });
   expect(started.status, JSON.stringify(started.body)).toBe(201);
   const runId = started.body.runId;
   expect((await pollWaiting(owner, runId)).startsWith('waiting')).toBe(true);
   const ints = (await owner.get<InterruptList>(`${H}/runs/${bareRunId(runId)}/interrupts`)).body.interrupts ?? [];
   const it_ = ints.find((i) => i.nodeId === 'gate')!;
-  return { runId, interruptId: it_.interruptId, ...(it_.token ? { token: it_.token } : {}) };
+  return { runId, workflowId, interruptId: it_.interruptId, ...(it_.token ? { token: it_.token } : {}) };
 }
 
 const APPROVAL = { typeId: 'core.approvalGate', config: { prompt: 'Ship it?' } };
@@ -374,6 +375,147 @@ describe('ADR 0778 D10 correction — a typed review is answerable on the card',
     expect((await owner.get<FormReview>(`${H}/reviews/interrupt:${cancel}`)).body.answerForm).toEqual({ reason: 'Budget cut' });
     const ext = await typedRun(owner, 'external-event', { question: 'not a human ask' });
     expect((await owner.get<FormReview>(`${H}/reviews/interrupt:${ext}`)).body.answerForm).toBeUndefined();
+  });
+});
+
+describe('#4543 — what an interrupt asks is for the people who may act on it, the run\'s owner and admins', () => {
+  type Shown = Review & { kind: string; status: string; summary?: string };
+  const ASK = { title: 'Quarterly offer', prompt: 'secret-ask', summary: 'secret-ask', artifactId: 'secret-ask-artifact', options: [{ label: 'secret-ask', content: 'secret-ask' }], risk: { level: 'high', reasons: ['secret-ask'] } };
+  const gate = (more: Record<string, unknown> = {}) => ({ typeId: 'core.interrupt', config: { kind: 'approval', data: { ...ASK, actions: ['approve', 'reject'], ...more } } });
+  /** Another member of the workspace, and the canonical id a gate names them by. */
+  async function join(owner: Client, ws: string, role: string): Promise<{ c: Client; canonical: string }> {
+    const sub = `ask-${role}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const { c, canonical } = await oidcCaller(sub);
+    const add = await owner.post(`${H}/orgs/${encodeURIComponent(ws)}/members`, { displayName: role, subject: `oidc:${sub}`, roles: [role] });
+    expect(add.status, JSON.stringify(add.body)).toBe(201);
+    expect((await c.post(`${WS}/${encodeURIComponent(ws)}/switch`)).status).toBe(200);
+    return { c, canonical };
+  }
+  /** Everything `c` is shown of one interrupt: the run's list, the inbox, and the card alone. */
+  async function seen(c: Client, runId: string, interruptId: string): Promise<{ row: InterruptRow; item: Shown; card: Shown; text: string }> {
+    const row = ((await c.get<InterruptList>(`${H}/runs/${bareRunId(runId)}/interrupts`)).body.interrupts ?? []).find((i) => i.interruptId === interruptId);
+    const item = (await c.get<{ items: Shown[] }>(`${H}/reviews?status=pending`)).body.items.find((r) => r.interruptId === interruptId);
+    const card = (await c.get<Shown>(`${H}/reviews/interrupt:${interruptId}`)).body;
+    if (!row || !item) throw new Error('every member still sees that the step is waiting');
+    return { row, item, card, text: JSON.stringify([row, item, card]) };
+  }
+
+  it('an open gate: the owner and an Editor read it; a Viewer sees the kind, the title and that it waits', async () => {
+    const { ws, owner, viewer } = await sharedWorkspace('ask-open');
+    const { c: editor } = await join(owner, ws, 'editor');
+    const { runId, interruptId } = await gateRun(owner, gate());
+    for (const c of [owner, editor]) {
+      const full = await seen(c, runId, interruptId);
+      expect(full.row.data).toMatchObject({ prompt: 'secret-ask' });
+      expect(full.row.token).toBeTruthy();
+      expect(JSON.stringify(full.item)).toContain('secret-ask');
+      expect(JSON.stringify(full.card)).toContain('secret-ask');
+    }
+    const v = await seen(viewer, runId, interruptId);
+    expect(v.text).not.toContain('secret-ask');
+    expect(v.row).toMatchObject({ kind: 'approval', nodeId: 'gate', data: { title: 'Quarterly offer' } });
+    for (const r of [v.item, v.card]) expect(r).toMatchObject({ kind: 'approval', status: 'pending', summary: 'Quarterly offer', canDecide: false });
+  });
+
+  it('a gate that names its approvers: an Editor it does not name is not shown it, nor handed its token', async () => {
+    const { ws, owner } = await sharedWorkspace('ask-acl');
+    const { c: named, canonical } = await join(owner, ws, 'editor');
+    const { c: other } = await join(owner, ws, 'editor');
+    const { runId, interruptId } = await gateRun(owner, gate({ approverRefs: [canonical] }));
+    expect((await seen(named, runId, interruptId)).row.data).toMatchObject({ prompt: 'secret-ask' });
+    const o = await seen(other, runId, interruptId);
+    expect(o.text).not.toContain('secret-ask');
+    expect(o.row.token, 'the token opens the same data').toBeUndefined();
+  });
+
+  it('the owner of the run reads what it asks even where they may not decide it', async () => {
+    const { ws, owner } = await sharedWorkspace('ask-own');
+    const { c: starter } = await join(owner, ws, 'editor');
+    const { canonical } = await join(owner, ws, 'editor');
+    const { runId, interruptId } = await gateRun(starter, gate({ approverRefs: [canonical] }));
+    const mine = await seen(starter, runId, interruptId);
+    expect(mine.item.canDecide).toBe(false);
+    expect(mine.row.data).toMatchObject({ prompt: 'secret-ask' });
+    expect(JSON.stringify(mine.card)).toContain('secret-ask');
+  });
+
+  it('a key that may only read runs is not shown a question it cannot answer', async () => {
+    const { ws, owner, viewer } = await sharedWorkspace('ask-key');
+    const { runId, interruptId } = await gateRun(owner, { typeId: 'core.interrupt', config: { kind: 'clarification', data: { question: 'secret-ask' } } });
+    expect((await seen(viewer, runId, interruptId)).text, 'any member may answer a question').toContain('secret-ask');
+    const createdBy = (await listMembers(ws, ws)).find((m) => m.roles.includes('viewer'))!.subject!;
+    const { token } = await issueApiKey({ tenantId: ws, name: 'ask-read-only', createdBy, scopes: ['runs:read'] });
+    expect((await seen(client(token), runId, interruptId)).text).not.toContain('secret-ask');
+  });
+
+  it('whoever may override a gate reads it, though they are not told they can approve it', async () => {
+    const { ws, owner, viewer } = await sharedWorkspace('ask-override');
+    const { canonical } = await join(owner, ws, 'editor');
+    const { c: overrider } = await join(owner, ws, 'editor');
+    // `runs:cancel` is an Editor's scope and not a Viewer's.
+    const { runId, interruptId } = await gateRun(owner, gate({ approverRefs: [canonical], requiredApprovals: 2, overrideScopes: ['runs:cancel'] }));
+    const o = await seen(overrider, runId, interruptId);
+    expect(o.row.data).toMatchObject({ prompt: 'secret-ask' });
+    expect(o.item.canDecide).toBe(false);
+    expect((await seen(viewer, runId, interruptId)).text).not.toContain('secret-ask');
+    // The route agrees: their member row is keyed by their `oidc:` id and they present
+    // their `user:` id, and the override is still theirs (it was refused 403 before).
+    const cast = await overrider.post(`/runs/${runId}/interrupts/gate`, { resumeValue: { action: 'accept', override: true, reason: 'adr0778 override' } });
+    expect(cast.status, JSON.stringify(cast.body)).toBeLessThan(300);
+  });
+
+  it('a run grant admits its holder to the gate it lets them decide', async () => {
+    const { owner, viewer } = await sharedWorkspace('ask-grant');
+    const { runId, interruptId, workflowId } = await gateRun(owner, gate());
+    expect((await seen(viewer, runId, interruptId)).text).not.toContain('secret-ask');
+    registerRunApprovalGrant([workflowId], 'adr0778-ask-grant', async () => true);
+    const v = await seen(viewer, runId, interruptId);
+    expect(v.row.data).toMatchObject({ prompt: 'secret-ask' });
+    expect(v.item.canDecide).toBe(true);
+    const decided = await viewer.post(`/runs/${runId}/interrupts/gate`, { resumeValue: { action: 'approve' } });
+    expect(decided.status, JSON.stringify(decided.body)).toBe(200);
+  });
+
+  it('a workspace env key is told it can decide an open quorum gate, which it can by naming a voter', async () => {
+    const before = process.env.OPENWOP_API_KEYS;
+    process.env.OPENWOP_API_KEYS = 'adr0778-env-key-0123456789:adr0778-env';
+    try {
+      const key = client('adr0778-env-key-0123456789');
+      const { runId, interruptId } = await gateRun(key, gate({ requiredApprovals: 2 }));
+      const k = await seen(key, runId, interruptId);
+      expect(k.item.canDecide).toBe(true);
+      expect(k.card.canDecide).toBe(true);
+    } finally {
+      if (before === undefined) delete process.env.OPENWOP_API_KEYS; else process.env.OPENWOP_API_KEYS = before;
+    }
+  });
+
+  it('the preview saved for a gate opens for the same people, before and after the decision', async () => {
+    const { ws, owner, viewer } = await sharedWorkspace('ask-preview');
+    const { c: editor } = await join(owner, ws, 'editor');
+    // The preview is the gate's upstream output (ADR 0083): for a first node, the run's
+    // inputs. The draft under review carries the secret, as a real one would.
+    const { runId, interruptId } = await gateRun(owner, gate(), { draft: 'secret-ask' });
+    const { artifactId, revisionId } = (await seen(owner, runId, interruptId)).row.data as { artifactId: string; revisionId: string };
+    const base = `${H}/artifacts/${encodeURIComponent(artifactId)}`;
+    const opens = async (c: Client): Promise<{ codes: number[]; listed: number; text: string }> => {
+      const reads = [await c.get(base), await c.get(`${base}/revisions`), await c.get(`${base}/revisions/${encodeURIComponent(revisionId)}`)];
+      const list = await c.get<{ artifacts: unknown[] }>(`${H}/artifacts?runId=${encodeURIComponent(bareRunId(runId))}`);
+      return { codes: reads.map((r) => r.status), listed: list.body.artifacts.length, text: JSON.stringify([reads, list]) };
+    };
+    const check = async (): Promise<void> => {
+      for (const c of [owner, editor]) {
+        const full = await opens(c);
+        expect(full).toMatchObject({ codes: [200, 200, 200], listed: 1 });
+        expect(full.text).toContain('secret-ask');
+      }
+      const v = await opens(viewer);
+      expect(v).toMatchObject({ codes: [404, 404, 404], listed: 0 });
+      expect(v.text).not.toContain('secret-ask');
+    };
+    await check();
+    expect((await owner.post(`/runs/${runId}/interrupts/gate`, { resumeValue: { action: 'approve' } })).status).toBe(200);
+    await check();
   });
 });
 

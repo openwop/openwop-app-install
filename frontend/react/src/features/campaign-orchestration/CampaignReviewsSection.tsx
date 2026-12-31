@@ -20,7 +20,16 @@ import { listReviews, type ReviewRequest } from '../../chat/reviews/reviewClient
 import { ReviewCard } from '../../chat/reviews/ReviewCard.js';
 import { useReviewStatusStore } from '../../chat/reviews/reviewStatusStore.js';
 
-export function CampaignReviewsSection({ campaignId, onDecided }: { campaignId: string; onDecided?: () => void }): JSX.Element {
+/** ADR-1307 D1 — the threads a reviewer can open from here: the campaign, and each channel. */
+export interface ReviewThreads { orgId: string; channels: readonly string[] }
+const threadPath = (orgId: string, resourceType: 'campaign-orchestration.campaign' | 'campaign-orchestration.channel', resourceId: string): string =>
+  `/comments?${new URLSearchParams({ orgId, resourceType, resourceId }).toString()}`;
+
+export function CampaignReviewsSection({ campaignId, onDecided, threads }: {
+  campaignId: string; onDecided?: () => void;
+  /** Passed on the Review step while Comments is on. */
+  threads?: ReviewThreads | undefined;
+}): JSX.Element {
   const { t } = useTranslation('campaign-orchestration');
   const { t: tc } = useTranslation('common');
   const [reviews, setReviews] = useState<ReviewRequest[] | null>(null);
@@ -67,6 +76,15 @@ export function CampaignReviewsSection({ campaignId, onDecided }: { campaignId: 
           ))}
         </div>
       )}
+      {threads ? (
+        <p className="u-fs-13 u-flex u-wrap u-gap-2" data-testid="review-threads">
+          <span id="campaign-review-threads" className="muted">{t('reviewsCommentsOn')}</span>
+          <Link id="campaign-review-thread-all" aria-labelledby="campaign-review-threads campaign-review-thread-all" to={threadPath(threads.orgId, 'campaign-orchestration.campaign', campaignId)}>{t('reviewsCommentsCampaign')}</Link>
+          {threads.channels.map((c) => (
+            <Link key={c} id={`campaign-review-thread-${c}`} aria-labelledby={`campaign-review-threads campaign-review-thread-${c}`} to={threadPath(threads.orgId, 'campaign-orchestration.channel', `${campaignId}#${c}`)}>{t(`channel_${c}`, { defaultValue: c })}</Link>
+          ))}
+        </p>
+      ) : null}
     </section>
   );
 }

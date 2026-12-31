@@ -16,6 +16,7 @@
  */
 import type { Page } from './cmsClient.js';
 import type { PageSeo } from '../publishing/publishingClient.js';
+import { fieldAt } from './cmsSectionFields.js';
 import { listPrefixed, prefixedSpec, readRaw, removeRaw, STORAGE_PREFIXES, writeRaw, type StorageKeySpec } from '../../platform/storage.js';
 import type { StorageSubjectState } from '../../platform/useStorageSubject.js';
 
@@ -104,4 +105,34 @@ export function readUnsavedCopy(who: string | null, orgId: string, pageId: strin
 
 export function dropUnsavedCopy(who: string | null, orgId: string, pageId: string): void {
   if (who) removeRaw(keyOf(who, orgId, pageId));
+}
+
+/** The page as it read with the kept changes in it. */
+export function withKeptCopy(page: Page, copy: UnsavedCopy): Page {
+  const next: Page = { ...page, ...copy.content };
+  for (const k of ['tags', 'kind', 'category', 'authorId', 'siteNav'] as const) if (!(k in copy.content)) delete next[k];
+  return next;
+}
+
+const SETTING_KINDS: ReadonlySet<string> = new Set(['enum', 'ref', 'image', 'currency', 'devices']);
+
+/** The kept changes as plain text, for somebody who has nowhere to save them: every text that is
+ *  not on the page now, then the address, tags and search texts that were changed. The section's
+ *  own list of fields says which are settings; a field it does not know is copied. */
+export function keptWords(copy: UnsavedCopy, page: Page): string {
+  const texts = (type: string, value: unknown, path = ''): string[] => {
+    if (typeof value === 'string') return value.trim() && !SETTING_KINDS.has(fieldAt(type, path)?.kind ?? '') ? [value] : [];
+    return value && typeof value === 'object' ? Object.entries(value).flatMap(([k, v]) => texts(type, v, path ? `${path}/${k}` : k)) : [];
+  };
+  // What a person writes: the words and their translations, not who or what drafted them and when.
+  const written = (sections: Page['sections']): string[] => sections.flatMap((s) => [s.data, ...Object.values(s.localizations ?? {})].flatMap((d) => texts(s.type, d)));
+  const shown = new Set([page.title, ...written(page.sections)]);
+  const { content, seo, seoBase } = copy;
+  const settings = [
+    ...(content.slug !== page.slug ? [content.slug] : []),
+    ...(content.tags ?? []).filter((x) => !(page.tags ?? []).includes(x)),
+    ...(content.category && content.category !== page.category ? [content.category] : []),
+    ...(['metaTitle', 'metaDescription', 'ogTitle', 'ogDescription', 'canonicalUrl'] as const).flatMap((k) => (seo?.[k] && seo[k] !== seoBase?.[k] ? [seo[k]] : [])),
+  ];
+  return [...new Set([...[content.title, ...written(content.sections)].filter((x) => !shown.has(x)), ...settings])].join('\n\n');
 }

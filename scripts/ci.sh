@@ -1461,7 +1461,8 @@ frontend_after_backend_red() {
   local log rc=0
   log="$(mktemp "${TMPDIR:-/tmp}/owp-ci-fe-after-be-red.XXXXXX")"
   ( cd "$ROOT/frontend/react" && node node_modules/vitest/vitest.mjs run ) >"$log" 2>&1 || rc=$?
-  grep -E '^ FAIL |Test Files|Tests  ' "$log" | sort -u | head -40 || true
+  # Colour codes come before FAIL on some machines; without them stripped the red has no name.
+  sed $'s/\x1b\\[[0-9;]*m//g' "$log" | grep -E '^ *FAIL |Unhandled |Test Files|Tests  ' | sort -u | head -40 || true
   if [ "$rc" -eq 0 ]; then
     echo "frontend vitest (after the backend red): PASSED. Only the backend failures above need fixing. Log: $log"
   else

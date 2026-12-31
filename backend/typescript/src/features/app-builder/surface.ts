@@ -32,6 +32,13 @@ export function buildAppBuilderSurface(scope: BundleScope): FeatureSurface {
     const who = await behind();
     return who ? { subject: who.subject } : { orgSystemLane: 'system:run-without-person' };
   };
+  /** The design, or null: missing, not this run's to open, or private to one person while
+   *  this run acts for nobody itself (a sub-workflow, a board card). `ctx.canvas` refuses
+   *  that last one too: the person behind a run only narrows what it opens. */
+  const load = async (canvasId: string) => {
+    const canvas = await getCanvasForCaller(tenantId, canvasId, await caller());
+    return canvas?.ownerSubject?.kind === 'user' && !scope.actingUserId ? null : canvas;
+  };
   return {
     // export({ target, canvasId? , app? }) → { assetToken, serveUrl, fileName, fileCount, sizeBytes, warnings }
     export: async (args) => {
@@ -59,8 +66,18 @@ export function buildAppBuilderSurface(scope: BundleScope): FeatureSurface {
       if (!state) {
         const canvasId = optStr(args.canvasId);
         if (!canvasId) throw new OpenwopError('invalid_request', 'export needs `app` (inline model) or `canvasId`.', 400);
-        const canvas = await getCanvasForCaller(tenantId, canvasId, await caller());
+        const canvas = await load(canvasId);
         if (!canvas) throw new OpenwopError('not_found', `canvas '${canvasId}' not found`, 404);
+        // Not even for its owner: the export is a link that opens for anyone who has it,
+        // and a run keeps its outputs where other people can read them.
+        if (canvas.ownerSubject?.kind === 'user') {
+          throw new OpenwopError(
+            'forbidden',
+            'This canvas is private to one person, so a workflow cannot export it: the download link would stay in the run, where other people can see it. Export it from the canvas itself, or share it with a project first.',
+            403,
+            { canvasId, reason: 'private_canvas_export_in_run' },
+          );
+        }
         state = canvas.state;
         owner = mediaOwnerOf(tenantId, canvas);
       }
@@ -101,7 +118,7 @@ export function buildAppBuilderSurface(scope: BundleScope): FeatureSurface {
     // node's tenant-scoped read (the version is the CAS basis).
     getDesign: async (args) => {
       const canvasId = str(args.canvasId);
-      const canvas = await getCanvasForCaller(tenantId, canvasId, await caller());
+      const canvas = await load(canvasId);
       if (!canvas || canvas.canvasTypeId !== 'canvas.app-builder') {
         throw new OpenwopError('not_found', `canvas '${canvasId}' not found`, 404);
       }
@@ -125,7 +142,7 @@ export function buildAppBuilderSurface(scope: BundleScope): FeatureSurface {
       if (v.errors.length) {
         throw new OpenwopError('validation_error', `repaired app is invalid: ${v.errors[0]!.message}`, 422, { errors: v.errors.slice(0, 10) });
       }
-      const existing = await getCanvasForCaller(tenantId, canvasId, await caller());
+      const existing = await load(canvasId);
       if (!existing || existing.canvasTypeId !== 'canvas.app-builder') {
         throw new OpenwopError('not_found', `canvas '${canvasId}' not found`, 404);
       }

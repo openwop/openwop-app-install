@@ -172,6 +172,9 @@ describe('product discovery — no organization, no write (ORG-HON-2)', () => {
     // org-state card replaces it, "the first form" is the SEARCH form, and
     // submitting that fired `search('')` — a different org-less call, counted
     // against the assertion for this one.
+    // The form opens from a button (issue 5921), which is gone with it.
+    const open = screen.queryAllByRole('button', { name: 'Add collection' })[0];
+    if (open) fireEvent.click(open);
     const name = screen.queryByLabelText(/Collection name/);
     if (!name) return;
     fireEvent.change(name, { target: { value: 'Summer picks' } });

@@ -108,6 +108,14 @@ Deliver the Messaging Gateway as three additive extensions:
 > Tests: `messaging-gateway-resume.test.ts`, `adr1009-approval-trust.test.ts`
 > § "ADR 0175 Phase 3".
 
+> **CORRECTED 2026-12-25 — channel reply credentials stay with the host.** A provider's
+> delivery can carry a credential for answering as the app. It is dropped before the
+> delivery becomes a run's input or the answer to a question (`channelReplySecrets.ts`),
+> and it is not kept anywhere: every reply goes out over the connection's own credential.
+> Links to files a sender attached stay, because a workflow may need the file.
+>
+> Tests: `connections-feature.test.ts`.
+
 ## /prd five-architect compatibility pass
 
 | Architect | Verdict |

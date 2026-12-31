@@ -58,6 +58,16 @@ describe('GEN-02 — a draft page keeps its generated search description', () =>
     expect(seo?.metaTitle).toBeUndefined();
   });
 
+  // ADR 1377 item 27. Sabotage: hold the run's draft to the limits; leave `longTexts` out.
+  it('a run\'s page with one long alt text is stored whole, and the result names it', async () => {
+    const t = tenant();
+    const alt = 'a'.repeat(207);
+    const made = await make(t, { pageId: 'page:long', sections: [...SECTIONS, { type: 'image', data: { token: 'tok-1', alt } }] });
+    expect(made).toMatchObject({ status: 'draft', longTexts: [{ field: 'alt', length: 207, max: 200 }] });
+    expect((await cmsService.getPage(t, ORG, 'page:long'))?.sections[1]?.data.alt).toBe(alt);
+    expect(await make(t, { pageId: 'page:short' })).not.toHaveProperty('longTexts');
+  });
+
   it('2. it only fills an empty slot: a replay keeps the first value; a person\'s settings are never replaced', async () => {
     const t = tenant();
     await make(t, { pageId: 'page:two', metaDescription: 'First description.' });

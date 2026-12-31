@@ -28,7 +28,7 @@ import { computeOrderPromotions, commitOrderPromotionHolds, releaseOrderPromotio
 import { fireProductDeleted } from './productLifecycleSeam.js';
 import { accrueCommission, reverseCommission, __resetAffiliates } from './affiliate.js';
 import { getContact } from '../crm/contactsService.js';
-import { createActivity, createDeal, makeLinkValidators } from '../crm/crmEntitiesService.js';
+import { createActivity, createDeal, makeLinkValidators, orderDealId } from '../crm/crmEntitiesService.js';
 import { sendTransactional } from '../../host/transactionalEmail.js';
 import { ORDER_CONFIRMED_KIND, type OrderConfirmedData } from './transactionalTemplates.js';
 import { getStripePaymentIntent, createStripeRefund, toStripeMinorUnits, fromStripeMinorUnits } from '../../host/stripe/stripeApi.js';
@@ -2148,7 +2148,7 @@ export async function markAsPaid(
           ...(policy.commerce.dealOnPaidPipelineId ? { pipelineId: policy.commerce.dealOnPaidPipelineId } : {}),
           ...(policy.commerce.dealOnPaidStageId ? { stageId: policy.commerce.dealOnPaidStageId } : {}),
           createdBy: 'system:commerce', actor: 'system:commerce',
-          dealId: `deal:commerce-order-${next.orderId.replace(/^ord:/, '')}`,
+          dealId: orderDealId(next.orderId), // the ONE spelling: campaign revenue tells order deals by it (ADR 1296 D3)
           ...makeLinkValidators(next.tenantId, next.orgId),
         });
       }

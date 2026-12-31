@@ -13,6 +13,8 @@
  *  D8  host events for an org-visible target, none for a restricted one.
  *  D9  model-facing prose names every resource type (generated or pinned).
  *  D10 erasure strips a subject from other rows' mentions.
+ *  ADR-1307 D1 — campaigns, their channels, email templates and funnels take comments
+ *      through their owner's org check and toggle, and pins on the current version only.
  *  D11 a feature's registered type: its rule decides who reads and who is told, its toggle
  *      gates it, and the chat tools name it. Red when `resolveCommentTarget` stops asking
  *      the owner's toggle, or a registered type may take a name outside its feature.
@@ -22,7 +24,8 @@
  * the thread; a re-resolve re-stamps; an edit re-notifies existing mentions; a
  * restricted target emits host events; an archived channel accepts a comment or an
  * edit; erasure leaves the subject in mentions or resolvedBy; editedAt or
- * resolvedBy stops being stamped.
+ * resolvedBy stops being stamped; `email.template` resolves another client's template; a
+ * channel pin is accepted on a run that is not the campaign's current draft.
  */
 
 import http from 'node:http';
@@ -42,11 +45,21 @@ import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
 import { getNotificationEmitter } from '../src/notifications/emitter.js';
 import type { NotificationRecord } from '../src/types.js';
-import { RESOURCE_TYPES, __targetFeatureIds, registerCanvasComments, registerCommentTarget, __resetCommentTargets, deleteSubjectComments, getComment, type Comment } from '../src/features/comments/commentsService.js';
+import { RESOURCE_TYPES, commentableTypes, __targetFeatureIds, registerCanvasComments, registerCommentTarget, __resetCommentTargets, deleteSubjectComments, getComment, type Comment } from '../src/features/comments/commentsService.js';
 import { exportCommentsData } from '../src/features/comments/dataExport.js';
 import { createCanvasForTenant, deleteCanvasForTenant } from '../src/host/canvasSurface.js';
 import { registerCommentsAgentTools, COMMENTS_LIST_TOOL_ID, COMMENTS_POST_TOOL_ID } from '../src/features/comments/agentTools.js';
 import { builtinAgentTool } from '../src/host/agentToolProvider.js';
+import { createTemplate, updateTemplate } from '../src/features/email/emailService.js';
+import { createFunnel } from '../src/features/funnels/funnelsService.js';
+import { __putCampaignRow } from '../src/features/campaign-orchestration/campaignService.js';
+import { registerCampaignCommentTargets } from '../src/features/campaign-orchestration/commentTargets.js';
+import { registerEmailCommentTarget } from '../src/features/email/commentTarget.js';
+import { registerFunnelCommentTarget } from '../src/features/funnels/commentTarget.js';
+import { stampCampaignRun } from '../src/features/campaign-orchestration/campaignRunTag.js';
+import type { MarketingCampaign } from '../src/features/campaign-orchestration/types.js';
+import { insertRunWithStartContext } from '../src/host/runInsert.js';
+import { hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { createAsset } from '../src/features/media/mediaService.js';
 import { addProjectMember, createProject, setProjectVisibility } from '../src/features/projects/projectsService.js';
 import { invalidatePrivateProjects } from '../src/host/runProjectAccess.js';
@@ -258,6 +271,10 @@ describe('D9 — model-facing prose names every resource type', () => {
       expect(prompt, `prompt omits ${type}`).toContain(type);
       for (const t of tools) expect(t.def.description, `${t.def.name} omits ${type}`).toContain(type);
     }
+    // The workflow node's description lists them too; `media_asset` was missing from it.
+    const pack = JSON.parse(readFileSync(join(__dirname, '../../../packs/feature.comments.nodes/pack.json'), 'utf8')) as { nodes: Array<{ typeId: string; description: string }> };
+    const post = pack.nodes.find((x) => x.typeId === 'feature.comments.nodes.post');
+    for (const type of RESOURCE_TYPES) expect(post?.description, `the post node omits ${type}`).toContain(type);
   });
 });
 
@@ -389,5 +406,119 @@ describe('CM2CD-6 — the witnesses /grade-code found missing', () => {
     expect(edit.body).toMatchObject({ error: 'conflict', message: ARCHIVED });
     const read = await owner.get<{ comments: Comment[] }>(`${base}?resourceType=chat_message&resourceId=${encodeURIComponent(resourceId)}`);
     expect(read.body.comments.map((x) => x.body)).toEqual(['before']);
+  });
+});
+
+describe('ADR-1307 D1 — comments on a campaign, its channels, an email template and a funnel', () => {
+  const FEATURES = ['email', 'funnels', 'campaign-orchestration'];
+  const setAll = async (status: 'on' | 'off'): Promise<void> => {
+    for (const id of FEATURES) {
+      const d = getToggleDefault(id);
+      if (!d) throw new Error(`no toggle ${id}`);
+      await saveConfig({ ...d, status }, 'test');
+    }
+  };
+  beforeAll(async () => {
+    await setAll('on');
+    // As the three features do at boot; the D11 cases above clear every registered type.
+    registerEmailCommentTarget();
+    registerFunnelCommentTarget();
+    registerCampaignCommentTargets();
+  });
+
+  it('the Comments page and the reviewer prompt name exactly the types the features register', () => {
+    const registered = commentableTypes().slice(RESOURCE_TYPES.length);
+    expect(registered).toHaveLength(4);
+    const client = readFileSync(join(__dirname, '../../../frontend/react/src/features/comments/commentsClient.ts'), 'utf8');
+    const list = /export const FEATURE_RESOURCE_TYPES: readonly FeatureResourceType\[\] = \[([^\]]*)\]/.exec(client);
+    expect(list, 'FEATURE_RESOURCE_TYPES not found in commentsClient.ts').toBeTruthy();
+    expect([...list![1]!.matchAll(/'([a-z._-]+)'/g)].map((x) => x[1]!).sort()).toEqual([...registered].sort());
+    const prompt = readFileSync(join(__dirname, '../../../packs/vendor.openwop-app.comments.agents/prompts/comments-reviewer.md'), 'utf8');
+    for (const type of registered) expect(prompt, `prompt omits ${type}`).toContain(type);
+  });
+
+  /** A run of `c`'s email channel whose draft step completed with one draft. */
+  async function draftRun(c: MarketingCampaign): Promise<string> {
+    const at = new Date().toISOString();
+    const runId = `r-1307-${n++}`;
+    await insertRunWithStartContext(hostExtStorage(), {
+      runId, workflowId: 'campaign-studio.channel.email-sequence', tenantId: c.tenantId, status: 'running', inputs: {},
+      metadata: { campaignOrchestration: stampCampaignRun(c, { role: 'stage' }) }, configurable: {}, createdAt: at, updatedAt: at,
+    }, { admission: { plan: 'exempt:test-fixture' } });
+    await hostExtStorage().appendEvent({ eventId: `e-${runId}`, runId, type: 'node.completed', nodeId: 'generate', payload: { outputs: { draft: { emails: [{ subject: 'Hi' }] } } }, timestamp: at });
+    return runId;
+  }
+
+  /** One owner with two clients (orgs), and one of each item in the first. */
+  async function twoClients() {
+    const w = await workspace(0);
+    const other = await w.owner.post<{ orgId: string }>('/host/openwop-app/orgs', { name: 'Other client' });
+    expect(other.status).toBe(201);
+    const at = new Date().toISOString();
+    const campaign: MarketingCampaign = {
+      id: `cmp-1307-${n++}`, tenantId: w.tenantId, orgId: w.orgId, briefId: `brief-1307-${n}`, name: 'Spring', objective: 'x',
+      personaIds: [], channels: ['email_sequence'], status: 'draft', version: 1, createdBy: w.ownerUserId, createdAt: at, updatedAt: at,
+    };
+    const runId = await draftRun(campaign);
+    await __putCampaignRow({ ...campaign, channelState: { email_sequence: { runId, state: 'awaiting-review', at } } });
+    const template = await createTemplate({ tenantId: w.tenantId, orgId: w.orgId, name: 'Welcome', subject: 'Hi', body: 'Hello', createdBy: w.ownerUserId });
+    const funnel = await createFunnel({ tenantId: w.tenantId, orgId: w.orgId, createdBy: w.ownerUserId, name: 'Launch', steps: [{ kind: 'landing', pageId: w.pageId }] });
+    const targets: Array<[string, string]> = [
+      ['campaign-orchestration.campaign', campaign.id], ['campaign-orchestration.channel', `${campaign.id}#email_sequence`], ['email.template', template.templateId], ['funnels.funnel', funnel.funnelId],
+    ];
+    return { ...w, campaign, runId, template, targets, otherBase: `/host/openwop-app/comments/orgs/${other.body.orgId}/comments` };
+  }
+
+  it('each takes a thread in its own client, and is a 404 from another client and with its feature off', async () => {
+    const { owner, base, otherBase, targets, campaign } = await twoClients();
+    const read = (b: string, t: string, id: string) => owner.get<{ comments: Comment[] }>(`${b}?${new URLSearchParams({ resourceType: t, resourceId: id }).toString()}`);
+    for (const [resourceType, resourceId] of targets) {
+      const made = await owner.post<Posted>(base, { resourceType, resourceId, body: 'Shorten this' });
+      expect({ resourceType, status: made.status }).toEqual({ resourceType, status: 201 });
+      expect((await read(base, resourceType, resourceId)).body.comments).toHaveLength(1);
+      // The same person, a member of both clients: the item is not the other client's.
+      expect({ resourceType, status: (await read(otherBase, resourceType, resourceId)).status }).toEqual({ resourceType, status: 404 });
+      expect({ resourceType, status: (await owner.post<ErrBody>(otherBase, { resourceType, resourceId, body: 'x' })).status }).toEqual({ resourceType, status: 404 });
+    }
+    // A channel the campaign never had, and an id with no channel.
+    for (const id of [`${campaign.id}#social_posts`, campaign.id, `${campaign.id}#email_sequence#x`]) {
+      expect({ id, status: (await read(base, 'campaign-orchestration.channel', id)).status }).toEqual({ id, status: 404 });
+    }
+    await setAll('off');
+    try {
+      for (const [t, id] of targets) expect({ t, status: (await read(base, t, id)).status }).toEqual({ t, status: 404 });
+    } finally { await setAll('on'); }
+  });
+
+  it('a template pin names the subject or body of the current version', async () => {
+    const { owner, base, template, tenantId, orgId } = await twoClients();
+    const pin = (subjectVersion: string, target: Record<string, unknown>) =>
+      owner.post<Posted & ErrBody>(base, { resourceType: 'email.template', resourceId: template.templateId, body: 'pin', anchor: { subjectVersion, target } });
+    expect((await pin('1', { kind: 'element', sectionId: 'subject' })).status).toBe(201);
+    expect((await pin('1', { kind: 'element', sectionId: 'footer' })).body.details?.reason).toBe('unknown_section');
+    expect((await pin('1', { kind: 'point', x: 0.5, y: 0.5 })).body.details?.reason).toBe('kind_not_allowed');
+    await updateTemplate(tenantId, orgId, template.templateId, { body: 'Hello again' });
+    expect((await pin('1', { kind: 'element', sectionId: 'body' })).body.details?.reason).toBe('stale_subject_version');
+    expect((await pin('2', { kind: 'element', sectionId: 'body' })).status).toBe(201);
+  });
+
+  it('a channel pin names a field of the current draft; a redraft leaves the old pin on the earlier one', async () => {
+    const { owner, base, campaign, runId } = await twoClients();
+    const resourceId = `${campaign.id}#email_sequence`;
+    const pin = (subjectVersion: string, sectionId = 'emails') =>
+      owner.post<Posted & ErrBody>(base, { resourceType: 'campaign-orchestration.channel', resourceId, body: 'pin', anchor: { subjectVersion, target: { kind: 'element', sectionId } } });
+    const first = await pin(runId);
+    expect(first.status).toBe(201);
+    expect((await pin(runId, 'constructor')).body.details?.reason).toBe('unknown_section');
+    const next = await draftRun(campaign);
+    const at = new Date().toISOString();
+    await __putCampaignRow({ ...campaign, channelState: { email_sequence: { runId: next, state: 'drafting', at } } });
+    expect((await pin(runId)).body.details?.reason).toBe('stale_subject_version');
+    expect((await pin(next)).status).toBe(201);
+    const thread = await owner.get<{ comments: Comment[] }>(`${base}?${new URLSearchParams({ resourceType: 'campaign-orchestration.channel', resourceId }).toString()}`);
+    expect(thread.body.comments.find((c) => c.commentId === first.body.commentId)?.anchor?.subjectVersion).toBe(runId);
+    // No draft yet: a comment is fine, a pin has nothing to point at.
+    await __putCampaignRow(campaign);
+    expect((await pin(next)).body.details?.reason).toBe('no_draft');
   });
 });

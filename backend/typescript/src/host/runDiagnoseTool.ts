@@ -14,12 +14,17 @@
  * free-text redaction even though event payloads are already
  * stripped-at-write (defense in depth on a model-facing surface).
  *
+ * What the run was given or produced follows the run-payload rule (#4543,
+ * `runPayloadAccess.ts`): its owner and the workspace's admins. Any other member
+ * still gets the failing step and the error's code and message, as the run page shows.
+ *
  * NOT in SCHEMA_READ_EXEMPT_TOOLS: the output is app-state, not schema text —
  * compaction is acceptable and the excerpts are size-capped here anyway.
  * docs/steward/LLM-EXCHANGE-AUDIT.md carries this tool's tracker row.
  */
 
 import type { Storage } from '../storage/storage.js';
+import { mayActingUserReadRunPayload, withoutEventPayload } from './runPayloadAccess.js';
 import { registerFeatureAgentTool } from './agentToolProvider.js';
 import { toolEmpty, toolOk } from './agentToolKit.js';
 import { getRegisteredWorkflowAsync } from './workflowsRegistry.js';
@@ -85,6 +90,7 @@ export function registerRunDiagnoseTool(deps: { storage: Storage }): void {
         });
       }
 
+      const fullPayload = await mayActingUserReadRunPayload(scope, run);
       const meta = (run.metadata ?? {}) as Record<string, unknown>;
       const definition = await getRegisteredWorkflowAsync(run.workflowId);
 
@@ -107,7 +113,7 @@ export function registerRunDiagnoseTool(deps: { storage: Storage }): void {
       // was cut. An unbounded fan-in must never flood the model context.
       const latestByPredecessor = new Map<string, unknown>();
       for (const e of events) {
-        if (e.type === 'node.completed' && e.nodeId && predecessorIds.has(e.nodeId)) {
+        if (fullPayload && e.type === 'node.completed' && e.nodeId && predecessorIds.has(e.nodeId)) {
           latestByPredecessor.set(e.nodeId, (e.payload as { outputs?: unknown } | undefined)?.outputs);
         }
       }
@@ -127,9 +133,11 @@ export function registerRunDiagnoseTool(deps: { storage: Storage }): void {
         failedNode: failedNode
           ? { typeId: failedNode.typeId, name: (failedNode as { name?: string }).name ?? null, config: excerpt(failedNode.config ?? {}) }
           : null,
-        failedEvent: nodeFailed ? excerpt(nodeFailed.payload) : null,
+        failedEvent: nodeFailed ? excerpt((fullPayload ? nodeFailed : withoutEventPayload(nodeFailed)).payload) : null,
         predecessorOutputs,
         ...(predecessorsTruncated ? { predecessorsTruncated: true } : {}),
+        // Say it is withheld: an empty list alone would read as "the steps before it produced nothing".
+        ...(fullPayload ? {} : { payloadWithheld: true, note: 'Only the person who started this run, or a workspace admin, can see what its steps received and produced. Explain the failure from the failing step and the error.' }),
         provenance: {
           ...(typeof meta.definitionRevision === 'string' ? { definitionRevision: meta.definitionRevision } : {}),
           ...(meta.launch === 'draft' ? { launch: 'draft' } : {}),
@@ -140,7 +148,8 @@ export function registerRunDiagnoseTool(deps: { storage: Storage }): void {
           runDetail: `/runs/${encodeURIComponent(runId)}`,
           // ADR 0475 — one click to reproduce: opens the builder with this
           // run's real outputs pinned (execute-from-step from the failure).
-          debugInBuilder: `/builder/${encodeURIComponent(run.workflowId)}?debugRun=${encodeURIComponent(runId)}`,
+          // Offered only where the prefill would be allowed (the same rule guards it).
+          ...(fullPayload ? { debugInBuilder: `/builder/${encodeURIComponent(run.workflowId)}?debugRun=${encodeURIComponent(runId)}` } : {}),
         },
         startedAt: run.createdAt,
         completedAt: run.completedAt ?? null,

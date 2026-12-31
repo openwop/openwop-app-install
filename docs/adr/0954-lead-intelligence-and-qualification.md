@@ -1132,6 +1132,10 @@ never bound or graded unless a person or a workflow does it.
 - Notices link to `/crm/contacts/<contactId>?client=<orgId>`. The old link redirects there, so notices
   already sent keep working.
 
+  > **Correction (2026-12-24, P6 as built):** notices link to the lead queue,
+  > `/crm?tab=leads&client=<orgId>&lead=<contactId>`, and the old link redirects there. The contact page
+  > (#7315) did not exist when P6 was built. Moving the link there is a separate change.
+
 The model editor writes a new version and activates it as two steps. Before activation it shows how
 many current leads would change band, from `POST …/leads/models/preview`: evaluates at most 200 leads
 with the draft, writes nothing, and says when it is a sample.

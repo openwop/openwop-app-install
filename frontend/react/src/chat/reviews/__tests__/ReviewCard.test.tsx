@@ -21,6 +21,7 @@ vi.mock('../ReviewHandoff.js', () => ({ ReviewHandoff: () => null })); // own te
 import { render, screen, fireEvent, cleanup, waitFor, act } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { ReviewCard } from '../ReviewCard.js';
+import * as reviewClient from '../reviewClient.js';
 import { ReviewRequestError, type ReviewRequest } from '../reviewClient.js';
 import { confirm } from '../../../ui/confirm.js';
 import { useReviewStatusStore } from '../reviewStatusStore.js';
@@ -90,10 +91,67 @@ describe('ReviewCard', () => {
     expect(screen.getByText("the project's lead designer")).toBeTruthy();
     expect(screen.getByText(t('chat:reviewPartOf'))).toBeTruthy();
     expect(screen.getByText('intake-1')).toBeTruthy();
+    expect(screen.queryByText(t('chat:reviewAbout'))).toBeNull();
+    cleanup();
+    // ADR 1099 D13 — the item a client's message is about, with its page when it has one.
+    const about = { kind: 'acme.invoice', id: 'inv-1', label: 'Invoice 1', href: '/studio/inv-1' };
+    render(<MemoryRouter><ReviewCard review={{ ...collab, collabProposal: { ...collab.collabProposal!, about } }} onDecide={vi.fn()} /></MemoryRouter>);
+    expect(screen.getByText(t('chat:reviewAbout'))).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Invoice 1' }).getAttribute('href')).toBe('/studio/inv-1');
     cleanup();
     render(<ReviewCard review={base} onDecide={vi.fn()} />);
     expect(screen.queryByText(t('chat:reviewDecidedBy'))).toBeNull();
     expect(screen.queryByText(t('chat:reviewPartOf'))).toBeNull();
+  });
+
+  // ADR 1099 D13 — a member may change what a client's message is about while approving.
+  it('approves with the item the member chose, with none, or leaves the link alone', async () => {
+    const about = { kind: 'acme.due', id: 'due-1', label: 'Shower tile' };
+    const review: ReviewRequest = {
+      ...base, kind: 'collab-proposal', provenanceRefs: [],
+      collabProposal: { groupKey: 'messages:g', resourceKind: 'project', resourceId: 'p1', toolId: 'openwop:client.project.message-send', about, aboutChoosable: true },
+      actions: [{ action: 'approve', label: 'Approve' }, { action: 'reject', label: 'Reject' }],
+    };
+    const list = vi.spyOn(reviewClient, 'listAboutOptions').mockResolvedValue({ options: [{ kind: 'acme.due', id: 'due-2', label: 'Oak floor' }], more: false });
+    const approved = async (edit?: () => Promise<void>): Promise<unknown> => {
+      const onDecide = vi.fn().mockResolvedValue(undefined);
+      render(<ReviewCard review={review} onDecide={onDecide} />);
+      if (edit) { fireEvent.click(screen.getByRole('button', { name: t('chat:reviewAboutChange') })); await edit(); }
+      fireEvent.click(screen.getByRole('button', { name: /Approve/ }));
+      await waitFor(() => expect(onDecide).toHaveBeenCalledTimes(1));
+      cleanup();
+      return onDecide.mock.calls[0]![1];
+    };
+    expect(await approved()).toEqual({});
+    expect(list).not.toHaveBeenCalled();
+    expect(await approved(async () => {
+      fireEvent.change(screen.getByRole('combobox'), { target: { value: 'oak' } });
+      fireEvent.mouseDown(await screen.findByRole('option', { name: /Oak floor/ }));
+    })).toEqual({ about: { kind: 'acme.due', id: 'due-2' } });
+    expect(list).toHaveBeenCalledWith(review.reviewId, 'oak', expect.anything());
+    expect(await approved(async () => {
+      fireEvent.change(screen.getByRole('combobox'), { target: { value: '' } });
+      fireEvent.blur(screen.getByRole('combobox'));
+    })).toEqual({ about: null });
+    list.mockRestore();
+    // A link this member can't be shown: named as such, kept unless they remove it.
+    const { about: _own, ...rest } = review.collabProposal!;
+    const onDecide = vi.fn().mockResolvedValue(undefined);
+    render(<ReviewCard review={{ ...review, collabProposal: { ...rest, aboutHidden: true } }} onDecide={onDecide} />);
+    expect(screen.getByText(t('chat:reviewAboutHidden'))).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: t('chat:reviewAboutRemove') }));
+    expect(screen.getByText(t('chat:reviewAboutNone'))).toBeTruthy();
+    expect(screen.getByRole('button', { name: t('chat:reviewAboutKeep') })).toBeTruthy();
+    // After "Remove", an empty box means no item, not "keep the current link".
+    fireEvent.click(screen.getByRole('button', { name: t('chat:reviewAboutChange') }));
+    expect(screen.getByText(t('chat:reviewAboutHelp'))).toBeTruthy();
+    expect(screen.queryByText(t('chat:reviewAboutHelpHidden'))).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /Approve/ }));
+    await waitFor(() => expect(onDecide.mock.calls[0]?.[1]).toEqual({ about: null }));
+    cleanup();
+    // Someone who may not decide is not offered the change.
+    render(<ReviewCard review={{ ...review, canDecide: false }} onDecide={vi.fn()} />);
+    expect(screen.queryByRole('button', { name: t('chat:reviewAboutChange') })).toBeNull();
   });
 
   it('dispatches the chosen action (with the note) to onDecide', async () => {

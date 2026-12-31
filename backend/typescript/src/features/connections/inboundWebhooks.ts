@@ -35,6 +35,7 @@ import { markRunUntrustedContext } from '../../host/approvalTrust.js';
 import { isAuthoredByOtherTenant } from '../../host/workflowOwnership.js';
 import { deliver, registerSubscription, rekeySubscription, setSubscriptionState, makeDedupKey, hostDerivedSubscriptionId, type SubscriptionSource } from '../../host/triggerBridgeService.js';
 import { getConnection } from './connectionsService.js';
+import { withoutReplyCredentials } from './channelReplySecrets.js';
 import type { Storage } from '../../storage/storage.js';
 import type { HostAdapterSuite } from '../../host/index.js';
 import { checkExternalEventCorrelation, needsNamedApprover, resolveAndResume } from '../../routes/interrupts.js';
@@ -906,6 +907,10 @@ export async function handleInboundEvent(
   // hash so a malformed-but-signed event still can't double-fire within the window.
   const dedupKey = makeDedupKey(input.connectionId, eventId ?? `sha:${createHmac('sha256', signingSecret).update(input.rawBody).digest('hex')}`);
 
+  // What a run may read of the delivery: every chat provider, both ways in (a new run's
+  // input, the answer to an open question). A signed stream push returned above, unfiltered.
+  const runEvent = withoutReplyCredentials(normalizedEvent);
+
   const result = await deliver({
     subscriptionId: subscriptionIdFor(input.connectionId),
     dedupKey,
@@ -939,7 +944,7 @@ export async function handleInboundEvent(
       // still open AND waiting on an interrupt, feed the message INTO it (resolve +
       // resume) rather than starting a new run. Inside the dedup wrapper, so a
       // redelivered message never double-resumes.
-      const answer: InboundAnswer = { message: normalizedEvent ?? null, source: config.provider };
+      const answer: InboundAnswer = { message: runEvent, source: config.provider };
       const resume = await pickResumeInterrupt(deps.storage, input.connectionId, answer);
       if (resume && resume.interruptId === null) {
         // The run waits on something a message does not answer. No second run
@@ -990,7 +995,7 @@ export async function handleInboundEvent(
             // other trigger (`triggerIngestionService`, `channel-ingress`).
             trustBoundary: 'untrusted',
           },
-          inputs: { event: normalizedEvent ?? null },
+          inputs: { event: runEvent },
         });
       } catch (err) {
         // ADR 0482 grade-fix H1 — a hard-capped budget now THROWS a 429 from

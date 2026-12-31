@@ -135,6 +135,23 @@ describe('ADR 0769 — messaging.chatReply threads onto the ingress message', ()
   });
 });
 
+describe('ADR 0619 — a send whose outcome is not known fails the step', () => {
+  const ingress = { channel: 'whatsapp', messageId: 'wamid-1', delivery: { conversationId: 'conv-1' } };
+  const step = (fn: 'chatSend' | 'chatReply', err: Error) => pack[fn]({
+    runId: 'run-unclear', nodeId: 'send-1', messaging: { dispatchEgressEnvelope: async () => { throw err; } },
+    inputs: { channel: 'whatsapp', conversationId: 'conv-1', text: 'hi' }, config: { connectorInstanceId: 'rly_a' },
+    variables: { get: () => ingress },
+  });
+
+  it.each(['chatSend', 'chatReply'] as const)('%s passes the host\'s code on; any other failure stays an output', async (fn) => {
+    for (const code of ['send_unconfirmed', 'send_in_flight']) {
+      await expect(step(fn, Object.assign(new Error('not known'), { code }))).rejects.toMatchObject({ code });
+    }
+    expect((await step(fn, new Error('relay down'))).outputs).toEqual({ success: false, error: 'relay down' });
+    expect((await step(fn, Object.assign(new Error('no'), { code: 'connector_not_found' }))).outputs).toEqual({ success: false, error: 'no' });
+  });
+});
+
 describe('ADR 0769 — ctx.messaging keeps its SMS half', () => {
   it('the composed adapter exposes both sendSms and dispatchEgressEnvelope', () => {
     const m = makeMessagingAdapter({ storage, tenantId: 'ten-a', runId: 'r' });

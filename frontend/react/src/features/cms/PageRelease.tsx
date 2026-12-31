@@ -51,7 +51,7 @@ export function usePageRelease(orgId: string, pageId: string | undefined, enable
   };
 }
 
-export function PageReleaseNotice({ orgId, pageId, release, onChanged }: { orgId: string; pageId: string; release: SiteReleaseSummary; onChanged: () => void }): JSX.Element {
+export function PageReleaseNotice({ orgId, pageId, release, mayWrite, onChanged }: { orgId: string; pageId: string; release: SiteReleaseSummary; mayWrite: boolean; onChanged: () => void }): JSX.Element {
   const { t } = useTranslation('cms');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -67,7 +67,7 @@ export function PageReleaseNotice({ orgId, pageId, release, onChanged }: { orgId
     <Notice variant="info" actions={(
       <>
         <Link className="btn-ghost btn-sm" to={releasesPath(orgId, release.releaseId)}>{t('releaseOpen')}</Link>
-        {release.state === 'draft' ? <Button variant="quiet" size="sm" disabled={busy} onClick={() => void takeOut()}>{t('releaseTakeOut')}</Button> : null}
+        {mayWrite && release.state === 'draft' ? <Button variant="quiet" size="sm" disabled={busy} onClick={() => void takeOut()}>{t('releaseTakeOut')}</Button> : null}
       </>
     )}>
       {item?.kind === 'unpublish' ? t('releaseHoldsUnpublish', { name: release.name }) : t('releaseHoldsPage', { name: release.name })} <ReleaseStateChip state={release.state} />

@@ -23,13 +23,15 @@ import { registerNotebooksAgentTools } from './agentTools.js';
 import { buildNotebooksSurface } from './surface.js';
 import { registerSubjectDependent } from '../../host/subjectDependents.js';
 import { onKnowledgeDocumentChanged } from '../../host/knowledgeLifecycle.js';
-import { countNotebookSourceState, purgeNotebookSourceState, onNotebookSourceChanged, eraseNotebookSourceStateSubject } from './notebooksService.js';
+import { countNotebookSourceState, purgeNotebookSourceState, onNotebookSourceChanged, eraseNotebookSourceStateSubject, exportNotebookSourceState } from './notebooksService.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { declareSubjectExportExempt } from '../../host/subjectExport.js';
 
 export const notebooksFeature: BackendFeature = {
   id: 'notebooks',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('notebooks', exportNotebookSourceState); // ADR 1227 P5
     // ADR 0820 §7 / G6 — this feature OWNS its chain-backed workflows (registered
     // in `features/index.ts`): every launch resolves 'notebooks' (toggle + plan).
     registerWorkflowsFeature(notebooksBuiltinWorkflows.map((w) => w.workflowId), 'notebooks');

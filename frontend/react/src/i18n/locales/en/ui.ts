@@ -55,6 +55,10 @@ export const messages = {
   // drifted to "Workspace" and "Store" three lines from a card reading
   // "No organizations".
   orgPickerLabel: 'Organization',
+  siteNoAccessTitle: "You don’t have access to this website",
+  siteNoAccessBody: "Ask someone who manages it to give you a role there.",
+  siteNoAccessToSites: "Open your websites",
+  siteNoAccessHome: "Go to the start page",
   orgPickerGroupLabel: 'Organizations',
   orgPickerLoading: 'Loading organizations…',
   // CommandPalette
@@ -161,6 +165,8 @@ export const messages = {
   // ADR-1346: a plan limit was reached (Refusal)
   planLimitClients: 'Client limit reached: this workspace uses {{used}} of the {{limit}} in your plan. Change your plan to add another.',
   planLimitCampaigns: 'Active campaign limit reached: this workspace uses {{used}} of the {{limit}} in your plan. Complete or archive a campaign, or change your plan.',
+  planLimitContacts: 'Contact limit reached: this workspace uses {{used}} of the {{limit}} in your plan. Delete or merge contacts, or change your plan.',
+  planOverContacts: 'This workspace has {{used}} contacts and your plan includes {{limit}}. Contacts from forms, chat and bookings are still saved, but people and workflows cannot add or import more.',
   planLimitOther: 'Plan limit reached: this workspace uses {{used}} of the {{limit}} in your plan. Change your plan to add more.',
   planLimitLink: 'See your plan',
 } as const;

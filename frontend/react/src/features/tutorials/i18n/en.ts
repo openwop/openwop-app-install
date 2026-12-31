@@ -43,6 +43,7 @@ export const messages = {
   hintLede: 'New here? There is a tutorial for this: {{title}}.',
   hintCta: 'Teach me this',
   hintDismiss: 'Dismiss',
+  hintMore: 'More for this page',
 
   // §4.5 collection kit — tutorial catalog filtering
   filterGroup: 'Filter tutorials',

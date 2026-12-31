@@ -208,3 +208,10 @@ export async function validateEvent(tenantId: string, eventType: string, payload
   const errors = (validate.errors ?? []).slice(0, 20).map((e) => ({ path: e.instancePath || '(root)', message: e.message ?? 'invalid' }));
   return { valid: false, hasSchema: true, version: rec.version, errors };
 }
+
+/** ADR 1227 P5 (PRV-7) — one export page of the event schema versions, through the
+ *  tenant index with the tenant re-checked on every row. Read only. */
+export async function exportEventSchemasPage(tenantId: string, after: string | undefined, limit: number): Promise<{ items: EventSchemaRecord[]; lastId?: string }> {
+  const got = await store.listForTenantIndexedPage(tenantId, { limit, ...(after !== undefined ? { afterId: after } : {}) });
+  return { items: got.items.filter((r) => r.tenantId === tenantId), ...(got.lastId ? { lastId: got.lastId } : {}) };
+}

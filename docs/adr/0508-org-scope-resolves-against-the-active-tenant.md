@@ -278,3 +278,53 @@ ratchet.
   does not call `createMember` directly; the JIT paths were not traced. If any of
   them key membership by something other than the home `User.userId`, decision (1)
   turns a 404 into a silent 403 for those users.
+
+## Correction (2026-12-25) — a personal workspace answers by membership
+
+The `GC-6` narrowing above treats `user:` as a tenant with one principal. A personal
+workspace can have members (ADR 0015), so its shape says nothing about who is asking.
+
+The rule, in one place (`isPersonalWorkspaceOwner`, `host/accessControlService.ts`):
+
+1. A `user:` workspace has an owner who needs no member row: the person it belongs to, or a
+   holder of the `owner` role on its root (directly or through a group). The person is read
+   from the workspace's own identity, never from the caller: its canonical account, or the
+   sign-in id its tenant id is derived from. Both spellings of that person count (ADR 1355's
+   pairing). A disabled or erased account is not the owner by this rule, whatever row it holds
+   on the root. A row it holds in a client still says what it says there. Other owners stay.
+2. Everyone else is a member: their role in the client asked about, and nothing without one.
+3. The demo exception applies to an `anon:` sandbox, and to that owner. It does not apply to
+   `default`, where a person needs a role. An operator env key is `default`'s owner while it
+   is configured for it (or for `*`), in any mode: that comes from its configuration, as in
+   `credentialAuthority`, and a row given to the key decides instead. The same owner rule replaces the `user:` half of
+   the single-principal exit in `resolveTenantLevelScopes` (ADR 0731), in any mode.
+4. A key made in a personal workspace holds what its maker holds, narrowed by what it
+   declares (ADR 0795 D1). The owner's key resolves as the owner. The answer is read on each
+   request, so it covers keys that already exist. A maker who is neither the owner nor a
+   member is not live (ADR 0795 D6; that check is cached for a minute).
+5. A check on a stored name (a scheduled email's sender, an approval's audience, a lead's
+   routing) asks the same resolver, so it follows the same rule.
+6. A schedule saved before its owner signed up names their old session. When it fires, that
+   id is replaced by the account it became, and the change is stored
+   (`host/movedVisitor.ts`). The only evidence accepted is the `tenant.migrate` record of
+   that sandbox moving into that workspace. Without it the run acts for nobody. A `session:`
+   id is never itself an owner. An own-workspace stamp that was cleared stays cleared.
+
+`OPENWOP_KEY_AUTHORITY=report` and `off` read the key id itself, which is nobody here.
+
+A run with an API key's limits (ADR 0787, note of 2026-12-26) follows the same rule. A person
+behind it narrows the key to what that person holds, unless they are the owner. It is read
+when a check is made, so it is the same for a started, forked or child run.
+
+An example-data seeder is nobody in the workspace it fills, so it is never read as its owner.
+A seeded advisory board may carry the strategies that same seeder wrote (`ownStrategies` on
+`createBoard`, which no request passes); any other strategy keeps the read check.
+
+`anon:` is unchanged. `isSinglePrincipalTenant` is unchanged: usage metering reads it for a
+different question. A run's own shortcut (ADR 0832, residue R-personal) is a separate change.
+
+Witness: `test/adr0795-key-authority.test.ts` ("a personal workspace answers by membership"),
+`test/demo-owner-bypass-scope.test.ts`, `test/entities-rbac-session-scope.test.ts`,
+`test/adr0787-schedule-door.test.ts`, `test/migrate-tenant.test.ts`,
+`test/strategy-board-showcase.test.ts`,
+`test/adr0798-key-visibility.test.ts`.

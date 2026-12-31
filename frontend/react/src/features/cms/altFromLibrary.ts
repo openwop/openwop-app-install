@@ -12,7 +12,7 @@
  *    library description carried over from the picture that was swapped out: it
  *    describes the old picture, and a wrong alt is worse than an empty one;
  *  - a decorative or undescribed asset has no description, so it fills nothing
- *    (CMS has no decorative flag; the checker reports the empty alt).
+ *    (an author says so on the page, with `decorative`; until then the checks ask).
  *
  * The caller runs it on the BASE layer only (an overlay must not get the
  * base-language description) and never on `fields` (the open protocol body).
@@ -64,6 +64,8 @@ function fill(value: unknown, before: ReadonlySet<string>, carried: ReadonlySet<
   }
   const token = tokenOf(value);
   if (!token || before.has(token)) return out;
+  // What was said about the picture before it is not true of this one.
+  if (value.decorative === true) { if (out === value) out = { ...value }; delete out.decorative; }
   const alt = typeof value.alt === 'string' ? value.alt.trim() : '';
   if (alt && !carried.has(alt)) return out; // the author's own words
   const next = libraryAlt(token) ?? '';

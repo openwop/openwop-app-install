@@ -94,6 +94,17 @@ echo "authorized: $(cat /etc/ssh/authorized_keys/ci)"
 echo "port: $(cat /etc/ssh/sshd_config.d/01-openwop-ci-port.conf 2>/dev/null)"
 echo "trust: $(grep -o '"trust":{[^}]*}' /etc/openwop-ci/worker.json)"
 echo "stamp: $(cat /var/lib/openwop-ci/provisioned-version)"
+echo "## case: two machines' keys"
+K2='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo second-mac'
+awk -v k2="$K2" '/^CLIENT_KEY=/{sub(/"$/, "\n" k2 "\"")} {print}' /conf > /conf.two
+FAKE_PID1=systemd run /conf.two >/dev/null; echo "rc=$?"
+echo "lines: $(wc -l < /etc/ssh/authorized_keys/ci | tr -d ' ')"
+echo "restricted: $(grep -c '^restrict,command="/usr/local/libexec/openwop-ci-worker",from="100.64.0.0/10" ssh-ed25519 ' /etc/ssh/authorized_keys/ci)"
+echo "## case: a non-ed25519 key is refused"
+sed 's/^CLIENT_KEY=.*/CLIENT_KEY="ssh-rsa AAAAB3NzaC1yc2E bad"/' /conf > /conf.rsa
+FAKE_PID1=systemd run /conf.rsa >/dev/null 2>&1; echo "rc=$?"
+echo "still two: $(wc -l < /etc/ssh/authorized_keys/ci | tr -d ' ')"
+FAKE_PID1=systemd run /conf >/dev/null
 echo "## case: second run (idempotent)"
 : > $T; FAKE_PID1=systemd run /conf >/dev/null; echo "rc=$?"
 echo "apt calls: $(grep -c '^apt-get' $T)"
@@ -135,6 +146,11 @@ expect_in "first run" "installs the payload's files" '^worker installed: yes$'
 expect_in "first run" "one key, forced command, configured source range" '^authorized: restrict,command="/usr/local/libexec/openwop-ci-worker",from="100.64.0.0/10" ssh-ed25519 AAAA'
 expect_in "first run" "honours SSH_PORT" '^port: Port 2222$'
 expect_in "first run" "worker trust is the configured runner + policy pin" '^trust: "trust":\{"runnerId":"openwop-ci-wsl","policySha256":"[a-f0-9]{64}"\}$'
+expect_in "two machines' keys" "succeeds" '^rc=0$'
+expect_in "two machines' keys" "one line per machine" '^lines: 2$'
+expect_in "two machines' keys" "each with the forced command and source range" '^restricted: 2$'
+expect_in "a non-ed25519 key is refused" "fails" '^rc=[1-9]'
+expect_in "a non-ed25519 key is refused" "leaves the previous keys" '^still two: 2$'
 expect_in "second run (idempotent)" "succeeds" '^rc=0$'
 expect_in "second run (idempotent)" "skips the slow steps" '^apt calls: 0$'
 expect_in "second run (idempotent)" "re-asserts sshd" '^sshd re-asserted: 1$'

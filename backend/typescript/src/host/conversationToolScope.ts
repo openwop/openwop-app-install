@@ -19,7 +19,7 @@
 import { getConversationMeta, type ConversationCapabilityScope } from './conversationStore.js';
 import { collectConversationScopes } from './conversationScopeContributors.js';
 import { resolveCapabilityScope, isNarrowing, applyApprovalDecisions, intersectScopes } from './conversationTools/scopeResolver.js';
-import { computeCapabilityScopeStamp } from './conversationTools/capabilityScopeStamp.js';
+import { CAPABILITY_SCOPE_KEY, computeCapabilityScopeStamp } from './conversationTools/capabilityScopeStamp.js';
 import { approvalAuthorityHolds, type ToolApprovalRecord } from './conversationTools/approvalLedger.js';
 import { ledgerToScope, readApprovalStamp, withApprovalStamp, INTENT_LEDGER_APPROVALS_KEY } from './intentLedger/projection.js';
 import { getLedger, writeLedger } from './intentLedger/store.js';
@@ -151,7 +151,9 @@ export async function resolveConversationToolGate(input: ConversationToolGateInp
   if (run && storage) {
     const md = computeCapabilityScopeStamp(run.metadata ?? {}, scope, new Date().toISOString());
     if (md) {
-      try { await storage.updateRun(run.runId, { metadata: md }); run.metadata = md; }
+      // Only this key: `run.metadata` is the turn's own copy, and another request may have
+      // marked the run since it was read (`runOwnerActor.ts`).
+      try { await storage.mergeRunMetadata(run.runId, { [CAPABILITY_SCOPE_KEY]: md[CAPABILITY_SCOPE_KEY] }); run.metadata = md; }
       catch { /* best-effort provenance — never break the turn */ }
     }
   }

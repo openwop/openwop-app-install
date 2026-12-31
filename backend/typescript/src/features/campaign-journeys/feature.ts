@@ -11,6 +11,8 @@
  */
 import { registerJourneyExperimentSurface } from './experimentSurface.js';
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportCampaignJourneysData } from './exportData.js';
 import { registerCampaignJourneysRoutes } from './routes.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
 import { registerSubjectExporter } from '../../host/subjectExport.js';
@@ -24,6 +26,7 @@ import { eraseJourneySendPolicySubject, exportJourneySendPolicySubject } from '.
 export const campaignJourneysFeature: BackendFeature = {
   id: 'campaign-journeys',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('campaign-journeys', exportCampaignJourneysData); // ADR 1227 P5
     // ADR 1024 D5.4/D5.5 — regardless of the toggle: an erasure obligation and a merge's
     // effect on the ledger are not purchased features. Module-level references (the
     // eraser registry dedupes by reference; the hooks are keyed).

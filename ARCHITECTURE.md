@@ -134,6 +134,8 @@ New work should normally enter through one of these seams:
 | Frontend feature composition | `FRONTEND_FEATURES` in `frontend/react/src/features/registry.ts` |
 | Core route module | `ROUTE_MODULES` in `backend/typescript/src/routes/registerAllRoutes.ts` |
 | Frontend route/nav/admin rail/command palette | `FEATURES` in `frontend/react/src/chrome/features.tsx` |
+| Offer a tutorial (or one phase of it) on the page it teaches | `TutorialData.surfaces` (a route and its children) or `TutorialData.placements` (a route pattern, a tab by query match, one phase) in `frontend/react/src/features/tutorials/content/`; `placement.ts` does the matching (ADR 0488 D7, ADR 1378 D2). Do not add a second hint |
+| An adopter distribution's own tutorials in the stock reader | `src/adopter/features/<id>/tutorialsConfig.ts` (small, every page) + `tutorialsLibrary.ts` (the text, reader only), read by `features/tutorials/adopterTutorials.ts` and `adopterLibrary.ts` (ADR 1378 D1). Replaces the stock library and placements; empty in this repo |
 | Feature toggle / beta / variant | `backend/typescript/src/host/featureToggles/` |
 | Workflow-visible feature API | `ctx.features.<id>` via `backend/typescript/src/host/featureSurfaces.ts` |
 | Read the text of a file (PDF, Word, Excel, CSV, text, image OCR) | `extractFileText` in `backend/typescript/src/host/fileTextExtraction.ts` (bounded; pass `resolveAi` to choose whose AI OCRs). Only KB ingest calls the unbounded `host/fileText/parseFileText.ts` directly (ADR 1195 D3, ADR 1197 D3) |

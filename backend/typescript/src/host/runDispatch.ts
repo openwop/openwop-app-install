@@ -25,6 +25,7 @@ import { createLogger } from '../observability/logger.js';
 import { ATTRIBUTION_KEYS } from './agentRunActivityIndex.js';
 import { CALLER_AI_DEFAULT_KEYS, CALLER_LINKAGE_KEYS, PARENT_STEP_KEY } from './runLinkage.js';
 import { RUN_START_GRANT_METADATA_KEY } from './runStartGrant.js';
+import { STARTED_BY_OTHER_KEY } from './runOwnerActor.js';
 import { PROMOTION_READ_PREFIX } from './experiments/promotionReadKey.js';
 import { unwindOnDispatchTerminal } from './compensationRuntime.js';
 
@@ -183,6 +184,8 @@ export function stripCallerAttribution(metadata: Record<string, unknown>): Recor
   // trusts to say "this run was started under MY grant"; a caller who could
   // write it could continue a run the grant never admitted.
   delete out[RUN_START_GRANT_METADATA_KEY];
+  // Written by "Run now" and what follows from it (`runOwnerActor.ts`), never by a caller.
+  delete out[STARTED_BY_OTHER_KEY];
   return out;
 }
 

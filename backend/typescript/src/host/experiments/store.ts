@@ -41,22 +41,35 @@ export async function listTenantExperimentRows(tenantId: string): Promise<Experi
   return (await experiments.listForTenantIndexed(tenantId)).filter((e) => e.tenantId === tenantId);
 }
 
+/** Every experiment of every tenant, one page at a time. Host sweeps only. */
+async function* everyRow(pageSize: number): AsyncGenerator<Experiment> {
+  let afterId: string | undefined;
+  for (;;) {
+    const page = await experiments.listByPrefixPage('', { ...(afterId !== undefined ? { afterId } : {}), limit: pageSize });
+    yield* page.items;
+    if (page.lastId === undefined) return;
+    afterId = page.lastId;
+  }
+}
+
 /** EXP-09 — every client with a running Decide experiment, across tenants, for the
  *  hourly split watch only. Paged, so one pass never holds the whole store; the
  *  rows' own tenant and org are returned, never a key's text. */
 export async function listRunningDecideClients(pageSize = 200): Promise<Array<{ tenantId: string; orgId: string }>> {
   const seen = new Map<string, { tenantId: string; orgId: string }>();
-  let afterId: string | undefined;
-  for (;;) {
-    const page = await experiments.listByPrefixPage('', { ...(afterId !== undefined ? { afterId } : {}), limit: pageSize });
-    for (const e of page.items) {
-      if (e.status !== 'running' || e.mode !== 'decide' || e.legacy === true || !e.plan) continue;
-      seen.set(`${e.tenantId}\u0000${e.orgId}`, { tenantId: e.tenantId, orgId: e.orgId });
-    }
-    if (page.lastId === undefined) break;
-    afterId = page.lastId;
+  for await (const e of everyRow(pageSize)) {
+    if (e.status !== 'running' || e.mode !== 'decide' || e.legacy === true || !e.plan) continue;
+    seen.set(`${e.tenantId}\u0000${e.orgId}`, { tenantId: e.tenantId, orgId: e.orgId });
   }
   return [...seen.values()];
+}
+
+/** ADR 0949 D14 — the experiments, across tenants, that `due` picks: for the hourly
+ *  pass only. Ids are returned, not rows, so one pass never holds the whole store. */
+export async function listExperimentIdsWhere(due: (e: Experiment) => boolean, pageSize = 200): Promise<Array<{ tenantId: string; orgId: string; experimentId: string }>> {
+  const out: Array<{ tenantId: string; orgId: string; experimentId: string }> = [];
+  for await (const e of everyRow(pageSize)) if (due(e)) out.push({ tenantId: e.tenantId, orgId: e.orgId, experimentId: e.experimentId });
+  return out;
 }
 
 export async function putExperimentRow(e: Experiment): Promise<void> {

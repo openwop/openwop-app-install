@@ -11,7 +11,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createLogger } from '../observability/logger.js';
-import { assertNoRetentionHold } from './retentionHold.js';
+import { assertNoRetentionHold, HELD_CHARGE_OUTCOMES, RetentionHoldError, type HeldChargeOutcome, type RetentionHoldRecord } from './retentionHold.js';
 import { dsarSubjectHash } from './dsarSubjectHash.js';
 import { classifySubjectErasersForBuild } from './subjectEraserManifest.js';
 import { recordEntry } from './tracegateEntry.js';
@@ -49,12 +49,16 @@ export function currentErasureRequest(): ErasureRequestContext | undefined {
 
 /** ADR 1245 D5 — the access export's twin of the erasure request context, so
  *  `currentSubjectRequest` is defined under both. */
-const exportRequest = new AsyncLocalStorage<{ tenantId: string; requestedKey: string }>();
+const exportRequest = new AsyncLocalStorage<{ tenantId: string; requestedKey: string; stopsCharges?: true }>();
 
 /** Run `fn` as the access export requested for `requestedKey` (`subjectExport.ts`). */
 export function runUnderExportRequest<T>(tenantId: string, requestedKey: string, fn: () => Promise<T>): Promise<T> {
   return exportRequest.run({ tenantId, requestedKey }, fn);
 }
+
+/** ADR 1328 D7 — true while `refuseErasureUnderHold` resolves whose charges to stop. A
+ *  resolver must then throw rather than pick one of several people a key could name. */
+export function isChargeStopRequest(): boolean { return exportRequest.getStore()?.stopsCharges === true; }
 
 /**
  * ADR 1245 D5 — the current DSAR (erasure or access export) as an identity object,
@@ -390,6 +394,59 @@ export function resolveLinkedSubjectKeys(tenantId: string, subjectKey: string): 
 let eraserProbe: ((eraser: string) => void) | undefined;
 export function __setSubjectEraserProbe(fn: ((eraser: string) => void) | undefined): void { eraserProbe = fn; }
 
+/** ADR 1328 D7 — who asked for the erasure a hold refused, and since when it is held. */
+export interface HeldErasureRequest {
+  actor: string;
+  holdSince: string;
+  /** Call once everything owed is saved for a retry. A timeout after it is `retrying`; before it, `failed`. */
+  recorded(): void;
+}
+
+/** Stops what a person is still being charged, when a legal hold refuses their erasure.
+ *  `keys` are all their linked keys. It must erase nothing, keep every link to the person,
+ *  and record what it owes before it calls a provider. */
+export type HeldErasureChargeStop = (tenantId: string, keys: ReadonlySet<string>, request: HeldErasureRequest) => Promise<HeldChargeOutcome>;
+
+const chargeStops = new Map<string, HeldErasureChargeStop>();
+
+/** Register (or, by `id`, replace) a feature's charge stop. */
+export function registerHeldErasureChargeStop(id: string, fn: HeldErasureChargeStop): void { chargeStops.set(id, fn); }
+
+/**
+ * ADR 1328 D7 — a legal hold refuses the erasure and keeps every record, but it does not
+ * keep charging the person. Every door that refuses an erasure for a hold throws what this
+ * returns, AFTER its own permission checks: this has none of its own.
+ *
+ * The keys are resolved as for the access export, never as for an erasure: under an erasure
+ * CRM un-merges contacts while it resolves, which would change records under the hold. If any
+ * resolver fails (an address two people have, or had, is one), whose subscriptions these are is not
+ * certain, so nothing is cancelled. Never throws: the refusal stands whatever happens here.
+ */
+export async function refuseErasureUnderHold(
+  tenantId: string, subjectKey: string, hold: Pick<RetentionHoldRecord, 'tenantId' | 'reason' | 'createdAt'>, by: { actor: string },
+): Promise<RetentionHoldError> {
+  const refusal = (charges: HeldChargeOutcome): RetentionHoldError =>
+    new RetentionHoldError({ tenantId: hold.tenantId, reason: hold.reason, createdAt: hold.createdAt }, charges);
+  if (chargeStops.size === 0) return refusal('none');
+  try {
+    const { keys, resolverFailures } = await exportRequest.run({ tenantId, requestedKey: subjectKey, stopsCharges: true }, () => resolveLinkedSubjectKeys(tenantId, subjectKey));
+    if (resolverFailures > 0) return refusal('unclear');
+    const outcomes: HeldChargeOutcome[] = [];
+    for (const [id, stop] of chargeStops) {
+      let recorded = false;
+      const request: HeldErasureRequest = { actor: by.actor, holdSince: hold.createdAt, recorded: () => { recorded = true; } };
+      outcomes.push(await withEraserTimeout(stop(tenantId, keys, request), eraserTimeoutMs(), id).catch((err: unknown): HeldChargeOutcome => {
+        log.error('held_erasure_charge_stop_failed', { tenantId, feature: id, error: err instanceof Error ? err.message : String(err) });
+        return recorded ? 'retrying' : 'failed';
+      }));
+    }
+    return refusal(HELD_CHARGE_OUTCOMES.find((o) => outcomes.includes(o)) ?? 'none');
+  } catch (err) {
+    log.error('held_erasure_charge_stop_failed', { tenantId, error: err instanceof Error ? err.message : String(err) });
+    return refusal('failed');
+  }
+}
+
 /** Fan out a data-subject erasure to every registered feature (best-effort — one feature's
  *  failure must not block the others). The subject is first expanded to the full set of its
  *  linked identity keys (ADR 0381) UPFRONT, then each eraser is invoked once per key so a
@@ -404,15 +461,21 @@ export function __setSubjectEraserProbe(fn: ((eraser: string) => void) | undefin
  *  unrecoverable direction (spoliation). The refusal is a TYPED throw
  *  (`RetentionHoldError`), never a silent skip or a `failed: 0` no-op: a caller
  *  must not be able to mistake "a hold forbade this" for "there was nothing to
- *  erase". The exit exists and is named in the error — lift the hold, retry. */
+ *  erase". The exit exists and is named in the error — lift the hold, retry.
+ *
+ *  ADR 1328 D7 — the refusal still stops the person's charges (`refuseErasureUnderHold`).
+ *  `by` is who asked, for that audit entry. */
 export async function eraseSubject(
   tenantId: string,
   subjectKey: string,
+  by: { actor: string } = { actor: 'unknown' },
 ): Promise<SubjectErasureResult> {
   // The hold is asserted HERE, in the exported lane, before any context is
   // entered — `test/destructive-lane-census.test.ts` proves it by scanning
   // this function's own text, so it must not move into a helper.
-  await assertNoRetentionHold(tenantId);
+  await assertNoRetentionHold(tenantId).catch(async (err: unknown) => {
+    throw err instanceof RetentionHoldError ? await refuseErasureUnderHold(tenantId, subjectKey, err, by) : err;
+  });
   // ADR 0657 D7 — resolution AND fan-out run under the request context, so
   // every eraser (for every resolved key) can read `currentErasureRequest()`.
   return erasureRequest.run({ tenantId, requestedKey: subjectKey }, () => eraseSubjectUnderRequest(tenantId, subjectKey));

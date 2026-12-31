@@ -96,10 +96,11 @@ production; the `*` operator key bypasses as before.
 >   row names nobody: it keeps delivering and `/operations/webhooks` asks an admin to
 >   review it. A postgres boot held below 61 registers without the column.
 > - The admins of a shared workspace with such rows are told once
->   (`features/operations/unknownRegistrantNotice.ts`): one pass per boot, with a durable
->   marker per workspace, because a `claimOnce` row is pruned after a week. It is sent
->   only where the `operations` feature is on, since the page it links to is behind it.
->   A workspace without it is asked again on the next boot. "Keep it" records the admin
+>   (`features/operations/unknownRegistrantNotice.ts`): one pass per boot, under a
+>   fixed notice id per workspace, then a durable marker (a `claimOnce` row is pruned after
+>   a week). In that order a crash between the two repeats the same ids. It is sent only
+>   where the `operations` feature is on, since the page it links to is behind it. A
+>   workspace without it is told when it is turned on. "Keep it" records the admin
 >   (`POST …/operations/webhooks/:id/keep`, a compare-and-set on "nobody recorded");
 >   deleting is the protocol's own `DELETE /webhooks/{id}`. In the SAML tenant the notice
 >   reaches admins seated in its root org only, which is how role notices are addressed.

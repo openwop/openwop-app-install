@@ -26,6 +26,7 @@
  * @see docs/adr/1154-campaign-studio-guided-flow.md
  */
 
+import { isTerminalRunStatus } from '@openwop/openwop';
 import { createLogger } from '../../observability/logger.js';
 import { hostExtStorage } from '../../host/hostExtPersistence.js';
 import { listOpenVetoes } from '../../host/autonomyPolicy/index.js';
@@ -59,7 +60,7 @@ export type StepState = (typeof STEP_STATES)[number];
 export const NEXT_ACTIONS = [
   'write-brief', 'complete-brief', 'approve-message', 'confirm-brief',
   'set-goal', 'make-plan',
-  'draft-channels', 'redo-rejected',
+  'draft-channels', 'redo-rejected', 'redraft-out-of-date',
   'review-waiting',
   'launch', 'resume',
   'view-results',
@@ -79,7 +80,7 @@ export type NextAction = (typeof NEXT_ACTIONS)[number];
 export const REASON_CODES = [
   'brief_unreadable', 'brief_missing', 'brief_message_waiting', 'brief_incomplete', 'brief_message_missing', 'brief_not_confirmed',
   'plan_goal_missing', 'plan_plan_missing',
-  'create_unreadable', 'create_no_channels', 'create_not_started', 'create_waiting_review', 'create_rejected', 'create_drafting',
+  'create_unreadable', 'create_no_channels', 'create_not_started', 'create_waiting_review', 'create_rejected', 'create_out_of_date', 'create_drafting',
   'review_unreadable', 'review_waiting', 'review_drafts_pending',
   'launch_ready', 'launch_earlier_steps',
   'measure_live', 'measure_paused', 'measure_not_live',
@@ -95,6 +96,8 @@ export interface StepProgress {
   reason?: ReasonCode;
   /** Machine codes naming what the step still lacks (brief fields, setup slots, `goal`, `plan`). */
   missing?: string[];
+  /** Brief: setup slots (`brand`, `persona`, `kb`) that improve the drafts but never hold the step open. */
+  recommended?: string[];
   /** Create: one entry per enabled channel, in the campaign's order. */
   channels?: Array<{ channel: CampaignChannel; state: ChannelProgressState; runId?: string; at?: string;
     /** CMP-06 (ADR 1274 D3) — made from a core message the brief no longer holds. */
@@ -128,17 +131,18 @@ function briefStep(brief: ProgressInputs['brief']): { step: StepProgress; next: 
   if (!brief) return { step: { step: 'brief', state: 'not-started', reason: 'brief_missing' }, next: 'write-brief' };
   const validation = validateBrief(brief);
   const setup = setupOf(brief);
-  const missing = [...validation.issues.map((i) => i.field), ...setup.missing.map((m) => m.slot)];
-  // A generated message waiting for approval is the one decision on this step.
-  if (brief.kernelReview) return { step: { step: 'brief', state: 'needs-you', reason: 'brief_message_waiting', ...(missing.length ? { missing } : {}) }, next: 'approve-message' };
-  const hasMessage = Boolean(brief.kernel) && !brief.kernelStale;
+  const missing: string[] = validation.issues.map((i) => i.field);
   // Setup (brand, persona, knowledge) is advisory, as it is in the launch
-  // checklist: it is listed as missing but does not hold the step open.
+  // checklist: reported apart from `missing`, and it does not hold the step open.
+  const advice = setup.ready ? {} : { recommended: setup.missing.map((m) => m.slot) };
+  // A generated message waiting for approval is the one decision on this step.
+  if (brief.kernelReview) return { step: { step: 'brief', state: 'needs-you', reason: 'brief_message_waiting', ...(missing.length ? { missing } : {}), ...advice }, next: 'approve-message' };
+  const hasMessage = Boolean(brief.kernel) && !brief.kernelStale;
   if (!validation.valid || !hasMessage) {
     const reason: ReasonCode = validation.valid ? 'brief_message_missing' : 'brief_incomplete';
-    return { step: { step: 'brief', state: 'in-progress', reason, missing: hasMessage ? missing : [...missing, 'message'] }, next: 'complete-brief' };
+    return { step: { step: 'brief', state: 'in-progress', reason, missing: hasMessage ? missing : [...missing, 'message'], ...advice }, next: 'complete-brief' };
   }
-  if (brief.status !== 'confirmed') return { step: { step: 'brief', state: 'in-progress', reason: 'brief_not_confirmed' }, next: 'confirm-brief' };
+  if (brief.status !== 'confirmed') return { step: { step: 'brief', state: 'in-progress', reason: 'brief_not_confirmed', ...advice }, next: 'confirm-brief' };
   return { step: { step: 'brief', state: 'done' }, next: 'set-goal' };
 }
 
@@ -182,6 +186,19 @@ export function channelOutOfDate(kernelAt: string | null | undefined, brief: Pro
   return brief.kernelStale === true || !brief.kernel || brief.kernel.generatedAt !== kernelAt;
 }
 
+/**
+ * CMP-06 (ADR 1274 D3 correction 2026-12-28) — an approved draft that should be drafted
+ * again before launch: it was made from an earlier core message, and the brief holds a
+ * current one to draft from. Only while the campaign is still a draft: a live campaign's
+ * approved work is in use, and a `published` draft has already gone out.
+ */
+export function needsRedraft(campaign: MarketingCampaign, channel: CampaignChannel, brief: ProgressInputs['brief']): boolean {
+  const o = campaign.channelState?.[channel];
+  if (campaign.status !== 'draft' || o?.state !== 'approved' || !brief || brief === 'unknown') return false;
+  if (brief.orgId !== campaign.orgId || !brief.kernel || brief.kernelStale === true) return false;
+  return channelOutOfDate(o.kernelAt, brief);
+}
+
 function createStep(campaign: MarketingCampaign, waiting: ProgressInputs['waiting'], brief: ProgressInputs['brief']): { step: StepProgress; next: NextAction } {
   const channels = campaign.channels.map((channel) => {
     const o = campaign.channelState?.[channel];
@@ -191,9 +208,12 @@ function createStep(campaign: MarketingCampaign, waiting: ProgressInputs['waitin
   });
   const states = channels.map((c) => c.state);
   const settled = (s: ChannelProgressState): boolean => s === 'approved' || s === 'published';
+  const redraft = campaign.channels.some((channel) => needsRedraft(campaign, channel, brief));
   let state: StepState;
   if (channels.length === 0) state = 'not-started';
-  else if (states.every(settled)) state = 'done';
+  // An approved draft made from an earlier core message holds the step open, so "Next"
+  // never says to launch it (ADR 1274 D3 correction 2026-12-28).
+  else if (states.every(settled)) state = redraft ? 'in-progress' : 'done';
   // A draft the chain left awaiting review needs a person only while a review
   // is in fact waiting. With none waiting, its run was rejected, failed or
   // stopped, or is past its gate, so the step is in progress, never a
@@ -217,8 +237,9 @@ function createStep(campaign: MarketingCampaign, waiting: ProgressInputs['waitin
     : state === 'needs-you' ? 'create_waiting_review'
     : rejected ? 'create_rejected'
     : state === 'not-started' ? 'create_not_started'
+    : states.every(settled) ? 'create_out_of_date'
     : 'create_drafting';
-  return { step: { step: 'create', state, ...(reason ? { reason } : {}), channels }, next: rejected ? 'redo-rejected' : 'draft-channels' };
+  return { step: { step: 'create', state, ...(reason ? { reason } : {}), channels }, next: rejected ? 'redo-rejected' : state === 'in-progress' && states.every(settled) ? 'redraft-out-of-date' : 'draft-channels' };
 }
 
 /** Review with nothing waiting: done once Create is, in progress once any draft was decided. */
@@ -293,7 +314,9 @@ export interface CampaignProgressDetail {
   /** Create: channels whose recorded run ended before its draft was approved.
    *  `rejected` when the reviewer rejected the draft, `stopped` for any other
    *  end (a failure, a cancel, or a run that no longer exists). */
-  channelRuns: Detail<{ ended: Array<{ channel: CampaignChannel; how: 'rejected' | 'stopped' }> }>;
+  channelRuns: Detail<{ ended: Array<{ channel: CampaignChannel; how: 'rejected' | 'stopped' }>;
+    /** Approved, out-of-date channels the retry route will draft again. Absent when none. */
+    redraftable?: CampaignChannel[] }>;
   /** Launch (CMP-08): the AI steps per channel and a cost floor for them. */
   estimate: Detail<LaunchEstimate>;
 }
@@ -329,6 +352,26 @@ export async function channelRunEnd(campaign: MarketingCampaign, channel: Campai
   return { how: isRejectionError(run.error) ? 'rejected' : 'stopped', runId: o.runId };
 }
 
+/**
+ * An approved, out-of-date channel whose run is over, or null. The ONE predicate for
+ * "draft it again": the progress read lists it and the retry route acts only on it. A
+ * run still going past its approval may yet write its page or document and record on
+ * the channel, so it is not replaced until it ends.
+ */
+export async function channelRedraft(campaign: MarketingCampaign, channel: CampaignChannel, brief: ProgressInputs['brief']): Promise<{ how: 'out-of-date'; runId: string } | null> {
+  const o = campaign.channelState?.[channel];
+  if (!o || !needsRedraft(campaign, channel, brief)) return null;
+  const run = await hostExtStorage().getRun(o.runId);
+  if (run && run.tenantId === campaign.tenantId && !isTerminalRunStatus(run.status)) return null;
+  return { how: 'out-of-date', runId: o.runId };
+}
+
+async function redraftableChannels(campaign: MarketingCampaign, brief: ProgressInputs['brief']): Promise<CampaignChannel[]> {
+  const out: CampaignChannel[] = [];
+  for (const channel of campaign.channels) if (await channelRedraft(campaign, channel, brief)) out.push(channel);
+  return out;
+}
+
 async function detail<T>(name: string, campaignId: string, enabled: boolean, read: () => Promise<T>): Promise<Detail<T>> {
   if (!enabled) return { status: 'unavailable' };
   try {
@@ -357,7 +400,10 @@ export async function readCampaignProgress(
     detail('plans', id, plansOn, async () => ({ count: (await listPlansForCampaign(tenantId, id)).filter((l) => l.orgId === orgId).length })),
     detail('reviewWindows', id, true, async () => ({ count: (await listOpenVetoes(tenantId, id)).length })),
     detail('runs', id, true, async () => ({ count: (await listCampaignRuns(tenantId, id)).length })),
-    detail('channelRuns', id, true, async () => ({ ended: await endedChannelRuns(campaign) })),
+    detail('channelRuns', id, true, async () => {
+      const redraftable = await redraftableChannels(campaign, inputs.brief);
+      return { ended: await endedChannelRuns(campaign), ...(redraftable.length > 0 ? { redraftable } : {}) };
+    }),
     detail('estimate', id, true, () => launchEstimate(campaign.channels)),
   ]);
   return { ...foldProgress({ ...inputs, campaign }), detail: { preflight, plans, reviewWindows, runs, channelRuns, estimate } };

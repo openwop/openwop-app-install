@@ -265,6 +265,8 @@ const REVIEWED_EXEMPT = new Map<string, Exemption>([
   // (entity:sysidx and entity:sysidx-manifest do hold a subject and are in ERASED above.)
   // Core-shrink W2c (ADR 1241): moved with the entities service (reviews carried over
   // from subject-erasure-feature-stores.test.ts, where they were signal-free).
+  // ADR 1377 item 19. The caller's address is used for the operator check and dropped; no user agent is kept.
+  ['traffic:ai-crawler-daily', { reason: 'no-subject: how often a named AI crawler fetched each public page on one day — CrawlerDay {id, tenantId, orgId, day, counts: {crawler, path, hits, confirmed}, updatedAt}; the path has no query, no address, person or actor; expires after 396 days', tenantTeardownClaim: true }],
   ['entity:count', { reason: 'no-subject: a per-entity-type row count — {typeId, tenantId, count}; integers, no subject', tenantTeardownClaim: true }],
   ['entity:ref-idx', { reason: 'no-subject: a reverse-reference pointer — tenant, target record key and source record key; ids only, no subject or content', tenantTeardownClaim: true }],
   ['entity:relationship', { reason: 'no-subject: an entity-type relationship definition — from, to, cardinality, onDelete; schema, no subject', tenantTeardownClaim: true }],

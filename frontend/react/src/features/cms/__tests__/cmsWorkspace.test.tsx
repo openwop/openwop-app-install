@@ -53,7 +53,7 @@ const ui = vi.hoisted(() => {
   };
   return {
     page,
-    getPage: vi.fn(async (_org: string, pageId: string) => ({ ...page, pageId })),
+    getPage: vi.fn(async (_org: string, pageId: string) => ({ ...page, pageId, tenantId: 'ws-1' })),
     confirm: vi.fn(async () => true),
     listVersions: vi.fn(async (): Promise<unknown[]> => []),
     getVersion: vi.fn(async (): Promise<unknown> => { throw new Error('not stubbed'); }),
@@ -81,6 +81,7 @@ vi.mock('../cmsClient.js', () => ({
     constructor(message: string, readonly code: string | null, readonly status: number, readonly details?: Record<string, unknown>) { super(message); }
   },
   listOrgs: vi.fn(async () => [{ orgId: 'o1', name: 'Org One' }]),
+  getMyLocaleGrant: vi.fn(async () => null),
   listPages: vi.fn(async () => [ui.page]),
   getDesignPolicy: async () => ({ designersOnly: false, lockStructure: false, mayDesign: true, mayManage: true }),
   getLanguageSettings: vi.fn(async () => ({ baseLocale: 'en', supportedLocales: [], autoTranslateOnPublish: false })),
@@ -93,7 +94,7 @@ vi.mock('../cmsClient.js', () => ({
   listLocaleGrants: vi.fn(async () => []), putLocaleGrant: vi.fn(), setLocalePublish: vi.fn(), getTranslationStatus: vi.fn(async () => ({ locales: [], sections: {}, counts: {} })), confirmTranslationSource: vi.fn(),
 }));
 // ADR 0836 — the editor reads the caller's org access (admin tier): an admin here.
-vi.mock('../../../client/accessClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), listMembers: vi.fn(async () => []), getEffectiveAccess: vi.fn(async () => ({ roles: ['owner'], scopes: ['workspace:read', 'workspace:write', 'host:members:manage', 'host:content:publish'], basis: 'member' })) }));
+vi.mock('../../../client/accessClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), listMembers: vi.fn(async () => []), listOrgs: vi.fn(async () => [{ orgId: 'ws-1', tenantId: 'ws-1' }, { orgId: 'o1', tenantId: 'ws-1' }]), getEffectiveAccess: vi.fn(async () => ({ roles: ['owner'], scopes: ['workspace:read', 'workspace:write', 'runs:create', 'host:members:manage', 'host:content:publish'], basis: 'member' })) }));
 vi.mock('../../media/mediaClient.js', () => ({ listAssets: vi.fn(async () => []), uploadAsset: vi.fn(), absoluteServeUrl: (u: string) => u }));
 vi.mock('../../sharing/sharingClient.js', () => ({ createLink: vi.fn(), listLinks: vi.fn(async () => []), revokeLink: vi.fn(), sharedPageUrl: (t: string) => `/shared/${t}` }));
 // The Page tab reads and writes the page's search and social record.
@@ -125,6 +126,20 @@ const rel = vi.hoisted(() => {
   } };
 });
 vi.mock('../releaseClient.js', () => rel.api);
+// ADR 1315 — the redirects screen, over a list and two imports.
+const red = vi.hoisted(() => ({
+  list: vi.fn(async (): Promise<unknown> => ({ redirects: [], site: { hosts: ['x'], own: ['x'] } })), add: vi.fn(async (..._a: unknown[]): Promise<unknown> => ({})), change: vi.fn(async (..._a: unknown[]): Promise<unknown> => ({})),
+  remove: vi.fn(async (..._a: unknown[]): Promise<void> => undefined), load: vi.fn(async (..._a: unknown[]): Promise<unknown> => ({ rows: [], plan: 'p', applied: false })),
+}));
+vi.mock('../redirectClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), listRedirects: red.list, addRedirect: red.add, changeRedirect: red.change, removeRedirect: red.remove, importRedirects: red.load }));
+// ADR 1377 item 20 — simulated visitors, over a list and one try.
+const sim = vi.hoisted(() => ({ list: vi.fn(async (): Promise<unknown[]> => []), go: vi.fn(async (..._a: unknown[]): Promise<unknown> => ({ ended: 'done' })) }));
+vi.mock('../simulatedVisitClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), listSimulatedVisits: sim.list, tryAsVisitors: sim.go }));
+// The try itself, for the case that runs it: a copy of the workflow, its run, and the copy's tidying.
+const tryRun = vi.hoisted(() => ({ make: vi.fn(), start: vi.fn(), read: vi.fn(), archive: vi.fn() }));
+vi.mock('../../../builder/persistence/backendStore.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), instantiateChain: tryRun.make }));
+vi.mock('../../../client/runsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), createRun: tryRun.start, getRun: tryRun.read }));
+vi.mock('../../../workflows/workflowsClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), archiveWorkflow: tryRun.archive }));
 // ADR 1368 — the assistant's suggestions; the shared chat itself is drawn as its props.
 const sug = vi.hoisted(() => ({
   s: { proposals: [] as unknown[], conversationId: undefined as string | undefined, chat: {} as Record<string, unknown> & { focus?: { part?: string }; beforeSend?: () => Promise<{ ok: boolean }> } },
@@ -134,6 +149,8 @@ vi.mock('../proposalClient.js', () => ({ listProposals: sug.list, decideProposal
 vi.mock('../../../chat/EmbeddedChatPanel.js', () => ({ EmbeddedChatPanel: (p: Record<string, unknown>) => { sug.s.chat = p; return <div data-testid="chat" />; } }));
 
 import { CmsPage } from '../CmsPage.js';
+import { RedirectsPage } from '../RedirectsPage.js';
+import { SimulatedVisitorsPage } from '../SimulatedVisitorsPage.js';
 import { ReleasesPage } from '../ReleasesPage.js';
 import { RenderSections } from '../SectionRenderer.js';
 import { FieldMarksContext } from '../fieldMarks.js';
@@ -258,6 +275,7 @@ describe('the page editor', () => {
   it.each(['published', 'in_review'])('a writer whose page became %s is offered no Save it would refuse, and is told what to do', async (status) => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const { getEffectiveAccess } = await import('../../../client/accessClient.js');
+    const administrator = vi.mocked(getEffectiveAccess).getMockImplementation()!;
     vi.mocked(getEffectiveAccess).mockResolvedValue({ roles: ['editor'], scopes: ['workspace:read', 'workspace:write'], basis: 'member' } as never);
     try {
       renderDetail();
@@ -270,7 +288,7 @@ describe('the page editor', () => {
       expect(within(notice).getAllByRole('button').map((b) => b.textContent)).toEqual([...(status === 'published' ? ['Put my changes in a draft'] : []), 'Discard them']);
       expect(within(notice).queryByText(/ask someone who may publish/) !== null).toBe(status === 'in_review');
     } finally {
-      vi.mocked(getEffectiveAccess).mockResolvedValue({ roles: ['owner'], scopes: ['workspace:read', 'workspace:write', 'host:members:manage', 'host:content:publish'], basis: 'member' } as never);
+      vi.mocked(getEffectiveAccess).mockImplementation(administrator);
     }
   });
 
@@ -631,6 +649,27 @@ describe('the Page tab', () => {
       await waitFor(() => expect(seoApi.putSeo).toHaveBeenCalledTimes(2));
       expect(seoApi.putSeo.mock.calls[1]!.slice(2)).toEqual([{ metaDescription: 'Mine', canonicalUrl: 'https://example.com/new', noindex: false, etag: 's2' }, 's2', 'draft']);
       await waitFor(() => expect(screen.queryByTestId('seo-conflict')).toBeNull());
+    });
+
+    // Sabotage: offer Overwrite to everyone, in either notice.
+    it('a writer whose page went live meanwhile is not offered to overwrite it, or its search settings', async () => {
+      const { getEffectiveAccess } = await import('../../../client/accessClient.js');
+      const administrator = vi.mocked(getEffectiveAccess).getMockImplementation()!;
+      vi.mocked(getEffectiveAccess).mockResolvedValue({ roles: ['editor'], scopes: ['workspace:read', 'workspace:write'], basis: 'member' } as never);
+      try {
+        await refused();
+        expect(screen.getByRole('button', { name: 'Overwrite with mine' }), 'a draft is theirs to overwrite').toBeTruthy();
+        ui.savePage.mockRejectedValueOnce(new CmsApiError('moved', 'conflict', 409, { reason: 'status_changed', currentStatus: 'published', expectedStatus: 'draft', currentVersion: 2 }));
+        ui.getPage.mockResolvedValueOnce({ ...ui.page, tenantId: 'ws-1', status: 'published', version: 2, title: 'Their title' });
+        fireEvent.click(screen.getByRole('button', { name: /^Save$/ }));
+        expect(await screen.findByText(/saved version 2\. Reload to see their changes\./)).toBeTruthy();
+        expect(within(screen.getByTestId('seo-conflict')).getByText('Someone else saved them. Reload to see their changes.')).toBeTruthy();
+        expect(screen.getAllByRole('button', { name: 'Reload their version' })).toHaveLength(2);
+        expect(screen.queryByRole('button', { name: 'Overwrite with mine' })).toBeNull();
+        fireEvent.click(within(screen.getByTestId('seo-conflict')).getByRole('button', { name: 'Reload their version' }));
+        await waitFor(() => expect(screen.queryByTestId('seo-conflict')).toBeNull());
+        expect(seoApi.putSeo, 'nothing of theirs was written over').toHaveBeenCalledTimes(1);
+      } finally { vi.mocked(getEffectiveAccess).mockImplementation(administrator); }
     });
 
     it('Reload shows their version and saves none of mine', async () => {
@@ -1159,7 +1198,7 @@ describe('site releases (ADR 1366)', () => {
     openRelease();
     expect(await screen.findByText('No pages in this release')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Add the site styles' }));
-    expect((await screen.findByRole('link', { name: 'Site styles' })).getAttribute('href')).toBe('/domains#site-styles');
+    expect((await screen.findByRole('link', { name: 'Site styles' })).getAttribute('href')).toBe('/cms/styles?org=o1');
     expect(screen.getByText('New look goes live')).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Preview Site styles' })).toBeNull();
     fireEvent.click(await screen.findByRole('button', { name: 'Publish all' }));
@@ -1204,6 +1243,34 @@ describe('site releases (ADR 1366)', () => {
     expect(await screen.findByRole('button', { name: 'Change it again' })).toBeTruthy();
   });
 
+  // ADR 1377 item 8. Sabotage: drop `mayWrite` from `editable` or from the reviewer's row.
+  it('a reviewer launches a release and changes nothing in it', async () => {
+    const { getEffectiveAccess } = await import('../../../client/accessClient.js');
+    vi.mocked(getEffectiveAccess).mockResolvedValueOnce({ roles: [], scopes: ['workspace:read', 'host:content:publish'], basis: 'member' } as never);
+    rel.s.list = [rel.make({ items: [home] })];
+    openRelease();
+    expect(await screen.findByText(/needs the right to write/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Publish all' })).toBeTruthy();
+    for (const name of [/^Take .* out of the release/, /^Add the site styles/, /^Add/, /^Delete/, /^Change the name|^Rename/]) expect(screen.queryByRole('button', { name }), String(name)).toBeNull();
+  });
+
+  // The server refuses a translator every change here, whatever their role holds. Sabotage: leave the grant out.
+  it('a translator looks at a release, and is told where to translate', async () => {
+    const { getMyLocaleGrant } = await import('../cmsClient.js');
+    vi.mocked(getMyLocaleGrant).mockResolvedValueOnce({ subject: 'u', locales: ['es'], updatedAt: '' } as never);
+    rel.s.list = [rel.make({ items: [home] })];
+    openRelease();
+    expect(await screen.findByText(/To translate, open Translations in the menu/)).toBeTruthy();
+    for (const name of ['Publish all', /^Take .* out of the release/, /^Add/, /^Delete/]) expect(screen.queryByRole('button', { name }), String(name)).toBeNull();
+  });
+
+  // Sabotage: draw the release of an organization the list does not hold.
+  it('a release of a site that is not theirs says so', async () => {
+    render(<MemoryRouter initialEntries={['/cms/releases/elsewhere/r1']}><Routes><Route path="/cms/releases/:routeOrgId/:releaseId" element={<ReleasesPage />} /></Routes></MemoryRouter>);
+    expect((await screen.findAllByText('You don’t have access to this website')).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/You can look at everything/)).toBeNull();
+  });
+
   it('publish all, then undo: a page changed since the launch is asked about, not overwritten', async () => {
     rel.s.edited = true;
     rel.s.list = [rel.make({ items: [home] })];
@@ -1239,5 +1306,440 @@ describe('Work on several pages', () => {
     list();
     expect(await screen.findByRole('button', { name: /New page/ })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Work on several pages' })).toBeNull();
+  });
+});
+
+describe('simulated visitors (ADR 1377 item 20)', () => {
+  const open = (): void => { render(<MemoryRouter initialEntries={['/cms/visitors/o1/p1']}><Routes><Route path="/cms/visitors/:routeOrgId/:pageId" element={<SimulatedVisitorsPage />} /></Routes></MemoryRouter>); };
+  const visit = { visitId: 'sim-1', version: 1, task: 'Find the price', createdAt: '2026-01-02T00:00:00Z', tries: [
+    { played: 'in_a_hurry', outcome: 'stopped', reason: 'No price in sight.', quote: 'We make good things', at: { sectionId: 'sec:1', n: 1, heading: 'Our offer' }, pages: [{ pageId: 'p1', title: 'Offer', looked: [{ part: 1, thought: 'I start here.' }] }] },
+    { played: 'careful_buyer', outcome: 'done', reason: 'I can ask.', wouldUse: 'Ask for a quote', sendsForm: true, at: { sectionId: 'sec:3', n: 3, heading: '' }, pages: [{ pageId: 'p1', title: 'Offer', looked: [{ part: 3, thought: 'A form.' }] }] },
+    { played: 'first_time', outcome: 'failed', reason: 'provider_timed_out', pages: [] },
+    { played: 'price_checker', outcome: 'failed', reason: 'invalid_model_output', pages: [] },
+  ] };
+
+  // Sabotage: drop the "Simulated" mark; show a failed visitor's code; each reds.
+  it('starts a try with the chosen visitors and shows where they stopped, marked as simulated', async () => {
+    sim.list.mockResolvedValueOnce([]).mockResolvedValue([visit]);
+    open();
+    expect(await screen.findByText('Nobody has tried this page yet')).toBeTruthy();
+    const start = screen.getByRole('button', { name: 'Start' });
+    expect((start as HTMLButtonElement).disabled).toBe(true); // no task yet
+    fireEvent.change(screen.getByLabelText(/What should they try to do/), { target: { value: ' Find the price ' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: /First-time visitor/ }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /Comparing prices/ }));
+    fireEvent.click(start);
+    await waitFor(() => expect(sim.go.mock.calls[0]?.[0]).toEqual({ orgId: 'o1', pageId: 'p1', task: 'Find the price', visitors: ['in_a_hurry', 'price_checker'], language: 'en' }));
+    expect(sim.go.mock.calls[0]?.[2], 'the workspace of the page').toBe('ws-1');
+    const card = await screen.findByRole('article');
+    expect(within(card).getByText('Simulated')).toBeTruthy();
+    expect(within(card).getByText('Gave up')).toBeTruthy();
+    expect(within(card).getByText('We make good things')).toBeTruthy();
+    expect(within(card).getByText(/That says nothing about the page/)).toBeTruthy();
+    expect(card.textContent).not.toContain('invalid_model_output');
+    // Where they stopped, by its heading, one click from the editor; and nothing was sent.
+    expect(within(card).getByRole('link', { name: 'Our offer' }).getAttribute('href')).toBe('/cms/p/o1/p1?section=sec%3A1');
+    expect(within(card).getByRole('link', { name: 'Section 3' })).toBeTruthy();
+    expect(within(card).getByText('Would have sent the form')).toBeTruthy();
+    expect(within(card).queryByText('Got it done')).toBeNull();
+    expect(within(card).getAllByText(/AI’s guess at why/)).toHaveLength(2);
+    expect(within(card).getByText(/took too long to answer/)).toBeTruthy();
+  });
+
+  // Sabotage: show a try that met our limit as "Gave up" → red.
+  it('a try that met one of our limits says which, and is neither done nor given up', async () => {
+    const at = { sectionId: 'sec:1', n: 1, heading: 'Our offer' };
+    const pages = [{ pageId: 'p1', title: 'Offer', looked: [{ part: 1, thought: 'I start here.' }] }];
+    const dead = { played: 'careful_buyer', outcome: 'stopped', deadLink: true, wouldUse: 'See prices', reason: 'r', pages: [pages[0], { ...pages[0], pageId: 'p2', title: 'Plans', unpublished: true }] };
+    sim.list.mockResolvedValue([{ ...visit, tries: [dead] }]);
+    open();
+    const one = await screen.findByRole('article');
+    expect(within(one).getByText('“See prices” leads to a page that does not exist, so this visitor stopped there.')).toBeTruthy();
+    expect(within(one).getByText(/^“Plans” was not published when this was tried/)).toBeTruthy();
+    expect(one.textContent).not.toContain('our limit');
+    cleanup();
+    sim.list.mockResolvedValue([{ ...visit, tries: [{ played: 'in_a_hurry', outcome: 'limited', cut: true, reason: 'r', at, pages }, { played: 'first_time', outcome: 'limited', pageLimit: true, reason: 'r', at, pages }] }]);
+    sim.go.mockResolvedValueOnce({ ended: 'failed', code: 'visitors_hourly_limit' });
+    open();
+    const card = await screen.findByRole('article');
+    expect(within(card).getAllByText('No clear result')).toHaveLength(2);
+    expect(within(card).getByText(/^Only part of this page was read/)).toBeTruthy();
+    expect(within(card).getByText(/^Reached the three-page limit/)).toBeTruthy();
+    for (const not of ['Gave up', 'Got it done', 'Stopped at:']) expect(card.textContent).not.toContain(not);
+    expect(screen.getByText(/A workspace can start 20 tries an hour/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText(/What should they try to do/), { target: { value: 'x' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+    expect((await screen.findAllByText(/has started 20 tries this hour.*No AI was used/)).length).toBeGreaterThan(0);
+  });
+
+  // Sabotage: archive the copy only when the run has ended; let one failed read end the waiting. Each reds this case.
+  it('tidies its copy whatever the screen does next, and one failed status read does not end the waiting', async () => {
+    const { tryAsVisitors } = await vi.importActual<typeof import('../simulatedVisitClient.js')>('../simulatedVisitClient.js');
+    const params = { orgId: 'o1', pageId: 'p1', task: 'Find the price', visitors: ['first_time' as const], language: 'en' };
+    vi.useFakeTimers();
+    try {
+      tryRun.make.mockResolvedValue({ workflowId: 'copy-1' });
+      tryRun.start.mockResolvedValue({ runId: 'run-1' });
+      tryRun.archive.mockResolvedValue(undefined);
+      // The screen was left at once: nobody waits, and the copy is gone all the same.
+      expect(await tryAsVisitors(params, () => false)).toEqual({ ended: 'still_running' });
+      expect(tryRun.read).not.toHaveBeenCalled();
+      expect(tryRun.archive.mock.calls).toEqual([['copy-1']]);
+
+      // One read fails, the next says it is done. One failed tidying is tried again.
+      tryRun.archive.mockReset().mockRejectedValueOnce(new Error('down')).mockResolvedValue(undefined);
+      tryRun.read.mockRejectedValueOnce(new Error('down')).mockResolvedValueOnce({ status: 'completed' });
+      const waited = tryAsVisitors(params, () => true, 'ws-1').catch((e: unknown) => ({ ended: `threw ${String(e)}` }));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await waited).toEqual({ ended: 'done' });
+      expect(tryRun.archive.mock.calls).toEqual([['copy-1'], ['copy-1']]);
+
+      // Reads that keep failing: it is said to be running still, never to have failed.
+      tryRun.read.mockReset().mockRejectedValue(new Error('down'));
+      const lost = tryAsVisitors(params, () => true, 'ws-1');
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(await lost).toEqual({ ended: 'still_running' });
+
+      // The copy is for the client whose page it is; the workspace itself is none.
+      expect(tryRun.make.mock.calls.at(-1)).toEqual(['cms.try-as-visitors', params, 'o1']);
+      await tryAsVisitors({ ...params, orgId: 'ws-1' }, () => false, 'ws-1');
+      expect(tryRun.make.mock.calls.at(-1)![2]).toBeUndefined();
+      await tryAsVisitors(params, () => false);
+      expect(tryRun.make.mock.calls.at(-1)![2], 'not known: the server decides').toBe('o1');
+      await tryAsVisitors({ ...params, orgId: 'ws-1' }, () => false);
+      expect(tryRun.make.mock.calls.at(-1)![2], 'nor for the workspace, when it is not known').toBe('ws-1');
+
+      // A start that was refused leaves no copy either.
+      tryRun.archive.mockClear();
+      tryRun.start.mockRejectedValueOnce(new Error('refused'));
+      await expect(tryAsVisitors(params, () => true)).rejects.toThrow('refused');
+      expect(tryRun.archive.mock.calls).toEqual([['copy-1']]);
+      // The server said no: nothing runs, and nobody is told to wait for a result.
+      const { SyncFailureError } = await import('../../../client/config.js');
+      tryRun.start.mockRejectedValueOnce(new SyncFailureError(403, 'forbidden_scope'));
+      expect(await tryAsVisitors(params, () => true)).toEqual({ ended: 'refused', code: 'forbidden_scope' });
+      tryRun.make.mockRejectedValueOnce(new SyncFailureError(400, 'client_required'));
+      expect(await tryAsVisitors(params, () => true)).toEqual({ ended: 'refused', code: 'client_required' });
+    } finally { vi.useRealTimers(); }
+  });
+
+  // Sabotage: put every failure down to the AI provider → red.
+  it('says what kind of failure it was, and offers no start to a reader', async () => {
+    const { tryFailedKey } = await import('../simulatedVisitClient.js');
+    expect(['byok_required', 'provider_rate_limited', 'provider_timed_out', 'provider_unavailable', 'content_filtered', 'forbidden_scope', 'cancelled', 'something_new'].map(tryFailedKey))
+      .toEqual(['no_ai', 'busy', 'slow', 'provider', 'refused', 'forbidden', 'cancelled', 'unknown'].map((k) => `visitorsFailed_${k}`));
+    const { getEffectiveAccess } = await import('../../../client/accessClient.js');
+    vi.mocked(getEffectiveAccess).mockResolvedValueOnce({ roles: ['viewer'], scopes: ['workspace:read'], basis: 'member' } as never);
+    sim.list.mockResolvedValue([visit]);
+    open();
+    expect(await screen.findByText(/needs permission to edit this organisation/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Start' })).toBeNull();
+    expect(await screen.findByText('Gave up')).toBeTruthy();
+
+    // May edit the client's pages, but not start workflows in the shared workspace: said before anything is typed.
+    cleanup();
+    ui.getPage.mockResolvedValueOnce({ ...(await ui.getPage('o1', 'p1')), tenantId: 'ws:1' });
+    vi.mocked(getEffectiveAccess).mockResolvedValueOnce({ roles: ['editor'], scopes: ['workspace:read', 'workspace:write'], basis: 'member' } as never)
+      .mockResolvedValueOnce({ roles: ['viewer'], scopes: ['workspace:read'], basis: 'member' } as never);
+    open();
+    expect(await screen.findByText(/needs the Editor role in the workspace itself/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Start' })).toBeNull();
+    // A right lost while it ran: the AI may have been used, so that is not denied.
+    cleanup();
+    sim.go.mockResolvedValueOnce({ ended: 'failed', code: 'forbidden_scope' }).mockResolvedValueOnce({ ended: 'refused', code: 'rate_limited' });
+    open();
+    fireEvent.change(await screen.findByLabelText(/What should they try to do/), { target: { value: 'x' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+    const lost = (await screen.findAllByText(/needs a permission you do not have now/))[0]!;
+    expect(lost.textContent).not.toMatch(/No AI was used/);
+    // Too many copies in a short time is this workspace's limit, not the provider's.
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+    expect((await screen.findAllByText(/Too many workflows were started in this workspace/)).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/taking too many requests/)).toBeNull();
+  });
+
+  // Sabotage: take the workspace from whatever page was read last → red.
+  it('a try on another page does not take the workspace of the page before it', async () => {
+    const { listOrgs } = await import('../cmsClient.js');
+    vi.mocked(listOrgs).mockResolvedValueOnce([{ orgId: 'ws-1', name: 'The workspace' }, { orgId: 'o1', name: 'Org One' }] as never);
+    sim.list.mockResolvedValue([]);
+    ui.getPage.mockResolvedValueOnce({ ...(await ui.getPage('ws-1', 'p1')), tenantId: 'ws-1' }).mockReturnValueOnce(new Promise(() => undefined));
+    render(<MemoryRouter initialEntries={['/cms/visitors/ws-1/p1']}><Link to="/cms/visitors/o1/p2">next page</Link>
+      <Routes><Route path="/cms/visitors/:routeOrgId/:pageId" element={<SimulatedVisitorsPage />} /></Routes></MemoryRouter>);
+    await screen.findByText('Nobody has tried this page yet');
+    fireEvent.click(screen.getByRole('link', { name: 'next page' }));
+    fireEvent.change(screen.getByLabelText(/What should they try to do/), { target: { value: 'x' } });
+    sim.go.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+    await waitFor(() => expect(sim.go).toHaveBeenCalledTimes(1));
+    expect([(sim.go.mock.calls[0]?.[0] as { pageId: string }).pageId, sim.go.mock.calls[0]?.[2]]).toEqual(['p2', undefined]);
+  });
+
+  // Sabotage: say of a refused start that its results come in a few minutes → red.
+  it('a refused start promises no result; one without an answer says that it is not known', async () => {
+    sim.list.mockResolvedValue([]);
+    sim.go.mockResolvedValueOnce({ ended: 'refused', code: 'client_required' }).mockResolvedValueOnce({ ended: 'refused', code: 'forbidden_scope' }).mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    open();
+    fireEvent.change(await screen.findByLabelText(/What should they try to do/), { target: { value: 'x' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+    expect((await screen.findAllByText(/could not be started, so there will be no result\. No AI was used/)).length).toBeGreaterThan(0);
+    expect(screen.queryByText(/in a few minutes/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+    expect((await screen.findAllByText(/may edit pages, but not start workflows/)).length, 'the right that is missing').toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+    expect((await screen.findAllByText(/could not tell whether the try started/)).length).toBeGreaterThan(0);
+  });
+
+  // Sabotage: show `left` as "Gave up"; take the first page's version for the whole try. Each reds.
+  it('says for which website a visitor would leave, and which pages changed since', async () => {
+    const pages = [{ pageId: 'p1', title: 'Offer', looked: [{ part: 1, thought: 'I start here.' }] }];
+    const left = { played: 'first_time', outcome: 'left', leavesTo: 'shop.example', wouldUse: 'Buy it there', reason: 'They sell it there.', pages };
+    sim.list.mockResolvedValue([{ ...visit, visitId: 'sim-2', version: 0, changed: ['Plans'], tries: [left, { ...left, played: 'in_a_hurry', outcome: 'limited', leavesTo: undefined, linkLimit: true }] }, { ...visit, version: 0, changed: [] }, { ...visit, visitId: 'sim-3', version: 0, changed: null }]);
+    open();
+    const [first, second, third] = await screen.findAllByRole('article');
+    expect(within(first!).getByText('Your visitor would leave for shop.example.')).toBeTruthy();
+    expect(within(first!).getByText('Would leave your site')).toBeTruthy();
+    expect(within(first!).getByText(/a link that cannot be tried here/)).toBeTruthy();
+    expect(first!.textContent).not.toContain('Gave up');
+    expect(within(first!).getByText('Changed since this was tried: “Plans”.')).toBeTruthy();
+    expect(second!.textContent, 'saved again, the same words').not.toMatch(/changed since/i);
+    expect(within(third!).getByText('The page has changed since this was tried.')).toBeTruthy();
+  });
+
+  it('a list that could not be read is not shown as empty, a failed try says why, and off is said', async () => {
+    sim.list.mockRejectedValueOnce(new Error('down')).mockResolvedValue([]);
+    sim.go.mockResolvedValueOnce({ ended: 'failed', code: 'page_not_readable' });
+    open();
+    expect(await screen.findByText('The results could not be read')).toBeTruthy();
+    expect(screen.queryByText('Nobody has tried this page yet')).toBeNull();
+    fireEvent.change(screen.getByLabelText(/What should they try to do/), { target: { value: 'x' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+    expect((await screen.findAllByText(/could not be read the way visitors see it/)).length).toBeGreaterThan(0);
+    cleanup();
+    off.add('cms-simulated-visitors');
+    open();
+    expect(await screen.findByText('Simulated visitors are turned off')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Start' })).toBeNull();
+  });
+
+  // Sabotage: go on without the list, so a site that may not be theirs is offered a try.
+  it('when their websites could not be read, it says so and reads them again', async () => {
+    const { listOrgs } = await import('../cmsClient.js');
+    vi.mocked(listOrgs).mockRejectedValueOnce(new Error('offline'));
+    sim.list.mockResolvedValue([]);
+    open();
+    expect(await screen.findByText('The results could not be read')).toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Start' })).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByRole('button', { name: 'Start' })).toBeTruthy();
+  });
+
+  // ADR 1377 item 8. Sabotage: leave the list of their websites out.
+  it('a page of a site that is not theirs says so, and offers no try', async () => {
+    render(<MemoryRouter initialEntries={['/cms/visitors/elsewhere/p1']}><Routes><Route path="/cms/visitors/:routeOrgId/:pageId" element={<SimulatedVisitorsPage />} /></Routes></MemoryRouter>);
+    expect(await screen.findByText('You don’t have access to this website')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Start' })).toBeNull();
+  });
+});
+
+describe('redirects (ADR 1315)', () => {
+  const row = (over: Record<string, unknown>): Record<string, unknown> => ({ redirectId: 'r1', createdAt: '2026-01-02T00:00:00Z', kind: 'path', fromPath: '/old%20menu', target: { page: 'p1' }, status: 301, to: '/p/menu', toTitle: 'Menu', ...over });
+  const open = (at = '/cms/redirects/o1'): void => {
+    render(<MemoryRouter initialEntries={[at]}><Routes><Route path="/cms/redirects/:routeOrgId" element={<RedirectsPage />} /></Routes></MemoryRouter>);
+  };
+  const published = { ...ui.page, status: 'published', title: 'Menu' };
+  const served = (redirects: unknown[], missing?: string): unknown => ({ redirects, site: { hosts: missing ? [] : ['site.example'], own: ['site.example'], ...(missing ? { missing } : {}) } });
+
+  it('lists where each old address leads, what is wrong, and finds one by its words', async () => {
+    red.list.mockResolvedValue(served([row({}), row({ redirectId: 'r2', fromPath: '/gone', to: 'https://partner.example/', toTitle: undefined, target: { url: 'https://partner.example/' }, outside: true, status: 302, problem: 'outside_shared_address' }),
+      row({ redirectId: 'r3', kind: 'slug', fromPath: undefined, fromSlug: 'first', target: undefined, to: '/p/second', toTitle: 'Second', problem: 'target_not_live' })]));
+    open();
+    const table = await screen.findByRole('table');
+    expect(within(table).getByText('/old menu')).toBeTruthy(); // as a person reads it
+    expect(within(table).getByText('Another website')).toBeTruthy();
+    expect(within(table).getByText(/not live, so visitors see/)).toBeTruthy();
+    expect(within(table).getByText(/^Not used on the shared address/)).toBeTruthy();
+    expect(screen.getByText(/2 redirects need a look/)).toBeTruthy();
+    expect(screen.getByText(/Up to 500 redirects for each site/)).toBeTruthy();
+    expect(within(table).getAllByRole('columnheader').map((h) => h.textContent)).toEqual(['Old address', expect.any(String), expect.any(String), expect.any(String), expect.any(String)]);
+    expect(within(table).getAllByText('Works')).toHaveLength(1);
+    // One made by a rename follows its page, so it can only be removed.
+    expect(screen.queryByRole('button', { name: 'Change the redirect from /p/first' })).toBeNull();
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'menu' } });
+    expect(screen.queryByText('/gone')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove the redirect from /old%20menu' }));
+    await waitFor(() => expect(red.remove).toHaveBeenCalledWith('o1', 'r1'));
+  });
+
+  // Sabotage: say "Works" whether or not an address serves the site → red.
+  it('says nothing works yet, and what the next step is, while no address serves the site', async () => {
+    red.list.mockResolvedValue(served([row({})], 'not_verified'));
+    open();
+    expect((await screen.findAllByText('Not in use yet')).length).toBe(1);
+    expect(screen.queryByText('Works')).toBeNull();
+    expect(screen.getByText(/not confirmed as yours yet\. Next step: finish its check/)).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Open your domains' }).getAttribute('href')).toBe('/domains');
+  });
+
+  // ADR 1377 item 8 — the server keeps a change for whoever manages members. Sabotage: ask for the
+  // right to publish instead; keep the link to the domains, an administrator's screen.
+  it('a writer who may publish reads the list, and is offered nothing the server would refuse', async () => {
+    const { getEffectiveAccess } = await import('../../../client/accessClient.js');
+    const { fireAuthChanged } = await import('../../../client/config.js');
+    const administrator = vi.mocked(getEffectiveAccess).getMockImplementation()!;
+    vi.mocked(getEffectiveAccess).mockResolvedValue({ roles: [], scopes: ['workspace:read', 'workspace:write', 'host:content:publish'], basis: 'member' } as never);
+    act(() => { fireAuthChanged(); });
+    try {
+      red.list.mockResolvedValue(served([row({})], 'not_verified'));
+      open('/cms/redirects/o1?from=%2Fold');
+      expect(await screen.findByText('/old menu')).toBeTruthy();
+      expect(await screen.findByText('Only a workspace admin can change redirects.')).toBeTruthy();
+      await waitFor(() => expect(screen.getByText('Website')).toBeTruthy());
+      for (const name of ['Add a redirect', 'Load from a file', /^Change the redirect/, /^Remove the redirect/]) expect(screen.queryByRole('button', { name }), String(name)).toBeNull();
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(screen.queryByRole('link', { name: 'Open your domains' })).toBeNull();
+    } finally { vi.mocked(getEffectiveAccess).mockImplementation(administrator); cleanup(); act(() => { fireAuthChanged(); }); }
+  });
+
+  // Sabotage: read the redirects of an organization the list does not hold.
+  it('redirects of a site that is not theirs say so', async () => {
+    red.list.mockClear().mockResolvedValue(served([row({})]));
+    open('/cms/redirects/elsewhere');
+    expect(await screen.findByText('You don’t have access to this website')).toBeTruthy();
+    expect(red.list).not.toHaveBeenCalled();
+  });
+
+  // Sabotage: read every file as UTF-8 → red.
+  it('a file keeps its accents, whichever way a spreadsheet saved it', async () => {
+    const { textOfFile } = await import('../redirectClient.js');
+    const line = '/café,/menü';
+    const bytes = (...b: number[]): ArrayBuffer => new Uint8Array(b).buffer;
+    const wide = [...line].flatMap((c) => [c.charCodeAt(0) & 255, c.charCodeAt(0) >> 8]);
+    expect([
+      textOfFile(bytes(...new TextEncoder().encode(line))), textOfFile(bytes(0xef, 0xbb, 0xbf, ...new TextEncoder().encode(line))),
+      textOfFile(bytes(...[...line].map((c) => c.charCodeAt(0)))), // Windows-1252: one byte a letter
+      textOfFile(bytes(0xff, 0xfe, ...wide)), textOfFile(bytes(0xfe, 0xff, ...wide.map((_, i) => wide[i ^ 1]!))),
+    ]).toEqual([line, line, line, line, line]);
+    red.list.mockResolvedValue(served([]));
+    open();
+    fireEvent.click(await screen.findByRole('button', { name: 'Load from a file' }));
+    const file = Object.assign(new File([], 'old.csv'), { arrayBuffer: async () => bytes(...[...line].map((c) => c.charCodeAt(0))) });
+    fireEvent.change(screen.getByLabelText('CSV file'), { target: { files: [file] } });
+    await waitFor(() => expect((screen.getByLabelText('Or paste the lines') as HTMLTextAreaElement).value).toBe(line));
+  });
+
+  // Sabotage: show the empty state when the read fails → red.
+  it('a list that could not be read is not shown as empty', async () => {
+    red.list.mockRejectedValue(new Error('down'));
+    open();
+    expect(await screen.findByText('Your redirects could not be read')).toBeTruthy();
+    expect(screen.queryByText('No redirects yet')).toBeNull();
+  });
+
+  it('adds one from a pasted address, and says a refusal in plain words', async () => {
+    const { listPages, CmsApiError } = await import('../cmsClient.js');
+    vi.mocked(listPages).mockResolvedValue([published] as never);
+    red.list.mockResolvedValue(served([]));
+    open('/cms/redirects/o1?from=%2Fp%2Fspring');
+    const from = await screen.findByLabelText(/Old address/);
+    expect((from as HTMLInputElement).value).toBe('/p/spring'); // handed over by the page that was taken down
+    fireEvent.change(from, { target: { value: 'https://www.site.example/product.php?id=12' } });
+    fireEvent.blur(from);
+    expect(screen.getByText(/cannot tell \/product\?id=12 from/), 'two pages would become one').toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Save redirect' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(from, { target: { value: 'https://www.site.example/spring-sale?utm_source=mail' } });
+    fireEvent.blur(from);
+    expect((from as HTMLInputElement).value).toBe('/spring-sale');
+    await screen.findByRole('option', { name: 'Menu' });
+    fireEvent.change(screen.getByLabelText(/^Page/), { target: { value: 'p1' } });
+    red.add.mockRejectedValueOnce(new CmsApiError('x', 'validation_error', 400, { reason: 'redirect_loop' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save redirect' }));
+    expect(await screen.findByText(/round in a circle/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Save redirect' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(red.add).toHaveBeenLastCalledWith('o1', { fromPath: '/spring-sale', target: { page: 'p1' }, status: 301 });
+  });
+
+  // Sabotage: keep the path whatever website it is on → red.
+  it('a pasted address of another website is never cut down to a path of this one', async () => {
+    const { readPasted } = await import('../redirectClient.js');
+    const read = (text: string, own = ['site.example', 'www.shop.example', 'pages.example/org:1']) => readPasted(text, own);
+    // LOCKSTEP with `PASTED` in the backend's `cms-route.test.ts`, for `pastedPath`.
+    const PASTED: Array<[string, string | null]> = [
+      ['/a', '/a'], ['https://site.example/a', '/a'], ['https://WWW.site.example/a', '/a'], ['http://shop.example/a', '/a'], ['https://site.example/a?x=1#y', '/a?x=1#y'], ['https://site.example', '/'],
+      ['https://pages.example/org:1/a/b', '/a/b'], ['https://pages.example/org%3A1/a', '/a'], ['https://pages.example/org:1', '/'],
+      ['https://pages.example/org:2/a', null], ['https://pages.example/org:11/a', null], ['https://pages.example/', null], ['https://site.example:8443/a', null],
+      ['https://other.example/a', null], ['https://site.example.evil.example/a', null], ['https://blog.site.example/a', null],
+    ];
+    expect(PASTED.map(([text]) => [text, read(text).path ?? null])).toEqual(PASTED);
+    const { withoutTracking } = await import('../redirectClient.js');
+    const TRACKED: Array<[string, string]> = [['/a', '/a'], ['/a?', '/a'], ['/a?utm_source=x&utm_id=1', '/a'], ['/a?id=1&gclid=z&b=2', '/a?id=1&b=2'], ['/a?q', '/a?q'], ['/a?fbclid=1#top', '/a'], ['/a#/b', '/a#/b'], ['/a?utmost=1', '/a?utmost=1']];
+    expect(TRACKED.map(([text]) => [text, withoutTracking(text)])).toEqual(TRACKED);
+    expect(read('a')).toEqual({ path: '/a' });
+    expect(read('https://pages.example/org:2/a')).toEqual({ elsewhere: 'pages.example/org:2', ours: 'pages.example/org:1' });
+    expect(['https://other.example/a', 'https://site.example.evil.example/a', 'https://blog.site.example/a'].map((x) => read(x)))
+      .toEqual(['other.example', 'site.example.evil.example', 'blog.site.example'].map((elsewhere) => ({ elsewhere })));
+
+    red.add.mockClear();
+    red.list.mockResolvedValue({ redirects: [], site: { hosts: ['site.example'], own: ['pages.example/org:1', 'site.example'] } });
+    open();
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Add a redirect' }))[0]!);
+    const from = await screen.findByLabelText(/Old address/);
+    const save = screen.getByRole('button', { name: 'Save redirect' }) as HTMLButtonElement;
+    fireEvent.change(from, { target: { value: 'https://other.example/old' } });
+    fireEvent.blur(from);
+    expect((from as HTMLInputElement).value, 'left as it was pasted').toBe('https://other.example/old');
+    expect(screen.getByText(/^other\.example is not an address of this site\. Enter the part/)).toBeTruthy();
+    fireEvent.change(from, { target: { value: 'https://pages.example/org:2/old' } });
+    expect(screen.getByText(/another organisation’s site\. Addresses of this site start with pages\.example\/org:1\//)).toBeTruthy();
+    fireEvent.change(from, { target: { value: 'https://pages.example/org:1/old' } });
+    fireEvent.blur(from);
+    expect((from as HTMLInputElement).value).toBe('/old');
+    fireEvent.change(screen.getByLabelText(/Send visitors to/), { target: { value: 'path' } });
+    fireEvent.change(screen.getByPlaceholderText('/blog'), { target: { value: 'https://other.example/x' } });
+    expect(screen.getByText(/^other\.example is not an address of this site\. To send/)).toBeTruthy();
+    expect(save.disabled).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Use “Another website”' }));
+    expect((screen.getByPlaceholderText('https://') as HTMLInputElement).value).toBe('https://other.example/x');
+    fireEvent.click(save);
+    await waitFor(() => expect(red.add).toHaveBeenCalledWith('o1', { fromPath: '/old', target: { url: 'https://other.example/x' }, status: 301 }));
+  });
+
+  // Sabotage: send the file without its preview's `plan`, or offer to save when nothing would change → red.
+  it('a file is previewed, then saved as previewed', async () => {
+    red.list.mockResolvedValue(served([]));
+    const { CmsApiError } = await import('../cmsClient.js');
+    red.load.mockRejectedValueOnce(new CmsApiError('x', 'validation_error', 400, { reason: 'unclosed_quote', line: 7 }));
+    const rows = [{ line: 4, from: '/f', to: 'https://partner.example/', outcome: 'refused', reason: 'outside_shared_address' }, { line: 1, from: '/a', to: '/b', outcome: 'add', status: 301, straightTo: '/c' }, { line: 3, from: '/d', to: '/e', outcome: 'change', status: 301, wasStatus: 302 }, { line: 2, from: '/c', to: '/c', outcome: 'refused', reason: 'redirect_loop' }];
+    red.load.mockResolvedValueOnce({ rows, plan: 'agreed', applied: false, skipped: 'Old, New' }).mockResolvedValueOnce({ rows, plan: 'agreed', applied: true });
+    open();
+    fireEvent.click(await screen.findByRole('button', { name: 'Load from a file' }));
+    fireEvent.change(screen.getByLabelText('Or paste the lines'), { target: { value: '/a,/b\n/c,/c' } });
+    fireEvent.click(screen.getByRole('button', { name: 'See what will happen' }));
+    expect((await screen.findAllByText(/^Line 7 opens a quote/)).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole('button', { name: 'See what will happen' }));
+    expect(await screen.findByText(/Goes straight to \/c/)).toBeTruthy();
+    expect(screen.getByText(/^On the shared address only an old page address/)).toBeTruthy();
+    expect(screen.getAllByText('For good (301)')).toHaveLength(2);
+    expect(screen.getByText('Today it is “For now (302)”.')).toBeTruthy();
+    expect(screen.getByText('Line 1 was read as column names, not as a redirect: Old, New')).toBeTruthy();
+    expect(screen.getByText(/Nothing is saved yet/)).toBeTruthy();
+    expect(red.load).toHaveBeenLastCalledWith('o1', '/a,/b\n/c,/c', undefined);
+    fireEvent.click(screen.getByRole('button', { name: 'Save 2 redirects' }));
+    expect(await screen.findByText(/^Done\./)).toBeTruthy();
+    expect(red.load).toHaveBeenLastCalledWith('o1', '/a,/b\n/c,/c', 'agreed');
+    expect(screen.queryByRole('button', { name: /^Save/ })).toBeNull();
+  });
+
+  // Sabotage: offer nothing when a live page leaves the site → red.
+  it('taking a live page off the site offers to send its visitors on', async () => {
+    const { offerRedirect } = await import('../offerRedirect.js');
+    const go = vi.fn();
+    ui.confirm.mockResolvedValue(true);
+    await offerRedirect('o1', { title: 'Spring', slug: 'spring', kind: 'post' }, go);
+    expect(go).toHaveBeenCalledWith('/cms/redirects/o1?from=%2Fblog%2Fspring');
+    go.mockClear();
+    await offerRedirect('o1', { title: 'Home', slug: 'home' }, go);
+    expect(go).not.toHaveBeenCalled();
   });
 });

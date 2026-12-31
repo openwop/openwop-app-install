@@ -67,6 +67,8 @@ import { registerComponentOrgDeletedHook } from '../src/features/cms/componentSe
 import { registerReleaseOrgDeletedHook } from '../src/features/cms/releaseService.js';
 import { registerSiteStateOrgDeletedHook } from '../src/features/publishing/siteStateOrgDelete.js';
 import { registerLegacyMigrationOrgDeletedHook } from '../src/features/cms/pageExperimentsService.js';
+import { registerAiCrawlerOrgDeletedHook } from '../src/features/analytics/feature.js';
+import { registerSimulatedVisitOrgDeletedHook } from '../src/features/cms/simulatedVisitRoutes.js';
 import { registerWorkspaceSsoOrgDeletedHook } from '../src/host/auth/workspaceSso.js';
 import { registerOrgKeysOrgDeletedHook } from '../src/routes/byok.js';
 import { pruneAbandonedAnonTenants, isLaterThan } from '../src/host/retentionSweepDaemon.js';
@@ -474,7 +476,8 @@ describe('ADR 1191 — (7) the progress record', () => {
     await stuck.step('hostext');
     const live = await startTeardownProgress(s, 'tenant-live', 'account', () => start + TEARDOWN_STALL_MS);
     await live.step('sql-tables');
-    const { rows } = await listTeardownProgress(s);
+    // The records are dated `start`: read them on that clock, or they expire 30 days later.
+    const { rows } = await listTeardownProgress(s, 100, start + TEARDOWN_STALL_MS + 1000);
     expect(classifyTeardownProgress(rows, start + TEARDOWN_STALL_MS + 1000)).toEqual({ running: 1, stalled: 1, failed: 0 });
     const health = await buildDataHealthReport({ storage: s, now: () => new Date(start + TEARDOWN_STALL_MS + 1000) });
     const check = health.checks.find((c) => c.id === 'teardown-progress');
@@ -736,6 +739,8 @@ describe('ADR 1191 — (8) the org-delete subscribers the catalog implies', () =
     registerComponentOrgDeletedHook();
     registerProposalOrgDeletedHook();
     registerWorkspaceSsoOrgDeletedHook();
+    registerSimulatedVisitOrgDeletedHook();
+    registerAiCrawlerOrgDeletedHook();
     registerOrgKeysOrgDeletedHook();
     const hooks = listOrgDeletedHooks();
     expect(hooks.map((h) => h.id)).toEqual(expect.arrayContaining(['orgs.invitations', 'webinars.sync-state', 'cms.experiments-legacy-migration', 'workspace-sso.connection']));
@@ -744,8 +749,8 @@ describe('ADR 1191 — (8) the org-delete subscribers the catalog implies', () =
     const d = compareOrgDeletedSubscribers(catalog.entries, { ownCascade: ORG_DELETE_OWN_CASCADE, hooks });
     expect(d.missing).toEqual([]);
     expect(d.unmapped).toEqual([]);
-    // The five stores whose org link is in the key are covered by it, not diffs.
-    expect(d.coveredByKey.map((u) => u.collection).sort()).toEqual(['auth:workspace-sso', 'experiments:legacy-migration', 'orgs:invite-hashidx', 'sql:byok_secrets', 'webinars:sync-state']);
+    // The six stores whose org link is in the key are covered by it, not diffs.
+    expect(d.coveredByKey.map((u) => u.collection).sort()).toEqual(['auth:workspace-sso', 'experiments:legacy-migration', 'navigation-settings:config', 'orgs:invite-hashidx', 'sql:byok_secrets', 'webinars:sync-state']);
     expect(d.undeclared).toEqual([]);
     expect(d.diffs).toBe(0);
     expect(d.refuseGuarded).toBeGreaterThan(0);
@@ -753,7 +758,7 @@ describe('ADR 1191 — (8) the org-delete subscribers the catalog implies', () =
     const s = await openStorage('memory://');
     try {
       const health = await buildDataHealthReport({ storage: s });
-      expect(health.checks.find((c) => c.id === 'org-subscribers')).toMatchObject({ code: 'clean', params: expect.objectContaining({ coveredByKey: 5, missing: 0, unmapped: 0 }) });
+      expect(health.checks.find((c) => c.id === 'org-subscribers')).toMatchObject({ code: 'clean', params: expect.objectContaining({ coveredByKey: 6, missing: 0, unmapped: 0 }) });
     } finally { await s.close(); }
   });
 });

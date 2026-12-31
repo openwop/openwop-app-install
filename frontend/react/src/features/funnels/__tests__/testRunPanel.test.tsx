@@ -81,6 +81,13 @@ describe('FUN-12 — the Test run panel', () => {
     expect(screen.getByText('Step 2 · Sales — next step in order; this visitor declined')).toBeTruthy();
   });
 
+  it('marks a stop whose rules by answer or device the test does not cover', async () => {
+    api.testRunFunnel.mockResolvedValue({ ...DONE, path: DONE.path.map((p, i) => (i === 0 ? { ...p, untestedRules: true } : p)) });
+    render(<FunnelTestRunPanel orgId="o1" funnel={FUNNEL} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Run test' }));
+    expect(await screen.findAllByText(/The test does not cover them/)).toHaveLength(1);
+  });
+
   it('a failed run says so with no path; a saved change clears a shown path', async () => {
     api.testRunFunnel.mockResolvedValueOnce(DONE);
     const { rerender } = render(<FunnelTestRunPanel orgId="o1" funnel={FUNNEL} />);

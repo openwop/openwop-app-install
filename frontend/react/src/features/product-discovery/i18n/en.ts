@@ -20,7 +20,7 @@ export const messages = {
   notEnabledTitle: 'Discovery is not enabled',
   notEnabledBody: 'Ask an administrator to turn on the Discovery feature in Admin → Feature toggles.',
   noCollectionsTitle: 'No collections yet',
-  noCollectionsBody: 'Add a collection above — a dynamic one auto-fills by category, a manual one is curated by hand.',
+  noCollectionsBody: 'Add a collection: a dynamic one auto-fills by category, a manual one is curated by hand.',
 
   captionCollections: 'Collections',
   captionRules: 'Merchandising rules',

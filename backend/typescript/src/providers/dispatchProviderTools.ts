@@ -128,9 +128,8 @@ async function openAICompatibleToolsRound(
     // request markers needed; caching fires on ≥512-token stable prefixes). The
     // loop keeps `systemPrompt`+`tools` byte-stable across rounds, so rounds 2..N
     // hit the cache; surface it as `cachedReadTokens` for the same observability
-    // the Anthropic split feeds. On the BYOK path this reaches the RFC 0026/0116
-    // `provider.usage` event at the emit site (honest, RFC-accepted fields); the
-    // MANAGED path never emits provider.usage, so there it stays internal.
+    // the Anthropic split feeds. In a run, own-key and managed rounds
+    // both report it on `provider.usage` as `cacheReadTokens` (RFC 0116).
     usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } };
   };
   noteServedModel(errPrefix, req.model, data.model);

@@ -678,3 +678,12 @@ export async function purgeIntakesForOrg(tenantId: string, orgId: string, match:
 export async function __heldBytesExistForTests(tenantId: string, orgId: string, fileId: string): Promise<boolean> {
   return (await heldBytes.get(keyOf(tenantId, orgId, fileId))) !== null;
 }
+
+/** ADR 1227 P5 (PRV-7) — the collaborator asset intakes (without held bytes), through each store's tenant index with the tenant
+ *  re-checked on every row. Read only. */
+export async function exportIntakeRows(tenantId: string): Promise<{ intakes: AssetIntake[] }> {
+  if (!tenantId) return { intakes: [] };
+  return {
+    intakes: (await intakes.listForTenantIndexed(tenantId)).filter((r) => r.tenantId === tenantId),
+  };
+}

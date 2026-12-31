@@ -84,11 +84,14 @@ describe('ADR 1032 — bento inset card', () => {
 
 describe('ADR 1032 — rows toggles', () => {
   it('keeps up to six labelled switches with a boolean start', () => {
-    const items = Array.from({ length: 8 }, (_, i) => ({ label: `Step ${i + 1}`, on: i % 2 === 0 ? true : 'yes' }));
-    const d = data('columns', { layout: 'rows', columns: [{ title: 'A', text: 'B' }], toggles: { title: 'Try it', items: [{ label: '' }, ...items] } });
+    const items = Array.from({ length: 6 }, (_, i) => ({ label: `Step ${i + 1}`, on: i % 2 === 0 ? true : 'yes' }));
+    const switches = (list: unknown[]): Record<string, unknown> => data('columns', { layout: 'rows', columns: [{ title: 'A', text: 'B' }], toggles: { title: 'Try it', items: list } });
+    expect((switches(items).toggles as { items: unknown[] }).items).toHaveLength(6);
+    expect(() => switches([...items, { label: 'Step 7' }])).toThrow(/`toggles\/items` has 7 items and holds at most 6/);
+    const d = switches([...items.slice(0, 1), { label: ' ' }, ...items.slice(1)]);
     const t = d.toggles as { title: string; items: { label: string; on?: boolean }[] };
     expect(t.title).toBe('Try it');
-    expect(t.items).toHaveLength(5); // the blank one is cut by the six-cap first, then dropped
+    expect(t.items.map((x) => x.label)).toEqual(items.map((x) => x.label)); // the blank one is dropped and takes no place
     expect(t.items[0]).toEqual({ label: 'Step 1', on: true });
     expect(t.items[1]).toEqual({ label: 'Step 2' });
   });

@@ -27,7 +27,8 @@ import {
   __resetEmailStore, createTemplate, createCampaign, createTopic, deleteTopic, deleteCampaign, sendCampaign, setEmailSender, listTopics, MAX_TOPICS_PER_ORG,
   type EmailMessage,
 } from '../src/features/email/emailService.js';
-import { createContact, __resetCrmStore } from '../src/features/crm/contactsService.js';
+import { createContact, deleteContact, __resetCrmStore } from '../src/features/crm/contactsService.js';
+import { eraseCrmSubject, exportCrmSubject } from '../src/features/crm/erasure.js';
 import { addSuppression, listSuppressions, suppressionBlocksSend, __clearSuppressions } from '../src/features/crm/suppressionService.js';
 import { consultRecipientEgressGuard } from '../src/host/recipientEgressGuard.js';
 
@@ -166,10 +167,10 @@ describe('the preference centre', () => {
     expect(await isTopicOptedOut(T, ORG, f.contactId, f.tp)).toBe(false);
   });
 
-  it.each(['bounced', 'complaint', 'manual'] as const)('public unsubscribe and preferences preserve an existing %s hold', async (reason) => {
+  it.each(['bounced', 'complaint', 'manual'] as const)('public unsubscribe and preferences preserve an existing %s hold and record the opt-out beside it', async (reason) => {
     const f = await fixture();
     await addSuppression(T, 'p@x.com', reason, 'operator');
-    // The STORED row must stay byte-identical. `listSuppressions` projects `channel` +
+    // The hold's own fields must stay as they were. `listSuppressions` projects `channel` +
     // `address` onto every row on read (ADR 0955 D2), so compare the raw row, not the
     // projection: the legacy-keyed email row carries neither field on disk.
     const rowKey = `hostext:crm:suppression:${T}::p@x.com`;
@@ -179,9 +180,12 @@ describe('the preference centre', () => {
     const unsub = await mintToken({ tenantId: T, orgId: ORG, campaignId: f.campaignId, contactId: f.contactId, email: 'p@x.com', kind: 'unsubscribe' });
     const response = await fetch(`${BASE}/host/openwop-app/public-email/u/${encodeURIComponent(unsub)}`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'List-Unsubscribe=One-Click' });
     expect(response.status).toBe(200);
-    expect(await __hostExtStorage()!.kvGet(rowKey)).toBe(stored);
+    const now = async (): Promise<Record<string, unknown>> => JSON.parse((await __hostExtStorage()!.kvGet(rowKey))!) as Record<string, unknown>;
+    const held = JSON.parse(stored!) as Record<string, unknown>;
+    const optOut = { unsubscribedAt: expect.any(String), unsubscribedBy: `contact:${f.contactId}` };
+    expect(await now()).toEqual({ ...held, ...optOut, unsubscribedNote: `campaign:${f.campaignId}` });
     expect((await post(f.token, '')).status).toBe(200);
-    expect(await __hostExtStorage()!.kvGet(rowKey)).toBe(stored);
+    expect(await now()).toEqual({ ...held, ...optOut, unsubscribedNote: `preference-center:${f.campaignId}` });
     expect(await suppressionBlocksSend(T, 'p@x.com', { purpose: 'transactional' })).toBe('suppressed');
   });
 
@@ -288,6 +292,57 @@ describe('the preference centre', () => {
     expect(await isTopicOptedOut(T, ORG, f.contactId, f.tp)).toBe(false);
   });
 
+
+  describe('a deleted contact keeps its topic opt-outs under its address', () => {
+    const again = (email = 'p@x.com') => createContact({ tenantId: T, name: 'P again', email, stage: 'lead' });
+    const kept = async (): Promise<string[]> => (await __hostExtStorage()!.kvList('hostext:consent:topic-optout:')).map((r) => r.value).filter((v) => v.includes('byAddress'));
+
+    it('delete and import again: the new contact is still opted out, and only the address is kept', async () => {
+      const f = await fixture();
+      await setTopicOptOut(T, ORG, f.contactId, f.tp, true, 'preference-center');
+      await deleteContact(f.contactId);
+      const rows = await kept();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).not.toContain(f.contactId);
+      const stranger = await again('q@x.com');
+      expect(await isTopicOptedOut(T, ORG, stranger.contactId, f.tp)).toBe(false);
+      const next = await again('P@X.com');
+      expect(next.contactId).not.toBe(f.contactId);
+      expect(await isAllowed(T, next.contactId, 'marketing.email', { topic: { orgId: ORG, topicId: f.tp } })).toBe(false);
+      expect(await isTopicOptedOut(T, ORG, next.contactId, f.tp)).toBe(true);
+    });
+
+    it('opting back in ends it: the next delete and import starts opted in', async () => {
+      const f = await fixture();
+      await setTopicOptOut(T, ORG, f.contactId, f.tp, true, 'preference-center');
+      await deleteContact(f.contactId);
+      const next = await again();
+      await recordConsent({ tenantId: T, subjectKey: next.contactId, categories: { marketing: true }, source: 'test' });
+      const token = await mintToken({ tenantId: T, campaignId: f.campaignId, orgId: ORG, contactId: next.contactId, kind: 'preferences', email: 'p@x.com' });
+      expect((await post(token, `email=on&sms=on&push=on&topic:${encodeURIComponent(f.tp)}=on`)).status).toBe(200);
+      expect(await kept()).toEqual([]);
+      await deleteContact(next.contactId);
+      expect(await isTopicOptedOut(T, ORG, (await again()).contactId, f.tp)).toBe(false);
+    });
+
+    it('a personal-data erasure removes it, asked for by address or by contact, and an export shows it', async () => {
+      const f = await fixture();
+      await setTopicOptOut(T, ORG, f.contactId, f.tp, true, 'preference-center');
+      await deleteContact(f.contactId);
+      expect(await kept()).toHaveLength(1);
+      const next = await again();
+      expect(await exportCrmSubject(T, next.contactId)).toMatchObject({ addressTopicOptOuts: [{ subjectKey: 'p@x.com', topicId: f.tp }] });
+      await eraseCrmSubject(T, next.contactId);
+      expect(await kept()).toEqual([]);
+
+      const g = await createContact({ tenantId: T, name: 'G', email: 'g@x.com', stage: 'lead' });
+      await setTopicOptOut(T, ORG, g.contactId, f.tp, true, 'preference-center');
+      await deleteContact(g.contactId);
+      expect(await kept()).toHaveLength(1);
+      expect((await deleteSubject(T, 'G@x.com')).erasure.failed).toBe(0);
+      expect(await kept()).toEqual([]);
+    });
+  });
 
   it('a merge completing after preference resolution cannot strand a new refusal on the source', async () => {
     const f = await fixture();

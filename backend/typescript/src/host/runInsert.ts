@@ -35,6 +35,7 @@ const CLIENT_RUN_STAMP_KEY = RUN_CLIENT_STAMP_KEYS[1];
 import { getOwned } from './workflowOwnership.js';
 import { isHostExtPersistenceInitialized } from './hostExtPersistence.js';
 import { registerInheritedRunMetadataKey } from './inheritedRunMetadata.js';
+import { carryStartedByOther } from './runOwnerActor.js';
 import { OpenwopError } from '../types.js';
 
 // ADR 1132 — a sub-workflow CHILD run carries the client its parent run was
@@ -273,6 +274,9 @@ export async function insertRunWithStartContext(
 ): Promise<void> {
   // First: everything below reads who the run acts for.
   applyRunLimits(run, ctx.definition, ctx.limitKeys);
+  // A run started from inside a run its actor did not start keeps that mark,
+  // whichever lane creates it (`runOwnerActor.ts`).
+  run.metadata = carryStartedByOther(run.metadata);
   if (ctx.definition && (run.metadata as Record<string, unknown> | undefined)?.definitionRevision === undefined) {
     run.metadata = { ...(run.metadata ?? {}), definitionRevision: revisionHashOf(ctx.definition) };
   }

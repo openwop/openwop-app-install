@@ -15,8 +15,7 @@
  *    financial records surviving (`host/subjectErasureRedaction.ts`,
  *    `test/priv1-order-erasure.test.ts`). Nothing named what is KEPT.
  *
- * NON-VACUITY (/grade-tests w9 probes): dropping `legalHold != null` from Erase's
- * `disabled`, hiding the hold Notice, dropping the confirm body, the receipt's
+ * NON-VACUITY (/grade-tests w9 probes): offering Erase under a hold, hiding the hold Notice, dropping the confirm body, the receipt's
  * retained-records clause, `variant="danger"`, branching the refusal on English
  * text or on `status === 409` instead of `code === 'legal_hold'`, or toasting a
  * generic message instead of the server's — each turns a case below red.
@@ -40,6 +39,7 @@ vi.mock('../consentClient.js', async (orig) => ({
   getAccess: vi.fn(async () => ({ canManage: true })), // ADR 0849 D1 — an admin by default
   listRecords: vi.fn(async () => []),
   getSubject: vi.fn(async () => ({ record: null, erased: false })),
+  stopSubjectCharges: vi.fn(async () => ({ ok: true, held: true, charges: 'stopped' })),
   deleteSubject: vi.fn(async () => ({ ok: true, consentRecord: true, erasure: { total: 4, failed: 0, keysResolved: 2 } })),
 }));
 vi.mock('../../../ui/toast.js', () => ({ toast: { success: vi.fn(), error: (m: string) => toastError(m), info: vi.fn(), warning: vi.fn() } }));
@@ -64,10 +64,17 @@ beforeEach(() => {
   confirmFn.mockClear();
   confirmBody = null;
 });
+/** Click "Stop their charges" on a page that shows the hold. */
+async function clickStop(): Promise<void> {
+  legalHold = { reason: 'litigation', since: '2026-08-01T00:00:00.000Z' };
+  await mount();
+  fireEvent.change(screen.getAllByLabelText(/subject key/i)[0]!, { target: { value: 'subj-42' } });
+  fireEvent.click(await screen.findByRole('button', { name: 'Stop their charges' }));
+}
 afterEach(cleanup);
 
 describe('CONS-4 — legal hold on the DSAR console', () => {
-  it('states the hold, names the exit, and DISABLES the irreversible control', async () => {
+  it('states the hold, names the exit, and offers only to stop the charges (ADR 1328 D7)', async () => {
     legalHold = { reason: 'litigation: Acme v. Foo', since: '2026-08-01T00:00:00.000Z' };
     await mount();
 
@@ -79,10 +86,44 @@ describe('CONS-4 — legal hold on the DSAR console', () => {
     expect(screen.getByText(/superadmin must lift the hold/i)).toBeTruthy();
 
     fireEvent.change(screen.getAllByLabelText(/subject key/i)[0]!, { target: { value: 'subj-42' } });
-    const erase = screen.getByRole('button', { name: /erase/i });
-    expect((erase as HTMLButtonElement).disabled, 'Erase must be disabled under a hold').toBe(true);
+    expect(screen.queryByRole('button', { name: /erase/i }), 'no Erase under a hold').toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Stop their charges' }));
+    await waitFor(() => expect(confirmFn).toHaveBeenCalled());
+    expect(String(confirmBody)).toMatch(/nothing is deleted/);
+    expect(String(confirmBody)).toMatch(/No payment is refunded/);
+    expect(String(confirmBody)).not.toMatch(/anonymized/i);
     // Look up is NOT blocked — a hold forbids deletion, not reading.
     expect((screen.getByRole('button', { name: /look up/i }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('"Stop their charges" never sends the erasure, also when the hold is lifted meanwhile (ADR 1328 D7)', async () => {
+    const client = await import('../consentClient.js');
+    vi.mocked(client.deleteSubject).mockClear();
+    vi.mocked(client.stopSubjectCharges).mockClear();
+    await clickStop();
+    const done = (await screen.findByText(/nothing was deleted/i)).closest('.alert')?.textContent ?? '';
+    expect(done).toMatch(/subj-42/);
+    expect(done).toMatch(/charges have stopped/);
+    expect(client.stopSubjectCharges).toHaveBeenCalledWith('org-1', 'subj-42');
+    expect(client.deleteSubject).not.toHaveBeenCalled();
+
+    // The page still shows the hold; the server says it is gone. The page reloads it.
+    cleanup();
+    vi.mocked(client.stopSubjectCharges).mockImplementationOnce(async () => {
+      legalHold = null;
+      throw new client.ConsentApiError(409, 'conflict', 'x', { reason: 'no_legal_hold' });
+    });
+    await clickStop();
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    expect(toastError.mock.calls.at(-1)?.[0]).toMatch(/hold was lifted, so nothing was done/);
+    expect(await screen.findByRole('button', { name: /erase/i })).toBeTruthy();
+    expect(client.deleteSubject).not.toHaveBeenCalled();
+
+    // An answer this page does not know is not shown as stopped.
+    cleanup();
+    vi.mocked(client.stopSubjectCharges).mockResolvedValueOnce({ ok: true, held: true });
+    await clickStop();
+    expect((await screen.findByText(/nothing was deleted/i)).closest('.alert')?.textContent).toMatch(/could not stop their subscription charges/);
   });
 
   it('with no hold, Erase is live and no hold notice is rendered', async () => {
@@ -176,6 +217,24 @@ describe('review F10 — a hold placed MID-FLIGHT is recognised by code, not Eng
     expect(notice?.textContent).toMatch(/subj-42/);
     expect(notice?.textContent).not.toMatch(/Conservation légale/);
     expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it('ADR 1328 D7 — says what became of the charges, and claims nothing when the server did not say', async () => {
+    const { ConsentApiError } = await import('../consentClient.js');
+    const client = await import('../consentClient.js');
+    const refusedWith = async (details: Record<string, unknown>): Promise<string> => {
+      cleanup();
+      vi.mocked(client.deleteSubject).mockRejectedValueOnce(new ConsentApiError(409, 'legal_hold', 'x', details));
+      await mount();
+      fireEvent.change(screen.getAllByLabelText(/subject key/i)[0]!, { target: { value: 'subj-42' } });
+      fireEvent.click(screen.getByRole('button', { name: /erase/i }));
+      return (await screen.findByText(/erasure refused/i)).closest('.alert')?.textContent ?? '';
+    };
+    expect(await refusedWith({ held: true, charges: 'stopped' })).toMatch(/charges have stopped/);
+    const retrying = await refusedWith({ held: true, charges: 'retrying' });
+    expect(retrying).toMatch(/may still be charged/);
+    expect(retrying).not.toMatch(/have stopped/);
+    for (const silent of [{ held: true }, { held: true, charges: 'toString' }]) expect(await refusedWith(silent)).not.toMatch(/charge/i);
   });
 
   it('THE REGRESSION: the pre-fix error shape would have fallen through', async () => {

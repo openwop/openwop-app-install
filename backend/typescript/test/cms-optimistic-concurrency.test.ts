@@ -57,7 +57,7 @@ import { resolveHeadlessAi } from '../src/host/headlessAi.js';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { updatePage, getPage } from '../src/features/cms/cmsService.js';
+import { deletePage, updatePage, getPage } from '../src/features/cms/cmsService.js';
 import { buildCmsSurface } from '../src/features/cms/surface.js';
 
 const mockResolve = vi.mocked(resolveHeadlessAi);
@@ -107,6 +107,7 @@ interface Client {
   post: (p: string, b?: unknown) => Promise<Res>;
   put: (p: string, b?: unknown) => Promise<Res>;
   patch: (p: string, b?: unknown) => Promise<Res>;
+  del: (p: string) => Promise<Res>;
 }
 function client(): Client {
   let cookie = '';
@@ -125,6 +126,7 @@ function client(): Client {
     post: (p, b) => call('POST', p, b),
     put: (p, b) => call('PUT', p, b),
     patch: (p, b) => call('PATCH', p, b),
+    del: (p) => call('DELETE', p),
   };
 }
 
@@ -243,6 +245,25 @@ describe('page PATCH expectedStatus precondition', () => {
     const mayNotPublish = vi.fn(async () => { throw new Error('may not write to a live page'); });
     await expect(updatePage(tenantId, orgId, page.pageId!, { title: 'X' }, 'u', { expectedStatus: 'draft', authorize: mayNotPublish })).rejects.toMatchObject({ code: 'conflict' });
     expect(mayNotPublish).not.toHaveBeenCalled();
+  });
+});
+
+// Sabotage: drop `assertExpectedStatus` from `deletePage`, or run it after `authorize`.
+describe('page DELETE expectedStatus precondition', () => {
+  it('a delete meant for a draft leaves the page that went live, and says so before permission', async () => {
+    const { owner, orgId, tenantId } = await ownerOrg();
+    const page = (await owner.post(u(orgId, '/pages'), { title: 'Home', sections: [] })).body;
+    const at = u(orgId, `/pages/${page.pageId}`);
+    expect((await owner.post(`${at}/publish`)).status).toBe(200);
+    const late = await owner.del(`${at}?expectedStatus=draft`);
+    expect([late.status, late.body.details], JSON.stringify(late.body)).toEqual([409, expect.objectContaining({ reason: 'status_changed', currentStatus: 'published' })]);
+    expect((await owner.del(`${at}?expectedStatus=live`)).status).toBe(400);
+    const mayNotPublish = vi.fn(async () => { throw new Error('may not delete a live page'); });
+    await expect(deletePage(tenantId, orgId, page.pageId!, { expectedStatus: 'draft', authorize: mayNotPublish })).rejects.toMatchObject({ code: 'conflict' });
+    expect(mayNotPublish).not.toHaveBeenCalled();
+    expect((await owner.get(at)).body).toMatchObject({ status: 'published' });
+    expect((await owner.del(`${at}?expectedStatus=published`)).status).toBe(204);
+    expect((await owner.get(at)).status).toBe(404);
   });
 });
 

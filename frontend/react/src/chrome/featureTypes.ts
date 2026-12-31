@@ -109,7 +109,15 @@ export interface FeatureNav {
    *  menu can always be repaired. Settings and Menu settings only. A locked
    *  entry can still be moved. */
   lockVisible?: boolean;
+  /** How an admin entry that `opensFor` a right reads in the workspace menu, for whoever holds
+   *  that right without an admin role. Without it the page opens and is not in their menu.
+   *  The admin menu never changes. */
+  forOthers?: Pick<FeatureNav, 'group' | 'labelKey' | 'hintKey' | 'order' | 'notUnder'>;
 }
+
+/** A right that opens an admin screen on its own: the one the screen's READ route asks the
+ *  server for. `'admin-only'` says the question was asked and the answer is no. */
+export type OpensFor = 'admin-only' | 'workspace:read' | 'workspace:write' | 'host:content:publish';
 
 /** Which tabbed console a `hubTab` route projects into. ADR 0144 shipped the
  *  Access Hub (`/access`); ADR 0145 generalized the primitive so multiple
@@ -196,6 +204,11 @@ export interface FeatureRoute {
   ownerOfflineEntitlement?: 'fail-closed' | 'last-known';
   element: ReactElement;
   tier: FeatureTier;
+  /** ADR 1377 item 8: this admin screen also opens for whoever holds this right in at least one
+   *  organization, and no other admin screen does. Absent: administrators only. A screen under
+   *  `/cms` must declare it (`features.test.ts`). The screen lists only the organizations where
+   *  the person holds the right (`GET /orgs?holding=`), and hides what the server would refuse. */
+  opensFor?: OpensFor;
   /** ADR 0641 decision 2 — auth posture, meaningful ONLY on the `site` tier and
    *  ignored elsewhere (`workspace`/`admin` are always behind <AppGate>;
    *  `public` is auth-none by definition). Defaults to `'required'`, so a `site`

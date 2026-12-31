@@ -217,6 +217,16 @@ defects are in whether those features hold their promises:
 **D9 — Server-side publish blockers (G3), named honestly.**
 - `publishBlockers(page)` checks a `[TODO` marker in any own-section `data` string,
   matching `/\[TODO\b/i` as the browser does: refs and `localizations` are ignored.
+
+  > **CORRECTED 2026-12-25 (ADR 1364 review):** ignoring them was wrong. A shared section is
+  > put in place when a page is served, and a stored language is served as it is written
+  > (`resolveSection`), so a note in either reached readers. One gate, `assertReadyForReaders`,
+  > now reads the page as readers get it: shared sections and components resolved, every stored
+  > language. The refusal names the section, its language and the shared section. An edit of a
+  > shared section on a live page meets the same gate (`assertSharedEditReady`); a note that was
+  > already live there does not lock the edit that removes it. The browser's checklist follows
+  > the same rule and opens the right section, language or shared section.
+
 - The browser's empty-title rule is NOT ported [AR-M6]. Server titles fall back to
   `'Untitled page'`, so a witness for it could never go red.
 - It refuses `422 publish_blocked` (`details.blockers[]`) on transitions INTO

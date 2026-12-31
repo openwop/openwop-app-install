@@ -15,9 +15,14 @@
  * against the wrong total; invert the scroll value; scale the attention time; disclose
  * nothing, or disclose any arm; show zeros instead of the empty state; let attention-only
  * data fall into it.
+ *
+ * ADR 0951 P5: the scroll and attention drawings, the export and the link have their own
+ * describe at the end, with what reds each.
  */
 import { describe, it, expect, vi, afterEach, beforeAll, beforeEach } from 'vitest';
-import { render, screen, cleanup, fireEvent, within } from '@testing-library/react';
+import { render as rtlRender, screen, cleanup, fireEvent, within } from '@testing-library/react';
+import { MemoryRouter, useLocation } from 'react-router-dom';
+import type { ReactElement } from 'react';
 import type * as Client from '../analyticsClient.js';
 import type { HeatmapView } from '../analyticsClient.js';
 import { attentionCompare, compareChoices, compareSelection, namedCompare, scrollCompare } from '../HeatCompare.js';
@@ -38,7 +43,21 @@ vi.mock('../../cms/cmsClient.js', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   getVersion: (...a: unknown[]) => getVersion(...a),
 }));
+// ADR 0951 P5 — jsdom can neither draw an image nor save a file.
+const downloadBlob = vi.fn();
+const svgStringToPngBlob = vi.fn();
+vi.mock('../../../canvas/exportUtils.js', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  downloadBlob: (...a: unknown[]) => downloadBlob(...a),
+  svgStringToPngBlob: (...a: unknown[]) => svgStringToPngBlob(...a),
+}));
 const { HeatmapPanel } = await import('../HeatmapPanel.js');
+
+/** The panel keeps its filters in the address, so it is drawn at one. */
+let address = '';
+function Address(): null { address = useLocation().search; return null; }
+const render = (ui: ReactElement, search = ''): ReturnType<typeof rtlRender> =>
+  rtlRender(<MemoryRouter initialEntries={[`/analytics${search}`]}>{ui}<Address /></MemoryRouter>);
 
 const view = (over: Partial<HeatmapView> = {}): HeatmapView => ({
   pageKey: 'pricing', device: 'all', days: 30, views: 40, bots: 3, totalClicks: 12,
@@ -48,7 +67,7 @@ const view = (over: Partial<HeatmapView> = {}): HeatmapView => ({
   arms: [], ...over,
 });
 
-beforeEach(() => { getHeatPages.mockReset(); getHeatmap.mockReset(); getVersion.mockReset(); });
+beforeEach(() => { for (const m of [getHeatPages, getHeatmap, getVersion, downloadBlob, svgStringToPngBlob]) m.mockReset(); });
 afterEach(() => cleanup());
 
 describe('ADR 0951 P1 — HeatmapPanel', () => {
@@ -547,5 +566,240 @@ describe('ADR 1279 — the page layout visitors saw', () => {
     await vi.waitFor(() => expect(getHeatmap.mock.calls.at(-1)).toEqual(['org:1', { page: 'home', device: 'all', days: 30 }]));
     await screen.findByRole('img', { name: /12 clicks/ });
     expect(screen.queryByRole('combobox', { name: tx('heatLayoutLabel') })).toBeNull();
+  });
+});
+
+// ADR 0951 P5 (BEH-02, BEH-14, BEH-17). Red when: a band disagrees with the table or sits at
+// the wrong depth; a tint is at the wrong place, or drawn for a section not on the page; a
+// withheld map can be exported (button, CSV or picture); a file does not say its page,
+// sample or date; a formula cell is not quoted as text; a failed picture is silent; a
+// filter does not reach the address or is not read from it; another client's filters are
+// used; a link to an unmeasured page is silent.
+describe('ADR 0951 P5 — drawn on the page, exported and linked', () => {
+  const PAGES = [{ pageKey: 'pricing', firstSeen: '2026-10-01', lastSeen: '2026-10-20' }, { pageKey: 'home', firstSeen: '2026-10-01', lastSeen: '2026-10-20' }];
+  const pick = (label: string, value: string): void => { fireEvent.change(screen.getByRole('combobox', { name: tx(label) }), { target: { value } }); };
+  const tab = (label: string): void => { fireEvent.click(screen.getByRole('tab', { name: tx(label) })); };
+  const button = (label: string): HTMLElement | null => screen.queryByRole('button', { name: tx(label) });
+  const LAYOUTS = [{ version: 9, views: 40, versionId: 'pver:9', publishedAt: '2026-12-18T10:00:00.000Z' }];
+  const META = [['Page', 'pricing'], ['Page views', '40']] as const;
+  const INK = { paper: 'canvas', ink: 'canvastext', mark: 'highlight' };
+  beforeAll(async () => { await import('../HeatLayout.js'); }, 30_000);
+  beforeEach(() => { getHeatPages.mockResolvedValue(PAGES); });
+
+  it('scroll: a band per 5% of the page, each the share the table prints at that depth, with the first screen marked', async () => {
+    getHeatmap.mockResolvedValue(view({ fold: { avg: 0.34, views: 38, past: 0.61 } }));
+    render(<HeatmapPanel orgId="org:1" />);
+    await screen.findByRole('img');
+    tab('heatModeScroll');
+    const map = screen.getByRole('img', { name: tx('heatScrollAlt') });
+    const bands = [...map.querySelectorAll('rect')];
+    expect(bands).toHaveLength(20);
+    bands.forEach((b, i) => {
+      expect(Number(b.getAttribute('y'))).toBeCloseTo(i * 2.5);
+      expect(Number(b.getAttribute('height'))).toBe(2.5);
+    });
+    const printed = [...screen.getByRole('table', { name: tx('heatScrollCaption') }).querySelectorAll('meter')].map((m) => Number(m.getAttribute('value')));
+    expect(bands.filter((_, i) => i % 2 === 0).map((b) => Number(b.getAttribute('data-reach')))).toEqual(printed.slice(0, 10));
+    const shade = bands.map((b) => Number(b.getAttribute('fill-opacity')));
+    expect(shade.every((o, i) => i === 0 || o < shade[i - 1]!)).toBe(true); // fewer views further down: lighter
+    expect(within(map).getByTestId('heat-fold-line').getAttribute('y1')).toBe('17');
+  });
+
+  it('attention: a tint where each section landed on the chosen layout, and none for one not on it or not measured', async () => {
+    getHeatmap.mockImplementation(async (_o, q) => view({
+      versions: LAYOUTS, cmsPageId: 'page-1', ...(q.version !== undefined ? { version: q.version } : {}),
+      attention: [{ section: 'sec:h', avgMs: 4000, views: 40 }, { section: 'sec:gone', avgMs: 900, views: 40 }],
+    }));
+    getVersion.mockResolvedValue({ versionId: 'pver:9', version: 9, publishedAt: '', publishedBy: '', snapshot: { title: 'Pricing', slug: 'pricing', sections: [{ sectionId: 'sec:h', type: 'richText', data: { heading: 'Old headline', text: 'Body' } }, { sectionId: 'sec:new', type: 'richText', data: { heading: 'Not measured', text: 'Body' } }] } });
+    const rect = (top: number, height: number): DOMRect => ({ top, height, bottom: top + height, left: 0, right: 0, width: 0, x: 0, y: top, toJSON: () => ({}) });
+    const measured = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      if (this.classList.contains('heatmap-layout-page')) return rect(100, 1000);
+      const id = this.getAttribute('data-owx-section');
+      return id === 'sec:h' ? rect(300, 300) : id === 'sec:new' ? rect(700, 100) : rect(0, 0);
+    });
+    try {
+      render(<HeatmapPanel orgId="org:1" />);
+      await screen.findByRole('img');
+      tab('heatModeAttention');
+      expect(screen.getByTestId('heat-attention-pick')).toBeTruthy(); // all layouts: nothing to draw on yet
+      pick('heatLayoutLabel', '9');
+      const drawn = await screen.findByTestId('heat-layout');
+      expect(screen.queryByTestId('heat-attention-pick')).toBeNull();
+      const tints = [...within(drawn).getByRole('img', { name: tx('heatAttentionAlt', { n: '1' }) }).querySelectorAll('rect')];
+      expect(tints.map((r) => ['data-section', 'data-attention', 'y', 'height'].map((a) => r.getAttribute(a)))).toEqual([['sec:h', 'hot', '10', '15']]);
+      expect(within(drawn).getByText(tx('heatLayoutAttentionCaption', { width: 1280 }))).toBeTruthy();
+      expect(screen.getByRole('table', { name: tx('heatAttentionCaption') })).toBeTruthy();
+    } finally { measured.mockRestore(); }
+  });
+
+  it('attention: names the reading pattern, or what it takes to have one', async () => {
+    const ids = ['a', 'b', 'c', 'd', 'e'];
+    const sections = ids.map((id, i) => ({ id, type: 'hero', heading: id.toUpperCase(), position: i + 1 }));
+    getHeatmap.mockImplementation(async (_o, q) => view({ sections, views: q.device === 'mobile' ? 99 : 100, attention: [{ section: 'a', avgMs: 9000, views: 50 }, { section: 'd', avgMs: 1000, views: 50 }] }));
+    render(<HeatmapPanel orgId="org:1" />);
+    await screen.findByRole('img');
+    tab('heatModeAttention');
+    expect(screen.getByTestId('heat-pattern').textContent).toBe(tx('heatPattern_top_heavy'));
+    pick('heatDeviceLabel', 'mobile');
+    expect((await screen.findByTestId('heat-pattern-none')).textContent).toBe(tx('heatPatternNotEnough', { views: '100', sections: '5' }));
+    cleanup();
+    // Two layouts may order the sections differently: no pattern until one is chosen.
+    getHeatmap.mockImplementation(async (_o, q) => view({ sections, views: 100, versions: [...LAYOUTS, { version: 8, views: 35 }], ...(q.version !== undefined ? { version: q.version } : {}), attention: [{ section: 'a', avgMs: 9000, views: 50 }] }));
+    render(<HeatmapPanel orgId="org:1" />);
+    await screen.findByRole('img');
+    tab('heatModeAttention');
+    expect(screen.getByTestId('heat-pattern-pick')).toBeTruthy();
+    expect(screen.queryByTestId('heat-pattern')).toBeNull();
+    pick('heatLayoutLabel', '8');
+    expect((await screen.findByTestId('heat-pattern')).textContent).toBe(tx('heatPattern_top_heavy'));
+  });
+
+  it('a withheld map cannot be exported: no button in any tab, and no file from the builders', async () => {
+    // Shapes left in on purpose: the refusal must not depend on the server having removed them.
+    const withheld = view({ views: 12, sufficient: false, minViews: 30 });
+    getHeatmap.mockResolvedValue(withheld);
+    render(<HeatmapPanel orgId="org:1" />);
+    await screen.findByTestId('heat-too-few');
+    const { heatCsv, heatPicture } = await import('../heatExport.js');
+    for (const [label, mode] of [['heatModeClicks', 'clicks'], ['heatModeScroll', 'scroll'], ['heatModeAttention', 'attention']] as const) {
+      tab(label);
+      expect(button('heatExportCsv')).toBeNull();
+      expect(button('heatExportPng')).toBeNull();
+      expect(button('heatLinkCopy')).toBeTruthy();
+      expect(heatCsv(withheld, mode, META, (id) => id)).toBeNull();
+      expect(heatPicture(withheld, mode, META, (id) => id, INK)).toBeNull();
+      // The same view with enough page views does export, so the refusal is the reason.
+      expect(heatCsv(view(), mode, META, (id) => id)).not.toBeNull();
+      expect(heatPicture(view(), mode, META, (id) => id, INK)).not.toBeNull();
+    }
+  });
+
+  it('a comparison is not exported as if it were one map', async () => {
+    getHeatmap.mockResolvedValue(view());
+    render(<HeatmapPanel orgId="org:1" />);
+    await screen.findByRole('img');
+    expect(button('heatExportCsv')).toBeTruthy();
+    pick('heatCompareLabel', 'days:7');
+    await screen.findByTestId('heat-compare-sample');
+    expect(button('heatExportCsv')).toBeNull();
+  });
+
+  it('the CSV says what it was drawn from, holds the table, and keeps a formula as text', async () => {
+    getHeatmap.mockResolvedValue(view({ fold: { avg: 0.34, views: 38, past: 0.61 }, clicks: [{ cell: 'g25.5', count: 11 }, { cell: 's:=HYPERLINK("x")', count: 7 }] }));
+    render(<HeatmapPanel orgId="org:1" />);
+    await screen.findByRole('img');
+    fireEvent.click(button('heatExportCsv')!);
+    const saved = async (n: number): Promise<{ lines: string[]; name: string }> => {
+      const [blob, name] = downloadBlob.mock.calls[n] as [Blob, string];
+      const text = await new Promise<string>((resolve) => { const r = new FileReader(); r.onload = () => resolve(String(r.result)); r.readAsText(blob); });
+      return { lines: text.replace(/^\ufeff/, '').split('\r\n'), name };
+    };
+    const clicks = await saved(0);
+    expect(clicks.name).toMatch(/^heatmap-clicks-pricing-\d{4}-\d{2}-\d{2}\.csv$/);
+    expect(clicks.lines.slice(0, 7)).toEqual([
+      '"Page","pricing"', '"Page layout","All layouts"', '"Experiment version","All versions"', '"Device","All devices"',
+      '"Reporting period","Last 30 days"', '"Where visitors came from","Every source"', '"Page views","40"',
+    ]);
+    expect(clicks.lines[7]).toMatch(/^"Exported on",".+"$/);
+    expect(clicks.lines).toContain(`"'=HYPERLINK(""x"")","7","58%"`);
+    expect(clicks.lines).toContain('"50% across, 10% down","11","92%"');
+    expect(clicks.lines).toContain('"Not drawn on the map","1","8%"'); // 12 clicks, 11 with a place
+    tab('heatModeScroll');
+    fireEvent.click(button('heatExportCsv')!);
+    const scroll = await saved(1);
+    expect(scroll.lines).toContain('"First screen ends at (average)","34%"');
+    expect(scroll.lines).toContain('"30%","76%"');
+    const { csvCell } = await import('../heatExport.js');
+    expect(['+1', '-1', '@x', ' =1', '\t=1', 'a=1'].map(csvCell)).toEqual([`"'+1"`, `"'-1"`, `"'@x"`, `"' =1"`, `"'\t=1"`, '"a=1"']);
+  });
+
+  it('the picture carries the same facts and figures, with page text made safe', async () => {
+    const { heatPicture } = await import('../heatExport.js');
+    const parse = (svg: string): Document => new DOMParser().parseFromString(svg, 'image/svg+xml');
+    const meta = [['Page', '<b>&"\u0001'], ['Page views', '40']] as const;
+    const scroll = parse(heatPicture(view({ fold: { avg: 0.34, views: 38, past: 0.61 } }), 'scroll', meta, (id) => id, INK)!.svg);
+    expect(scroll.querySelector('parsererror')).toBeNull();
+    const words = [...scroll.querySelectorAll('text')].map((x) => x.textContent);
+    expect(words[0]).toBe('Page: <b>&" '); // the control character is a space: the file stays readable
+    expect(words).toContain('Page views: 40');
+    expect(words).toContain(tx('heatReachedAria', { depth: '30%', share: '76%' }));
+    expect(scroll.querySelectorAll('rect[fill="highlight"]')).toHaveLength(20);
+    expect(scroll.querySelectorAll('line')).toHaveLength(1);
+    const attention = parse(heatPicture(view(), 'attention', meta, () => 'Hero section', INK)!.svg);
+    expect([...attention.querySelectorAll('text')].map((x) => x.textContent)).toContain('Hero section');
+  });
+
+  it('a picture is saved, and one the browser cannot make says so', async () => {
+    getHeatmap.mockResolvedValue(view());
+    render(<HeatmapPanel orgId="org:1" />);
+    await screen.findByRole('img');
+    svgStringToPngBlob.mockResolvedValueOnce(new Blob(['x'], { type: 'image/png' })).mockResolvedValueOnce(null);
+    fireEvent.click(button('heatExportPng')!);
+    await vi.waitFor(() => expect(downloadBlob).toHaveBeenCalledTimes(1));
+    expect(downloadBlob.mock.calls[0]![1]).toMatch(/^heatmap-clicks-pricing-.*\.png$/);
+    expect(screen.queryByText(tx('heatExportPngFailed'))).toBeNull();
+    fireEvent.click(await screen.findByRole('button', { name: tx('heatExportPng') }));
+    expect(await screen.findByText(tx('heatExportPngFailed'))).toBeTruthy();
+    expect(downloadBlob).toHaveBeenCalledTimes(1);
+  });
+
+  it('filters go in the address, and a copied link holds them', async () => {
+    getHeatmap.mockResolvedValue(view());
+    const writeText = vi.fn(async (_text: string) => undefined);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    try {
+      render(<HeatmapPanel orgId="org:1" />, '?keep=1');
+      await screen.findByRole('img');
+      expect(address).toBe('?keep=1'); // looking changes nothing
+      pick('heatDeviceLabel', 'mobile');
+      tab('heatModeScroll');
+      expect(Object.fromEntries(new URLSearchParams(address))).toEqual({ keep: '1', org: 'org:1', heatPage: 'pricing', heatDevice: 'mobile', heatView: 'scroll' });
+      fireEvent.click(button('heatLinkCopy')!);
+      await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+      expect(new URL(writeText.mock.calls[0]![0]).search).toBe(address);
+    } finally { Reflect.deleteProperty(navigator, 'clipboard'); }
+  });
+
+  it('a link opens the same view; an unknown value in it is dropped', async () => {
+    getHeatmap.mockResolvedValue(view());
+    render(<HeatmapPanel orgId="org:1" />, '?org=org:1&heatPage=home&heatDevice=tablet&heatDays=7&heatView=scroll&heatSource=email&heatVersion=exp1/a&heatLayout=4');
+    expect(await screen.findByRole('table', { name: tx('heatScrollCaption') })).toBeTruthy();
+    expect(getHeatmap.mock.calls).toEqual([['org:1', { page: 'home', device: 'tablet', days: 7, arm: 'exp1/a', source: 'email', version: 4 }]]);
+    cleanup();
+    getHeatmap.mockClear();
+    render(<HeatmapPanel orgId="org:1" />, '?org=org:1&heatPage=home&heatDevice=watch&heatDays=14&heatView=x&heatSource=google&heatLayout=-1');
+    await screen.findByRole('img');
+    expect(getHeatmap.mock.calls).toEqual([['org:1', { page: 'home', device: 'all', days: 30 }]]);
+  });
+
+  it('filters made for another client are ignored and removed; a page not measured here says so and brings no version', async () => {
+    getHeatmap.mockResolvedValue(view());
+    render(<HeatmapPanel orgId="org:1" />, '?org=org:2&heatPage=home&heatDevice=mobile&heatVersion=exp1/a');
+    await screen.findByRole('img');
+    expect(getHeatmap.mock.calls).toEqual([['org:1', { page: 'pricing', device: 'all', days: 30 }]]);
+    expect(address).toBe('');
+    cleanup();
+    getHeatmap.mockClear();
+    render(<HeatmapPanel orgId="org:1" />, '?org=org:1&heatPage=removed&heatVersion=exp1/a&heatLayout=4');
+    await screen.findByRole('img');
+    expect(getHeatmap.mock.calls).toEqual([['org:1', { page: 'pricing', device: 'all', days: 30 }]]);
+    fireEvent.click(screen.getByRole('button', { name: String(i18n.t('common:deepLinkMissingClear')) }));
+    expect(address).toBe('');
+    expect(screen.queryByRole('button', { name: String(i18n.t('common:deepLinkMissingClear')) })).toBeNull();
+  });
+
+  // Sabotage (heatLink.ts): dropping the client check from `readHeatFilters` reds this. The
+  // address is cleaned right after, so only the reads show whose filters were used.
+  it('switching client never reads the new one with the filters of the last', async () => {
+    getHeatmap.mockResolvedValue(view());
+    const at = (orgId: string): ReactElement => <MemoryRouter initialEntries={['/analytics?org=org:1&heatPage=home&heatDevice=mobile&heatVersion=exp1/a']}><HeatmapPanel orgId={orgId} /></MemoryRouter>;
+    const { rerender } = rtlRender(at('org:1'));
+    await screen.findByRole('img');
+    expect(getHeatmap).toHaveBeenLastCalledWith('org:1', { page: 'home', device: 'mobile', days: 30, arm: 'exp1/a' });
+    getHeatmap.mockClear();
+    rerender(at('org:2'));
+    await screen.findByRole('img');
+    expect(getHeatmap).toHaveBeenCalled();
+    for (const call of getHeatmap.mock.calls) expect(call).toEqual(['org:2', { page: 'pricing', device: 'all', days: 30 }]);
   });
 });

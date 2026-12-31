@@ -45,7 +45,7 @@ interface Deps {
 }
 
 import { mayViewApproval } from '../host/approvalAudience.js';
-import { deciderIdentityOf } from '../features/featureRoute.js';
+import { callerSpellingsIn, deciderIdentityOf } from '../features/featureRoute.js';
 import { requestSubjectV2 } from '../host/runOwner.js';
 import { isHumanSignInSubject } from '../host/autonomyPolicy/selfApproval.js';
 
@@ -255,7 +255,7 @@ export function registerApprovalRoutes(app: Express, deps: Deps): void {
       await requireApprovalRespond(req, req.params.approvalId, decider, 'approved');
       const result = await claimApproval(
         deps,
-        { tenantId: tenantOf(req), decider, ...(noteOf(req) !== undefined ? { note: noteOf(req) } : {}), ...(actedForOf(req) !== undefined ? { actedFor: actedForOf(req) } : {}), ...(expectedHashOf(req) !== undefined ? { expectedDefinitionHash: expectedHashOf(req) } : {}), ...(expectedContentHashOf(req) !== undefined ? { expectedContentHash: expectedContentHashOf(req) } : {}), ...(expectedChangeSetHashOf(req) !== undefined ? { expectedChangeSetHash: expectedChangeSetHashOf(req) } : {}), ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}), ...(planExemptStampOf(req) ? { decidedByPlanExemption: planExemptScopeOfRequest(req, tenantOf(req)) } : {}), ...(req.principal?.tenants?.includes('*') ? { decidedByWildcardOperator: true } : {}), ...(isOwnPersonalWorkspace(req) ? { decidedByPersonalOwner: true } : {}), ...(isHumanSignInSubject(requestSubjectV2(req, tenantOf(req))) ? { decidedByHumanSession: true } : {}) },
+        { tenantId: tenantOf(req), decider, startedBySpellings: await callerSpellingsIn(req, tenantOf(req)), ...(noteOf(req) !== undefined ? { note: noteOf(req) } : {}), ...(actedForOf(req) !== undefined ? { actedFor: actedForOf(req) } : {}), ...(expectedHashOf(req) !== undefined ? { expectedDefinitionHash: expectedHashOf(req) } : {}), ...(expectedContentHashOf(req) !== undefined ? { expectedContentHash: expectedContentHashOf(req) } : {}), ...(expectedChangeSetHashOf(req) !== undefined ? { expectedChangeSetHash: expectedChangeSetHashOf(req) } : {}), ...(isSuperadmin(req) ? { decidedBySuperadmin: true } : {}), ...(planExemptStampOf(req) ? { decidedByPlanExemption: planExemptScopeOfRequest(req, tenantOf(req)) } : {}), ...(req.principal?.tenants?.includes('*') ? { decidedByWildcardOperator: true } : {}), ...(isOwnPersonalWorkspace(req) ? { decidedByPersonalOwner: true } : {}), ...(isHumanSignInSubject(requestSubjectV2(req, tenantOf(req))) ? { decidedByHumanSession: true } : {}) },
         req.params.approvalId,
       );
       if (result.runId) noteActor(req, { kind: 'interrupt.answer', tenantId: tenantOf(req), target: { runId: result.runId } });

@@ -14,8 +14,10 @@
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { OpenwopError } from '../../types.js';
 import { resolveOne } from '../../host/featureToggles/service.js';
-import { resolveCallerUser } from '../users/usersGuards.js';
+import { actingHumanUserId, resolveCallerUser } from '../users/usersGuards.js';
 import { checkGrantUse, getCollaborator, kindCollaborationOn, listGrants, type GrantUse } from '../../host/externalCollaborators.js';
+import { aboutResolver } from '../../host/messageAbout.js';
+import { clientScopeOf } from '../../host/grantScope.js';
 import { requireProject } from './routes.js';
 import { PROJECT_GRANT_KIND, PROJECTS_CLIENT_PORTAL_TOGGLE } from './clientPortal.js';
 import { appendMemberReply, collaboratorView, listClientThread, type ClientThreadEntry } from './clientThread.js';
@@ -44,6 +46,12 @@ export function registerProjectClientThreadRoutes(deps: RouteDeps): void {
     try {
       const project = await requireProject(req, 'workspace:read');
       if (!(await portalOn(project.tenantId))) throw notFound();
+      // An API key reads as its issuer. A caller with no person behind it still reads
+      // the thread; only the links are left out.
+      const userId = await actingHumanUserId(req);
+      const aboutFor = userId
+        ? aboutResolver({ as: 'member', userId, tenantId: project.tenantId, orgId: project.orgId ?? '', resourceKind: PROJECT_GRANT_KIND, resourceId: project.id })
+        : async () => null;
       const byCollaborator = new Map<string, ClientThreadEntry[]>();
       for (const e of await listClientThread(project.tenantId, project.id)) {
         byCollaborator.set(e.collaboratorId, [...(byCollaborator.get(e.collaboratorId) ?? []), e]);
@@ -51,7 +59,10 @@ export function registerProjectClientThreadRoutes(deps: RouteDeps): void {
       const threads = [];
       for (const [collaboratorId, list] of byCollaborator) {
         const c = await getCollaborator(project.tenantId, project.orgId ?? '', collaboratorId);
-        threads.push({ collaboratorId, label: c?.displayName ?? 'Outside collaborator', entries: list.map(({ tenantId: _t, orgId: _o, ...rest }) => rest) });
+        threads.push({ collaboratorId, label: c?.displayName ?? 'Outside collaborator', entries: await Promise.all(list.map(async ({ tenantId: _t, orgId: _o, about: link, ...rest }) => {
+          const about = await aboutFor(link);
+          return { ...rest, ...(about ? { about } : {}) };
+        })) });
       }
       res.json({ threads });
     } catch (err) { next(err); }
@@ -83,7 +94,8 @@ export function registerProjectClientThreadRoutes(deps: RouteDeps): void {
       }
       if (use.grant.resource.kind !== PROJECT_GRANT_KIND || !(await kindCollaborationOn(PROJECT_GRANT_KIND, use.tenantId))) throw notFound();
       const list = await listClientThread(use.tenantId, use.grant.resource.id, use.collaborator.collaboratorId);
-      res.json({ messages: list.map(collaboratorView) });
+      const aboutFor = aboutResolver({ as: 'collaborator', scope: clientScopeOf(use) });
+      res.json({ messages: await Promise.all(list.map(async (e) => collaboratorView(e, await aboutFor(e.about)))) });
     } catch (err) { next(err); }
   });
 }

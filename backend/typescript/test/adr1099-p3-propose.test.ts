@@ -21,7 +21,7 @@
  */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import type { AiToolCallRequest, AiToolCallResult } from '../src/executor/types.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
@@ -31,8 +31,16 @@ import type { CollaboratorGrant } from '../src/host/externalCollaborators.js';
 import { checkProposals, registerClientProjectTool, type ClientToolScope } from '../src/host/clientProjectTools.js';
 import { __resetCollabTurnCapsForTests, __setCollabTurnModelForTests } from '../src/host/collaboratorTurn.js';
 import { eraseApprovalSubject, getApproval, listApprovals } from '../src/host/approvalService.js';
+import { decideCollabProposal } from '../src/host/collabProposals.js';
 import { OpenwopError } from '../src/types.js';
 import { PROJECTS_CLIENT_PORTAL_TOGGLE } from '../src/features/projects/clientPortal.js';
+
+/** When set, `getApproval` answers with this change applied: a read that is out of date. */
+const stale = vi.hoisted(() => ({ read: null as null | Record<string, unknown> }));
+vi.mock('../src/host/approvalService.js', async (load) => {
+  const real = await load<typeof import('../src/host/approvalService.js')>();
+  return { ...real, getApproval: async (id: string) => { const a = await real.getApproval(id); return a && stale.read ? { ...a, ...stale.read } : a; } };
+});
 
 const ANSWER = 'openwop:client.project.answer-probe';
 const LEAD_ONLY = 'openwop:client.project.lead-only-probe';
@@ -234,6 +242,21 @@ describe('ADR 1099 P3 — proposals write nothing before approval', () => {
     leadUserId = s.adminUserId;
     expect((await s.admin.post(DECIDE(a!.approvalId, 'claim'))).status).toBe(200);
     expect(applied).toHaveLength(1);
+  });
+
+  it('a decision that read the row as decided does nothing, even if the row has reopened since', async () => {
+    const s = await setup();
+    applied.length = 0;
+    __setCollabTurnModelForTests(answering({ tile: 'zellige' }, [], LEAD_ONLY));
+    await s.person.post(TURN(s.grantId), { message: 'Answers.' });
+    const [a] = await pendingOf(s.tenantId);
+    leadUserId = 'someone-else';
+    stale.read = { status: 'approved' };
+    try {
+      expect(await decideCollabProposal(s.tenantId, a!.approvalId, 'approved', { decidedByUserId: s.adminUserId })).toMatchObject({ changed: false });
+    } finally { stale.read = null; }
+    expect(applied).toHaveLength(0);
+    expect((await getApproval(a!.approvalId))?.status).toBe('pending');
   });
 
   it('an apply that refuses with its own 4xx passes it through and leaves the row pending', async () => {

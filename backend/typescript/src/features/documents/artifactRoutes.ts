@@ -33,6 +33,8 @@ import type { Request } from 'express';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { OpenwopError } from '../../types.js';
 import { getArtifact, listArtifactsForRun, listArtifactsForChatTurn, listArtifactsPage, listArtifactRevisions, getArtifactRevision, diffArtifact } from '../../host/artifactProjection.js';
+import type { GateReadCtx } from '../../host/interruptAuthority.js';
+import { interruptReadCtx } from '../../routes/interrupts.js';
 
 function tenantOf(req: Request): string {
   return (req as { tenantId?: string }).tenantId ?? 'default';
@@ -43,6 +45,12 @@ function requireSubject(req: Request): string {
   const subject = req.userId ?? req.principal?.principalId;
   if (!subject) throw new OpenwopError('unauthenticated', 'Authentication required.', 401);
   return subject;
+}
+
+/** #4543 — who the caller is to a gate whose preview they open, asked once and only then. */
+function gatesOf(req: Request): GateReadCtx {
+  let ctx: ReturnType<GateReadCtx> | undefined;
+  return () => (ctx ??= interruptReadCtx(req, tenantOf(req)));
 }
 
 export function registerArtifactRoutes(deps: RouteDeps): void {
@@ -71,13 +79,14 @@ export function registerArtifactRoutes(deps: RouteDeps): void {
       if (typeof req.query.runId === 'string') {
         const runId = req.query.runId.trim();
         if (!runId || runId.length > 200) throw new OpenwopError('validation_error', '`runId` must be a non-empty run id.', 400, { field: 'runId' });
-        res.status(200).json({ artifacts: await listArtifactsForRun(tenantOf(req), requireSubject(req), runId) });
+        res.status(200).json({ artifacts: await listArtifactsForRun(tenantOf(req), requireSubject(req), runId, gatesOf(req)) });
         return;
       }
       // ART-1 — bounded, cursor-paginated Library (response: `{ artifacts, nextCursor? }`;
       // `nextCursor` is additive — older clients ignore it and still get the first page).
       const limitRaw = Number(req.query.limit);
       const page = await listArtifactsPage(tenantOf(req), requireSubject(req), {
+        gates: gatesOf(req),
         ...(Number.isFinite(limitRaw) && limitRaw > 0 ? { limit: limitRaw } : {}),
         ...(typeof req.query.cursor === 'string' && req.query.cursor ? { cursor: req.query.cursor } : {}),
       });
@@ -89,7 +98,7 @@ export function registerArtifactRoutes(deps: RouteDeps): void {
 
   app.get(`${BASE}/:artifactId`, async (req, res, next) => {
     try {
-      const artifact = await getArtifact(tenantOf(req), requireSubject(req), req.params.artifactId);
+      const artifact = await getArtifact(tenantOf(req), requireSubject(req), req.params.artifactId, gatesOf(req));
       if (!artifact) throw new OpenwopError('not_found', 'Artifact not found.', 404, { artifactId: req.params.artifactId });
       res.status(200).json(artifact);
     } catch (err) {
@@ -99,7 +108,7 @@ export function registerArtifactRoutes(deps: RouteDeps): void {
 
   app.get(`${BASE}/:artifactId/revisions`, async (req, res, next) => {
     try {
-      const revisions = await listArtifactRevisions(tenantOf(req), requireSubject(req), req.params.artifactId);
+      const revisions = await listArtifactRevisions(tenantOf(req), requireSubject(req), req.params.artifactId, gatesOf(req));
       if (!revisions) throw new OpenwopError('not_found', 'Artifact not found.', 404, { artifactId: req.params.artifactId });
       res.status(200).json({ artifactId: req.params.artifactId, revisions });
     } catch (err) {
@@ -109,7 +118,7 @@ export function registerArtifactRoutes(deps: RouteDeps): void {
 
   app.get(`${BASE}/:artifactId/revisions/:revisionId`, async (req, res, next) => {
     try {
-      const revision = await getArtifactRevision(tenantOf(req), requireSubject(req), req.params.artifactId, req.params.revisionId);
+      const revision = await getArtifactRevision(tenantOf(req), requireSubject(req), req.params.artifactId, req.params.revisionId, gatesOf(req));
       if (!revision) throw new OpenwopError('not_found', 'Artifact revision not found.', 404, { revisionId: req.params.revisionId });
       res.status(200).json(revision);
     } catch (err) {
@@ -121,7 +130,7 @@ export function registerArtifactRoutes(deps: RouteDeps): void {
     try {
       const from = typeof req.query.from === 'string' ? req.query.from : '';
       const to = typeof req.query.to === 'string' ? req.query.to : '';
-      const result = await diffArtifact(tenantOf(req), requireSubject(req), req.params.artifactId, from, to);
+      const result = await diffArtifact(tenantOf(req), requireSubject(req), req.params.artifactId, from, to, gatesOf(req));
       if (!result) throw new OpenwopError('not_found', 'Artifact not found.', 404, { artifactId: req.params.artifactId });
       res.status(200).json(result);
     } catch (err) {

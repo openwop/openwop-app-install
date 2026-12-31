@@ -47,7 +47,7 @@ import { currentTenantOpLease, tenantOpGenerationKey, tenantOpLockFenced, tenant
 import { createLogger } from '../observability/logger.js';
 import { checkValueSchema, observeReadSchema } from './hostExtSchema.js';
 import { recordEntry } from './tracegateEntry.js';
-import { HOSTEXT_INDEX_MAX_LIMIT, HOSTEXT_INDEX_STATE_KEY, checkHostExtIndexQuery, hostExtIndexName, type HostExtIndexSpec } from '../storage/hostExtIndexDdl.js';
+import { HOSTEXT_INDEX_MAX_LIMIT, HOSTEXT_INDEX_STATE_KEY, checkHostExtIndexQuery, hostExtIndexName, hostExtIndexRowMatches, hostExtFlatProjection, nestHostExtProjection, type HostExtIndexSpec } from '../storage/hostExtIndexDdl.js';
 import { isBackfillDone } from './backfill/backfillRunner.js';
 
 const capLog = createLogger('hostext.value-cap');
@@ -796,32 +796,23 @@ async function indexReadable(storage: Storage, indexName: string): Promise<boole
     } catch { /* unreadable state: the slow path is always correct */ }
     // The id is KV_NAMESPACE_BACKFILL_ID (`backfill/kvNamespaceBackfill.ts`), named
     // here as a literal because that module imports this one.
-    const nsStamped = await isBackfillDone(storage, 'kv-namespace-stamp').catch(() => false);
+    let nsStamped = await isBackfillDone(storage, 'kv-namespace-stamp').catch(() => false);
+    // ADR 1220 D3 condition 3: where the backend keeps a JSONB copy (Postgres), the
+    // copy must be filled (`kv-json-copy`) and verified (`kv-json-verify`, ADR 1180
+    // D5) before a read matches on it. Literal ids, for the same cycle reason.
+    if (nsStamped && storage.kvClearStaleJsonCopyBatch) {
+      nsStamped = await isBackfillDone(storage, 'kv-json-copy').catch(() => false)
+        && await isBackfillDone(storage, 'kv-json-verify').catch(() => false);
+    }
     indexGate = { at: now, storage, ready, nsStamped };
   }
   return indexGate.nsStamped && indexGate.ready.has(indexName);
 }
 
-const pathValue = (row: unknown, path: string): unknown => {
-  let cur: unknown = row;
-  for (const part of path.split('.')) {
-    if (typeof cur !== 'object' || cur === null) return undefined;
-    cur = (cur as Record<string, unknown>)[part];
-  }
-  return cur;
-};
-
-/** The same predicate as the SQL, in Node: string equality, string range. A
- *  non-string value never matches, on either backend. */
+/** The same predicate as the SQL, in Node (`hostExtIndexRowMatches`, shared with
+ *  the Postgres no-copy leg). */
 function matchesIndexQuery(row: unknown, spec: HostExtIndexSpec, q: ListByIndexOptions): boolean {
-  if (!spec.fields.every((f, i) => pathValue(row, f) === q.equals[i])) return false;
-  if (q.range) {
-    const v = pathValue(row, spec.order!);
-    if (typeof v !== 'string') return false;
-    if (q.range.gte !== undefined && v < q.range.gte) return false;
-    if (q.range.lt !== undefined && v >= q.range.lt) return false;
-  }
-  return true;
+  return hostExtIndexRowMatches(spec, q, row);
 }
 
 const encodeCursor = (key: string): string => Buffer.from(key, 'utf8').toString('base64url');
@@ -1501,10 +1492,50 @@ export class DurableCollection<T> {
       // marker write and a lost CAS can leave one tenant's marker on another tenant's row.
       // The row is already in hand, so the check is free; a foreign row is skipped and its
       // marker removed, like a stale one.
-      if (row !== null && this.tenantOf(row) === tenantId) out.push(row);
+      const owner = row === null ? null : this.tenantOf(row);
+      if (row !== null && owner === tenantId) out.push(row);
+      // ADR 1227 P5 — a longer tenant id sharing this prefix (`a` and `a:x`) owns its own
+      // markers under `a`'s slice: skip them. Deleting them hid `a:x`'s rows from every
+      // indexed read until the reconcile pass rebuilt the index.
+      else if (owner !== null && owner.startsWith(`${tenantId}:`)) continue;
       else await kvWriteDelete(this.name, m.key).catch(() => undefined); // self-heal a stale/foreign marker
     }
     return out;
+  }
+
+  /**
+   * ADR 1227 P5 (PRV-7) — one page of `listForTenantIndexed`: the tenant's index
+   * markers in key order, at most `limit`, each row read and re-checked for the
+   * tenant exactly as the whole-slice read does (a stale or foreign marker is
+   * skipped and removed). `lastId` is set when the page was full; pass it back as
+   * `afterId`. For an export of a slice too large to read in one request.
+   */
+  async listForTenantIndexedPage(tenantId: string, opts: { afterId?: string; limit: number }): Promise<{ items: T[]; lastId?: string }> {
+    if (!this.tenantOf) throw new Error(`listForTenantIndexedPage requires a tenantOf on '${this.name}'`);
+    await this.ensureTenantIndex();
+    const storage = requireStorage();
+    const prefix = this.idxPrefix(tenantId);
+    const after = opts.afterId === undefined ? undefined : prefix + opts.afterId;
+    const limit = Math.max(1, Math.floor(opts.limit));
+    let markers: ReadonlyArray<{ key: string; value: string }>;
+    if (storage.kvListPage) {
+      markers = await storage.kvListPage(prefix, { ...(after !== undefined ? { after } : {}), limit });
+    } else {
+      const all = [...(await storage.kvList(prefix))].sort((a, b) => Buffer.compare(Buffer.from(a.key), Buffer.from(b.key)));
+      const from = after === undefined ? 0 : all.findIndex((r) => Buffer.compare(Buffer.from(r.key), Buffer.from(after)) > 0);
+      markers = from < 0 ? [] : all.slice(from, from + limit);
+    }
+    const items: T[] = [];
+    for (const m of markers) {
+      const row = await this.get(this.parseMarker(m.value).id);
+      const owner = row === null ? null : this.tenantOf(row);
+      if (row !== null && owner === tenantId) items.push(row);
+      // A longer tenant id sharing this prefix (`a` and `a:x`) owns its own markers: skip them.
+      else if (owner !== null && owner.startsWith(`${tenantId}:`)) continue;
+      else await kvWriteDelete(this.name, m.key).catch(() => undefined);
+    }
+    const last = markers.length === limit ? markers[markers.length - 1] : undefined;
+    return { items, ...(last ? { lastId: last.key.slice(prefix.length) } : {}) };
   }
 
   /**
@@ -1557,6 +1588,56 @@ export class DurableCollection<T> {
     }
     const page = rows.slice(0, opts.limit);
     return { items: page.map((r) => r.item), ...(rows.length > opts.limit ? { next: encodeCursor(page[page.length - 1]!.key) } : {}) };
+  }
+
+  /**
+   * ADR 1220 D3 / P9 — {@link listByIndex}, returning each row's declared
+   * `projection` instead of the row: the read for a list that must not decode large
+   * rows. The projection is built FROM THE ROW, in the same statement on both
+   * backends (or, on the fallback, from the whole row in Node), never from a
+   * tenant-index marker, so a marker that outlived its row, or that a fold left under
+   * another tenant, is never returned. A row is returned only when its own tenant
+   * column and indexed fields match, and when the collection's `tenantOf` names the
+   * asked tenant on the projection (so a projection must carry what `tenantOf`
+   * reads). An absent and a null field both read as absent. Read-only: no version is
+   * recorded, so a projection can never feed a compare-and-swap.
+   */
+  async listByIndexProjected(name: string, opts: ListByIndexOptions): Promise<ListByIndexPage<Record<string, unknown>>> {
+    const spec = NAMESPACE_INDEXES.get(this.name)?.get(name);
+    if (!spec) throw new Error(`listByIndexProjected: '${this.name}' declares no index '${name}'`);
+    if (!spec.projection?.length) throw new Error(`listByIndexProjected: '${this.name}' index '${name}' declares no projection`);
+    const storage = requireStorage();
+    if (!(storage.kvListByIndex && await indexReadable(storage, hostExtIndexName(spec)))) {
+      // Not ready: the whole rows of the tenant slice (each re-checked by listByIndex),
+      // projected by the rule the SQL follows.
+      const page = await this.listByIndex(name, opts);
+      return { items: page.items.map((row) => nestHostExtProjection(hostExtFlatProjection(spec, row))), ...(page.next ? { next: page.next } : {}) };
+    }
+    const tenantId = spec.hostGlobal ? null : (opts.tenantId ?? '');
+    const afterKey = opts.after !== undefined ? decodeCursor(opts.after) : undefined;
+    if (afterKey !== undefined && !afterKey.startsWith(this.prefix())) throw new Error(`listByIndexProjected: a cursor from another collection`);
+    if (!spec.hostGlobal && !this.tenantOf) throw new Error(`listByIndexProjected requires a tenantOf on '${this.name}'`);
+    const lookAhead = opts.limit < HOSTEXT_INDEX_MAX_LIMIT;
+    const q = { tenantId, equals: opts.equals, ...(opts.range ? { range: opts.range } : {}), ...(afterKey !== undefined ? { afterKey } : {}), limit: lookAhead ? opts.limit + 1 : opts.limit, project: true };
+    checkHostExtIndexQuery(spec, { ...q, limit: opts.limit });
+    const raw = await storage.kvListByIndex(spec, q);
+    const window = raw.slice(0, opts.limit);
+    const items: Record<string, unknown>[] = [];
+    for (const r of window) {
+      let flat: unknown;
+      try { flat = JSON.parse(r.value); } catch { continue; }
+      if (typeof flat !== 'object' || flat === null || Array.isArray(flat)) continue;
+      const p = nestHostExtProjection(flat as Record<string, unknown>);
+      if (!matchesIndexQuery(p, spec, opts)) continue;
+      if (!spec.hostGlobal) {
+        let owner: string | undefined;
+        try { owner = this.tenantOf!(p as unknown as T); } catch { owner = undefined; }
+        if (owner !== tenantId) continue;
+      }
+      items.push(p);
+    }
+    const more = lookAhead ? raw.length > opts.limit : raw.length === opts.limit;
+    return { items, ...(more && window.length > 0 ? { next: encodeCursor(window[window.length - 1]!.key) } : {}) };
   }
 
   /**

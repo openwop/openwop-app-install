@@ -68,11 +68,12 @@ function routeModules(): string[] {
   ];
 }
 
-/** componentName → import specifier, covering both the `lazy(() => import())`
- *  idiom the route tables use and plain named imports. */
+/** componentName → import specifier, covering the `lazy(() => import())` idiom the
+ *  route tables use, the same through a loader (`lazy(() => loadHome(() => import()))`,
+ *  ADR 1107 D2) and plain named imports. */
 function importMap(src: string): Map<string, string> {
   const m = new Map<string, string>();
-  for (const [, name, spec] of src.matchAll(/const\s+(\w+)\s*=\s*lazy\(\s*\(\)\s*=>\s*import\(\s*'([^']+)'/g)) {
+  for (const [, name, spec] of src.matchAll(/const\s+(\w+)\s*=\s*lazy\(\s*\(\)\s*=>\s*(?:\w+\(\s*\(\)\s*=>\s*)?import\(\s*'([^']+)'/g)) {
     if (name && spec) m.set(name, spec);
   }
   for (const [, names, spec] of src.matchAll(/import\s*\{([^}]+)\}\s*from\s*'([^']+)'/g)) {

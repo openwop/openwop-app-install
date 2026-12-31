@@ -59,7 +59,9 @@ import { declarePiiFields } from '../../host/dataClassification.js';
 import { createLogger } from '../../observability/logger.js';
 import { mergeConsentCategories, fullMarketingOptOut } from '../consent/consentService.js';
 import { addSuppression } from '../crm/suppressionService.js';
-import { getContact } from '../crm/contactsService.js';
+import { getContact, resolveContactSurvivor } from '../crm/contactsService.js';
+import { contactAddresses } from '../crm/refusalsOnDelete.js';
+import { endEveryOwnYes, endOwnYes } from '../consent/clientChannelConsent.js';
 import { campaignClientOf } from '../../host/campaignClients.js';
 import { vendorPublicBase } from '../featureRoute.js';
 
@@ -656,6 +658,18 @@ export async function recordUnsubscribe(token: string, opts: { scope?: 'client' 
       log.warn('unsubscribe suppression failed', { error: e instanceof Error ? e.message : String(e) });
     }
   }
+  // ADR 0905 — an unsubscribe is a no on every channel: the yes they texted (START) to this
+  // client ends too, or to every sender. The row above ends the email ones.
+  if (row.contactId) try {
+    const contact = await resolveContactSurvivor(row.tenantId, row.contactId);
+    for (const number of contact ? contactAddresses(contact, 'sms') : []) {
+      if (client) await endOwnYes(row.tenantId, client.orgId, 'sms', number);
+      else await endEveryOwnYes(row.tenantId, 'sms', number);
+    }
+  } catch (e) {
+    if (!unenforced.includes('suppression')) unenforced.push('suppression');
+    log.warn('unsubscribe own yes not ended', { error: e instanceof Error ? e.message : String(e) });
+  }
 
   // The engagement row is the OPERATOR's record, never a gate — a failure to
   // write it must not downgrade a genuinely-enforced opt-out to 'partial', and
@@ -874,4 +888,11 @@ export async function deleteSubjectEngagement(tenantId: string, subjectKey: stri
 export async function exportSubjectEngagementEvents(tenantId: string, contactId: string): Promise<EngagementEvent[]> {
   if (!tenantId || !contactId) return [];
   return (await events.listByPrefix(`${tenantId}::`)).filter((e) => e.contactId === contactId);
+}
+
+/** ADR 1227 P5 (PRV-7) — every engagement event (click, open, unsubscribe). Keys
+ *  begin with `${tenantId}::`; tenant re-checked on every row. Read only. */
+export async function exportEmailEngagementEvents(tenantId: string): Promise<EngagementEvent[]> {
+  if (!tenantId) return [];
+  return (await events.listByPrefix(`${tenantId}::`)).filter((r) => r.tenantId === tenantId);
 }

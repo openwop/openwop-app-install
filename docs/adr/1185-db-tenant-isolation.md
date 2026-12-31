@@ -1501,6 +1501,100 @@ dependency of ISO-10, not an option.
 > check counts them, and group 3's shadow must gate on a zero count, not on the
 > done marker alone.
 
+> **ADDED 2026-12-29 — group 2, step two: the shadow takes a group list.**
+> `OPENWOP_PG_RLS_GROUPS` (unset = `1`, which is what every install ran
+> before) selects the rollout groups that get a policy. `1,2` adds `events`,
+> `interrupts`, `invocation_log`, `invocation_claim`, `webhooks`,
+> `webhook_deliveries` and `audit_log`. The list must include 1, and any
+> group past 2 is refused at boot like an unknown `OPENWOP_PG_RLS`.
+> - The reconciler now reads and manages groups 1 and 2 whatever is selected
+>   (`rlsShadowManagedTables`). So setting the list back to `1` removes
+>   group 2's policies and flags at the next boot. The cross-instance
+>   announcement accepts the same set.
+> - Group 2 is shadow and rehearsal only. `rlsEnforceReadiness` still marks
+>   every table outside group 1, and every nullable tenant column, as
+>   `not-eligible`, so `enforce` cannot reach a group-2 table in this
+>   release.
+> - Plan equality (this ADR's per-group requirement):
+>   `adr1185-rls-shadow-postgres-live.test.ts` seeds the seven tables and
+>   explains 33 group-2 statement shapes, copied from the adapter, with the
+>   policy on and off. A shape fails if it loses an index, or gains a Seq Scan
+>   or a Sort.
+> - Still open for group 2: live tests that run each group-2 storage method
+>   (the 34 in `RLS_REPLAY_UNCOVERED_METHODS` from step one), the eligibility
+>   rule for nullable tenant columns, and ISO-5b (a separate host login,
+>   an operator step).
+
+> **ADDED 2026-12-29 — group 2, step three: all 36 group-2 methods run under
+> enforcement on real Postgres** (branch `feat/adr1185-group2-step3`).
+> Case 19 of `adr1185-enforce-postgres-live.test.ts` enforces the seven
+> group-2 tables in its scratch database, using the same passing readiness
+> gate the other cases use, because `rlsEnforceReadiness` still marks them
+> `not-eligible`. It calls each method with its declared scope. Results:
+> - By-id and named-tenant calls stay inside the caller's tenant. A by-id call
+>   on another tenant's row returns nothing, and a mismatched tenant argument
+>   is refused with `TenantScopeMismatchError`. Host jobs see every tenant.
+> - The final pin compares the methods the census saw on group-2 tables to
+>   `RLS_DIRECT_VERIFIED_GROUP2` (36), plus the four writes that set up its
+>   rows.
+>
+> **What changes.** `RLS_DIRECT_VERIFIED` now includes the 36. That takes the
+> 15 named-tenant and host methods off `RLS_REPLAY_UNCOVERED_METHODS`
+> (56 → 41). The 21 by-id (`AMBIENT`) methods stay on it. The scope-map test
+> clears an ambient method only through the route replay (ADR 1235 B1),
+> because only a request shows which tenant the caller's session carries.
+> Nothing changes at run time, and no install can enforce group 2.
+>
+> **Found: a host-level audit row from inside a tenant request is refused.**
+> `appendAudit` with no tenant, called while the transaction carries tenant
+> A, writes nothing under the policy's `WITH CHECK`. The same call from a
+> host job writes a row with a NULL tenant. Before `audit_log` can be
+> enforced, one of these has to be decided:
+> - such a row takes the request's tenant;
+> - the write runs as a host job;
+> - the policy admits NULL-tenant inserts.
+>
+> That choice is part of the eligibility rule for nullable tenant columns,
+> which is still open. ISO-5b, the separate host login, also remains.
+
+> **ADDED 2026-12-29 — group 2, step four: a NULL-tenant audit row is written
+> in host scope** (branch `feat/adr1185-audit-host-row`). Step three's
+> live case found that `appendAudit` with no tenant, called inside a tenant
+> request, is refused by the enforcing policy. The scope map said such a row
+> "runs as the caller", so it carried the request's tenant into an insert of a
+> NULL-tenant row. D3 already decided who writes one: `audit_log` NULL means a
+> host-level event, written in host scope only. The map now follows D3:
+> - A `tenantArg` scope may name a host reason for when its argument names no
+>   tenant (`hostWhenNone`). `appendAudit` uses `audit-host-row`. A row with a
+>   tenant still runs as that tenant, mismatch check included.
+> - The host-reason pin in `adr1185-storage-scope-map.test.ts` adds
+>   `audit-host-row`, and a second pin lists the methods that use it (only
+>   `appendAudit`). A wrapper case in `adr1185-rls-enforce.test.ts` checks all
+>   three shapes inside a request.
+> - Nothing changes at run time on any install today: `audit_log` is not bound
+>   anywhere, so the wrapper calls `appendAudit` straight through.
+>
+> **Rejected alternatives.**
+> - *The row takes the request's tenant.* It would change what 153 call sites
+>   store, and a host-level event (an operator's action) would become readable
+>   by the workspace it happened in.
+> - *The policy admits NULL-tenant inserts.* Any tenant transaction could then
+>   write rows that only host jobs read, so one workspace could plant rows in
+>   the host's view of the table.
+>
+> **The eligibility rule for nullable tenant columns** (what step four set out
+> to decide). A table whose tenant column is nullable becomes eligible on the
+> same evidence as group 1, plus two conditions:
+> 1. every method that can write a NULL-tenant row declares a host scope for
+>    that case (`host` or `hostWhenNone`), as D3's shape for the table
+>    requires; and
+> 2. the census shows no would-be refusal for that table over the clean
+>    window, so no writer still inserts a NULL row as a tenant.
+>
+> `rlsEnforceReadiness` keeps marking group 2 `not-eligible` until these
+> conditions are coded, and ISO-5b (the separate host login, without which the
+> marker can be forged) is still needed first, as D6 says.
+
 ## Alternatives considered
 
 - **App-layer only (today, kept as the stance until ISO-8).** It costs nothing at
@@ -1592,6 +1686,42 @@ entry (`sqliteTenantKey`), not fixed here.
 > When `chat_messages`, `interrupts`, `notifications` or `webhooks` joins an
 > enforcement group, classify these methods in `storageScopeMap.ts` with this
 > caller dependency in their `why`.
+
+> **ADDED 2026-12-29 — group 2, step one: the 34 methods on the group-2 tables
+> are classified** (branch `feat/adr1185-group2-classify`). `events`,
+> `interrupts`, `invocation_log`, `invocation_claim`, `webhooks`,
+> `webhook_deliveries` and `audit_log` now have no unclassified method
+> (`RLS_UNCLASSIFIED_METHODS` 155 → 121).
+>
+> - **By id (21), `AMBIENT`.** The by-id writes the #6818 audit named
+>   (`resolveInterrupt`, `deleteWebhook`, `rotateWebhookSecret`) carry that
+>   caller dependency in their `why`, as the note above asks.
+> - **Named tenant (5), `tenantArg`.** `insertWebhook`, `listWebhooks`,
+>   `enqueueWebhookDelivery`, `appendAudit` (input tenant, else
+>   `payload.tenantId`, as the adapter stores it) and `listAudit`.
+> - **Host (8).** Five new reasons, pinned by the scope-map test:
+>   - `interrupt-token-lookup` (`getInterruptByToken`): the token is the
+>     credential, and a one-click link often has no session.
+>   - `open-interrupt-sweep` (`listOpenInterruptsAll`).
+>   - `webhook-secret-retire` (`retireExpiredWebhookSecrets`,
+>     `blankTerminalDeliverySecrets`).
+>   - `webhook-delivery-drain` (`claimDueWebhookDeliveries`).
+>   - `audit-gauge` (`countAuditRows`).
+>
+>   `pruneWebhookDeliveries` joins `retention-prune` and `backfillAuditTenant`
+>   joins `tenant-key-conversion`.
+>
+> **Nothing changes at run time.** None of these tables is bound, so the
+> wrapper calls each method straight through. All 34 are in
+> `RLS_REPLAY_UNCOVERED_METHODS`, so no group-2 table reads as ready. What is
+> left before group 2 can be shadowed:
+> 1. the shadow code takes a group number instead of `rlsShadowGroup1()`;
+> 2. each table's methods are reached by a live file (the replay scenario or a
+>    direct call);
+> 3. the plan-equality test for each group-2 statement shape;
+> 4. the ISO-5b separate host login, which D6 moves ahead of enforcing group 2.
+>    It needs a new database login and a secret on each install, so it is the
+>    operator's step.
 
 ## Consequences
 

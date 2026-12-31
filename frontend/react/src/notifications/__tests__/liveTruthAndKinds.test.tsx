@@ -37,7 +37,11 @@ vi.mock('../notificationsClient.js', async (orig) => ({
   ...(await orig<typeof import('../notificationsClient.js')>()),
   subscribeToNotifications,
 }));
+// ADR-1307 D6 — the client requests are read only with both features on.
+const features = vi.hoisted(() => ({ on: new Set<string>() }));
+vi.mock('../../featureToggles/FeatureAccessContext.js', () => ({ useFeatureAccess: (id: string) => makeFeatureAccess({ enabled: features.on.has(id) }) }));
 
+import { makeFeatureAccess } from '../../featureToggles/__testing__/makeFeatureAccess.js';
 import { NeedsYouInbox } from '../NeedsYouInbox.js';
 import { NotificationBell } from '../NotificationBell.js';
 import { useNotificationStore } from '../notificationStore.js';
@@ -79,6 +83,62 @@ describe('R2 IB-SP-4 — approval-kind honesty (NeedsYouInbox first tests)', () 
     await screen.findByText(/Load 3 files/);
     expect(screen.queryByText(/approve & run/i)).toBeNull();
     expect(screen.getByText(/awaiting your approval/i)).toBeTruthy();
+  });
+});
+
+describe('ADR-1307 D6 — client requests in the one inbox', () => {
+  const REQUEST = { orgId: 'org a', clientName: 'Acme', requestId: 'r-1', reason: 'needs_facts', text: 'Move the webinar', updatedAt: '2026-12-20T00:00:00Z' };
+  const answer = (status: number, body: unknown) => vi.fn(async () => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } }));
+  beforeEach(() => { features.on = new Set(['campaign-orchestration', 'campaign-ops']); listApprovals.mockResolvedValue([{ ...BASE, approvalId: 'a1', kind: 'content-publish', pageId: 'p1' }]); });
+  afterEach(() => { features.on = new Set(); vi.unstubAllGlobals(); });
+
+  it('shows each request once in the same list, counts it, and links to it', async () => {
+    vi.stubGlobal('fetch', answer(200, { attention: { clientRequests: { status: 'ok', items: [REQUEST] } } }));
+    const onCountChange = vi.fn();
+    render(<MemoryRouter><NeedsYouInbox onCountChange={onCountChange} /></MemoryRouter>);
+    const cards = await screen.findAllByTestId('client-request-card');
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.textContent).toContain('Client request');
+    expect(screen.getByRole('link', { name: /Open the request/ }).getAttribute('href')).toBe('/campaign-ops?org=org+a&request=r-1');
+    await screen.findByText(/Publish "Summer launch"/);
+    expect(cards[0]!.parentElement).toBe(screen.getByText(/Publish "Summer launch"/).closest('article')!.parentElement);
+    await waitFor(() => expect(onCountChange).toHaveBeenLastCalledWith(2));
+  });
+
+  it.each([
+    ['the server failed', 500, {}],
+    ['the source failed', 200, { attention: { clientRequests: { status: 'failed', error: 'timeout' } } }],
+  ])('says a failed read and keeps the approvals (%s)', async (_what, status, body) => {
+    vi.stubGlobal('fetch', answer(status, body));
+    const onReadFailed = vi.fn();
+    render(<MemoryRouter><NeedsYouInbox onReadFailed={onReadFailed} /></MemoryRouter>);
+    expect((await screen.findAllByText(/Client requests couldn’t be checked/)).length).toBeGreaterThan(0);
+    expect(await screen.findByText(/Publish "Summer launch"/)).toBeTruthy();
+    expect(onReadFailed).toHaveBeenLastCalledWith(true);
+  });
+
+  it('reads only the client requests, and says when the list was cut', async () => {
+    const fetchSpy = answer(200, { attention: { clientRequests: { status: 'ok', items: [REQUEST], truncated: true } } });
+    vi.stubGlobal('fetch', fetchSpy);
+    render(<MemoryRouter><NeedsYouInbox /></MemoryRouter>);
+    expect(await screen.findByText(/Only the 1 newest client requests are shown/)).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'See the rest in Operations' }).getAttribute('href')).toBe('/campaign-ops');
+    expect(String((fetchSpy.mock.calls as unknown[][])[0]?.[0])).toMatch(/\/campaign-orchestration\/attention\?source=clientRequests$/);
+    cleanup();
+    vi.stubGlobal('fetch', answer(200, { attention: { clientRequests: { status: 'ok', items: [REQUEST] } } }));
+    render(<MemoryRouter><NeedsYouInbox /></MemoryRouter>);
+    await screen.findByTestId('client-request-card');
+    expect(screen.queryByText(/newest client requests are shown/)).toBeNull();
+  });
+
+  it('draws and reads nothing with campaign-ops off', async () => {
+    features.on = new Set(['campaign-orchestration']);
+    const fetchSpy = answer(200, {});
+    vi.stubGlobal('fetch', fetchSpy);
+    render(<MemoryRouter><NeedsYouInbox /></MemoryRouter>);
+    await screen.findByText(/Publish "Summer launch"/);
+    expect(screen.queryByTestId('client-request-card')).toBeNull();
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
 

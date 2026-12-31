@@ -112,7 +112,9 @@ export function validateRemoteGateResult({ requestBytes, resultBytes, gateLog,
   assert(request.commit.startsWith(last[1]), 'browser ledger is for another commit');
   const browserAt = instant(last[0], 'browser ledger time');
   assert(gateStart <= browserAt && browserAt <= gateEnd, 'browser ledger is stale');
-  const browser = /^ran:pass;serial=(pass|FAIL|skip)$/.exec(last[2]);
+  // `visual=` is written since ADR 1210 D1: the pinned specs ran, or there are none.
+  // `skipped` and `NOT-RUNNING` are not a full gate.
+  const browser = /^ran:pass;serial=(pass|FAIL|skip)(?:;visual=(?:pinned|none))?$/.exec(last[2]);
   assert(browser, 'required browser lane did not run and pass');
   return { commit: request.commit, tree: request.tree, requestId: request.id,
     runnerId: trust.runnerId, gateDurationMs: gate.durationMs,

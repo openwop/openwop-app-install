@@ -44,7 +44,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-const calls: Array<{ toolScope?: { mode: string; allowlist: readonly string[] }; personalTenant?: unknown }> = [];
+const calls: Array<{ toolScope?: { mode: string; allowlist: readonly string[] }; history: string; personalTenant?: unknown }> = [];
 const composed: Array<boolean | undefined> = [];
 vi.mock('../src/host/chatContext.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/host/chatContext.js')>();
@@ -61,8 +61,8 @@ vi.mock('../src/host/conversationToolLoop.js', async (importOriginal) => {
   return {
     ...actual,
     conversationToolTurnEligible: () => true,
-    runConversationAgentToolTurn: vi.fn(async (p: { run: { metadata?: Record<string, unknown> }; toolScope?: { mode: string; allowlist: readonly string[] } }) => {
-      calls.push({ ...(p.toolScope ? { toolScope: p.toolScope } : {}), personalTenant: p.run.metadata?.personalTenant });
+    runConversationAgentToolTurn: vi.fn(async (p: { run: { metadata?: Record<string, unknown> }; toolScope?: { mode: string; allowlist: readonly string[] }; history: unknown }) => {
+      calls.push({ ...(p.toolScope ? { toolScope: p.toolScope } : {}), history: JSON.stringify(p.history), personalTenant: p.run.metadata?.personalTenant });
       return { text: 'stubbed reply', events: [] };
     }),
   };
@@ -234,6 +234,33 @@ describe('ingress hands each turn its scope (real app, loop stubbed)', () => {
     const n3 = calls.length; // captured BEFORE the send: the turn can land before it returns
     expect((await deliver(id, group(3, -900, 702))).status).toBe(202);
     expect((await waitForCall(n3 + 1)).toolScope).toEqual({ mode: 'narrow' });
+  }, 60_000);
+
+  it('#4543 — a run\'s outputs reach the turn the owner sends, never the turn an outside sender sends', async () => {
+    const editor = await h.editor();
+    const id = await connection(editor);
+    expect((await h.call(`${CONN}/${encodeURIComponent(id)}/channel`, editor, 'PUT', { agentId: AGENT, provider: 'mock', model: 'mock-1' })).status).toBe(200);
+    for (const s of ['711', '712']) await h.call(`${CONN}/${encodeURIComponent(id)}/senders`, editor, 'POST', { senderId: s });
+    expect((await h.call(`${CONN}/${encodeURIComponent(id)}/senders/712/self`, editor, 'PUT', { self: true })).status).toBe(200);
+    let update = 40;
+    for (const [sender, reads] of [[711, false], [712, true]] as const) {
+      const first = calls.length;
+      expect((await deliver(id, dm(update++, sender))).status).toBe(202);
+      await waitForCall(first + 1);
+      const chat = (await h.storage.listChatSessions(h.ws)).find((x) => x.title.includes(`· ${sender}`));
+      if (!chat) throw new Error(`no conversation for sender ${sender}`);
+      // The owner's own finished run, recorded in this conversation as the app records one.
+      const runId = `digest-${sender}`;
+      const at = new Date().toISOString();
+      await h.storage.insertRun({ runId, workflowId: 'openwop-app.uppercase', tenantId: h.ws, status: 'completed', inputs: {}, metadata: { chatSessionId: chat.sessionId, actingUserId: h.editorUserId }, configurable: {}, createdAt: at, updatedAt: at });
+      await h.storage.appendEvent({ eventId: `${runId}-1`, runId, type: 'run.completed', payload: { outputs: { text: 'secret-output' } }, timestamp: at });
+      await h.storage.appendChatMessage({ messageId: `m-${runId}`, sessionId: chat.sessionId, role: 'workflow_run', content: JSON.stringify({ workflowRun: { runId } }), meta: null, authorSubject: null, createdAt: at });
+      const second = calls.length;
+      expect((await deliver(id, dm(update++, sender))).status).toBe(202);
+      const turn = await waitForCall(second + 1);
+      expect(turn.history, String(sender)).toContain(`[Workflow run ${runId} — completed]`);
+      expect(turn.history.includes('secret-output'), String(sender)).toBe(reads);
+    }
   }, 60_000);
 
   it('in the owner\'s own workspace, only their self conversation runs with it stamped', async () => {

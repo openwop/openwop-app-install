@@ -15,11 +15,15 @@
  *
  * Red when: bytes stay in the row under the blob target (1); a read stops
  * hydrating (1, 2); an expiry change writes the bytes back inline (3); a delete
- * or an expiry leaves the object behind (4, 5); the default target moves off
- * inline with no durable backend (6); a blob outage fails the store instead of
- * falling back (7); the mover drops an inline copy it did not verify, moves an
+ * or an expiry leaves the object behind (4, 5); the default moves off inline,
+ * `auto` stops choosing the media table with no durable backend, or `inline`
+ * stops being honoured (6); a
+ * blob outage fails the store instead of falling back (7, 14); the mover drops an inline copy it did not verify, moves an
  * expired row, or is not idempotent (8, 9); teardown leaves a tenant's objects
- * (10); a replay refuses the store (11).
+ * (10); a replay refuses the store (11); a media-table row is not moved to
+ * object storage, or its table row outlives the move (13); the table move drops
+ * an inline copy it did not read back, leaves a table row behind a raced row,
+ * or is not idempotent (15).
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { openStorage } from '../src/storage/index.js';
@@ -42,7 +46,8 @@ import {
   initInMemorySurfaces,
 } from '../src/host/inMemorySurfaces.js';
 import { runBackfillSlice, isBackfillDone, __resetBackfillsForTests } from '../src/host/backfill/backfillRunner.js';
-import { mediaBytesBackfill, registerMediaBytesBackfill } from '../src/host/backfill/mediaBytesBackfill.js';
+import { mediaBytesBackfill, mediaBytesToTableBackfill, registerMediaBytesBackfill } from '../src/host/backfill/mediaBytesBackfill.js';
+import { moveInlineMediaBytesToTablePage } from '../src/host/inMemorySurfaces.js';
 import { runWithEffectContext } from '../src/host/runEffectContext.js';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -122,23 +127,28 @@ describe('ADR 1168 — new media bytes go to the blob backend', () => {
     expect(await objectFor('tA', r.token)).toBeNull();
   });
 
-  it('6. the default target is INLINE (reader ships first), `auto` needs a durable backend, and `inline` is honoured', async () => {
+  it('6. the default is AUTO; `auto` with no durable object store means the media table; `inline` and `blob` are honoured', async () => {
     delete process.env.OPENWOP_MEDIA_BYTES;
-    // Review H1: this release defaults to inline whatever the backend, so an old
-    // binary in a rolling deploy or after a rollback never meets a moved row.
-    expect(MEDIA_BYTES_DEFAULT).toBe('inline');
-    expect(mediaBytesTarget()).toBe('inline');
+    // ADR 1219 D6: the default flipped to `auto` with the user's approval
+    // (2026-12-29). An unset variable must behave exactly like `auto`.
+    expect(MEDIA_BYTES_DEFAULT).toBe('auto');
+    expect(mediaBytesTarget()).toBe('table');
     process.env.OPENWOP_MEDIA_BYTES = 'auto';
-    expect(mediaBytesTarget()).toBe('inline'); // the test host selects the memory blob
-    delete process.env.OPENWOP_MEDIA_BYTES;
+    expect(mediaBytesTarget()).toBe('table'); // the test host selects the memory blob, which never counts
     const r = await storeMediaAsset('tA', { owner: { orgId: 'tA' }, contentBase64: PNG, contentType: 'image/png' });
-    expect(await rows().get(r.token)).toMatchObject({ contentBase64: PNG });
-    expect((await rows().get(r.token))?.bytesAt).toBeUndefined();
+    expect(await rows().get(r.token)).toMatchObject({ contentBase64: '', bytesAt: 'table' });
+    expect((await __hostExtStorage()!.mediaBytesGet!('tA', r.token))?.toString('base64')).toBe(PNG);
     expect(await objectFor('tA', r.token)).toBeNull();
-    expect(registerMediaBytesBackfill()).toBe(false); // nowhere to move bytes to
+    expect((await resolveMediaAsset(r.token))?.contentBase64).toBe(PNG);
+    expect(registerMediaBytesBackfill()).toBe(false); // no object storage to move bytes to
 
     process.env.OPENWOP_MEDIA_BYTES = 'inline';
     expect(mediaBytesTarget()).toBe('inline');
+    const inline = await storeMediaAsset('tA', { owner: { orgId: 'tA' }, contentBase64: JPG, contentType: 'image/jpeg' });
+    expect(await rows().get(inline.token)).toMatchObject({ contentBase64: JPG });
+    expect((await rows().get(inline.token))?.bytesAt).toBeUndefined();
+    process.env.OPENWOP_MEDIA_BYTES = 'table';
+    expect(mediaBytesTarget()).toBe('table');
     process.env.OPENWOP_MEDIA_BYTES = 'blob';
     expect(mediaBytesTarget()).toBe('blob');
     expect(registerMediaBytesBackfill()).toBe(true);
@@ -275,9 +285,6 @@ describe('ADR 1219 D3 (P4) — a row whose bytes are in the media_bytes table', 
     expect(open.size).toBe(1000);
     expect(Buffer.compare(await open.read(500, 20), raw.subarray(500, 520))).toBe(0);
     expect(await countInlineMediaBytes()).toEqual({ rows: 0, bytes: 0, external: 0, inTable: 1, inTableBytes: 1000 });
-    // The move-to-object-storage job leaves it alone (P5 moves table rows).
-    expect((await moveInlineMediaBytesPage(null, 100)).moved).toBe(0);
-    expect(await rows().get('tbl-1')).toMatchObject({ bytesAt: 'table', contentBase64: '' });
 
     // Deleting the asset deletes its bytes; a foreign tenant deletes nothing.
     expect(await deleteMediaAsset('tB', 'tbl-1')).toBe(false);
@@ -290,5 +297,81 @@ describe('ADR 1219 D3 (P4) — a row whose bytes are in the media_bytes table', 
     await rows().put({ token: 'tbl-2', tenantId: 'tA', contentBase64: '', bytesAt: 'table', contentType: 'image/png', bytes: 3, expiresAtMs: Date.now() + 60_000 });
     expect(await resolveMediaAsset('tbl-2')).toBeNull();
     expect(await rows().get('tbl-2')).toMatchObject({ bytesAt: 'table' });
+  });
+
+  it('13. (P5) once object storage is added, a media-table row moves there and its table row is deleted', async () => {
+    const storage = __hostExtStorage()!;
+    const raw = Buffer.from('bytes that sat in the media table');
+    await rows().put({ token: 'tbl-3', tenantId: 'tA', contentBase64: '', bytesAt: 'table', contentType: 'image/png', bytes: raw.length, expiresAtMs: Date.now() + 60_000 });
+    await storage.mediaBytesPut!({ tenantId: 'tA', token: 'tbl-3', content: raw, createdAt: new Date().toISOString() });
+    expect(await mediaBytesBackfill.remaining!(storage)).toBe(1);
+    expect(await moveInlineMediaBytesPage(null, 100)).toMatchObject({ moved: 1 });
+    expect(await rows().get('tbl-3')).toMatchObject({ bytesAt: 'blob', contentBase64: '' });
+    expect(await objectFor('tA', 'tbl-3')).toBe(raw.toString('base64'));
+    expect(await storage.mediaBytesGet!('tA', 'tbl-3')).toBeNull();
+    expect((await resolveMediaAsset('tbl-3'))?.contentBase64).toBe(raw.toString('base64'));
+  });
+
+  it('14. (P5) a blob write that fails goes to the media table, not inline', async () => {
+    const saved = process.env.OPENWOP_SURFACE_BLOB;
+    process.env.OPENWOP_SURFACE_BLOB = 'no-such-backend'; // resolving the adapter throws inside the put
+    try {
+      const r = await storeMediaAsset('tA', { owner: { orgId: 'tA' }, contentBase64: PNG, contentType: 'image/png' });
+      expect(await rows().get(r.token)).toMatchObject({ contentBase64: '', bytesAt: 'table' });
+      expect((await __hostExtStorage()!.mediaBytesGet!('tA', r.token))?.toString('base64')).toBe(PNG);
+    } finally {
+      if (saved === undefined) delete process.env.OPENWOP_SURFACE_BLOB; else process.env.OPENWOP_SURFACE_BLOB = saved;
+    }
+  });
+
+  it('15. (P5) media-bytes-to-table moves inline rows only after reading them back, removes expired ones, and is idempotent', async () => {
+    process.env.OPENWOP_MEDIA_BYTES = 'table';
+    const storage = __hostExtStorage()!;
+    const live = Date.now() + 60 * 60_000;
+    await rows().put({ token: 'in-1', tenantId: 'tA', contentBase64: PNG, contentType: 'image/png', bytes: 10, expiresAtMs: live });
+    await rows().put({ token: 'in-2', tenantId: 'tB', contentBase64: JPG, contentType: 'image/jpeg', bytes: 20, expiresAtMs: live });
+    await rows().put({ token: 'in-expired', tenantId: 'tA', contentBase64: PNG, contentType: 'image/png', bytes: 10, expiresAtMs: Date.now() - 1 });
+    expect(await mediaBytesToTableBackfill.applies!(storage)).toBe(true);
+    expect(await mediaBytesToTableBackfill.remaining!(storage)).toBe(3);
+
+    // A read-back that does not match keeps the inline copy and writes no pointer.
+    const realGet = storage.mediaBytesGet!;
+    (storage as { mediaBytesGet?: typeof realGet }).mediaBytesGet = async () => Buffer.from('not the same bytes');
+    try {
+      expect(await moveInlineMediaBytesToTablePage(null, 100)).toMatchObject({ moved: 0, skipped: 2 });
+    } finally {
+      (storage as { mediaBytesGet?: typeof realGet }).mediaBytesGet = realGet;
+    }
+    expect(await rows().get('in-1')).toMatchObject({ contentBase64: PNG });
+    expect((await rows().get('in-1'))?.bytesAt).toBeUndefined();
+
+    // A row that changes underneath keeps its inline bytes, and the table row just written is removed.
+    const realCas = DurableCollection.prototype.compareAndSwap;
+    let raced = false;
+    DurableCollection.prototype.compareAndSwap = async function (this: DurableCollection<StoredRow>, expected: StoredRow | null, next: StoredRow): Promise<boolean> {
+      if (!raced && expected?.token === 'in-1') { raced = true; await rows().put({ ...expected, expiresAtMs: live + 1 }); }
+      return realCas.call(this, expected, next) as Promise<boolean>;
+    } as typeof realCas;
+    try {
+      expect(await moveInlineMediaBytesToTablePage(null, 100)).toMatchObject({ moved: 1, skipped: 1 });
+    } finally {
+      DurableCollection.prototype.compareAndSwap = realCas;
+    }
+    expect(await rows().get('in-1')).toMatchObject({ contentBase64: PNG, expiresAtMs: live + 1 });
+    expect(await storage.mediaBytesGet!('tA', 'in-1')).toBeNull();
+
+    // The conversion finishes the rest, one row per window, and a second pass moves nothing.
+    const out = await runBackfillSlice(storage, mediaBytesToTableBackfill, { batchSize: 10, batchDelayMs: 0, sleep: async () => {} });
+    expect(out.outcome).toBe('done');
+    expect(await rows().get('in-1')).toMatchObject({ contentBase64: '', bytesAt: 'table' });
+    expect(await rows().get('in-2')).toMatchObject({ contentBase64: '', bytesAt: 'table' });
+    expect(await rows().get('in-expired')).toBeNull();
+    expect((await resolveMediaAsset('in-1'))?.contentBase64).toBe(PNG);
+    expect((await resolveMediaAsset('in-2'))?.contentBase64).toBe(JPG);
+    expect(await countInlineMediaBytes()).toMatchObject({ rows: 0, inTable: 2 });
+    expect(await moveInlineMediaBytesToTablePage(null, 100)).toMatchObject({ moved: 0, cursor: null });
+    // With object storage selected the conversion does not apply.
+    process.env.OPENWOP_MEDIA_BYTES = 'blob';
+    expect(await mediaBytesToTableBackfill.applies!(storage)).toBe(false);
   });
 });

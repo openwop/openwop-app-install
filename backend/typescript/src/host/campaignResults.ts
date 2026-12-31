@@ -31,6 +31,10 @@ export interface CampaignResultsContext {
   /** ADR 0571 D5 — the campaign's brief, so a section can match dispatch rows
    *  written before the campaign back-link (ADR 0941 P2) without reading the campaign. */
   briefId?: string;
+  /** ADR 1296 D5 — the person reading, for a section over rows with per-person
+   *  visibility (CRM deals). Absent = nobody identified: such a section must refuse,
+   *  never read as the system. */
+  viewerSubject?: string;
 }
 
 export type CampaignResultsSection<T> =

@@ -22,6 +22,8 @@
  */
 
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportUsersData } from './usersService.js';
 import { registerUsersRoutes } from './routes.js';
 import { registerUsersAuthRoutes } from './authRoutes.js';
 import { bumpSessionEpoch, getUser, getUserByPrincipal, listUsers, liveRevokedFamilies, ownOidcIdOf, resolveCanonicalUserReadOnly, sessionEpochOf } from './usersService.js';
@@ -80,6 +82,7 @@ export const usersTenantAccounts: TenantAccounts = {
 export const usersFeature: BackendFeature = {
   id: 'users',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('users', exportUsersData); // ADR 1227 P5
     registerUsersRoutes(deps);
     registerUsersAuthRoutes(deps);
     // ADR 0621 P1 — the per-request live-session read core cannot import

@@ -1515,11 +1515,16 @@ the workspace holds the scope. A failed read of the setting refuses the decision
 
 The role editor lists the two rights in plain words. No new built-in role is added: the
 page offers "Publisher" and "Spender" as starting points for a custom role.
+(2026-12-27, ADR 1377 item 8: "Spender" now reads "Ad spend approver". Its id is unchanged.)
 
 > **ADDED 2026-12-23:** both starting points also carry `runs:read`, which Reviews asks
 > for before it shows an item. The editor now offers the three delegable host scopes
 > (`DELEGABLE_HOST_SCOPES`); it had hidden every `host:` scope, so neither right could be
 > chosen. Roles already made are not changed.
+>
+> **ADDED 2026-12-24:** a custom role can be edited on the page (name and scopes, through
+> the existing `PATCH …/orgs/:orgId/roles/:roleId`). The page said every `host:` scope
+> manages the workspace, and that a custom role may bundle any scope; both are corrected.
 
 ### D14 — One stop, for a campaign, a channel or an agent, that says what happened
 

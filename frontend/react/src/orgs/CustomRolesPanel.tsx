@@ -5,6 +5,7 @@
  */
 
 import { Button } from '../ui/Button.js';
+import { useEffect, useRef } from 'react';
 import type { Dispatch, FormEvent, SetStateAction } from 'react';
 import { StateCard } from '../ui/StateCard.js';
 import { useTranslation } from 'react-i18next';
@@ -41,7 +42,11 @@ export interface CustomRolesPanelProps {
   roleScopes: Set<string>;
   setRoleScopes: Dispatch<SetStateAction<Set<string>>>;
   assignableScopes: string[];
-  onCreateRole: (e: FormEvent) => void;
+  /** Creates a role, or saves `editingRole` when one is open. */
+  onSubmitRole: (e: FormEvent) => void;
+  editingRole: CustomRole | null;
+  startEditRole: (r: CustomRole) => void;
+  cancelEditRole: () => void;
   onDeleteRole: (r: CustomRole) => void;
   can: (scope: string) => boolean;
   toggleStr: (set: Set<string>, id: string) => Set<string>;
@@ -49,9 +54,25 @@ export interface CustomRolesPanelProps {
 
 export function CustomRolesPanel({
   customRoles, roleName, setRoleName, roleScopes, setRoleScopes, assignableScopes,
-  onCreateRole, onDeleteRole, can, toggleStr,
+  onSubmitRole, editingRole, startEditRole, cancelEditRole, onDeleteRole, can, toggleStr,
 }: CustomRolesPanelProps): JSX.Element {
   const { t } = useTranslation('orgs');
+  const formRef = useRef<HTMLFormElement>(null);
+  const nameRef = useRef<HTMLInputElement>(null);
+  const editButtons = useRef(new Map<string, HTMLButtonElement>());
+  const editingId = editingRole?.roleId;
+  // The form sits above the list: opening a role moves focus up to it, and closing it
+  // moves focus back to that role, unless the person has already gone elsewhere.
+  useEffect(() => {
+    if (!editingId) return;
+    const buttons = editButtons.current;
+    const form = formRef.current;
+    nameRef.current?.focus();
+    return () => {
+      const at = document.activeElement;
+      if (!at || at === document.body || form?.contains(at)) buttons.get(editingId)?.focus();
+    };
+  }, [editingId]);
   return (
     <>
       <h3 className="u-fs-14 u-mt-5 u-flex u-items-center u-gap-2">
@@ -60,7 +81,7 @@ export function CustomRolesPanel({
       <p className="customroles-muted">
         {t('customRolesIntro')}
       </p>
-      <div className="action-bar u-wrap u-mb-2" role="group" aria-label={t('roleStartersLabel')}>
+      {editingRole ? null : <div className="action-bar u-wrap u-mb-2" role="group" aria-label={t('roleStartersLabel')}>
         <span className="customroles-muted">{t('roleStartersLabel')}</span>
         {ROLE_STARTERS.map((starter) => (
           <Button key={starter.id} variant="quiet" type="button"
@@ -72,16 +93,18 @@ export function CustomRolesPanel({
             {t(STARTER_LABEL[starter.id])}
           </Button>
         ))}
-      </div>
-      <form onSubmit={onCreateRole} className="action-bar u-wrap u-mb-2">
-        <input value={roleName} onChange={(e) => setRoleName(e.target.value)} placeholder={t('newRolePlaceholder')} aria-label={t('newRoleAriaLabel')} />
+      </div>}
+      {editingRole ? <p id="custom-role-editing" className="customroles-muted">{t('editingRoleNote', { name: editingRole.name })}</p> : null}
+      <form ref={formRef} onSubmit={onSubmitRole} className="action-bar u-wrap u-mb-2">
+        <input ref={nameRef} value={roleName} onChange={(e) => setRoleName(e.target.value)} placeholder={t('newRolePlaceholder')} aria-label={t(editingRole ? 'roleNameAriaLabel' : 'newRoleAriaLabel')} aria-describedby={editingRole ? 'custom-role-editing' : undefined} />
         <Button variant="primary"
           type="submit"
           disabled={!roleName.trim() || roleScopes.size === 0 || !can('host:roles:manage')}
           title={can('host:roles:manage') ? undefined : t('createRoleRequiresScope')}
         >
-          {t('createRole')}
+          {editingRole ? t('common:save') : t('createRole')}
         </Button>
+        {editingRole ? <Button variant="secondary" onClick={cancelEditRole}>{t('common:cancel')}</Button> : null}
       </form>
       <div className="u-flex u-wrap u-gap-1-5 u-mb-3">
         {assignableScopes.map((s) => (
@@ -101,9 +124,17 @@ export function CustomRolesPanel({
           <div key={r.roleId} className="surface-card u-mb-2">
             <div className="u-flex u-justify-between u-items-baseline u-gap-2">
               <strong>{r.name}</strong>
-              <Button variant="secondary" disabled={!can('host:roles:manage')} onClick={() => void onDeleteRole(r)} aria-label={t('deleteRoleAriaLabel', { name: r.name })}>
-                <TrashIcon size={13} />
-              </Button>
+              <span className="action-bar">
+                <Button
+                  ref={(el) => { if (el) editButtons.current.set(r.roleId, el); else editButtons.current.delete(r.roleId); }}
+                  variant="secondary" disabled={!can('host:roles:manage')} onClick={() => startEditRole(r)} aria-label={t('editRoleAriaLabel', { name: r.name })}
+                >
+                  <PencilIcon size={13} />
+                </Button>
+                <Button variant="secondary" disabled={!can('host:roles:manage')} onClick={() => void onDeleteRole(r)} aria-label={t('deleteRoleAriaLabel', { name: r.name })}>
+                  <TrashIcon size={13} />
+                </Button>
+              </span>
             </div>
             <div className="u-flex u-wrap u-gap-1-5 u-mt-1-5">
               {r.scopes.length === 0 ? (

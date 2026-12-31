@@ -86,7 +86,7 @@ describe('webinars — a failed organization read is not an empty account', () =
     expect(listOrgs).toHaveBeenCalledTimes(2);
     expect(document.body.textContent).not.toContain(FAILED);
     // …and the retried read lands: the org-scoped dashboard renders and reads org-1.
-    expect(screen.getByRole('button', { name: 'Track webinar' })).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: 'Track webinar' }).length).toBeGreaterThan(0);
     expect(listWebinarEvents).toHaveBeenCalledWith('org-1');
   });
 
@@ -108,6 +108,6 @@ describe('webinars — a failed organization read is not an empty account', () =
     await mount();
     expect(document.body.textContent).not.toContain(FAILED);
     expect(document.body.textContent).not.toContain('No organizations');
-    expect(screen.getByRole('button', { name: 'Track webinar' })).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: 'Track webinar' }).length).toBeGreaterThan(0);
   });
 });

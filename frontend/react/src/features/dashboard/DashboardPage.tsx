@@ -22,6 +22,7 @@ import { useBackendSession } from '../../auth/backendSession.js';
 import { useFeatureVisible, useFeatureLocked, useAllFeatureAccess } from '../../featureToggles/FeatureAccessContext.js';
 import { useEffectiveAccessState, isAdminCaller } from '../../client/useEffectiveAccess.js';
 import { getLayout, putLayout, type TileLayout } from './dashboardClient.js';
+import { withTileDefaults, type HomeTileDefaults } from './adopterHome.js';
 import { ALL_DASHBOARD_TILES } from './allTiles.js';
 import { tileNamespace } from './tileTypes.js';
 import { resolveTiles, mergeForPersist, type SavedTile } from './resolveTiles.js';
@@ -34,7 +35,9 @@ const CATEGORY_ORDER = ['Work', 'Business', 'Content', 'AI', 'Operations'] as co
 /** ADR 1031 — the namespaces feature-contributed tiles translate in (empty in openwop-app). */
 const FEATURE_TILE_NAMESPACES: string[] = [...new Set(ALL_DASHBOARD_TILES.map(tileNamespace).filter((ns) => ns !== 'dashboard'))];
 
-export function DashboardPage(): JSX.Element {
+/** `tileDefaults`: an adopter's starting values for the stock tiles (ADR 1107 D2). */
+export function DashboardPage({ tileDefaults }: { tileDefaults?: HomeTileDefaults }): JSX.Element {
+  const registry = useMemo(() => withTileDefaults(ALL_DASHBOARD_TILES, tileDefaults), [tileDefaults]);
   const { t } = useTranslation('dashboard');
   // ADR 1031 — load each feature tile's own namespace (suspending like any lazy
   // catalog) before the grid paints; its labels are then `t(key, { ns })`.
@@ -142,7 +145,7 @@ export function DashboardPage(): JSX.Element {
   // depending on it would re-derive on every setWorking and clobber user edits.
   useEffect(() => {
     if (!ready) return;
-    const resolvedTiles = resolveTiles({ registry: ALL_DASHBOARD_TILES, saved: saved ?? null, toggleEnabled: (id) => isVisible(id), isAdmin, featureLocked: (id) => isLocked(id) });
+    const resolvedTiles = resolveTiles({ registry, saved: saved ?? null, toggleEnabled: (id) => isVisible(id), isAdmin, featureLocked: (id) => isLocked(id) });
     setWorking(resolvedTiles.map((r) => ({ id: r.def.id, order: r.order, size: r.size, enabled: r.enabled })));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- isVisible intentionally excluded (see above); derive once when ready
   }, [ready, saved, isAdmin]);
@@ -184,7 +187,7 @@ export function DashboardPage(): JSX.Element {
     if (pendingSave.current) { void putLayout(pendingSave.current).catch(() => toast.error(tRef.current('layoutSaveFailedOnLeave'))); }
   }, []);
 
-  const defById = useMemo(() => new Map(ALL_DASHBOARD_TILES.map((d) => [d.id, d])), []);
+  const defById = useMemo(() => new Map(registry.map((d) => [d.id, d])), [registry]);
   const availableResolved = useMemo(() => {
     if (!working) return [];
     return working
@@ -299,7 +302,7 @@ export function DashboardPage(): JSX.Element {
   // are re-derived from the registry rather than duplicated here.
   const resetToDefaults = async (): Promise<void> => {
     if (!(await confirm({ title: t('resetConfirmTitle'), body: t('resetConfirmBody'), confirmLabel: t('reset') }))) return;
-    const defaults = resolveTiles({ registry: ALL_DASHBOARD_TILES, saved: null, toggleEnabled: (id) => isVisible(id), isAdmin, featureLocked: (id) => isLocked(id) });
+    const defaults = resolveTiles({ registry, saved: null, toggleEnabled: (id) => isVisible(id), isAdmin, featureLocked: (id) => isLocked(id) });
     const next = defaults.map((r) => ({ id: r.def.id, order: r.order, size: r.size, enabled: r.enabled }));
     setSaved(null);
     mutate(next);

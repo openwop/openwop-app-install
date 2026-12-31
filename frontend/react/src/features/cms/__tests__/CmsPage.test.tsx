@@ -24,10 +24,12 @@
  */
 import { describe, it, expect, vi, afterEach, onTestFinished } from 'vitest';
 import { act, render, screen, within, cleanup, fireEvent, waitFor } from '@testing-library/react';
-import { MemoryRouter, Routes, Route } from 'react-router-dom';
+import { MemoryRouter, Routes, Route, useLocation, useNavigate } from 'react-router-dom';
+import { fireAuthChanged } from '../../../client/config.js';
 import { useEffect, type ReactNode } from 'react';
 import type { Page, SharedSection } from '../cmsClient.js';
 import * as cmsClient from '../cmsClient.js';
+import { getEffectiveAccess } from '../../../client/accessClient.js';
 import { mergeSections } from '../mergePage.js';
 import { getContributedCommands } from '../../../ui/commandContributions.js';
 import type { Comment, CommentAnchor } from '../../comments/commentsClient.js';
@@ -47,10 +49,11 @@ vi.mock('../PublicPreviewFrame.js', () => ({
 
 vi.mock('../../../featureToggles/FeatureAccessContext.js', () => ({
   // Off unless a case switches it on: `comments` (ADR-1317), typing on the page (ADR 1364).
-  useFeatureAccess: (id: string) => makeFeatureAccess({ enabled: (id === 'comments' && comments.on) || (id === 'cms-inline-editing' && typing.on), loading: false }),
+  useFeatureAccess: (id: string) => makeFeatureAccess({ enabled: (id === 'comments' && comments.on) || (id === 'cms-inline-editing' && typing.on) || switched.has(id), loading: false }),
 }));
 
 const typing = vi.hoisted(() => ({ on: false }));
+const switched = vi.hoisted(() => new Set<string>());
 // ADR-1317 D6 — the page's comments. Off unless a case turns them on.
 const comments = vi.hoisted(() => ({
   on: false,
@@ -90,7 +93,8 @@ vi.mock('../cmsClient.js', () => ({
   PAGE_STATUSES: ['draft', 'in_review', 'published', 'archived'],
   SYSTEM_SITE_ORG: 'host-site',
   assetUrl: (token: string) => `/asset/${token}`,
-  listOrgs: vi.fn(async () => [{ orgId: 'o1', name: 'Org One' }]),
+  listOrgs: vi.fn(async () => [{ orgId: 'o1', name: 'Org One' }, { orgId: 'org-1', name: 'Org Two' }]),
+  getMyLocaleGrant: vi.fn(async () => null),
   listPages: vi.fn(async () => [
     { pageId: 'p1', title: 'Landing Page', slug: 'landing', status: 'draft', sections: [], version: 1, updatedAt: '2026-01-01T00:00:00Z' },
   ]),
@@ -157,8 +161,8 @@ import { getSiteConfig } from '../../site/siteConfigClient.js';
 
 /** Land DIRECTLY on the deep link (no click through the list) — a different
  *  code path from `renderPage`, and the one a shared editor URL uses. */
-const renderDeepLink = () => render(
-  <MemoryRouter initialEntries={['/cms/p/org-1/p1']}>
+const renderDeepLink = (query = '') => render(
+  <MemoryRouter initialEntries={[`/cms/p/org-1/p1${query}`]}>
     <Routes>
       <Route path="/cms" element={<CmsPage />} />
       <Route path="/cms/p/:routeOrgId/:routePageId" element={<CmsPage />} />
@@ -347,6 +351,36 @@ describe('CmsPage — typing on the page while it saves', () => {
   });
 });
 
+// ADR 1377 item 27. Sabotage: send the page anyway; say only that the save failed.
+describe('CmsPage — words past a field\'s limit', () => {
+  const label = 'x'.repeat(5000);
+  // Sabotage: refuse the page because of the words it already held.
+  it('words that were stored before the limit do not stop a save of something else', async () => {
+    vi.mocked(cmsClient.savePage).mockClear();
+    onTestFinished(() => { vi.mocked(cmsClient.savePage).mockReset(); });
+    cms.page = { ...cms.defaultPage, sections: [{ sectionId: 'sec:1', type: 'cta', data: { heading: 'Join us', label, url: '/p/x' } }] };
+    vi.mocked(cmsClient.savePage).mockResolvedValue(cms.page);
+    renderDeepLink();
+    fireEvent.click(await screen.findByRole('tab', { name: 'Page' }));
+    fireEvent.change(await screen.findByDisplayValue('Landing Page'), { target: { value: 'My title' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(vi.mocked(cmsClient.savePage).mock.calls[0]?.[2]).toMatchObject({ title: 'My title', sections: [{ data: { label } }] }));
+  });
+
+  it('saves nothing, and names the section and the field', async () => {
+    vi.mocked(cmsClient.savePage).mockClear();
+    onTestFinished(() => { vi.mocked(cmsClient.savePage).mockReset(); });
+    cms.page = { ...cms.defaultPage, sections: [{ sectionId: 'sec:1', type: 'cta', data: { heading: 'Join us', label: 'Go now', url: '/p/x' } }] };
+    renderDeepLink();
+    fireEvent.click(await within(await screen.findByTestId('public-preview')).findByRole('button', { name: 'Edit “Join us”' }));
+    fireEvent.change((await screen.findAllByDisplayValue('Go now'))[0]!, { target: { value: label } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(ui.toast.error).toHaveBeenCalledWith(expect.stringMatching(/in “Join us” is too long\. Nothing was cut or saved/)));
+    expect(cmsClient.savePage).not.toHaveBeenCalled();
+    expect(screen.getByText(/Shorten the text marked in “Join us”/)).toBeTruthy();
+  });
+});
+
 // ADR 1356 (PAG-07) — draft changes beside the live page.
 describe('CmsPage — draft changes beside the live page (PAG-07)', () => {
   const live: Page = { ...cms.defaultPage, status: 'published', version: 5, publishedVersion: 5 };
@@ -411,6 +445,184 @@ describe('CmsPage — draft changes beside the live page (PAG-07)', () => {
     await waitFor(() => expect(cmsClient.getPage).toHaveBeenCalledWith('org-1', 'p2'));
     cleanup();
     expect(getContributedCommands()).toEqual([]);
+  });
+
+  // ADR 1377 item 8 — the starting roles, as the page shows them. Sabotage: offer Publish to a
+  // writer; let a reviewer type; let a writer type on a live page.
+  describe('each starting role is offered what its card says, and one line says why not the rest', () => {
+    const read = ['runs:read', 'workspace:read'];
+    const roles = {
+      writer: [...read, 'workspace:write'], publisher: [...read, 'workspace:write', 'host:content:publish'],
+      reviewer: [...read, 'host:comments:write', 'host:content:publish'], designer: [...read, 'workspace:write', 'host:content:design'], spender: [...read, 'approvals:respond', 'host:ads:spend'],
+    };
+    type Offer = [Record<'edit' | 'submit' | 'publish' | 'draft', boolean>, number, boolean];
+    const draftPage: Page = { ...cms.defaultPage, status: 'draft' };
+    const livePage: Page = { ...cms.defaultPage, status: 'published', version: 5, publishedVersion: 5 };
+    const writes: Offer = [{ edit: true, submit: true, publish: false, draft: false }, 1, false];
+    const looks: Offer = [{ edit: false, submit: false, publish: false, draft: false }, 1, true];
+    // A case each: eight whole pages in one case do not fit its time on a busy machine.
+    it.each<[string, string[], Page, Offer]>([
+      ['a writer, a draft', roles.writer, draftPage, writes],
+      ['a designer, a draft', roles.designer, draftPage, writes],
+      ['a publisher, a draft', roles.publisher, draftPage, [{ edit: true, submit: true, publish: true, draft: false }, 0, false]],
+      ['a reviewer, a draft', roles.reviewer, draftPage, [{ edit: false, submit: false, publish: true, draft: false }, 1, true]],
+      ['a spender, a draft', roles.spender, draftPage, looks],
+      ['a writer, a live page', roles.writer, livePage, [{ edit: false, submit: false, publish: false, draft: true }, 1, true]],
+      ['a publisher, a live page', roles.publisher, livePage, [{ edit: true, submit: false, publish: false, draft: true }, 0, false]],
+      ['a spender, a live page', roles.spender, livePage, looks],
+    ])('%s', async (_who, scopes, page, offer) => {
+      const access = vi.mocked(getEffectiveAccess);
+      const usual = access.getMockImplementation()!;
+      onTestFinished(() => { access.mockImplementation(usual); vi.mocked(cmsClient.listPageTemplates).mockClear(); });
+      access.mockImplementation(async () => ({ roles: [], scopes, basis: 'member' }) as never);
+      cms.page = page;
+      renderDeepLink();
+      await screen.findByRole('tab', { name: 'Page' });
+      await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+      const has = (role: string, name: RegExp): boolean => screen.queryAllByRole(role, { name }).length > 0;
+      const got = { edit: has('tab', /^Edit$/), submit: has('button', /^Submit/), publish: has('button', /^Publish/), draft: has('button', /^Edit as draft/) };
+      const why = [/needs the right to write/, /Choose “Edit as draft”/, /Someone who may publish puts this page live/].filter((x) => screen.queryAllByText(x).length > 0).length;
+      fireEvent.click(screen.getByRole('tab', { name: 'Page' }));
+      const title = document.querySelector<HTMLInputElement>('.cms-page-group input');
+      const locked = title?.matches(':disabled');
+      expect([got, why, locked]).toEqual(offer);
+    });
+  });
+
+  describe('who the page is for (ADR 1377 item 8)', () => {
+    const access = vi.mocked(getEffectiveAccess), grant = vi.mocked(cmsClient.getMyLocaleGrant), pages = vi.mocked(cmsClient.listPages);
+    const usual = access.getMockImplementation()!, usualPages = pages.getMockImplementation()!;
+    const as = (...scopes: string[]): void => { access.mockImplementation(async () => ({ roles: [], scopes: ['runs:read', 'workspace:read', ...scopes], basis: 'member' }) as never); };
+    const WRITER = ['workspace:write'];
+    const at = async (path: string): Promise<void> => {
+      cleanup(); act(() => { fireAuthChanged(); });
+      const Where = (): JSX.Element => { const l = useLocation(); return <p>{`translator surface ${l.pathname}${l.search}`}</p>; };
+      render(
+        <MemoryRouter initialEntries={[path]}>
+          <Routes>
+            {['/cms', '/cms/p/:routeOrgId/:routePageId'].map((p) => <Route key={p} path={p} element={<CmsPage />} />)}
+            {['/cms/translate', '/cms/translate/:routeOrgId/:routePageId'].map((p) => <Route key={p} path={p} element={<Where />} />)}
+          </Routes>
+        </MemoryRouter>,
+      );
+      for (let i = 0; i < 4; i += 1) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    };
+    const offered = (): string[] => ['New page', 'Start from a template', 'Bring in a page'].filter((name) => screen.queryByRole('button', { name }));
+    afterEach(() => { access.mockImplementation(usual); pages.mockImplementation(usualPages); grant.mockReset().mockResolvedValue(null); switched.clear(); act(() => { fireAuthChanged(); }); });
+
+    // Sabotage: leave the grant out of `canWrite`; drop the redirect.
+    it('a translator works on their own surface, or looks where there is none', async () => {
+      as(...WRITER, 'host:content:publish');
+      grant.mockResolvedValue({ subject: 'u', locales: ['es'], updatedAt: '' } as never);
+      switched.add('cms-localization');
+      await at('/cms?org=org-1');
+      expect(screen.getByText('translator surface /cms/translate?org=org-1')).toBeTruthy();
+      await at('/cms/p/org-1/p1');
+      expect(screen.getByText('translator surface /cms/translate/org-1/p1')).toBeTruthy();
+      switched.clear();
+      await at('/cms');
+      expect(screen.getByText(/To translate, open Translations in the menu/)).toBeTruthy();
+      expect(offered()).toEqual([]);
+      fireEvent.click(screen.getAllByRole('button', { name: /Landing Page/ }).find((b) => b.getAttribute('aria-haspopup'))!);
+      expect(screen.getAllByRole('menuitem').map((m) => m.textContent?.trim())).toEqual(['Open']);
+      await at('/cms/p/org-1/p1');
+      for (const name of [/^Submit/, /^Publish/, /^Save/]) expect(screen.queryByRole('button', { name }), String(name)).toBeNull();
+      fireEvent.click(screen.getByRole('tab', { name: 'Page' }));
+      expect(document.querySelector('.cms-page-group input')?.matches(':disabled')).toBe(true);
+    });
+
+    // Sabotage: open the first site for an unknown `?org=`; ignore `?org=`.
+    it('opens the site a link names, and says once when it is not theirs', async () => {
+      as(...WRITER);
+      await at('/cms?org=org-1');
+      expect(screen.getByRole<HTMLSelectElement>('combobox', { name: 'Organization' }).value).toBe('org-1');
+      for (const path of ['/cms?org=elsewhere', '/cms/p/elsewhere/p1']) {
+        pages.mockReset().mockRejectedValue(new cms.ApiError('Missing required scope', 'forbidden_scope', 403));
+        ui.toast.error.mockClear();
+        await at(path);
+        expect(screen.getAllByText('You don’t have access to this website').length, path).toBeGreaterThan(0);
+        expect(screen.getByRole('link', { name: 'Open your websites' }).getAttribute('href')).toBe('/cms');
+        for (const text of [/You can look at everything/, /Missing required scope/]) expect(screen.queryByText(text), path).toBeNull();
+        expect([offered(), document.querySelectorAll('.skeleton, [aria-busy="true"]').length], path).toEqual([[], 0]);
+      }
+      expect(pages).not.toHaveBeenCalledWith('o1');
+    });
+
+    // Sabotage: count a failed read of the front page's settings as a refusal.
+    it('a front page that could not be read is offered again; only a refusal is "not yours"', async () => {
+      const site = vi.mocked(getSiteConfig), refusal = 'You don’t have access to this website';
+      as(...WRITER);
+      site.mockRejectedValueOnce(Object.assign(new Error('busy'), { status: 429 }));
+      await at('/cms?org=host-site');
+      expect(screen.queryByText(refusal)).toBeNull();
+      expect(screen.getAllByText('The front page could not be opened').length).toBeGreaterThan(0);
+      site.mockRejectedValueOnce(Object.assign(new Error('no'), { status: 403 }));
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Try again' })); });
+      expect(screen.getAllByText(refusal).length).toBeGreaterThan(0);
+      expect(screen.queryByText('The front page could not be opened')).toBeNull();
+    });
+
+    // Sabotage: follow `?org=` only while no site is open.
+    it('Back to a link opens the site its address names again', async () => {
+      const orgs = vi.mocked(cmsClient.listOrgs), usualOrgs = orgs.getMockImplementation()!;
+      orgs.mockImplementation(async () => [{ orgId: 'org-1', name: 'One' }, { orgId: 'org-2', name: 'Two' }]);
+      try {
+        as(...WRITER);
+        cleanup(); act(() => { fireAuthChanged(); });
+        let back = (): void => {};
+        const Back = (): null => { const go = useNavigate(); back = () => go(-1); return null; };
+        render(<MemoryRouter initialEntries={['/cms?org=org-1']}><Back /><Routes><Route path="/cms" element={<CmsPage />} /></Routes></MemoryRouter>);
+        const picker = (): HTMLSelectElement => screen.getByRole<HTMLSelectElement>('combobox', { name: 'Organization' });
+        await waitFor(() => expect(picker().value).toBe('org-1'));
+        await act(async () => { fireEvent.change(picker(), { target: { value: 'org-2' } }); });
+        expect(picker().value).toBe('org-2');
+        await act(async () => { back(); });
+        expect(picker().value).toBe('org-1');
+      } finally { orgs.mockImplementation(usualOrgs); }
+    });
+
+    // Sabotage: call it "CMS · Page Builder" for everyone; tell a reader to create a page.
+    it('is "Website" for someone here by their own right, and asks a reader for nothing', async () => {
+      pages.mockResolvedValue([]);
+      as();
+      await at('/cms');
+      expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Website');
+      expect(screen.queryByText('Platform')).toBeNull();
+      expect(screen.getByText('No pages yet.')).toBeTruthy();
+      expect(screen.queryByText(/Create your first page/)).toBeNull();
+      as(...WRITER);
+      await at('/cms');
+      expect(screen.getByText(/Create your first page/)).toBeTruthy();
+      access.mockImplementation(usual);
+      await at('/cms');
+      expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('CMS · Page Builder');
+    });
+
+    // Sabotage: offer the language switch to a writer; leave the assistant on beside a live page.
+    it('a writer is not offered a language switch, nor the assistant on a live page', async () => {
+      switched.add('cms-page-assistant');
+      switched.add('cms-localization'); // off, nobody is offered it
+      vi.mocked(cmsClient.getLanguageSettings).mockResolvedValue({ baseLocale: 'en', supportedLocales: ['es'], autoTranslateOnPublish: false });
+      onTestFinished(() => { vi.mocked(cmsClient.getLanguageSettings).mockResolvedValue({ baseLocale: 'en', supportedLocales: [], autoTranslateOnPublish: false }); });
+      const draftPage: Page = { ...cms.defaultPage, sections: [{ sectionId: 'sec:1', type: 'hero', data: { heading: 'Hi' }, localizations: { es: { heading: 'Hola' } } }] };
+      const seen = async (page: Page): Promise<{ assistant: boolean; language: boolean }> => {
+        cms.page = page;
+        await at('/cms/p/org-1/p1');
+        const assistant = screen.queryByRole('button', { name: 'Assistant' }) !== null;
+        const edit = screen.queryByRole('tab', { name: /^Edit$/ });
+        if (edit) { fireEvent.click(edit); await act(async () => {}); fireEvent.click(await screen.findByRole('button', { name: 'Edit “Hi”' })); }
+        const es = screen.queryByRole('tab', { name: /Hola|es\b|Spanish|español/i });
+        if (es) { fireEvent.click(es); await act(async () => {}); }
+        return { assistant, language: screen.queryByRole('button', { name: 'Withhold locale' }) !== null };
+      };
+      as(...WRITER);
+      expect(await seen(draftPage)).toEqual({ assistant: true, language: false });
+      expect((await seen({ ...draftPage, status: 'published', publishedVersion: 3 })).assistant).toBe(false);
+      expect(screen.getByText(/Choose “Edit as draft”/)).toBeTruthy();
+      as(...WRITER, 'host:content:publish');
+      expect(await seen(draftPage)).toEqual({ assistant: true, language: true });
+      expect((await seen({ ...draftPage, status: 'published', publishedVersion: 3 })).assistant).toBe(true);
+    });
   });
 
   it('says so when the changes are live but the draft is still there', async () => {
@@ -649,6 +861,27 @@ describe('CmsPage — bring in a page (ADR-1320 P2)', () => {
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Create draft' })).toBeNull());
     expect(ui.toast.success).toHaveBeenCalledWith('Draft created from the page. Check it before you publish.');
   });
+
+  // ADR 1377 item 27. Sabotage: send the long words and let the server refuse them; hide the box.
+  it('a title or a description that is too long is shortened here, by the person', async () => {
+    const alt = 'A pump in a hall. '.repeat(12).trim();
+    vi.mocked(cmsClient.proposePageImport).mockResolvedValue({ source: { url: 'https://example.com/s' }, title: 'x'.repeat(170), sections: [{ sectionId: 'sec:a', type: 'hero', data: { heading: 'Pumps' } }], pictures: [{ url: 'https://example.com/p.jpg', alt }], leftOut: [], arranged: 'by_ai' });
+    vi.mocked(cmsClient.acceptPageImport).mockReset().mockResolvedValue({ page: cms.page, pictures: [] });
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Bring in a page' }));
+    fireEvent.change(screen.getByLabelText('Page address'), { target: { value: 'https://example.com/s' } });
+    fireEvent.click(screen.getByLabelText('I own this page or have permission to copy it.'));
+    fireEvent.click(screen.getByRole('button', { name: 'Read the page' }));
+    const create = await screen.findByRole<HTMLButtonElement>('button', { name: 'Create draft' });
+    expect(create.disabled).toBe(true);
+    fireEvent.change(screen.getByDisplayValue('x'.repeat(170)), { target: { value: 'Pumps' } });
+    expect(create.disabled).toBe(false);
+    fireEvent.click(screen.getByLabelText(/A pump in a hall/));
+    expect(create.disabled).toBe(true);
+    fireEvent.change(screen.getByDisplayValue(alt), { target: { value: 'A pump' } });
+    fireEvent.click(create);
+    await waitFor(() => expect(vi.mocked(cmsClient.acceptPageImport).mock.calls[0]?.[1]).toMatchObject({ title: 'Pumps', pictures: [{ alt: 'A pump' }] }));
+  });
 });
 
 describe('CmsPage — Front-page scope (ADR 0027 collapse)', () => {
@@ -689,6 +922,17 @@ describe('CmsPage — deep link renders the page\'s sections', () => {
     // empty stage (the mocked PublicPreviewFrame renders children inline).
     await waitFor(() => expect(screen.getByTestId('public-preview')).toBeTruthy());
     expect(within(screen.getByTestId('public-preview')).getByText('Hi')).toBeTruthy();
+  });
+
+  // ADR 1377 item 20. Sabotage: ignore `?section=` → red.
+  it('?section= opens that section for editing; one the page has not got opens the page', async () => {
+    cms.page = { ...cms.defaultPage, sections: [...cms.defaultPage.sections, { sectionId: 'sec:2', type: 'richText', data: { heading: 'Second' } }] };
+    renderDeepLink('?section=sec%3A2');
+    expect(await screen.findByRole('button', { name: 'Done' })).toBeTruthy();
+    cleanup();
+    renderDeepLink('?section=sec%3Anone');
+    await waitFor(() => expect(screen.getByText(/\/landing · v3/)).toBeTruthy());
+    expect(screen.queryByRole('button', { name: 'Done' })).toBeNull();
   });
 
   it('the Sections menu names the sections too (the resolved, not the raw, list)', async () => {
@@ -736,6 +980,51 @@ describe('CmsPage — preview links: failed read vs genuinely none', () => {
 
 /** ADR 1362 D1 — the page's place in the site menu. A save replaces the whole stored
  *  object, so what this form has no control for must come back with it. */
+describe('CmsPage — taking a wrong translation down (ADR 1377)', () => {
+  // Sabotage: offer the actions whatever the switch says; hide them always.
+  it.each([[false], [true]])('with content localization on = %s, a stored translation can be changed, and only then withheld, released, confirmed and translated', async (on) => {
+    if (on) switched.add('cms-localization');
+    onTestFinished(() => { switched.clear(); });
+    cms.page = { ...cms.defaultPage, status: 'published', sections: [{ sectionId: 'sec:1', type: 'hero', data: { heading: 'Hi' }, localizations: { es: { heading: 'Hola' }, fr: { heading: 'Salut' } } }], localePublishState: { fr: 'draft' } };
+    vi.mocked(cmsClient.getLanguageSettings).mockResolvedValue({ baseLocale: 'en', supportedLocales: ['es', 'fr'], autoTranslateOnPublish: false });
+    onTestFinished(() => { vi.mocked(cmsClient.getLanguageSettings).mockResolvedValue({ baseLocale: 'en', supportedLocales: [], autoTranslateOnPublish: false }); });
+    vi.mocked(cmsClient.getTranslationStatus).mockResolvedValue({ locales: ['es', 'fr'], sections: { 'sec:1': { es: 'outdated', fr: 'outdated' } }, counts: {} });
+    onTestFinished(() => { vi.mocked(cmsClient.getTranslationStatus).mockResolvedValue({ locales: [], sections: {}, counts: {} }); });
+    renderDeepLink();
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit “Hi”' }));
+    fireEvent.click(await screen.findByRole('tab', { name: /^español/ }));
+    expect(await screen.findByDisplayValue('Hola')).toBeTruthy();
+    // The status says that both are out of date, so confirming is possible as far as the text goes.
+    expect(await screen.findByText('Outdated')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Clear' })).toBeTruthy();
+    const offers = (names: RegExp[]): void => { for (const name of names) expect(screen.queryAllByRole('button', { name }), String(name)).toHaveLength(on ? 1 : 0); };
+    offers([/^Withhold locale$/, /^Translate from base$/, /^Mark the español translation of this section up to date$/]);
+    // French is withheld already: the same place offers its release.
+    fireEvent.click(screen.getByRole('tab', { name: /^français/ }));
+    expect(await screen.findByDisplayValue('Salut')).toBeTruthy();
+    offers([/^Publish locale$/]);
+  });
+
+  // Sabotage: say only the language that was asked for; show only the languages that are offered.
+  it('says which language went with it; a stored language that is not offered can be opened and withheld, not released', async () => {
+    switched.add('cms-localization');
+    onTestFinished(() => { switched.clear(); });
+    cms.page = { ...cms.defaultPage, status: 'published', sections: [{ sectionId: 'sec:1', type: 'hero', data: { heading: 'Hi' }, localizations: { es: { heading: 'Mal' }, pt: { heading: '[TODO]' } } }] };
+    vi.mocked(cmsClient.getLanguageSettings).mockResolvedValue({ baseLocale: 'en', supportedLocales: ['es'], autoTranslateOnPublish: false });
+    onTestFinished(() => { vi.mocked(cmsClient.getLanguageSettings).mockResolvedValue({ baseLocale: 'en', supportedLocales: [], autoTranslateOnPublish: false }); });
+    vi.mocked(cmsClient.setLocalePublish).mockResolvedValueOnce({ ...cms.page, version: 4, localePublishState: { es: 'draft', pt: 'draft' }, alsoWithheld: ['pt'] });
+    renderDeepLink();
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit “Hi”' }));
+    fireEvent.click(await screen.findByRole('tab', { name: /^español/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Withhold locale' }));
+    await waitFor(() => expect(ui.toast.success).toHaveBeenCalledWith(expect.stringMatching(/^español is withheld, and so is português/)));
+    expect(await screen.findByRole('button', { name: 'Publish locale' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('tab', { name: /^português/ }));
+    expect(screen.queryByRole('button', { name: 'Publish locale' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Withhold locale' })).toBeNull();
+  });
+});
+
 describe('CmsPage — the site menu settings', () => {
   it('saves the chosen group with the stored links, and says where a live draft keeps it', async () => {
     const links = [{ label: 'Blog', href: '/blog', group: 'resources' }];

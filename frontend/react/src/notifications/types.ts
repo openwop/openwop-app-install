@@ -15,6 +15,7 @@ export type NotificationType =
   | 'system.alert'
   // ADR 0214 / NOTIF-1 — an agent posted to a channel the user is a member of.
   | 'chat.channel_post'
+  | 'chat.reply_waiting'
   // ADR 0859 D3 — the CMS editorial review: a page is waiting (to its org's
   // managers) and a review was decided (to the people who submitted it).
   | 'approval.content-review-requested'
@@ -95,6 +96,7 @@ export const KNOWN_TYPES: readonly NotificationType[] = [
   'workflow.completed',
   'system.alert',
   'chat.channel_post',
+  'chat.reply_waiting',
   'approval.content-review-requested',
   'approval.content-review-decided',
   'cms.release-failed',
@@ -112,6 +114,7 @@ export const TYPE_LABEL_KEYS: Record<string, string> = {
   'workflow.completed':       'notifications:typeWorkflowCompleted',
   'system.alert':             'notifications:typeSystemAlert',
   'chat.channel_post':        'notifications:typeChannelActivity',
+  'chat.reply_waiting':       'notifications:typeReplyWaiting',
   // Comments feature (ADR 0021) — additive, fallback-protected; no core-union edit.
   'comment.added':            'notifications:typeCommentAdded',
   'comment.reply':            'notifications:typeCommentReply',

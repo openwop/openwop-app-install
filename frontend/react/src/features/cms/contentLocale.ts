@@ -27,3 +27,12 @@ export function canonicalContentLocale(input: string): string | null {
     return null; // not a well-formed BCP 47 tag at all
   }
 }
+
+/** Name a BCP-47 tag in the reader's language (endonym fallback to the tag). */
+export function localeLabel(tag: string): string {
+  try {
+    return new Intl.DisplayNames([tag], { type: 'language' }).of(tag) ?? tag;
+  } catch {
+    return tag;
+  }
+}

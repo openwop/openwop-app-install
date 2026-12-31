@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { createContact, deleteContact } from '../src/features/crm/contactsService.js';
+import { createContact, deleteContact, getContact } from '../src/features/crm/contactsService.js';
 import { createCompany, createDeal } from '../src/features/crm/crmEntitiesService.js';
 import type { Cart, Coupon, Order, Product } from '../src/features/commerce/commerceService.js';
 import { setSecret } from '../src/byok/secretResolver.js';
@@ -19,6 +19,7 @@ import { hostExtStorage } from '../src/host/hostExtPersistence.js';
 import { buildHostSurfaceBundle } from '../src/host/inMemorySurfaces.js';
 import { createScopedAgentToolProvider } from '../src/host/agentToolProvider.js';
 import { COMMERCE_CREATE_QUOTE_TOOL_ID } from '../src/features/commerce/agentTools.js';
+import { clearRetentionHold, setRetentionHold } from '../src/host/retentionHold.js';
 import { OpenwopError } from '../src/types.js';
 import type { Affiliate, Payout } from '../src/features/commerce/affiliate.js';
 
@@ -427,6 +428,102 @@ describe('ADR-1328 D7 — confirming that a subscription ended in Stripe', () =>
       vi.restoreAllMocks();
       await setSecret('billing:stripe-key', '');
       await enable('commerce', 'on');
+    }
+  });
+});
+
+describe('ADR 1328 D7 — an erasure refused by a legal hold stops the charge', () => {
+  it('through both erase doors, for whoever may erase; any other refusal cancels nothing', async () => {
+    const { owner, member, orgId, tenantId } = await ownerWithMember('editor');
+    const email = `co-held-${Date.now()}-${n++}@acme.test`;
+    const buyerLogin = await client().post<LoginBody>('/host/openwop-app/test/login', { email, tenantId });
+    const contactId = (await createContact({ tenantId, name: 'Held', email })).contactId;
+    const put = async (name: string): Promise<string> => {
+      const at = new Date().toISOString();
+      const subscriptionId = `psub:${tenantId}-${name}`;
+      await __putSubscriptionForTest({ subscriptionId, tenantId, orgId, productId: 'p', contactId, interval: 'monthly', unitPrice: 10, currency: 'USD', status: 'active', paymentMode: 'live', stripeSubscriptionId: `sub_${name}`, nextOrderAt: at, createdBy: 'u', createdAt: at, updatedAt: at });
+      return subscriptionId;
+    };
+    const one = await put('one');
+    const consentDoor = `/host/openwop-app/consent/orgs/${encodeURIComponent(orgId)}/subjects/${encodeURIComponent(contactId)}`;
+    const usersDoor = (id: string): string => `/host/openwop-app/users/users/${encodeURIComponent(id)}`;
+    await setSecret('billing:stripe-key', 'sk_test_x');
+    const cancel = vi.spyOn(stripeApi, 'cancelStripeSubscription').mockImplementation(async (_key, id) => ({ id, status: 'canceled' }));
+    try {
+      await setRetentionHold(tenantId, 'litigation');
+      const stranger = client(); await stranger.post<LoginBody>('/host/openwop-app/test/login', { email: `co-str-${Date.now()}-${n++}@acme.test`, tenantId: `org:stranger-${Date.now()}-${n++}` });
+      expect((await member.del(consentDoor)).status, 'an editor may not erase').toBe(403);
+      expect((await member.del(usersDoor(buyerLogin.body.user.userId))).status).toBe(403);
+      expect((await stranger.del(consentDoor)).status).toBe(404);
+      expect([403, 404]).toContain((await stranger.del(usersDoor(buyerLogin.body.user.userId))).status);
+      expect(cancel).not.toHaveBeenCalled();
+
+      const refused = await owner.del(consentDoor);
+      expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+      expect(refused.body).toMatchObject({ error: 'legal_hold', details: { held: true, charges: 'stopped' } });
+      expect(refused.body.message).toMatch(/cannot be erased\. Lift the hold.*charges have stopped/);
+      expect(cancel.mock.calls).toEqual([['sk_test_x', 'sub_one']]);
+      expect(await getProductSubscription(tenantId, orgId, one)).toMatchObject({ status: 'canceled', contactId });
+      const denied = await hostExtStorage().listAudit({ actionPrefix: 'governance.decision.retention', tenantId });
+      expect(JSON.stringify(denied.map((r) => r.payload))).toMatch(/"charges":"stopped"/);
+
+      cancel.mockRejectedValue(new Error('Stripe request failed: timed out.'));
+      const two = await put('two');
+      const user = await owner.del(usersDoor(buyerLogin.body.user.userId)); // reaches the contact by their address
+      expect(user.status, JSON.stringify(user.body)).toBe(409);
+      expect(user.body).toMatchObject({ error: 'legal_hold', details: { charges: 'retrying' } });
+      expect(user.body.message).toMatch(/could not be stopped yet/);
+      expect(user.body.message).not.toMatch(/have stopped/);
+      expect(await getProductSubscription(tenantId, orgId, two)).toMatchObject({ status: 'active', contactId, chargeStopOwedSince: expect.any(String) });
+    } finally {
+      await clearRetentionHold(tenantId);
+      vi.restoreAllMocks();
+      await setSecret('billing:stripe-key', '');
+    }
+  });
+});
+
+describe('ADR 1328 D7 — "Stop their charges" can never erase', () => {
+  it('stops charges only under a hold, checked when it runs; with no hold it changes nothing', async () => {
+    const { owner, member, orgId, tenantId } = await ownerWithMember('editor');
+    const contactId = (await createContact({ tenantId, name: 'Kept', email: `co-kept-${Date.now()}-${n++}@acme.test` })).contactId;
+    const at = new Date().toISOString();
+    const subscriptionId = `psub:${tenantId}-kept`;
+    await __putSubscriptionForTest({ subscriptionId, tenantId, orgId, productId: 'p', contactId, interval: 'monthly', unitPrice: 10, currency: 'USD', status: 'active', paymentMode: 'live', stripeSubscriptionId: 'sub_kept', nextOrderAt: at, createdBy: 'u', createdAt: at, updatedAt: at });
+    const subject = `/host/openwop-app/consent/orgs/${encodeURIComponent(orgId)}/subjects/${encodeURIComponent(contactId)}`;
+    await setSecret('billing:stripe-key', 'sk_test_x');
+    const cancel = vi.spyOn(stripeApi, 'cancelStripeSubscription').mockImplementation(async (_key, id) => ({ id, status: 'canceled' }));
+    const untouched = async (): Promise<void> => {
+      expect(cancel).not.toHaveBeenCalled();
+      expect(await getContact(contactId)).toMatchObject({ name: 'Kept' });
+      expect(await getProductSubscription(tenantId, orgId, subscriptionId)).toMatchObject({ status: 'active', contactId });
+      expect((await owner.get<{ erased?: boolean }>(subject)).body.erased ?? false).toBe(false);
+    };
+    try {
+      // The hold was on when the page loaded and is lifted before the click.
+      await setRetentionHold(tenantId, 'litigation');
+      await clearRetentionHold(tenantId);
+      const late = await owner.post<ErrBody & { details?: Record<string, unknown> }>(`${subject}/stop-charges`, {});
+      expect(late.status, JSON.stringify(late.body)).toBe(409);
+      expect(late.body).toMatchObject({ error: 'conflict', details: { reason: 'no_legal_hold' } });
+      await untouched();
+      expect((await owner.post(`${subject}/stop-charge`, {})).status, 'a misspelled path reaches nothing').toBe(404);
+      expect((await owner.post(subject, {})).status, 'nor does a lost one').toBe(404);
+      await untouched();
+
+      await setRetentionHold(tenantId, 'litigation');
+      expect((await member.post(`${subject}/stop-charges`, {})).status, 'an editor may not').toBe(403);
+      await untouched();
+      const done = await owner.post<Record<string, unknown>>(`${subject}/stop-charges`, {});
+      expect(done.status, JSON.stringify(done.body)).toBe(200);
+      expect(done.body).toMatchObject({ ok: true, held: true, charges: 'stopped' });
+      expect(cancel.mock.calls).toEqual([['sk_test_x', 'sub_kept']]);
+      expect(await getProductSubscription(tenantId, orgId, subscriptionId)).toMatchObject({ status: 'canceled', contactId });
+      expect(await getContact(contactId)).toMatchObject({ name: 'Kept' });
+    } finally {
+      await clearRetentionHold(tenantId);
+      vi.restoreAllMocks();
+      await setSecret('billing:stripe-key', '');
     }
   });
 });

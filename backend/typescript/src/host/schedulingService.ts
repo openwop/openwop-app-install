@@ -37,8 +37,9 @@ import { declareCollection } from './dataCatalog.js';
 import { onWorkflowForked } from './workflowsRegistry.js';
 import { casRepoint } from './forkRepoint.js';
 import type { Subject } from './subject.js';
-import { computeNextFire, parseCron, isValidTimeZone, MAX_FUTURE_HORIZON_DAYS, MAX_FUTURE_HORIZON_ISO, MAX_FUTURE_HORIZON_MS } from './cronSchedule.js';
+import { computeNextFire, parseCron, isValidTimeZone, MAX_CRON_LENGTH, MAX_FUTURE_HORIZON_DAYS, MAX_FUTURE_HORIZON_ISO, MAX_FUTURE_HORIZON_MS } from './cronSchedule.js';
 import { OpenwopError } from '../types.js';
+import { carryStartedByOther, STARTED_BY_OTHER_KEY } from './runOwnerActor.js';
 import { legacyPrincipalOf } from '../features/users/usersService.js';
 import { createLogger } from '../observability/logger.js';
 import { registerSubjectEraser } from './subjectErasure.js';
@@ -595,6 +596,9 @@ export function validateCadence(cronExpr: string, timezone: string | undefined, 
     return { code: 'invalid_timezone', message: `\`${timezone}\` is not a recognised IANA time zone.` };
   }
   if (cronExpr === ONE_SHOT_CRON) return null;
+  if (cronExpr.length > MAX_CRON_LENGTH) {
+    return { code: 'invalid_cron', message: `A cron expression may be at most ${MAX_CRON_LENGTH} characters.` };
+  }
   if (!parseCron(cronExpr)) {
     return { code: 'invalid_cron', message: `\`${cronExpr}\` is not a valid 5-field cron expression (minute hour day-of-month month day-of-week).` };
   }
@@ -719,6 +723,9 @@ export async function registerJob(
   // for the Schedules tab + cancel). Grade-pass fix GC-R2: the sentinel is
   // OPT-IN — a typo'd cadence must not become a surprise one-shot (and since
   // ADR 0787 D6 an enabled typo is refused outright).
+  // A schedule made from inside a run its actor did not start fires as that same
+  // actor later, so it keeps the mark (`runOwnerActor.ts`).
+  const metadata = carryStartedByOther(input.metadata);
   const limits = currentRunLimits();
   const build = (timezone: string | undefined, nextFireAt: number | null): ScheduledJob => ({
     jobId: input.jobId,
@@ -732,7 +739,7 @@ export async function registerJob(
     ...(input.ownerUserId !== undefined ? { ownerUserId: input.ownerUserId } : {}),
     ...(input.ownerSubject !== undefined ? { ownerSubject: input.ownerSubject } : {}),
     ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
-    ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+    ...(metadata !== undefined ? { metadata } : {}),
     ...(limits ? { runLimits: limits } : {}),
     ...(input.configurable !== undefined ? { configurable: input.configurable } : {}),
     ...(input.inputs !== undefined ? { inputs: input.inputs } : {}),
@@ -955,12 +962,22 @@ export async function updateJob(
     // so a metadata patch cannot clear the marker first.
     const paused = isPausedForRemovedMember(job);
     const removedActors = paused ? jobActors(job) : [];
+    // Also judged as read: the same person naming themselves again has not chosen the
+    // inputs already stored, so a mark on such a job stays. No route gets here with
+    // inputs today (`isFeatureConfigured`); this holds for one that would.
+    // Limit: the same id string. An older id of the same person reads as a new person and
+    // clears the mark, so a route that gets here with inputs must compare the person first.
+    const actorBefore = typeof job.metadata?.actingUserId === 'string' ? job.metadata.actingUserId : job.ownerUserId;
+    const keepsMark = job.metadata?.[STARTED_BY_OTHER_KEY] === true && job.inputs !== undefined && patch.actingUserId === actorBefore;
     if (patch.mergeMetadata !== undefined) job.metadata = { ...(job.metadata ?? {}), ...patch.mergeMetadata };
     // `metadata` REPLACES, so it lands BEFORE the server-stamped actor, never over it.
     if (patch.metadata !== undefined) job.metadata = patch.metadata;
     if (patch.actingUserId !== undefined) {
-      const { personalTenant: _previousActors, ...rest } = job.metadata ?? {};
-      job.metadata = { ...rest, actingUserId: patch.actingUserId, ...(patch.personalTenant !== undefined ? { personalTenant: patch.personalTenant } : {}) };
+      // Whoever changed the schedule is its person from here on, so an earlier mark
+      // is about somebody else (except `keepsMark`); a change made in such a run or
+      // turn marks it again.
+      const { personalTenant: _previousActors, [STARTED_BY_OTHER_KEY]: _earlier, ...rest } = job.metadata ?? {};
+      job.metadata = carryStartedByOther({ ...rest, actingUserId: patch.actingUserId, ...(patch.personalTenant !== undefined ? { personalTenant: patch.personalTenant } : {}), ...(keepsMark ? { [STARTED_BY_OTHER_KEY]: true } : {}) });
     }
     // A new actor answers for the job as it now is. Without one, a limited run that chose
     // what the job does adds its limits to those already there.
@@ -969,14 +986,15 @@ export async function updateJob(
     } else if (limits && (patch.workflowId !== undefined || patch.inputs !== undefined)) {
       job.runLimits = joinRunLimits(job.runLimits, limits)!;
     }
-    // A new workflow chosen without naming who chose it (the project door) is not known
-    // to be the stored person's choice, so their own-workspace stamp does not carry over.
+    // A new workflow chosen without naming who chose it is not known to be the stored
+    // person's choice. The job still acts as them, so it is marked as not their own, and
+    // their own-workspace stamp does not carry over. Naming the person clears the mark.
     // From here "no stamp" means either "saved before stamps" or "cleared on purpose", and
     // `jobPersonalTenant` cannot tell them apart. It stays safe because the only door that
     // clears one here edits a project-owned job, which that function never answers for.
-    if (patch.actingUserId === undefined && patch.workflowId !== undefined && patch.workflowId !== job.workflowId && job.metadata?.personalTenant !== undefined) {
-      const { personalTenant: _chosenByAnother, ...rest } = job.metadata;
-      job.metadata = rest;
+    if (patch.actingUserId === undefined && patch.workflowId !== undefined && patch.workflowId !== job.workflowId) {
+      const { personalTenant: _chosenByAnother, ...rest } = job.metadata ?? {};
+      job.metadata = { ...rest, [STARTED_BY_OTHER_KEY]: true };
     }
     const enabling = patch.enabled === true && !job.enabled;
     // By VALUE (`SCTCD-4`): the panels send `cronExpr` on every edit, and treating

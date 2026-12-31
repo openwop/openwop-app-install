@@ -143,6 +143,8 @@ export async function rowOf(tenantId: string, orgId: string): Promise<SiteBrandS
   return row && row.tenantId === tenantId && row.orgId === orgId ? row : null;
 }
 
+/** Somebody saved other choices after this person looked at the waiting ones (ADR 1377 item 8). */
+const draftMoved = (): OpenwopError => new OpenwopError('conflict', 'The waiting styles changed since you opened them. Look at the new ones, then publish.', 409, { reason: 'draft_moved' });
 function moved(row: SiteBrandSetting | null, baseVersion: unknown): OpenwopError {
   return new OpenwopError('conflict', 'The site\'s look changed since you started. Look at the current one, then publish again.', 409, { reason: 'live_moved', baseVersion, liveVersion: row?.version ?? 0 });
 }
@@ -209,7 +211,8 @@ function pickTheme(t: BrandTheme | undefined): SiteTheme {
 export interface SiteLookView {
   version: number;
   live: { brandId: string | null; style: SiteStyle };
-  draft: SiteLook & { baseVersion: number } | null;
+  /** `savedAt` names this very draft: a publish sends it back (`draftSavedAt`). */
+  draft: SiteLook & { baseVersion: number; savedAt: string } | null;
   canUndo: boolean;
   /** The release that will put the draft live. Until then it cannot go live alone. */
   release?: { releaseId: string; name: string };
@@ -228,10 +231,19 @@ export async function readSiteLook(tenantId: string, orgId: string): Promise<Sit
     ...(release ? { release } : {}),
     version: row?.version ?? 0,
     live: { brandId: known(row?.brandId), style: row?.style ?? {} },
-    draft: d ? { brandId: known(d.brandId), ...(d.theme ? { theme: d.theme } : {}), style: d.style, baseVersion: d.baseVersion } : null,
+    draft: d ? { brandId: known(d.brandId), ...(d.theme ? { theme: d.theme } : {}), style: d.style, baseVersion: d.baseVersion, savedAt: d.updatedAt } : null,
     canUndo: Boolean(row?.history?.length),
     brands: own.map((b) => ({ id: b.id, name: b.name, theme: themeOf(b.identity), otherSites: sites.filter((s) => s.tenantId === tenantId && s.orgId !== orgId && s.brandId === b.id).length })),
   };
+}
+
+/** `now`, or just after `last`: two saves in one millisecond are still two drafts. */
+const after = (last: string | undefined, now: string): string => (last !== undefined && last >= now ? new Date(Date.parse(last) + 1).toISOString() : now);
+
+/** The waiting draft is the one the person saw. Checked on the row the swap compares. A caller
+ *  that says nothing is served as before. */
+function assertDraftSeen(row: SiteBrandSetting | null, savedAt: unknown): void {
+  if (savedAt !== undefined && savedAt !== (row?.draft?.updatedAt ?? null)) throw draftMoved();
 }
 
 /** Save the look as a draft. Visitors see nothing. The first save records the live
@@ -245,13 +257,14 @@ export async function saveSiteLookDraft(tenantId: string, orgId: string, raw: un
   const seen = (raw as { baseVersion?: unknown } | null)?.baseVersion;
   if (seen !== undefined && seen !== (row?.version ?? 0)) throw moved(row, seen);
   const now = new Date().toISOString();
-  const draft: SiteLookDraft = { ...look, baseVersion: row?.draft?.baseVersion ?? row?.version ?? 0, updatedAt: now, updatedBy: by };
+  const draft: SiteLookDraft = { ...look, baseVersion: row?.draft?.baseVersion ?? row?.version ?? 0, updatedAt: after(row?.draft?.updatedAt, now), updatedBy: by };
   await swap(row, row ? { ...row, draft } : { tenantId, orgId, brandId: null, updatedAt: now, updatedBy: by, draft });
 }
 
-export async function discardSiteLookDraft(tenantId: string, orgId: string): Promise<void> {
+export async function discardSiteLookDraft(tenantId: string, orgId: string, draftSavedAt?: unknown): Promise<void> {
   const row = await rowOf(tenantId, orgId);
   if (!row?.draft) return;
+  assertDraftSeen(row, draftSavedAt);
   const { draft: _gone, ...rest } = row;
   await swap(row, rest);
 }
@@ -262,13 +275,19 @@ export type BrandEditCheck = (brand: Brand) => Promise<void>;
 /** Make the draft (or, with `undo`, the look before this one) the live look. The
  *  brand's colours change with it; when the row then turns out to have moved, they
  *  are put back, so a refused publish leaves the old look whole. */
-export async function publishSiteLook(tenantId: string, orgId: string, opts: { baseVersion: unknown; by: string; undo?: boolean; siteName: string; mayEditBrand: BrandEditCheck }): Promise<void> {
+export async function publishSiteLook(tenantId: string, orgId: string, opts: { baseVersion: unknown; draftSavedAt?: unknown; by: string; undo?: boolean; siteName: string; mayEditBrand: BrandEditCheck }): Promise<void> {
   const row = await rowOf(tenantId, orgId);
   const next: SiteLook | undefined = opts.undo ? row?.history?.[0] : row?.draft;
   if (!row || !next) throw new OpenwopError('validation_error', opts.undo ? 'There is no earlier look to go back to.' : 'There are no changes to publish.', 400, {});
   await assertNotInRelease(row);
   const version = row.version ?? 0;
-  if (opts.baseVersion !== version || (!opts.undo && row.draft && row.draft.baseVersion !== version)) throw moved(row, opts.baseVersion);
+  // A draft from before the live look changed (a brand chosen elsewhere keeps it) is refused, unless
+  // the caller names it. That is safe because the panel, wherever `draft.baseVersion` is behind
+  // `version`, says before Publish that the live styles changed and which brand is live.
+  const unseen = !opts.undo && opts.draftSavedAt === undefined && row.draft && row.draft.baseVersion !== version;
+  if (opts.baseVersion !== version || unseen) throw moved(row, opts.baseVersion);
+  // The draft the person saw, on the row the swap below compares. A client that names none is as before.
+  if (!opts.undo && opts.draftSavedAt !== undefined && opts.draftSavedAt !== row.draft?.updatedAt) throw draftMoved();
 
   const before = row.brandId ? await getBrand(tenantId, row.brandId) : null;
   let brandId = next.brandId;

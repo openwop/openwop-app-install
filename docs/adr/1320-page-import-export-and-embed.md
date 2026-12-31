@@ -153,4 +153,12 @@ lockfile's added and removed lists.
   applies to an imported page too.
 - A picture's source address is in the asset's rights note; `derivedFrom` holds an asset id.
 - Text hidden only by a stylesheet cannot be detected, so the person sees it in the proposal.
+- A copy is held until its page is saved (`heldUntil` on the asset): the library does not show it, a lookup by its id finds
+  nothing, and another page, a test version, a shared section or any other pick of its token is refused as a file that does not exist. The save shows it
+  and lets it be found by its bytes (`shareHeldAsset`). An import that ends without a page removes its copies, which nothing can have used.
+- A hold lasts one hour at most. If the server stops before the page is saved, the copy is then **shown**, not removed: it is an
+  ordinary asset whose rights note says where it came from, and a person can delete it. The import does not remove a copy
+  whose hold has passed. The organization's storage and asset count include a held copy.
+- D2's reader calls `strictEgressFetch` (`host/webhookEgressGuard.ts`), the guarded fetch for an address a person typed or a
+  run supplied. The operator's private-network settings do not apply to it. Web research reads its pages through it too.
 - `htmlparser2` is a new dependency (7 lockfile packages added, none changed).

@@ -35,7 +35,8 @@ describe('checklist activity card (ADR 1067 D3)', () => {
   it('drops a style outside its set, and sets none by default', () => {
     expect('style' in activityOf(hero({ style: 'fancy', items: [row] }))).toBe(false);
     expect('style' in activityOf(hero({ items: [row] }))).toBe(false);
-    expect(activityOf(hero({ barLabel: 'x'.repeat(200), items: [row] })).barLabel).toHaveLength(80);
+    expect(activityOf(hero({ barLabel: 'x'.repeat(80), items: [row] }))).toMatchObject({ barLabel: 'x'.repeat(80) });
+    expect(() => hero({ barLabel: 'x'.repeat(81), items: [row] })).toThrow(/at most 80/);
   });
 
   it('reads the bar\'s words first for crawlers', () => {

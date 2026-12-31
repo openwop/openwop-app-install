@@ -962,7 +962,7 @@ export function FormDetailPage(): JSX.Element {
             {/* ADR 1323 D1 — a hidden field cannot be conditional. */}
             {f.type === 'hidden' ? null : <FieldWhenEditor fields={draft.fields} index={i} onChange={(when) => setFieldWhen(i, when)} />}
             <div className="u-flex u-gap-1 u-items-center u-wrap">
-              <input value={f.label} onChange={(e) => patchField(i, { label: e.target.value })} placeholder={t(brk ? 'pageBreakLabelPlaceholder' : 'fieldLabelPlaceholder')} aria-label={t(brk ? 'pageBreakLabelPlaceholder' : 'fieldLabelAria')} className="u-flex-1" />
+              <input value={f.label} onChange={(e) => patchField(i, { label: e.target.value })} placeholder={t(brk ? 'pageBreakLabelPlaceholder' : 'fieldLabelPlaceholder')} aria-label={t(brk ? 'pageBreakLabelPlaceholder' : 'fieldLabelAria')} className="u-flex-1 u-minw-200" />
               <input
                 value={f.key} onChange={(e) => patchField(i, { key: e.target.value })}
                 placeholder={t('fieldKeyPlaceholder')} aria-label={t('fieldKeyAria')} className="u-w-auto"

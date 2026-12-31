@@ -139,7 +139,10 @@ export interface IndexDeclaration {
   /** 1–3 equality fields, each a dotted path of identifiers, depth ≤ 3. */
   fields: readonly string[];
   order?: string;
-  /** Top-level fields a query may return instead of the row (ADR 1220 P9). */
+  /** The fields `listByIndexProjected` returns instead of the row (ADR 1220 P9):
+   *  dotted identifier paths of depth ≤ 3. Must include every equality field and
+   *  `order` (the read re-checks them on the projection) and whatever the
+   *  collection's `tenantOf` reads. */
   projection?: readonly string[];
 }
 
@@ -175,6 +178,7 @@ export function declareCollection(namespace: string, decl: CollectionDeclaration
   // ADR 1220 D3 / P8a — `DurableCollection.listByIndex` reads the declared shape.
   setNamespaceIndexes(namespace, (decl.indexes ?? []).map((i) => ({
     ns: namespace, name: i.name, fields: [...i.fields], ...(i.order !== undefined ? { order: i.order } : {}), hostGlobal: decl.tenantKey === 'host-global',
+    ...(i.projection !== undefined ? { projection: [...i.projection] } : {}),
   })));
   // ADR 1220 D4 — a non-permanent class stamps `expires_at` = last write + window.
   setNamespaceRetentionWindow(namespace, r.kind === 'permanent' ? null : r.kind === 'scratch' ? r.hours * 3_600_000 : r.days * 86_400_000);
@@ -253,7 +257,12 @@ function validateIndexDeclarations(namespace: string, decl: CollectionDeclaratio
   if (idx.length === 0) return;
   const fail = (why: string): never => { throw new Error(`declareCollection(${namespace}): indexes: ${why}`); };
   if (idx.length > 3) fail('at most 3 per namespace; use a typed table (ADR 1203) for more');
-  if (HOSTEXT_VALUE_CAP_EXEMPT.has(namespace)) fail('a value-cap-exempt namespace cannot be indexed');
+  // ADR 1220 P9a (correction to D3): an exempt namespace keeps rows over the cap, which
+  // have no JSONB copy and come back through the slower no-copy leg. Only a projected
+  // index is allowed there: the read exists so a list of such rows never returns them whole.
+  if (HOSTEXT_VALUE_CAP_EXEMPT.has(namespace) && idx.some((i) => i.projection === undefined)) {
+    fail('a value-cap-exempt namespace may declare only projected indexes');
+  }
   if (!kvJsonCopyReadable(`hostext:${namespace}:`)) fail('this namespace\'s JSON copy is never read (ADR 1180 D6), so it cannot be indexed');
   if (decl.tenantKey === 'id-prefix') fail('an id-prefix collection has no tenant column to index; declare tenantKey indexed or field, or use a typed table');
   const names = new Set<string>();
@@ -265,8 +274,15 @@ function validateIndexDeclarations(namespace: string, decl: CollectionDeclaratio
     for (const f of [...i.fields, ...(i.order !== undefined ? [i.order] : [])]) {
       if (!HOSTEXT_INDEX_FIELD_RE.test(f)) fail(`${i.name}: "${f}" is not a dotted identifier path of depth 3 or less`);
     }
-    if (i.projection !== undefined && (i.projection.length === 0 || i.projection.some((f) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(f)))) {
-      fail(`${i.name}: a projection names one or more top-level fields`);
+    if (i.projection !== undefined) {
+      if (i.projection.length === 0 || i.projection.length > 24) fail(`${i.name}: a projection names 1 to 24 fields`);
+      for (const f of i.projection) {
+        if (!HOSTEXT_INDEX_FIELD_RE.test(f)) fail(`${i.name}: projection "${f}" is not a dotted identifier path of depth 3 or less`);
+      }
+      if (new Set(i.projection).size !== i.projection.length) fail(`${i.name}: a projection names a field twice`);
+      for (const f of [...i.fields, ...(i.order !== undefined ? [i.order] : [])]) {
+        if (!i.projection.includes(f)) fail(`${i.name}: the projection must include "${f}", which the read re-checks`);
+      }
     }
   }
 }

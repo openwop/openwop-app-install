@@ -33,6 +33,7 @@ import type { FeatureDataSections } from '../../host/featureDataExport.js';
 import { declareCollection } from '../../host/dataCatalog.js';
 import { OpenwopError } from '../../types.js';
 import { getCollaborator, registerCollaboratorEraseHook, registerCollaboratorPurgeHook } from '../../host/externalCollaborators.js';
+import type { MessageAbout, ResolvedAbout } from '../../host/messageAbout.js';
 import { registerClientProjectTool } from '../../host/clientProjectTools.js';
 import { registerSubjectDependent } from '../../host/subjectDependents.js';
 import { registerSubjectEraser } from '../../host/subjectErasure.js';
@@ -59,11 +60,14 @@ export interface ClientThreadEntry {
   createdAt: string;
   /** The approval a collaborator's message joined through. */
   approvalId?: string;
+  /** ADR 1099 D13 — the item the message is about. Ids only: what it is called is
+   *  asked on every read, for whoever is reading. */
+  about?: MessageAbout;
 }
 
 const entries = new DurableCollection<ClientThreadEntry>('projects:client-thread', (e) => e.entryId, undefined, (e) => e.tenantId);
 declareCollection('projects:client-thread', { // ADR 1169 P2
-  owner: 'projects', description: 'One message in a project thread with an outside collaborator: the collaborator, the author (the collaborator with a label, or a member user id), the text and the approval it joined through', tenantKey: 'indexed', pii: ['collaboratorId', 'author', 'text'], erasure: 'eraser', eraser: 'eraseClientThreadSubject', retention: { kind: 'permanent', reason: 'kept until its project or collaborator is deleted or erased' }, references: [{ field: 'projectId', target: 'projects:project', onDelete: 'cascade' }, { field: 'collaboratorId', target: 'extcollab:c', onDelete: 'cascade' }, { field: 'approvalId', target: 'approval', onDelete: 'keep' }],
+  owner: 'projects', description: 'One message in a project thread with an outside collaborator: the collaborator, the author (the collaborator with a label, or a member user id), the text, the approval it joined through and the kind and id of the item it is about', tenantKey: 'indexed', pii: ['collaboratorId', 'author', 'text'], erasure: 'eraser', eraser: 'eraseClientThreadSubject', retention: { kind: 'permanent', reason: 'kept until its project or collaborator is deleted or erased' }, references: [{ field: 'projectId', target: 'projects:project', onDelete: 'cascade' }, { field: 'collaboratorId', target: 'extcollab:c', onDelete: 'cascade' }, { field: 'approvalId', target: 'approval', onDelete: 'keep' }],
 });
 
 /** A project's threads (one collaborator's when `collaboratorId` is given), oldest
@@ -102,7 +106,7 @@ export async function appendMemberReply(input: { tenantId: string; orgId: string
 }
 
 /** An approved collaborator message joins the thread, once per approval. */
-async function appendApprovedMessage(input: { tenantId: string; orgId: string; projectId: string; collaboratorId: string; text: string; approvalId: string }): Promise<void> {
+async function appendApprovedMessage(input: { tenantId: string; orgId: string; projectId: string; collaboratorId: string; text: string; approvalId: string; about?: MessageAbout }): Promise<void> {
   const entryId = `cth_${createHash('sha256').update(input.approvalId, 'utf8').digest('hex').slice(0, 32)}`;
   if (await entries.get(entryId)) return; // a reopened-then-approved row joins once
   const c = await getCollaborator(input.tenantId, input.orgId, input.collaboratorId);
@@ -113,13 +117,14 @@ async function appendApprovedMessage(input: { tenantId: string; orgId: string; p
     text: input.text,
     createdAt: new Date().toISOString(),
     approvalId: input.approvalId,
+    ...(input.about ? { about: input.about } : {}),
   });
 }
 
 /** What a collaborator sees of their own thread: no member ids (a member is "the
  *  firm"), and no collaborator id. */
-export function collaboratorView(e: ClientThreadEntry): { entryId: string; from: 'you' | 'firm'; text: string; createdAt: string } {
-  return { entryId: e.entryId, from: e.author.kind === 'member' ? 'firm' : 'you', text: e.text, createdAt: e.createdAt };
+export function collaboratorView(e: ClientThreadEntry, about: ResolvedAbout | null = null): { entryId: string; from: 'you' | 'firm'; text: string; createdAt: string; about?: ResolvedAbout } {
+  return { entryId: e.entryId, from: e.author.kind === 'member' ? 'firm' : 'you', text: e.text, createdAt: e.createdAt, ...(about ? { about } : {}) };
 }
 
 let registered = false;
@@ -140,7 +145,9 @@ export function registerProjectClientThread(): void {
       // The same words on the same grant IN THE SAME HOUR are one message, so a model
       // retrying a call adds nothing. Not forever (casavoga-c9 review): a "thank you"
       // a month later, or a resend after a rejection, is a new message.
-      const key = createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 32);
+      const about = scope.turn?.about;
+      // The same words about two items are two messages (D13).
+      const key = createHash('sha256').update(about ? `${about.kind}\u0000${about.id}\u0000${text}` : text, 'utf8').digest('hex').slice(0, 32);
       const hour = new Date().toISOString().slice(0, 13);
       return {
         proposals: [{
@@ -148,13 +155,16 @@ export function registerProjectClientThread(): void {
           idempotencyKey: `message:${key}:${hour}`,
           summary: text.length > SUMMARY_MAX_CHARS ? `${text.slice(0, SUMMARY_MAX_CHARS - 1)}…` : text,
           payload: { text },
+          linkAbout: true,
         }],
       };
     },
+    takesAbout: true,
     async apply(scope, payload, ctx) {
       await appendApprovedMessage({
         tenantId: scope.tenantId, orgId: scope.orgId, projectId: scope.resourceId,
         collaboratorId: scope.collaboratorId, text: cleanText(payload.text), approvalId: ctx.approvalId,
+        ...(ctx.about ? { about: ctx.about } : {}),
       });
     },
   });
@@ -219,7 +229,7 @@ export async function exportClientThreadSubject(tenantId: string, subjectKey: st
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.entryId.localeCompare(b.entryId))
     .map((e) => ({
       entryId: e.entryId, orgId: e.orgId, projectId: e.projectId, collaborator: 'other-participant',
-      author: e.author.kind === 'member' ? e.author.userId : 'other-participant', text: e.text, createdAt: e.createdAt,
+      author: e.author.kind === 'member' ? e.author.userId : 'other-participant', text: e.text, createdAt: e.createdAt, ...(e.about ? { about: e.about } : {}),
     }));
   return out.length ? { projectClientThreadReplies: out } : {};
 }

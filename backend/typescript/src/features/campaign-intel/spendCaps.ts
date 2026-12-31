@@ -636,3 +636,10 @@ export async function __clearSpendCaps(): Promise<void> {
   await caps.__clear();
   await states.__clear();
 }
+
+/** ADR 1227 P5 (PRV-7) — the spend caps (the per-period cap state is operational and stays out). Keys begin with `${tenantId}::` and each row's
+ *  tenant is re-checked. Read only. */
+export async function exportSpendCaps(tenantId: string): Promise<SpendCap[]> {
+  if (!tenantId) return [];
+  return (await caps.listByPrefix(`${tenantId}::`)).filter((r) => r.tenantId === tenantId);
+}

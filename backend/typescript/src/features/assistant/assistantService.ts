@@ -783,3 +783,19 @@ export async function __resetAssistantStore(): Promise<void> {
   // backfill (parallel to `__clear` dropping the built-in index sentinel).
   await hostExtStorage().kvDelete(LEGACY_BACKFILL_MARKER);
 }
+
+/** ADR 1227 P5 (PRV-7) — the assistant's business export: the workspace's
+ *  commitments, decisions, meetings and stakeholder profiles, read through each
+ *  store's tenant index (complete by construction, COS-4) with the tenant
+ *  re-checked on every row. The two commitment index stores are derived and stay
+ *  out. Read only. */
+export async function exportAssistantData(tenantId: string): Promise<{ commitments: Commitment[]; decisions: Decision[]; meetings: Meeting[]; stakeholders: StakeholderProfile[] }> {
+  if (!tenantId) return { commitments: [], decisions: [], meetings: [], stakeholders: [] };
+  const own = <T extends { tenantId: string }>(rows: T[]): T[] => rows.filter((r) => r.tenantId === tenantId);
+  return {
+    commitments: own(await commitments.listForTenantIndexed(tenantId)),
+    decisions: own(await decisions.listForTenantIndexed(tenantId)),
+    meetings: own(await meetings.listForTenantIndexed(tenantId)),
+    stakeholders: own(await stakeholders.listForTenantIndexed(tenantId)),
+  };
+}

@@ -19,6 +19,8 @@
  */
 
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportAgentDeploymentData } from './exportData.js';
 import { registerDiscoveryFacet } from '../../host/discoveryFacets.js';
 import { registerAgentChannelResolver } from '../../host/agentChannelPin.js';
 import { resolveAgentForTenant } from '../../host/agentVisibility.js';
@@ -65,6 +67,7 @@ export const agentDeploymentsFeature: BackendFeature = {
     salt: 'agent-deployments',
   },
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('agent-deployments', exportAgentDeploymentData); // ADR 1227 P5
     // RFC 0254 §B — a malformed OPENWOP_AGENT_DEPLOYMENT_STATES refuses the boot here,
     // not later inside discovery, where the throw would fail the whole document.
     advertisedDeploymentStates();

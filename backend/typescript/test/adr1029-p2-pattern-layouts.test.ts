@@ -55,13 +55,14 @@ describe('ADR 1029 — the hero activity card', () => {
 
   it('holds at most six rows, bounds each string, and is absent when no row survives', () => {
     const many = Array.from({ length: 9 }, (_, i) => ({ action: `step ${i}` }));
-    const d = validateSection({ type: 'hero', data: { heading: 'H', activity: { items: many } } }).data;
+    const d = validateSection({ type: 'hero', data: { heading: 'H', activity: { items: many.slice(0, 6) } } }).data;
     expect((d.activity as { items: unknown[] }).items).toHaveLength(6);
-    const long = validateSection({ type: 'hero', data: { heading: 'H', activity: { items: [{ action: 'x'.repeat(400), actor: 'y'.repeat(200) }] } } }).data;
-    const row = (long.activity as { items: Array<{ action: string; actor: string }> }).items[0]!;
-    // Exact: a cap lowered below the ADR's 160/80 would pass a `<=` check.
-    expect(row.action).toBe('x'.repeat(160));
-    expect(row.actor).toBe('y'.repeat(80));
+    expect(() => validateSection({ type: 'hero', data: { heading: 'H', activity: { items: many.slice(0, 7) } } })).toThrow(/has 7 items and holds at most 6/);
+    const row = (action: number, actor: number): unknown => (validateSection({ type: 'hero', data: { heading: 'H', activity: { items: [{ action: 'x'.repeat(action), actor: 'y'.repeat(actor) }] } } }).data.activity as { items: unknown[] }).items[0];
+    // Exact: a limit below the ADR's 160/80 refuses the first of these.
+    expect(row(160, 80)).toMatchObject({ action: 'x'.repeat(160), actor: 'y'.repeat(80) });
+    expect(() => row(161, 80)).toThrow(/at most 160/);
+    expect(() => row(160, 81)).toThrow(/at most 80/);
     expect(validateSection({ type: 'hero', data: { heading: 'H', activity: { items: [{ actor: 'only' }] } } }).data.activity).toBeUndefined();
   });
 });

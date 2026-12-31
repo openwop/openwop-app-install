@@ -12,11 +12,12 @@
  */
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, within, cleanup, fireEvent, waitFor, act } from '@testing-library/react';
-import { MemoryRouter, Routes, Route } from 'react-router-dom';
+import { MemoryRouter, Routes, Route, useNavigate } from 'react-router-dom';
 import type { ReactNode } from 'react';
+import i18n from '../../../i18n/index.js';
 import { makeFeatureAccess } from '../../../featureToggles/__testing__/makeFeatureAccess.js';
 import type { Page, Section } from '../cmsClient.js';
-import { UNSAVED_COPY_MAX_AGE_MS, UNSAVED_COPY_MAX_CHARS, dropUnsavedCopy, keepUnsavedCopy, readUnsavedCopy, type UnsavedCopy } from '../unsavedCopy.js';
+import { UNSAVED_COPY_MAX_AGE_MS, UNSAVED_COPY_MAX_CHARS, dropUnsavedCopy, keepUnsavedCopy, keptWords, readUnsavedCopy, type UnsavedCopy } from '../unsavedCopy.js';
 
 vi.mock('../PublicPreviewFrame.js', () => ({
   PublicPreviewFrame: ({ children }: { children: ReactNode }) => <div>{children}</div>,
@@ -30,6 +31,8 @@ const ui = vi.hoisted(() => {
     page,
     confirm: vi.fn(async () => true),
     savePage: vi.fn(async (_org: string, _id: string, patch: { title?: string }): Promise<Page> => ({ ...page, title: patch.title ?? page.title, version: page.version + 1 })),
+    getPage: vi.fn(async (_org: string, _id: string): Promise<Page> => page),
+    openLiveDraft: vi.fn(),
     transition: vi.fn(async (): Promise<Page> => ({ ...page, title: 'New title', status: 'published', version: 2 })),
   };
 });
@@ -46,7 +49,7 @@ vi.mock('../cmsClient.js', () => ({
   listPages: vi.fn(async () => [ui.page]),
   getDesignPolicy: async () => ({ designersOnly: false, lockStructure: false, mayDesign: true, mayManage: true }),
   getLanguageSettings: vi.fn(async () => ({ baseLocale: 'en', supportedLocales: [], autoTranslateOnPublish: false })),
-  putLanguageSettings: vi.fn(), getPageReview: vi.fn(async () => null), getPage: vi.fn(async () => ui.page),
+  putLanguageSettings: vi.fn(), getPageReview: vi.fn(async () => null), getPage: ui.getPage, openLiveDraft: ui.openLiveDraft,
   createPage: vi.fn(), deletePage: vi.fn(), savePage: ui.savePage, transition: ui.transition, translateSection: vi.fn(),
   listVersions: vi.fn(async () => []), restoreVersion: vi.fn(),
   schedulePublish: vi.fn(), cancelSchedule: vi.fn(),
@@ -54,6 +57,8 @@ vi.mock('../cmsClient.js', () => ({
   deleteSharedSection: vi.fn(), listSharedSectionPages: vi.fn(async () => []),
   listLocaleGrants: vi.fn(async () => []), putLocaleGrant: vi.fn(), setLocalePublish: vi.fn(), getTranslationStatus: vi.fn(async () => ({ locales: [], sections: {}, counts: {} })), confirmTranslationSource: vi.fn(),
 }));
+// The checklist asks which old addresses are redirected (ADR 1377 item 6): none here.
+vi.mock('../redirectClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), listRedirects: vi.fn(async () => ({ redirects: [], site: { hosts: [], own: [] } })) }));
 // ADR 0836 — the editor reads the caller's org access (admin tier): an admin here.
 vi.mock('../../../client/accessClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), listMembers: vi.fn(async () => []), getEffectiveAccess: vi.fn(async () => ({ roles: ['owner'], scopes: ['workspace:read', 'workspace:write', 'workspace:admin', 'host:members:manage', 'host:content:publish'], basis: 'member' as const })) }));
 vi.mock('../../users/usersClient.js', async (orig) => ({ ...(await orig<Record<string, unknown>>()), getMeIfSignedIn: vi.fn(async () => null) }));
@@ -64,6 +69,7 @@ vi.mock('../../publishing/publishingClient.js', () => ({ getSeo: vi.fn(async () 
 vi.mock('../../site/siteConfigClient.js', () => ({ getSiteConfig: vi.fn(async () => { throw new Error('forbidden'); }), putSiteConfig: vi.fn(), invalidateFrontPage: vi.fn() }));
 
 import { CmsPage } from '../CmsPage.js';
+import { getEffectiveAccess } from '../../../client/accessClient.js';
 import { __resetBackendSessionForTest, setBackendSessionUser } from '../../../auth/backendSession.js';
 import { __resetStorageSubjectForTest, setStorageSubject } from '../../../platform/storage.js';
 import { getMeIfSignedIn, type User } from '../../users/usersClient.js';
@@ -111,6 +117,24 @@ describe('a workflow action saves unsaved edits first', () => {
     await waitFor(() => expect(toast.error).toHaveBeenCalled());
     for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
     expect(ui.transition).not.toHaveBeenCalled();
+  });
+
+  // ADR 1315 — only whoever manages members may save a redirect. Sabotage: offer it to everyone.
+  it.each([['an administrator', ['host:members:manage'], 1], ['a publisher', [], 0]] as const)('after "Unpublish", a redirect is offered to whoever may save one: %s', async (_name, more, offers) => {
+    ui.page.status = 'published';
+    const usual = vi.mocked(getEffectiveAccess).getMockImplementation()!;
+    vi.mocked(getEffectiveAccess).mockResolvedValue({ roles: [], scopes: ['workspace:read', 'workspace:write', 'host:content:publish', ...more], basis: 'member' } as never);
+    ui.transition.mockResolvedValueOnce({ ...ui.page, status: 'draft', version: 2 });
+    try {
+      render(
+        <MemoryRouter initialEntries={['/cms/p/o1/p1']}>
+          <Routes><Route path="/cms/p/:routeOrgId/:routePageId" element={<CmsPage />} /></Routes>
+        </MemoryRouter>,
+      );
+      fireEvent.click(await screen.findByRole('button', { name: 'Unpublish' }, { timeout: 3000 }));
+      expect(await screen.findByRole('button', { name: /^Publish$/ }, { timeout: 3000 })).toBeTruthy();
+      expect(vi.mocked(ui.confirm).mock.calls.filter((call: unknown[]) => JSON.stringify(call).includes('/p/p'))).toHaveLength(offers);
+    } finally { vi.mocked(getEffectiveAccess).mockImplementation(usual); }
   });
 
   it('a to-do left in the text blocks Publish in the checklist, and Show me selects that section', async () => {
@@ -425,6 +449,168 @@ describe('reopening a page that has a kept copy', () => {
     it('says so when both changed the same field', async () => {
       await reopen({ metaDescription: 'Their words' });
       expect(screen.getByText(older)).toBeTruthy();
+    });
+  });
+
+  // The page they were writing went live: it is shown to a writer, not edited, so "Restore" has
+  // nowhere to put the words. Sabotage: show the notice only when the page can be edited; forget
+  // the copy when the draft opens instead of when it is stored.
+  describe('as somebody who may not change it any more', () => {
+    const words: UnsavedCopy['content'] = { title: 'Kept title', slug: 'p', sections: [{ sectionId: 'sec:a', type: 'richText', data: { heading: 'Kept heading', tone: 'muted' } }] };
+    const draft: Page = { pageId: 'd1', draftOf: 'p1', title: 'Live title', slug: 'p-draft', status: 'draft', sections: [], version: 7, updatedAt: '2026-01-02T00:00:00Z' };
+    const writeText = vi.fn(async (_text: string) => undefined);
+    const administrator = vi.mocked(getEffectiveAccess).getMockImplementation()!;
+    beforeEach(() => {
+      vi.mocked(getEffectiveAccess).mockResolvedValue({ roles: ['editor'], scopes: ['workspace:read', 'workspace:write'], basis: 'member' } as never);
+      ui.getPage.mockImplementation(async (_org, id) => (id === 'd1' ? draft : ui.page));
+      ui.openLiveDraft.mockReset().mockResolvedValue(draft);
+      writeText.mockClear(); vi.stubGlobal('navigator', Object.assign(Object.create(navigator) as Navigator, { clipboard: { writeText } }));
+    });
+    afterEach(() => { vi.mocked(getEffectiveAccess).mockImplementation(administrator); ui.getPage.mockImplementation(async () => ui.page); vi.unstubAllGlobals(); });
+    const reopen = async (beside: ReactNode = null): Promise<ReturnType<typeof within>> => {
+      render(
+        <MemoryRouter initialEntries={['/cms/p/o1/p1']}>
+          {beside}
+          <Routes><Route path="/cms/p/:routeOrgId/:routePageId" element={<CmsPage />} /></Routes>
+        </MemoryRouter>,
+      );
+      await waitFor(() => expect(screen.queryByRole('tab', { name: 'Edit' })).toBeNull(), { timeout: 3000 });
+      const box = within(await screen.findByTestId('unsaved-copy', {}, { timeout: 3000 }));
+      await waitFor(() => expect(box.queryByRole('button', { name: 'Restore the changes' })).toBeNull());
+      return box;
+    };
+
+    it('puts the kept words into a draft of the live page, and forgets them only when the draft is stored', async () => {
+      seed({ content: words });
+      let store = (): void => undefined;
+      ui.savePage.mockImplementationOnce((_org, _id, patch) => new Promise((done) => { store = () => done({ ...draft, ...patch, version: 8 }); }));
+      const box = await reopen();
+      fireEvent.click(box.getByRole('button', { name: 'Put my changes in a draft' }));
+      expect(await screen.findByRole('tab', { name: 'Edit' }, { timeout: 3000 })).toBeTruthy();
+      await waitFor(() => expect(ui.savePage).toHaveBeenCalledTimes(1), { timeout: 5000 });
+      expect(ui.savePage.mock.calls[0]).toEqual(['o1', 'd1', expect.objectContaining({ title: 'Kept title', sections: words.sections, expectedVersion: 7, expectedStatus: 'draft' })]);
+      expect(stored(), 'the draft is not stored yet').toMatchObject({ content: { title: 'Kept title' } });
+      // Somebody else signs in before the reply: the copy that goes is the one that was used.
+      localStorage.setItem('cms-unsaved:ben:o1:p1', JSON.stringify({ ...stored(), who: 'ben' }));
+      signIn('ben');
+      await act(async () => { store(); });
+      await waitFor(() => expect(stored()).toBeNull());
+      expect(localStorage.getItem('cms-unsaved:ben:o1:p1')).not.toBeNull();
+    });
+
+    // The browser's order: the address changes after the draft is on the screen, and the page draws
+    // again before the draft's own read is answered. Sabotage: let go of the words when the opening
+    // starts; read the live page again on the way; settle the copy for a draft shown without them.
+    describe('while the draft is still being read', () => {
+      let go: ReturnType<typeof useNavigate> = () => undefined;
+      const Way = (): null => { go = useNavigate(); return null; };
+      const press = async (): Promise<(p: Page | Error) => Promise<void>> => {
+        seed({ content: words });
+        let answer: (p: Page | Error) => void = () => undefined;
+        let first = true;
+        ui.getPage.mockImplementation((_org, id) => {
+          if (id !== 'd1') return Promise.resolve({ ...ui.page, pageId: id });
+          if (!first) return Promise.resolve(draft);
+          first = false;
+          return new Promise((yes, no) => { answer = (p) => (p instanceof Error ? no(p) : yes(p)); });
+        });
+        const box = await reopen(<Way />);
+        ui.getPage.mockClear();
+        fireEvent.click(box.getByRole('button', { name: 'Put my changes in a draft' }));
+        await waitFor(() => expect(ui.getPage).toHaveBeenCalledWith('o1', 'd1'), { timeout: 3000 });
+        return (p) => act(async () => { answer(p); await new Promise((r) => setTimeout(r, 0)); });
+      };
+      const speak = (language: string): Promise<void> => act(async () => { await i18n.changeLanguage(language); });
+      afterEach(() => speak('en'));
+
+      const reads = (): string[] => ui.getPage.mock.calls.map((c) => c[1]);
+      it('the words arrive, though the page draws again with new texts while the draft is read', async () => {
+        const answer = await press();
+        await speak('es');
+        await answer(draft);
+        await waitFor(() => expect([screen.queryAllByText('Live title').length, screen.queryAllByText('Kept title').length]).toEqual([0, 1]));
+        expect(reads(), 'read once').toEqual(['d1']);
+      });
+
+      it('the live page is not read again on the way', async () => {
+        await press();
+        expect(reads()).toEqual(['d1']);
+      });
+
+      it('a read that fails forgets nothing', async () => {
+        await (await press())(new Error('offline'));
+        await waitFor(() => expect(toast.error).toHaveBeenCalled());
+        expect(stored()).toMatchObject({ content: { title: 'Kept title' } });
+      });
+
+      it('they do not turn up on a third page, nor in the draft when it is opened later', async () => {
+        const answer = await press();
+        await act(async () => { go('/cms/p/o1/p3'); });
+        await answer(draft);
+        expect(screen.queryByText('Kept title')).toBeNull();
+        await act(async () => { go('/cms/p/o1/d1'); });
+        await waitFor(() => expect([screen.queryAllByText('Live title').length, screen.queryAllByText('Kept title').length]).toEqual([1, 0]));
+        expect(stored()).toMatchObject({ content: { title: 'Kept title' } });
+      });
+
+      it('a draft read again without them does not use up the copy', async () => {
+        await (await press())(draft);
+        await speak('es'); // before the first save: the page is read again
+        expect(await screen.findByText('Live title')).toBeTruthy();
+        fireEvent.click(screen.getAllByRole('tab')[2]!);
+        fireEvent.change(document.querySelector<HTMLInputElement>('.cms-page-group input')!, { target: { value: 'Something else' } });
+        await waitFor(() => expect(ui.savePage).toHaveBeenCalledTimes(1), { timeout: 4000 });
+        await act(async () => { await Promise.resolve(); });
+        expect(stored()).toMatchObject({ content: { title: 'Kept title' } });
+      });
+    });
+
+    it('keeps them when the draft cannot be stored, or already has somebody else’s words', async () => {
+      seed({ content: words });
+      ui.savePage.mockRejectedValueOnce(new Error('offline'));
+      fireEvent.click((await reopen()).getByRole('button', { name: 'Put my changes in a draft' }));
+      await waitFor(() => expect(ui.savePage).toHaveBeenCalledTimes(1), { timeout: 5000 });
+      await waitFor(() => expect(toast.error).toHaveBeenCalled());
+      expect(stored()).toMatchObject({ content: { title: 'Kept title' } });
+      cleanup(); ui.savePage.mockClear(); vi.mocked(toast.error).mockClear();
+      ui.openLiveDraft.mockResolvedValue({ ...draft, title: 'Their words' });
+      fireEvent.click((await reopen()).getByRole('button', { name: 'Put my changes in a draft' }));
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/already has a draft with other changes/)));
+      expect(offer(), 'still on the live page, with the words').not.toBeNull();
+      expect(ui.savePage).not.toHaveBeenCalled();
+      expect(stored()).toMatchObject({ content: { title: 'Kept title' } });
+    });
+
+    it('keeps the address and search changes, which no draft takes, after the words are stored', async () => {
+      seed({ content: { ...words, slug: 'new-address' } });
+      const box = await reopen();
+      expect(box.getByText(/^A draft takes the title and the sections\./)).toBeTruthy();
+      fireEvent.click(box.getByRole('button', { name: 'Put my changes in a draft' }));
+      await waitFor(() => expect(ui.savePage).toHaveBeenCalledTimes(1), { timeout: 5000 });
+      await screen.findByText('All changes saved');
+      expect(stored()).toMatchObject({ content: { slug: 'new-address' } });
+    });
+
+    it.each([['a page in review', 'in_review', ['workspace:read', 'workspace:write']], ['no right to write', 'published', ['workspace:read']]])('offers the text to copy where no draft can be made: %s', async (_name, status, scopes) => {
+      ui.page.status = status as Page['status'];
+      vi.mocked(getEffectiveAccess).mockResolvedValue({ roles: [], scopes, basis: 'member' } as never);
+      seed({ content: { ...words, slug: 'new-address' }, seo: { noindex: false, metaDescription: 'Kept description', metaTitle: 'Same' }, seoBase: { noindex: false, metaTitle: 'Same' } });
+      const box = await reopen();
+      expect(box.getAllByRole('button').map((b: HTMLElement) => b.textContent)).toEqual(['Copy the text', 'Discard them']);
+      fireEvent.click(box.getByRole('button', { name: 'Copy the text' }));
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith('Kept title\n\nKept heading\n\nnew-address\n\nKept description'));
+      expect(stored(), 'copying forgets nothing').not.toBeNull();
+      expect(ui.openLiveDraft).not.toHaveBeenCalled();
+    });
+
+    // Sabotage: drop every single word whose field is not a known text; walk the whole section.
+    it('copies every word a person wrote, single words and translations too, and no setting, id or time', () => {
+      const at = '2026-01-02T00:00:00.000Z';
+      const sections: Section[] = [
+        { sectionId: 'sec:a', type: 'downtimeCalc', data: { heading: 'Same', tone: 'muted', currency: 'EUR', guessLabel: 'Estimate', sizes: [{ label: 'Small' }] }, localizations: { fr: { guessLabel: 'Estimation' } }, aiDrafted: { fr: at }, agentEdits: [{ at, source: 'run', runId: 'run-1', paths: ['guessLabel'] }], sourceDigest: { fr: 'abc123' } },
+      ];
+      const live = { ...ui.page, title: 'Kept title', sections: [{ sectionId: 'sec:a', type: 'downtimeCalc', data: { heading: 'Same' } }] } as Page;
+      expect(keptWords({ baseVersion: 4, at: 0, seo: null, content: { title: 'Kept title', slug: live.slug, sections } }, live).split('\n\n')).toEqual(['Estimate', 'Small', 'Estimation']);
     });
   });
 

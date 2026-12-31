@@ -42,6 +42,7 @@ import { callerCanLinkCrm } from '../../host/crmLinks.js';
 import type { RouteDeps } from '../../routes/registerAllRoutes.js';
 import { requireString, requireFeatureEnabled } from '../featureRoute.js';
 import { resolveEffectiveAccess, type Scope } from '../../host/accessControlService.js';
+import { ownPersonalStamp } from '../../host/requestSubject.js';
 import { subjectBoardId } from '../../host/kanbanService.js';
 import { addSubjectNote, listSubjectNotes, removeSubjectNote } from '../../host/subjectMemory.js';
 import { listAllTenantCollections } from '../kb/kbService.js';
@@ -444,7 +445,9 @@ export function registerProjectsRoutes(deps: RouteDeps): void {
       const { id } = await requireProject(req, 'workspace:write');
       // ADR 1132 D5 — a schedule that launches a client's workflow needs launch authority there.
       { const wid = (req.body as { workflowId?: unknown } | undefined)?.workflowId; if (typeof wid === 'string') await assertWorkflowClientAccess(req, wid, 'runs:create'); }
-      const schedule = await updateProjectSchedule(tenantOf(req), id, req.params.jobId, (req.body ?? {}) as { enabled?: unknown; cronExpr?: unknown; workflowId?: unknown; timezone?: unknown });
+      const actingUserId = actingUserOf(req);
+      const schedule = await updateProjectSchedule(tenantOf(req), id, req.params.jobId, (req.body ?? {}) as { enabled?: unknown; cronExpr?: unknown; workflowId?: unknown; timezone?: unknown },
+        actingUserId === undefined ? undefined : { actingUserId, ...ownPersonalStamp(req, tenantOf(req)) });
       res.json(schedule);
     } catch (err) { next(err); }
   });

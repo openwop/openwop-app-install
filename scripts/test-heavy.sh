@@ -126,14 +126,19 @@ OPENWOP_HEAVY_ORPHAN_S=1 bash "$HEAVY" --max-wait 10 t:old-orphan -- true 2>/dev
 rm -rf "$OPENWOP_HEAVY_SLOT_DIR"
 
 # 6. A live holder is never stolen, even by a waiter that then gives up.
-bash "$HEAVY" t:live -- sleep 2 2>/dev/null &
+#    The holder runs far longer than the waiter's 1 s, and is stopped here once
+#    checked. With `sleep 2` a loaded machine (load 24-46 in a gate) spent the
+#    2 s finding the holder and polling, the holder ended by itself, and the
+#    test read "not left running" with nothing stolen (KickTodo #202 runs 2, 4).
+bash "$HEAVY" t:live -- sleep 60 2>/dev/null &
 live=$!
 waitfor_holder t:live
 bash "$HEAVY" --max-wait 1 t:polite -- true 2>/dev/null
 rc=$?
 kill -0 "$live" 2>/dev/null && ok "a live holder is left running" || bad "a live holder is left running"
 [ "$rc" -eq 75 ] && ok "a live holder is waited on, not stolen" || bad "a live holder is waited on, not stolen"
-wait "$live"
+kill -TERM "$live" 2>/dev/null
+wait "$live" 2>/dev/null
 
 # 6b. A dead waiter's ticket must not block the machine.
 mkdir -p "$OPENWOP_HEAVY_QUEUE_DIR"
@@ -144,9 +149,15 @@ bash "$HEAVY" --max-wait 10 t:after-dead-ticket -- true 2>"$TMP/dead.err"
 
 # 7. Memory: below the swap floor it waits; the floor is overridable so the test
 #    does not depend on this machine's swap state.
+#    A machine with no swap at all (a Linux gate VM) never waits by design
+#    (heavy.sh free_swap_mb → "none"), so there the case cannot apply.
+if ! sysctl -n vm.swapusage >/dev/null 2>&1 && [ -r /proc/meminfo ] && [ "$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)" = 0 ]; then
+  ok "waits for free swap below the floor (n/a: this machine has no swap)"
+else
 OPENWOP_HEAVY_PRESSURE_LEVEL=none OPENWOP_HEAVY_MIN_SWAP_MB=99999999 bash "$HEAVY" --max-wait 2 t:swap -- true 2>"$TMP/swap.err"
 rc=$?
 if [ "$rc" -eq 75 ] && grep -q "swap" "$TMP/swap.err"; then ok "waits for free swap below the floor"; else bad "waits for free swap below the floor (rc=$rc)"; fi
+fi
 OPENWOP_HEAVY_MIN_SWAP_MB=0 bash "$HEAVY" t:swap0 -- true 2>/dev/null
 [ $? -eq 0 ] && ok "runs at a zero swap floor" || bad "runs at a zero swap floor"
 OPENWOP_HEAVY_PRESSURE_LEVEL=1 OPENWOP_HEAVY_MIN_SWAP_MB=99999999 bash "$HEAVY" --max-wait 2 t:normal -- true 2>/dev/null

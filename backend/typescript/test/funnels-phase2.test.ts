@@ -40,7 +40,8 @@ import { setServeDefaults } from '../src/host/experiments/serveDefaults.js';
 import { createApp } from '../src/index.js';
 import { saveConfig } from '../src/host/featureToggles/service.js';
 import { getToggleDefault } from '../src/host/featureToggles/registry.js';
-import { resolveNextStepIx } from '../src/features/funnels/funnelRouting.js';
+import { resolveNextStepIx, resolveServedStepIx, type StepRule } from '../src/features/funnels/funnelRouting.js';
+import { HONEYPOT_FIELD } from '../src/features/forms/formsService.js';
 import { funnelPublishDigest, type Funnel } from '../src/features/funnels/funnelsService.js';
 import { eraseFunnelVisitSubject, exportFunnelVisitSubject, keepVisit, readVisit } from '../src/features/funnels/funnelVisits.js';
 import { recordConsent } from '../src/features/consent/consentService.js';
@@ -134,6 +135,41 @@ describe('funnelRouting — pure evaluation', () => {
     const typed = [{ stepId: 'a', routing: [{ when: { utm: { key: 'utm_source', value: 'newsletter' } }, goto: 'c' }] }, { stepId: 'b' }, { stepId: 'c' }];
     expect(resolveNextStepIx(typed, 'a', { utm: { source: 'newsletter' } })).toEqual({ ix: 2 });
     expect(resolveNextStepIx(typed, 'a', { utm: { source: 'ads' } })).toEqual({ ix: 1 });
+  });
+  // ADR-1326 D1.
+  it('every part of a rule must hold, and a fact nobody stated matches nothing', () => {
+    const to = (rule: StepRule['when'], ctx: Parameters<typeof resolveNextStepIx>[2]) => {
+      const r = resolveNextStepIx([{ stepId: 'a', routing: [{ when: rule, goto: 'c' }] }, { stepId: 'b' }, { stepId: 'c' }], 'a', ctx);
+      return 'ix' in r && r.ix === 2;
+    };
+    const size = { type: 'equals' as const, left: 'fields.size', right: 'Large' };
+    const seats = { type: 'equals' as const, left: 'fields.seats', right: '50' };
+    expect(to({ answers: [size] }, { answers: { size: 'Large' } })).toBe(true);
+    expect(to({ answers: [size] }, { answers: { size: 'Small' } })).toBe(false);
+    // A number question is stored as a number; the author typed text.
+    expect(to({ answers: [size, seats] }, { answers: { size: 'Large', seats: 50 } })).toBe(true);
+    expect(to({ answers: [size, seats] }, { answers: { size: 'Large', seats: 5 } })).toBe(false);
+    expect(to({ answers: [size], device: ['mobile'] }, { answers: { size: 'Large' }, device: 'desktop' })).toBe(false);
+    expect(to({ answers: [size], device: ['mobile', 'tablet'] }, { answers: { size: 'Large' }, device: 'tablet' })).toBe(true);
+    // Unknown is not "is not Large", not "is empty", and not some device.
+    expect(to({ answers: [{ ...size, type: 'notEquals' }] }, {})).toBe(false);
+    expect(to({ answers: [{ type: 'falsy', left: 'fields.size' }] }, {})).toBe(false);
+    expect(to({ device: ['mobile', 'tablet', 'desktop'] }, {})).toBe(false);
+  });
+  it('a step that cannot be served gives way to its fallback, then the order; a money step or an application never does', async () => {
+    const land = (list: Array<{ stepId: string; kind: string; whenUnavailable?: string }>, dark: string[], from = 0) =>
+      resolveServedStepIx(list, from, async (ix) => !dark.includes(list[ix]!.stepId));
+    const plain = [{ stepId: 'a', kind: 'sales' }, { stepId: 'b', kind: 'sales' }, { stepId: 'c', kind: 'thankyou' }];
+    expect(await land(plain, [])).toEqual({ ix: 0, skipped: [] });
+    expect(await land(plain, ['a', 'b'])).toEqual({ ix: 2, skipped: [0, 1] });
+    expect(await land(plain, ['a', 'b', 'c'])).toBeNull();
+    expect(await land([{ ...plain[0]!, whenUnavailable: 'c' }, plain[1]!, plain[2]!], ['a'])).toEqual({ ix: 2, skipped: [0] });
+    // Two dark steps that name each other are tried once each.
+    expect(await land([{ ...plain[0]!, whenUnavailable: 'b' }, { ...plain[1]!, whenUnavailable: 'a' }], ['a', 'b'])).toBeNull();
+    for (const kind of ['checkout', 'upsell', 'downsell', 'application']) {
+      expect(await land([{ stepId: 'a', kind: 'sales' }, { stepId: 'pay', kind }, { stepId: 'c', kind: 'thankyou' }], ['a', 'pay']), kind).toBeNull();
+    }
+    expect(await land([{ stepId: 'up', kind: 'upsell', whenUnavailable: 'c' }, plain[1]!, plain[2]!], ['up'])).toEqual({ ix: 2, skipped: [0] });
   });
   it('unknown from errors (never silently restarts)', () => {
     expect(resolveNextStepIx(steps, 'nope', {})).toEqual({ error: 'unknown_step' });
@@ -387,6 +423,220 @@ describe('ADR 0559 — the per-funnel resume-link opt-in', () => {
     expect(funnelPublishDigest({ ...base, resumeLinks: undefined })).toBe(legacy);
     // Opting in is a visitor-visible change, so it changes what an approver approved.
     expect(funnelPublishDigest({ ...base, resumeLinks: true })).not.toBe(legacy);
+  });
+});
+
+/*
+ * ADR-1326 D1 (Campaign Studio FUN-04) — rules by answer and device, the fallback of a
+ * step whose page is not published, and the recorded reason, over HTTP.
+ * Sabotage witnesses (run by the PR's script): reading an answer from the query, not
+ * checking the submission's funnel and step, routing a held submission, dropping the
+ * device from the context, ignoring "serve defaults" for a device, skipping an
+ * unpublished checkout, and leaving out `route` each red a case here.
+ */
+describe('ADR-1326 — rules by answer and device', () => {
+  const PHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1';
+  const LARGE: StepRule = { when: { answers: [{ type: 'equals', left: 'fields.size', right: 'Large' }] }, goto: 'big' };
+  interface Refused { error: string; message: string; details?: { reason?: string; key?: string } }
+  const cms = (orgId: string, sfx: string): string => `/host/openwop-app/cms/orgs/${encodeURIComponent(orgId)}/pages${sfx}`;
+
+  async function quiz(over: { quiz?: StepRule[]; std?: Record<string, unknown>; big?: Record<string, unknown> } = {}) {
+    await saveConfig({ ...getToggleDefault('forms')!, status: 'on' }, 'test');
+    const { user, orgId, tenantId } = await marketer();
+    const forms = `/host/openwop-app/forms/orgs/${encodeURIComponent(orgId)}/forms`;
+    const form = await user.post<{ formId: string }>(forms, { title: 'Quiz', fields: [{ key: 'size', label: 'Team size', type: 'select', required: true, options: ['Small', 'Large'] }, { key: 'tools', label: 'Tools', type: 'multiselect', options: ['CRM', 'Email'] }] });
+    expect(form.status, JSON.stringify(form.body)).toBe(201);
+    expect((await user.patch(`${forms}/${form.body.formId}/status`, { status: 'published' })).status).toBe(200);
+    const page = await user.post<{ pageId: string }>(cms(orgId, ''), { title: 'Quiz page', sections: [{ type: 'form', data: { formId: form.body.formId } }] });
+    expect(page.status, JSON.stringify(page.body)).toBe(201);
+    expect((await user.post(cms(orgId, `/${page.body.pageId}/publish`))).status).toBe(200);
+    const std = await publishedPage(user, orgId, 'Std'); const big = await publishedPage(user, orgId, 'Big'); const end = await publishedPage(user, orgId, 'End');
+    const steps = (rules: StepRule[]) => [
+      { stepId: 'quiz', kind: 'optin', pageId: page.body.pageId, routing: rules },
+      { stepId: 'std', kind: 'sales', pageId: std.pageId, ...over.std },
+      { stepId: 'big', kind: 'sales', pageId: big.pageId, ...over.big },
+      { stepId: 'end', kind: 'thankyou', pageId: end.pageId },
+    ];
+    const created = await user.post<{ funnel: { funnelId: string } }>(authed(orgId), { name: 'Quiz', slug: 'quiz', steps: steps(over.quiz ?? [LARGE]) });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const funnelId = created.body.funnel.funnelId;
+    const live = await user.post(authed(orgId, `/${funnelId}/publish`));
+    expect(live.status, JSON.stringify(live.body)).toBe(200);
+    const submit = async (size: string, context: Record<string, string> = { funnelId, stepId: 'quiz' }, extra: Record<string, string> = {}): Promise<string> => {
+      const r = await anon().post<{ submissionId: string }>(`/host/openwop-app/public-forms/${encodeURIComponent(form.body.formId)}/submit`, { values: { size, ...extra }, context });
+      expect(r.status, JSON.stringify(r.body)).toBe(201);
+      return r.body.submissionId;
+    };
+    const go = async (q: string, ua?: string): Promise<{ status: number; at?: string }> => {
+      const r = await fetch(`${BASE}${pub(orgId, `/quiz/next?${q}`)}`, { headers: ua ? { 'user-agent': ua } : {} });
+      return { status: r.status, at: ((await r.json()) as { step?: { stepId: string } }).step?.stepId };
+    };
+    return { user, orgId, tenantId, funnelId, formId: form.body.formId, steps, submit, go, pages: { std, big, end } };
+  }
+
+  it('the stored answer picks the branch; nothing in the address does', async () => {
+    const f = await quiz();
+    const large = await f.submit('Large');
+    expect(await f.go(`from=quiz&submission=${large}`)).toEqual({ status: 200, at: 'big' });
+    expect(await f.go(`from=quiz&submission=${large}`), 'the same visitor, asked again').toEqual({ status: 200, at: 'big' });
+    expect((await f.go(`from=quiz&submission=${await f.submit('Small')}`)).at).toBe('std');
+    for (const forged of ['size=Large', 'fields.size=Large', 'answers=%7B%22size%22%3A%22Large%22%7D', 'answers[size]=Large', 'submission=Large', '']) {
+      expect((await f.go(`from=quiz&${forged}`)).at, forged).toBe('std');
+    }
+    // Typed over a real one: the address still loses to what was stored.
+    expect((await f.go(`from=quiz&submission=${await f.submit('Small')}&size=Large&answers=Large`)).at).toBe('std');
+  });
+
+  it('a rule on a question with several answers matches when the option is one of them', async () => {
+    const f = await quiz({ quiz: [{ when: { answers: [{ type: 'contains', left: 'fields.tools', right: 'CRM' }] }, goto: 'big' }] });
+    expect((await f.go(`from=quiz&submission=${await f.submit('Small', undefined, { tools: 'CRM' })}`)).at).toBe('big');
+    expect((await f.go(`from=quiz&submission=${await f.submit('Small', undefined, { tools: 'Email' })}`)).at).toBe('std');
+    expect((await f.go(`from=quiz&submission=${await f.submit('Small')}`)).at, 'not answered').toBe('std');
+  });
+
+  it('only a clean submission made on this funnel and this step counts', async () => {
+    const f = await quiz();
+    expect((await f.go(`from=quiz&submission=${await f.submit('Large', { funnelId: f.funnelId, stepId: 'std' })}`)).at, 'another step').toBe('std');
+    expect((await f.go(`from=quiz&submission=${await f.submit('Large', { funnelId: 'other', stepId: 'quiz' })}`)).at, 'another funnel').toBe('std');
+    expect((await f.go(`from=quiz&submission=${await f.submit('Large', undefined, { [HONEYPOT_FIELD]: 'spam' })}`)).at, 'held').toBe('std');
+    const other = await quiz();
+    expect((await f.go(`from=quiz&submission=${await other.submit('Large')}`)).at, 'another workspace').toBe('std');
+  });
+
+  it('a device rule reads the request; a client on defaults ignores it, and an answer rule still applies', async () => {
+    const f = await quiz({ quiz: [{ when: { device: ['mobile'] }, goto: 'end' }, LARGE] });
+    const large = await f.submit('Large');
+    expect((await f.go('from=quiz', PHONE)).at).toBe('end');
+    expect((await f.go('from=quiz&device=mobile')).at, 'the address is not the device').toBe('std');
+    await setServeDefaults(f.tenantId, f.orgId, true, 'test');
+    expect((await f.go('from=quiz', PHONE)).at).toBe('std');
+    expect((await f.go(`from=quiz&submission=${large}`, PHONE)).at).toBe('big');
+  });
+
+  it('an unpublished step gives way to its fallback, and a checkout never does', async () => {
+    const f = await quiz({ big: { whenUnavailable: 'end' } });
+    const large = await f.submit('Large');
+    expect((await f.user.post(cms(f.orgId, `/${f.pages.big.pageId}/unpublish`))).status).toBe(200);
+    expect((await f.go(`from=quiz&submission=${large}`)).at, 'its named fallback').toBe('end');
+    expect((await f.go('from=std')).at).toBe('end');
+    expect((await f.user.post(cms(f.orgId, `/${f.pages.std.pageId}/unpublish`))).status).toBe(200);
+    // std has no fallback, so the order: big (dark too), then big's own fallback.
+    expect((await f.go('from=quiz')).at).toBe('end');
+    // The same dark page on a checkout: the visitor is not moved on to the thank-you step.
+    const pay = f.steps([LARGE]).map((s) => (s.stepId === 'std' ? { ...s, kind: 'checkout' } : s));
+    const edit = await f.user.patch(authed(f.orgId, `/${f.funnelId}`), { steps: pay });
+    expect(edit.status, JSON.stringify(edit.body)).toBe(200);
+    expect((await f.go('from=quiz')).status).toBe(404);
+  });
+
+  it('a completion records which rule led where, and never the answer', async () => {
+    const f = await quiz({ quiz: [{ when: { device: ['tablet'] }, goto: 'end' }, LARGE], big: { whenUnavailable: 'end' } });
+    const { listCollectedEvents } = await import('../src/features/cdp/collectService.js');
+    const large = await f.submit('Large');
+    const routes = async (vk: string) => (await listCollectedEvents(f.tenantId, 200)).filter((e) => e.eventType === 'funnel.step_completed' && e.payload.visitor === vk).map((e) => e.payload);
+    await f.go(`from=quiz&vk=v-rule&submission=${large}`);
+    await f.go('from=quiz&vk=v-next');
+    await f.go('from=end&vk=v-done');
+    expect((await f.user.post(cms(f.orgId, `/${f.pages.big.pageId}/unpublish`))).status).toBe(200);
+    await f.go(`from=quiz&vk=v-dark&submission=${large}`);
+    expect((await routes('v-rule')).map((p) => p.route)).toEqual([{ rule: 2, to: 'big' }]);
+    expect((await routes('v-next')).map((p) => p.route)).toEqual([{ rule: 'next', to: 'std' }]);
+    expect((await routes('v-dark')).map((p) => p.route)).toEqual([{ rule: 'unavailable', to: 'end' }]);
+    // The last step leads nowhere, so it names no route.
+    expect((await routes('v-done')).map((p) => 'route' in p)).toEqual([false]);
+    // The device class is on every step event (ADR 1322 D3); the answer is on none.
+    expect(JSON.stringify(await routes('v-rule'))).not.toContain('Large');
+  });
+
+  it('refuses a rule that could never work, and the read offers the questions a rule may name', async () => {
+    const f = await quiz();
+    const save = (rules: unknown[], over: Record<string, unknown> = {}) => f.user.patch<Refused>(authed(f.orgId, `/${f.funnelId}`), { steps: f.steps(rules as StepRule[]).map((s) => ({ ...s, ...(s.stepId === 'std' ? over : {}) })) });
+    const answer = (a: Record<string, unknown>) => [{ when: { answers: [a] }, goto: 'big' }];
+    const gone = await save(answer({ type: 'equals', left: 'fields.budget', right: 'x' }));
+    expect([gone.status, gone.body.details?.reason, gone.body.details?.key]).toEqual([400, 'answer_field_missing', 'budget']);
+    const several = await save(answer({ type: 'equals', left: 'fields.tools', right: 'CRM' }));
+    expect([several.status, several.body.details?.reason, several.body.details?.key]).toEqual([400, 'answer_takes_several', 'tools']);
+    // The step after it has a page with no form at all.
+    const none = await save([LARGE], { routing: answer({ type: 'truthy', left: 'fields.size' }) });
+    expect([none.status, none.body.message]).toEqual([400, 'The step "sales" has a rule by answer, but its page has no form.']);
+    for (const [label, rules] of [
+      ['an operator the grammar does not have', answer({ type: 'regex', left: 'fields.size', right: '.*' })],
+      ['no value', answer({ type: 'equals', left: 'fields.size', right: ' ' })],
+      ['six answers', [{ when: { answers: Array.from({ length: 6 }, () => LARGE.when!.answers![0]) }, goto: 'big' }]],
+      ['an unknown device', [{ when: { device: ['watch'] }, goto: 'big' }]],
+      ['a condition this server does not know', [{ when: { resultBand: ['hot'] }, goto: 'big' }]],
+    ] as const) expect((await save([...rules])).status, label).toBe(400);
+    expect((await save([LARGE], { whenUnavailable: 'std' })).status, 'itself').toBe(400);
+    expect((await save([LARGE], { whenUnavailable: 'nope' })).status).toBe(400);
+    const pay = await save([LARGE], { kind: 'checkout', whenUnavailable: 'end' });
+    expect([pay.status, pay.body.details?.reason]).toEqual([400, 'checkout_not_skippable']);
+    // The first step: refused on an edit and on a new funnel.
+    const entry = f.steps([LARGE]).map((s, ix) => (ix === 0 ? { ...s, whenUnavailable: 'end' } : s));
+    const edit = await f.user.patch<Refused>(authed(f.orgId, `/${f.funnelId}`), { steps: entry });
+    const fresh = await f.user.post<Refused>(authed(f.orgId), { name: 'Entry', slug: 'entry', steps: entry });
+    for (const r of [edit, fresh]) expect([r.status, r.body.details?.reason]).toEqual([400, 'first_step_no_fallback']);
+
+    const read = await f.user.get<{ answerFields: Record<string, unknown[]>; funnel: { steps: Array<{ routing?: StepRule[] }> } }>(authed(f.orgId, `/${f.funnelId}`));
+    expect(read.body.answerFields).toEqual({ quiz: [{ key: 'size', label: 'Team size', type: 'select', options: ['Small', 'Large'] }, { key: 'tools', label: 'Tools', type: 'multiselect', options: ['CRM', 'Email'] }], std: [], big: [], end: [] });
+    expect(read.body.funnel.steps[0]!.routing, 'every refused save left the funnel as it was').toEqual([LARGE]);
+  });
+
+  // Sabotage (funnelsService.ts): dropping the check in `updateFunnel` saves it with a 200.
+  it('a live funnel cannot be given a rule by answer between its checkout and an offer; a draft can hold one', async () => {
+    const f = await quiz();
+    const kinds: Record<string, string> = { quiz: 'checkout', std: 'upsell', big: 'downsell' };
+    const money = (rules: StepRule[]) => f.steps(rules).map((s) => ({ ...s, kind: kinds[s.stepId] ?? s.kind }));
+    const save = (rules: StepRule[]) => f.user.patch<Refused & { details?: { problems?: Array<{ kind: string; stepId: string }> } }>(authed(f.orgId, `/${f.funnelId}`), { steps: money(rules) });
+    const plain = await save([]);
+    expect(plain.status, JSON.stringify(plain.body)).toBe(200);
+    const live = await save([LARGE]);
+    expect([live.status, live.body.details?.reason]).toEqual([400, 'funnel_structure']);
+    expect(live.body.details?.problems).toMatchObject([{ kind: 'answer_before_offer', stepId: 'quiz' }]);
+    expect((await f.go(`from=quiz&submission=${await f.submit('Large')}`)).at, 'the live funnel kept its routing').toBe('std');
+    expect((await f.user.post(authed(f.orgId, `/${f.funnelId}/unpublish`))).status).toBe(200);
+    expect((await save([LARGE])).status, 'a draft is checked when it is published').toBe(200);
+    expect((await f.user.post<Refused>(authed(f.orgId, `/${f.funnelId}/publish`))).body.details?.reason).toBe('funnel_structure');
+  });
+
+  it('a fallback survives a writer that does not mention it, goes with its target, and is part of what is approved', async () => {
+    const f = await quiz({ big: { whenUnavailable: 'end' } });
+    interface Row { funnel: Funnel }
+    const put = async (steps: unknown[]) => (await f.user.patch<Row>(authed(f.orgId, `/${f.funnelId}`), { steps })).body.funnel;
+    const bare = f.steps([LARGE]).map(({ stepId, kind, pageId, routing }: { stepId: string; kind: string; pageId: string; routing?: StepRule[] }) => ({ stepId, kind, pageId, routing }));
+    const kept = await put(bare);
+    expect(kept.steps[2]!.whenUnavailable).toBe('end');
+    const cleared = await put(bare.map((s) => (s.stepId === 'big' ? { ...s, whenUnavailable: null } : s)));
+    expect(cleared.steps[2]).not.toHaveProperty('whenUnavailable');
+    expect(funnelPublishDigest(kept)).not.toBe(funnelPublishDigest(cleared));
+    await put(bare.map((s) => (s.stepId === 'big' ? { ...s, whenUnavailable: 'end' } : s)));
+    expect((await put(bare.slice(0, 3))).steps[2], 'its target was removed').not.toHaveProperty('whenUnavailable');
+    // Moved to the front, a step keeps the fallback it had: unmentioned or sent back as it
+    // is, never changed to another one. It can be cleared, and a copy starts without it.
+    await put(bare.map((s) => (s.stepId === 'big' ? { ...s, whenUnavailable: 'end' } : s)));
+    const front = [bare[2]!, bare[0]!, bare[1]!, bare[3]!];
+    const withFirst = (whenUnavailable: string | null) => front.map((s, ix) => (ix === 0 ? { ...s, whenUnavailable } : s));
+    expect((await put(front)).steps[0]).toMatchObject({ stepId: 'big', whenUnavailable: 'end' });
+    expect((await put(withFirst('end'))).steps[0]!.whenUnavailable).toBe('end');
+    const other = await f.user.patch<Refused>(authed(f.orgId, `/${f.funnelId}`), { steps: withFirst('std') });
+    expect([other.status, other.body.details?.reason]).toEqual([400, 'first_step_no_fallback']);
+    const copy = await f.user.post<Row>(authed(f.orgId, `/${f.funnelId}/clone`));
+    expect(copy.status, JSON.stringify(copy.body)).toBe(201);
+    expect(copy.body.funnel.steps[0]).not.toHaveProperty('whenUnavailable');
+    expect((await put(withFirst(null))).steps[0]).not.toHaveProperty('whenUnavailable');
+  });
+
+  // ADR 1326 D2 with D1: the kept submission answers for a returning visitor, and the
+  // place kept is the step that was served.
+  it('a returning visitor is routed by the answers they gave before, and the place kept is the step really shown', async () => {
+    const f = await quiz({ big: { whenUnavailable: 'end' } });
+    const place = async () => (await readVisit(f.tenantId, f.funnelId, { subject: 'v-back', visitorKey: 'v-back' }))?.stepId;
+    expect((await f.go(`from=quiz&vk=v-back&submission=${await f.submit('Large')}`)).at).toBe('big');
+    expect((await f.go('from=quiz&vk=v-back')).at, 'no submission in the address').toBe('big');
+    expect((await f.go('from=quiz&vk=v-stranger')).at, 'nobody else has that answer').toBe('std');
+    expect(await place()).toBe('big');
+    expect((await f.user.post(cms(f.orgId, `/${f.pages.big.pageId}/unpublish`))).status).toBe(200);
+    expect((await f.go('from=quiz&vk=v-back')).at).toBe('end');
+    expect(await place()).toBe('end');
   });
 });
 

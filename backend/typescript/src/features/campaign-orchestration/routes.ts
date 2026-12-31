@@ -59,7 +59,7 @@ import { importReportFor, recordImportReport } from './adUploadReports.js';
 import { readCampaignResults } from '../../host/campaignResults.js';
 import { getDeliveryRequests } from '../../host/adsDeliveryRequests.js';
 import { listReviews } from '../../host/reviewProjection.js';
-import { readCampaignAttention } from '../../host/campaignAttention.js';
+import { campaignAttentionKeys, readCampaignAttention } from '../../host/campaignAttention.js';
 import { authCtx as reviewReadCtx } from '../../routes/reviews.js';
 
 const TOGGLE_ID = 'campaign-orchestration';
@@ -201,6 +201,19 @@ function parseProductRefs(raw: unknown): CampaignProductRef[] {
     return { productId: r.productId, role: r.role };
   });
 }
+
+/** ADR-1307 D6 — is a "Needs you" source's feature on? Only a refusal (404 off, 403 not
+ *  in the plan) is a no. A check that could not run throws, so its section says `failed`
+ *  and nobody is told that nothing is waiting. */
+const attentionFeatureOn = (req: Request) => async (featureId: string): Promise<boolean> => {
+  try {
+    await requireFeatureEnabled(req, featureId, featureId);
+    return true;
+  } catch (err) {
+    if (err instanceof OpenwopError && (err.httpStatus === 404 || err.httpStatus === 403)) return false;
+    throw err;
+  }
+};
 
 export function registerCampaignStudioRoutes(deps: RouteDeps): void {
   const { app } = deps;
@@ -814,7 +827,8 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
       await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
       const campaign = await loadCampaignScoped(req, 'workspace:read');
       const isEnabled = (featureId: string): Promise<boolean> => requireFeatureEnabled(req, featureId, featureId).then(() => true, () => false);
-      const sections = await readCampaignResults({ tenantId: tenantOf(req), orgId: campaign.orgId, campaignId: campaign.id, ...(campaign.briefId ? { briefId: campaign.briefId } : {}) }, isEnabled);
+      const viewer = callerSubject(req);
+      const sections = await readCampaignResults({ tenantId: tenantOf(req), orgId: campaign.orgId, campaignId: campaign.id, ...(campaign.briefId ? { briefId: campaign.briefId } : {}), ...(viewer ? { viewerSubject: viewer } : {}) }, isEnabled);
       res.json({ campaignId: campaign.id, sections });
     } catch (err) { next(err); }
   });
@@ -846,7 +860,7 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
         if (ok === undefined) { ok = await hasOrgScope(req, id, 'workspace:read'); readable.set(id, ok); }
         return ok;
       };
-      const isEnabled = (featureId: string): Promise<boolean> => requireFeatureEnabled(req, featureId, featureId).then(() => true, () => false);
+      const isEnabled = attentionFeatureOn(req);
       const [all, waiting, attention] = await Promise.all([
         listCampaigns(tenantId, orgId), waitingByCampaign(req),
         // ADR 1154 P6 — "Needs you" items owned by sibling features (client
@@ -898,6 +912,21 @@ export function registerCampaignStudioRoutes(deps: RouteDeps): void {
           attention,
         },
       });
+    } catch (err) { next(err); }
+  });
+
+  // ADR-1307 D6 — the home's "Needs you" section on its own, for the one inbox. Each
+  // source keeps its own access rule; nothing is stored or listed twice. `?source=<key>`
+  // reads one source and runs no other.
+  app.get(`${BASE}/attention`, async (req, res, next) => {
+    try {
+      await requireFeatureEnabled(req, TOGGLE_ID, LABEL);
+      const isEnabled = attentionFeatureOn(req);
+      const { source } = req.query;
+      if (source !== undefined && (typeof source !== 'string' || !campaignAttentionKeys().includes(source))) {
+        throw new OpenwopError('validation_error', '`source` must name one attention source.', 400, { field: 'source', sources: campaignAttentionKeys() });
+      }
+      res.json({ attention: await readCampaignAttention({ req, tenantId: tenantOf(req) }, isEnabled, source === undefined ? {} : { source }) });
     } catch (err) { next(err); }
   });
 

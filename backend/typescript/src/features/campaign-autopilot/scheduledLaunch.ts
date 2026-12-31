@@ -69,7 +69,7 @@ export async function readScheduledLaunch(tenantId: string, campaignId: string):
 }
 
 /** A campaign that can never be launched (closed) or needs no launch (live). */
-function closedReason(campaign: MarketingCampaign): string | null {
+export function closedReason(campaign: MarketingCampaign): string | null {
   const closed = stopOf(campaign) ?? campaign.status;
   if (closed === 'completed' || closed === 'archived' || closed === 'paused') return 'campaign_closed';
   if (campaign.status === 'active') return 'campaign_live';

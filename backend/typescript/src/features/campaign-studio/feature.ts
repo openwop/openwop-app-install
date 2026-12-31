@@ -7,6 +7,8 @@
  * @see docs/adr/0153-canvas-projects-program.md
  */
 import type { BackendFeature } from '../types.js';
+import { registerFeatureDataExporter } from '../../host/featureDataExport.js';
+import { exportCampaignStudioData } from './planLinks.js';
 import { registerCampaignArtifactType } from './artifactTypes.js';
 import { registerCampaignStudioEditorRoutes } from './routes.js';
 import { registerCampaignStudioAgentTools } from './agentTools.js';
@@ -15,6 +17,7 @@ import { registerPlanLinkHooks } from './planLinks.js';
 export const campaignStudioFeature: BackendFeature = {
   id: 'campaign-studio',
   registerRoutes: (deps) => {
+    registerFeatureDataExporter('campaign-studio', exportCampaignStudioData); // ADR 1227 P5
     registerCampaignArtifactType();
     registerCampaignStudioEditorRoutes(deps);
     // ADR 0941 P2 — canvas or campaign delete clears a plan's campaign link.
